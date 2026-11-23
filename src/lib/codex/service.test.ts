@@ -323,7 +323,8 @@ describe('native custody metadata', () => {
     const id = '00000000-0000-4000-8000-000000000123';
     const client = createFakeClient({}).client;
     client.threadLoadedList = async () => ({ data: [id], nextCursor: null });
-    client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null });
+    client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null,
+      completeStateDbList: true });
     let calls = 0;
     client.threadQueueList = async () => {
       calls++;
@@ -348,7 +349,8 @@ describe('native custody metadata', () => {
       listCalls++;
       // The non-DB list omits a durable row, as an incomplete rollout index can.
       const ids = params.useStateDbOnly ? [loadedId, unindexedId] : [loadedId];
-      return { data: ids.map((id) => ({ id }) as v2.Thread), nextCursor: null, backwardsCursor: null };
+      return { data: ids.map((id) => ({ id }) as v2.Thread), nextCursor: null, backwardsCursor: null,
+        completeStateDbList: true };
     };
     const queueReads: string[] = [];
     client.threadQueueList = async ({ threadId }) => {
@@ -363,11 +365,63 @@ describe('native custody metadata', () => {
     assert.equal(custody.atomic, false);
   });
 
+  test('refuses an old native runtime that silently ignores the complete-list option', async () => {
+    const id = '00000000-0000-4000-8000-000000000123';
+    const client = createFakeClient({}).client;
+    client.threadLoadedList = async () => ({ data: [id], nextCursor: null });
+    let queuesRead = 0;
+    client.threadQueueList = async () => { queuesRead++; return { data: [], nextCursor: null }; };
+    client.threadList = async (params) => {
+      assert.equal((params as v2.ThreadListParams & { includeEmptyPreview?: boolean }).includeEmptyPreview, true);
+      assert.equal(params.useStateDbOnly, true);
+      // The old runtime returns a plausible page but no completeness attestation.
+      return { data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null };
+    };
+    await assert.rejects(new CodexService(client).readGlobalNativeCustody(),
+      { name: 'NativeGlobalInventoryError', category: 'incomplete_list' });
+    assert.equal(queuesRead, 0);
+  });
+
+  test('requires the native completeness attestation on every page, not only the first', async () => {
+    const id = '00000000-0000-4000-8000-000000000123';
+    const client = createFakeClient({}).client;
+    client.threadLoadedList = async () => ({ data: [], nextCursor: null });
+    client.threadList = async ({ cursor }) => cursor
+      ? { data: [], nextCursor: null, backwardsCursor: null }
+      : { data: [{ id } as v2.Thread], nextCursor: 'next', backwardsCursor: null,
+        completeStateDbList: true };
+    let queuesRead = 0;
+    client.threadQueueList = async () => { queuesRead++; return { data: [], nextCursor: null }; };
+    await assert.rejects(new CodexService(client).readGlobalNativeCustody(),
+      { name: 'NativeGlobalInventoryError', category: 'incomplete_list' });
+    assert.equal(queuesRead, 0);
+  });
+
+  test('includes empty-preview durable metadata and its queue without hydrating history', async () => {
+    const id = '00000000-0000-4000-8000-000000000123';
+    const client = createFakeClient({}).client;
+    client.threadLoadedList = async () => ({ data: [], nextCursor: null });
+    client.threadList = async (params) => {
+      assert.equal((params as v2.ThreadListParams & { includeEmptyPreview?: boolean }).includeEmptyPreview, true);
+      assert.equal(params.archived, false);
+      assert.ok(params.sourceKinds?.includes('subAgent'));
+      return { data: [{ id, preview: '', turns: undefined } as v2.Thread], nextCursor: null,
+        backwardsCursor: null, completeStateDbList: true };
+    };
+    let queueReads = 0;
+    client.threadQueueList = async () => { queueReads++; return { data: [], nextCursor: null }; };
+    const result = await new CodexService(client).readGlobalNativeCustody();
+    assert.deepEqual(result.threads.map((row) => row.threadId), [id]);
+    assert.equal(queueReads, 2);
+    assert.doesNotMatch(JSON.stringify(result), /preview|turns/);
+  });
+
   test('rejects a changing native queue rather than claiming safe custody', async () => {
     const id = '00000000-0000-4000-8000-000000000123';
     const client = createFakeClient({}).client;
     client.threadLoadedList = async () => ({ data: [id], nextCursor: null });
-    client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null });
+    client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null,
+      completeStateDbList: true });
     let calls = 0;
     client.threadQueueList = async () => ({ data: calls++ === 0
       ? [] : [{ id: 'queue_2', clientUserMessageId: 'opaque_2', input: [] }], nextCursor: null });
@@ -378,6 +432,8 @@ describe('native custody metadata', () => {
   test('rejects a loaded native thread omitted by persisted inventory', async () => {
     const client = createFakeClient({}).client;
     client.threadLoadedList = async () => ({ data: ['00000000-0000-4000-8000-000000000123'], nextCursor: null });
+    client.threadList = async () => ({ data: [], nextCursor: null, backwardsCursor: null,
+      completeStateDbList: true });
     await assert.rejects(new CodexService(client).readGlobalNativeCustody(),
       { name: 'NativeGlobalInventoryError', category: 'loaded_missing',
         missingLoadedThreadDigests: ['50ea506360bd4eb049e21ee01d052f182dbcc20a89e6661cf74142f83233902d'] });
@@ -388,7 +444,8 @@ describe('native custody metadata', () => {
     const client = createFakeClient({}).client;
     let calls = 0;
     client.threadLoadedList = async () => ({ data: calls++ ? [id] : [], nextCursor: null });
-    client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null });
+    client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null,
+      completeStateDbList: true });
     client.threadQueueList = async () => ({ data: [], nextCursor: null });
     await assert.rejects(new CodexService(client).readGlobalNativeCustody(),
       { name: 'NativeGlobalInventoryError', category: 'inventory_changed' });
@@ -419,7 +476,8 @@ describe('native custody metadata', () => {
     const id = '00000000-0000-4000-8000-000000000123';
     const client = createFakeClient({}).client;
     client.threadLoadedList = async () => ({ data: [id], nextCursor: null });
-    client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null });
+    client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null,
+      completeStateDbList: true });
     let failQueue: ((error: Error) => void) | undefined;
     client.threadQueueList = () => new Promise((_resolve, reject) => { failQueue = reject; });
     const phases: string[] = [];
@@ -442,7 +500,8 @@ describe('native custody metadata', () => {
       const start = cursor ? Number(cursor) : 0;
       const next = start + 100;
       return { data: ids.slice(start, next).map((id) => ({ id } as v2.Thread)),
-        nextCursor: next < ids.length ? String(next) : null, backwardsCursor: null };
+        nextCursor: next < ids.length ? String(next) : null, backwardsCursor: null,
+        completeStateDbList: true };
     };
     let inFlight = 0;
     let peak = 0;
@@ -469,7 +528,7 @@ describe('native custody metadata', () => {
     const client = createFakeClient({}).client;
     client.threadLoadedList = async () => ({ data: [], nextCursor: null });
     client.threadList = async () => ({ data: ids.map((id) => ({ id } as v2.Thread)),
-      nextCursor: null, backwardsCursor: null });
+      nextCursor: null, backwardsCursor: null, completeStateDbList: true });
     const seen = new Map<string, number>();
     client.threadQueueList = async ({ threadId }) => {
       const count = (seen.get(threadId) ?? 0) + 1;
@@ -2028,7 +2087,8 @@ describe("CodexService", () => {
         turns: [] } as v2.Thread }; },
       async resumeThread() { throw new Error('native resume rejected'); },
     });
-    fake.client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null });
+    fake.client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null,
+      completeStateDbList: true });
     const carrierEvents: string[] = [];
     const restore = setUnloadedThreadCarrierProvider(async () => ({
       shellPolicy: { set: { INTERPRETER_CALLER_TOKEN: 'agtok_fresh_caller' } },
@@ -2285,7 +2345,8 @@ describe("CodexService", () => {
     fake.client.threadRead = async () => ({ thread: {
       id, cwd: '/workspace', status: { type: 'idle' }, turns: [],
     } as v2.Thread });
-    fake.client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null });
+    fake.client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null,
+      completeStateDbList: true });
     const service = new CodexService(fake.client);
     const policy = { set: { INTERPRETER_CLI_PATH: '/tmp/launcher/interpreter-app' } };
     assert.equal(await service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
