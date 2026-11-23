@@ -1468,7 +1468,8 @@ export class CodexService {
             // can scan/repair rollouts and omit DB rows; it is not a complete
             // inventory for a guarded host transition.
             () => this.client.threadList({ sourceKinds, modelProviders: [], archived: false,
-              useStateDbOnly: true, includeEmptyPreview: true, cursor, limit: 100 } as v2.ThreadListParams));
+              useStateDbOnly: true, includeAttachedThreads: true, includeEmptyPreview: true,
+              cursor, limit: 100 } as v2.ThreadListParams));
         // Older native runtimes silently ignore unknown list options. Require
         // the explicit native acknowledgement on EVERY page, including the
         // verification pass; an empty preview is otherwise excluded by SQL.

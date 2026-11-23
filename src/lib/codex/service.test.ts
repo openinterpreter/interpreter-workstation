@@ -374,6 +374,7 @@ describe('native custody metadata', () => {
     client.threadList = async (params) => {
       assert.equal((params as v2.ThreadListParams & { includeEmptyPreview?: boolean }).includeEmptyPreview, true);
       assert.equal(params.useStateDbOnly, true);
+      assert.equal((params as v2.ThreadListParams & { includeAttachedThreads?: boolean }).includeAttachedThreads, true);
       // The old runtime returns a plausible page but no completeness attestation.
       return { data: [{ id } as v2.Thread], nextCursor: null, backwardsCursor: null };
     };
@@ -403,6 +404,7 @@ describe('native custody metadata', () => {
     client.threadLoadedList = async () => ({ data: [], nextCursor: null });
     client.threadList = async (params) => {
       assert.equal((params as v2.ThreadListParams & { includeEmptyPreview?: boolean }).includeEmptyPreview, true);
+      assert.equal((params as v2.ThreadListParams & { includeAttachedThreads?: boolean }).includeAttachedThreads, true);
       assert.equal(params.archived, false);
       assert.ok(params.sourceKinds?.includes('subAgent'));
       return { data: [{ id, preview: '', turns: undefined } as v2.Thread], nextCursor: null,
