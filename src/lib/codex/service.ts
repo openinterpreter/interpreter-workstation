@@ -1525,6 +1525,10 @@ export class CodexService {
     }
     // This is an enumerated snapshot, not an atomic freeze: the operator must
     // repeat it at a quiescent boundary immediately before the service stop.
+    // A session Arc can outlive the native loaded-thread map after removal or
+    // timed-out shutdown. Neither this state-DB/loaded union nor the app-server
+    // running-turn watch proves that such a detached session has no volatile
+    // queued input or command; it must not be used alone as restart clearance.
     return { scope: 'all-enumerated-unarchived-native-threads', atomic: false,
       threadCount: rows.length, loadedThreadIds: loadedAfter,
       queuedSubmissionCount: rows.reduce((sum, row) => sum + row.queuedSubmissionCount, 0), threads: rows };
