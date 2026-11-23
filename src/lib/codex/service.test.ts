@@ -483,7 +483,9 @@ describe('native custody metadata', () => {
     let failQueue: ((error: Error) => void) | undefined;
     client.threadQueueList = () => new Promise((_resolve, reject) => { failQueue = reject; });
     const phases: string[] = [];
-    await assert.rejects(new CodexService(client).readGlobalNativeCustody(12,
+    // Allow slow CI hosts to complete the two synchronous inventory phases;
+    // the deliberately unresolved queue still exercises the deadline path.
+    await assert.rejects(new CodexService(client).readGlobalNativeCustody(2_000,
       (phase, status) => phases.push(`${phase}:${status}`)),
       { phase: 'global_queue_read', category: 'deadline' });
     failQueue?.(new Error('private native queue failure'));
