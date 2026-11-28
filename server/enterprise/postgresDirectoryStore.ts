@@ -107,6 +107,9 @@ const RLS_BOUNDARY_QUERY = `SELECT
     WHERE a.attrelid = 'public.interpreter_enterprise_rls_audit'::regclass
       AND a.attname = 'content' AND a.attnum > 0 AND NOT a.attisdropped)
   AND NOT pg_catalog.has_table_privilege(current_user, 'public.interpreter_enterprise_rls_audit', 'UPDATE, DELETE, TRUNCATE')
+  -- A column-only UPDATE(content) grant is invisible to has_table_privilege,
+  -- yet can rewrite every tenant's append-only audit rows despite FORCE RLS.
+  AND NOT pg_catalog.has_any_column_privilege(current_user, 'public.interpreter_enterprise_rls_audit', 'UPDATE')
   AND NOT pg_catalog.has_table_privilege(current_user, 'public.interpreter_enterprise_rls_domain_claim', 'UPDATE, DELETE, TRUNCATE')
   AND pg_catalog.has_column_privilege(current_user, 'public.interpreter_enterprise_rls_domain_claim', 'database_role', 'UPDATE')
   AND NOT pg_catalog.has_column_privilege(current_user, 'public.interpreter_enterprise_rls_domain_claim', 'domain', 'UPDATE')

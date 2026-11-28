@@ -21,6 +21,7 @@ describe('operator-provisioned tenant role boundary', () => {
       expect(statements[0]).toContain(`'public.interpreter_enterprise_rls_${table}', 'UPDATE, DELETE, TRUNCATE'`);
     }
     expect(statements[0]).toContain("'public.interpreter_enterprise_rls_directory', 'INSERT, DELETE, TRUNCATE'");
+    expect(statements[0]).toContain("has_any_column_privilege(current_user, 'public.interpreter_enterprise_rls_audit', 'UPDATE')");
     expect(statements[0]).toContain('JOIN pg_catalog.pg_roles r ON r.oid = m.member WHERE r.rolname = current_user');
     expect(statements[0]).not.toContain('SELECT content FROM public.interpreter_enterprise_rls_directory');
   });

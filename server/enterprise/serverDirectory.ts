@@ -322,7 +322,11 @@ export function decodeDirectoryState(serialized: string): DirectoryState {
   data.organizations = dictionary(data.organizations);
   data.sessions = dictionary(data.sessions);
   data.attempts = dictionary(data.attempts);
-  for (const org of Object.values(data.organizations)) org.members = dictionary(org.members);
+  for (const org of Object.values(data.organizations)) {
+    org.members = dictionary(org.members);
+    if (org.workspaces) org.workspaces = dictionary(org.workspaces);
+    if (org.domainProofs) org.domainProofs = dictionary(org.domainProofs);
+  }
   for (const org of Object.values(data.organizations)) {
     for (const workspace of Object.values(org.workspaces ?? {})) {
       if (workspace.grants) workspace.grants = dictionary(workspace.grants);
