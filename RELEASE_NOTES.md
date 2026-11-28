@@ -1,8 +1,8 @@
-<!-- release-notes-for: 0.2.268 -->
+<!-- release-notes-for: 0.2.269 -->
 ## What's new
 
-- Makes profile-switch settings re-entry reliable when a closed popover remains mounted.
-- Updates the bundled Open Interpreter runtime pin to rust-v0.0.65.
+- Bounds shared enterprise sign-in admission by tenant.
+- Adds an opt-in paged tenant audit dashboard flow.
 
 ## Distribution
 
