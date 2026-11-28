@@ -14,6 +14,7 @@ import { closeTabTool } from './closeTabTool';
 import { refreshFileTool } from './refreshFileTool';
 import { wakeScheduleTool } from './wakeScheduleTool';
 import { goalResumeTool, goalRevisionTool } from './goalRevisionTool';
+import { callerPolicyReadTool } from './callerPolicyTool';
 import { goalDocumentCreateTool, goalDocumentReadTool, goalDocumentUpdateTool } from './goalDocumentTool';
 import { nativeTerminalListTool, nativeTerminalStatusTool } from './nativeTerminalStatusTool';
 import { currentTaskTool } from './currentTaskTool';
@@ -58,6 +59,7 @@ export const interpreterServerDefinition: BuiltinServerDefinition = {
     refreshFileTool,
     wakeScheduleTool,
     goalRevisionTool,
+    callerPolicyReadTool,
     goalResumeTool,
     goalDocumentReadTool,
     goalDocumentCreateTool,
