@@ -114,6 +114,16 @@ describe('explicit tenant-scoped admin route mount', () => {
     } finally { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; }
   });
 
+  it('rejects a truthy non-boolean test bypass before registering any route', async () => {
+    const app = express();
+    expect(() => mountEnterpriseAdminRoutes(app, { enabled: true,
+      applicationOrigin: 'http://127.0.0.1:39394', organizationId: 'a',
+      issuer: 'https://issuer.invalid/a', directory: new ServerDirectory('/nonexistent'),
+      verifySession: async () => null, allowInsecureLoopbackForTests: 'yes' as unknown as boolean }))
+      .toThrow('requires a verified tenant');
+    expect((await request(app).get('/api/enterprise/organizations/a/overview')).status).toBe(404);
+  });
+
   it('rejects a production mount without an exact pinned account domain before registering routes', async () => {
     const app = express();
     const options = { enabled: true as const, applicationOrigin: 'https://enterprise.example.test',

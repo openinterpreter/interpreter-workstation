@@ -33,6 +33,7 @@ type ScopedAdminMount = Readonly<{
  * An absent flag, pinned tenant/issuer or server-owned verifier never mounts a route. */
 export function mountEnterpriseAdminRoutes(app: Application, options?: ScopedAdminMount): boolean {
   if (!options) return false;
+  const isolatedTest = options.allowInsecureLoopbackForTests === true;
   // The remote Workstation password cookie is not a tenant session. Its
   // authenticated browser still reaches ordinary IPC/agent APIs after an
   // organization kill. Refuse this mixed deployment before any route mounts;
@@ -43,13 +44,13 @@ export function mountEnterpriseAdminRoutes(app: Application, options?: ScopedAdm
   let pinnedIssuer = false;
   try {
     const issuer = new URL(options.issuer);
-    const isolatedLoopback = options.allowInsecureLoopbackForTests === true && process.env.NODE_ENV === 'test' &&
+    const isolatedLoopback = isolatedTest && process.env.NODE_ENV === 'test' &&
       issuer.protocol === 'http:' && issuer.hostname === '127.0.0.1';
     pinnedIssuer = (issuer.protocol === 'https:' || isolatedLoopback) && !issuer.username && !issuer.password &&
       !issuer.search && !issuer.hash;
   } catch { /* Invalid issuer must not partially mount an admin router. */ }
   let pinnedCallback = false;
-  if (!options.allowInsecureLoopbackForTests && options.oidc) {
+  if (!isolatedTest && options.oidc) {
     try {
       const origin = new URL(options.applicationOrigin);
       const callback = new URL(options.oidc.redirectUri);
@@ -63,6 +64,7 @@ export function mountEnterpriseAdminRoutes(app: Application, options?: ScopedAdm
       (options.enableDomainSetup !== undefined && typeof options.enableDomainSetup !== 'boolean') ||
       (options.enableWorkspaceAdministration !== undefined && typeof options.enableWorkspaceAdministration !== 'boolean') ||
       (options.enablePagedAudit !== undefined && typeof options.enablePagedAudit !== 'boolean') ||
+      (options.allowInsecureLoopbackForTests !== undefined && typeof options.allowInsecureLoopbackForTests !== 'boolean') ||
       (options.enablePagedAudit === true && typeof options.directory.listAuditPage !== 'function') ||
       (options.enableDomainSetup === true && (typeof options.directory.beginDomainProof !== 'function' ||
         typeof options.directory.confirmDomainProof !== 'function' || typeof options.directory.domainProofStatus !== 'function')) ||
@@ -70,21 +72,22 @@ export function mountEnterpriseAdminRoutes(app: Application, options?: ScopedAdm
         typeof options.directory.createWorkspace !== 'function' || typeof options.directory.deactivateWorkspace !== 'function' ||
         typeof options.directory.listWorkspaceGrants !== 'function' || typeof options.directory.setRuntimeGrant !== 'function')) ||
       typeof options.directory.demoteAdministrator !== 'function' ||
-      (!options.allowInsecureLoopbackForTests && (!options.accountDomain ||
+      (!isolatedTest && (!options.accountDomain ||
         verifiedDomainName(options.accountDomain) !== options.accountDomain ||
         typeof options.directory.verifyBoundSession !== 'function' || !pinnedCallback ||
         (options.enableDomainSetup === true && typeof options.directory.verifyBoundSessionForDomainRenewal !== 'function') ||
         options.oidc?.organizationId !== options.organizationId || options.oidc.issuer !== options.issuer ||
         options.oidc.accountDomain !== options.accountDomain)) ||
-      (options.allowInsecureLoopbackForTests && process.env.NODE_ENV !== 'test')) {
+      (isolatedTest && process.env.NODE_ENV !== 'test')) {
     throw new Error('Enterprise admin mount requires a verified tenant, issuer, store and session verifier');
   }
   // Caller-owned configuration objects are mutable in JavaScript. Snapshot
   // every authority pin before registering handlers, as the OIDC client does.
-  const { organizationId, issuer, accountDomain, allowInsecureLoopbackForTests, directory,
+  const { organizationId, issuer, accountDomain, directory,
     verifySession: suppliedVerifier } = options;
+  const allowInsecureLoopbackForTests = isolatedTest;
   const verifySession = async (token: string) => {
-    const identity = allowInsecureLoopbackForTests
+    const identity = isolatedTest
       ? await suppliedVerifier(token)
       : await directory.verifyBoundSession(token, accountDomain!);
     return identity?.organizationId === organizationId && identity.issuer === issuer ? identity : null;
@@ -94,7 +97,7 @@ export function mountEnterpriseAdminRoutes(app: Application, options?: ScopedAdm
   // directory limits that waiver to challenge, verify and status for the
   // session's own bound domain.
   const verifyRenewalSession = async (token: string) => {
-    const identity = allowInsecureLoopbackForTests
+    const identity = isolatedTest
       ? await suppliedVerifier(token)
       : await directory.verifyBoundSessionForDomainRenewal(token, accountDomain!);
     return identity?.organizationId === organizationId && identity.issuer === issuer ? identity : null;
