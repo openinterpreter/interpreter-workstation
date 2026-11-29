@@ -164,17 +164,26 @@ export async function loadCodexRuntimeAccessSnapshot(): Promise<CodexRuntimeAcce
   };
 }
 
+/** Optional handling of one native input. `verbatim` sends the text exactly
+ * as given instead of trimmed. `additionalContext` is the runtime's
+ * client-provided context, keyed by source: an `application` entry reaches the
+ * model as developer-role context, outside the user message and its display. */
+export type NativeInputOptions = {
+  verbatim?: boolean;
+  additionalContext?: Record<string, v2.AdditionalContextEntry>;
+};
+
 function buildUserInput(params: {
   message?: string;
   attachments?: StreamImageAttachment[];
   skills?: StreamSkillReference[];
-}): v2.UserInput[] {
+} & NativeInputOptions): v2.UserInput[] {
   const input: v2.UserInput[] = [];
 
   if (params.message?.trim()) {
     input.push({
       type: "text",
-      text: params.message.trim(),
+      text: params.verbatim ? params.message : params.message.trim(),
       text_elements: [],
     });
   }
@@ -1458,6 +1467,7 @@ type ExperimentalThreadAccessFields = {
 type ExperimentalTurnAccessFields = {
   permissions?: string;
   runtimeWorkspaceRoots?: string[];
+  additionalContext?: Record<string, v2.AdditionalContextEntry>;
 };
 
 // How recent a stderr line must be (ms before the process exit) to be treated as
@@ -2640,7 +2650,7 @@ export class CodexAppServerClient {
     effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
     summary?: "auto" | "concise" | "detailed" | "none" | null;
     additionalWritableRoots?: string[];
-  }) {
+  } & NativeInputOptions) {
     const input = buildUserInput(params);
 
     const turnApprovalPolicy = await getConfigApprovalPolicy();
@@ -2694,6 +2704,7 @@ export class CodexAppServerClient {
       ...(params.effort ? { effort: params.effort } : {}),
       ...(params.summary ? { summary: params.summary } : {}),
       ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
+      ...(params.additionalContext ? { additionalContext: params.additionalContext } : {}),
     };
     const result = await this.rpcRequest(CLIENT_METHOD.turnStart, request);
 
@@ -2711,14 +2722,16 @@ export class CodexAppServerClient {
     clientUserMessageId?: string;
     attachments?: StreamImageAttachment[];
     skills?: StreamSkillReference[];
-  }) {
+  } & NativeInputOptions) {
     const input = buildUserInput(params);
-    return this.rpcRequest(CLIENT_METHOD.turnSteer, {
+    const request: v2.TurnSteerParams & Pick<ExperimentalTurnAccessFields, "additionalContext"> = {
       threadId: params.threadId,
       input,
       expectedTurnId: params.turnId,
       ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
-    });
+      ...(params.additionalContext ? { additionalContext: params.additionalContext } : {}),
+    };
+    return this.rpcRequest(CLIENT_METHOD.turnSteer, request);
   }
 
   async interruptTurn(threadId: string, turnId: string) {

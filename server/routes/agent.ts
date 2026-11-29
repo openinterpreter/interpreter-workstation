@@ -305,7 +305,7 @@ router.post('/threads/:threadId/wake-events', async (req: Request, res: Response
       !wakeTokenValid(process.env.WORKSTATION_WAKE_TOKEN, req.header('authorization')?.replace(/^Bearer /i, ''))) {
     return res.status(401).json({ error: 'Authentication required.' });
   }
-  const { sourceId, eventId, message } = req.body ?? {};
+  const { sourceId, eventId, message, human } = req.body ?? {};
   // Programmatic task input has its own source; a producer cannot claim its IDs.
   if (sourceId === THREAD_INPUT_SOURCE) return res.status(400).json({ error: 'Reserved source ID.' });
   if (!isWakeId(req.params.threadId)) return res.status(400).json({ error: 'Invalid thread ID.' });
@@ -314,7 +314,8 @@ router.post('/threads/:threadId/wake-events', async (req: Request, res: Response
   const thread = await readInputThread(req.params.threadId);
   if ('error' in thread) return res.status(thread.error.status).json({ error: thread.error.message });
   try {
-    const event = await wakeSources.ingest(req.params.threadId, sourceId, eventId, message);
+    // An optional `human` object makes the input a human message (see docs/wake-sources.md).
+    const event = await wakeSources.ingest(req.params.threadId, sourceId, eventId, message, undefined, human);
     res.status(202).json({ eventId: event.eventId, status: event.status });
     void wakeSources.tick().catch(console.error);
   } catch (error) {

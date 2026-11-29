@@ -142,7 +142,10 @@ describe('whatsappBridge', () => {
     expect(wakeIngest).toHaveBeenCalledTimes(2);
     expect(wakeIngest.mock.calls[0]?.slice(0, 2)).toEqual(['thread-12345678', 'whatsapp-self']);
     expect(wakeIngest.mock.calls[0]?.[2]).toBe(wakeIngest.mock.calls[1]?.[2]);
-    expect(wakeIngest.mock.calls[0]?.[3]).toBe('Make a useful interface');
+    // The owner's words are the user turn; the transport note is application context.
+    expect(wakeIngest.mock.calls[0]?.[3]).toBe('WhatsApp self-chat message.');
+    expect(wakeIngest.mock.calls[0]?.[5]).toEqual({ from: '+15551234567',
+      at: new Date(incoming.timestamp).toISOString(), text: 'Make a useful interface' });
     expect(broadcastSpy).not.toHaveBeenCalledWith('agent-tab:create-requested', expect.anything());
   });
 
