@@ -2003,6 +2003,22 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurn, 0);
   });
 
+  test("a human-message wake passes verbatim text and application context to start and steer", async () => {
+    const started: Array<Parameters<CodexClient["startTurn"]>[0]> = [];
+    const fake = createFakeClient({ startTurn: async (params) => { started.push(params);
+      return { id: "turn_1", items: [], status: "inProgress", error: null } as unknown as v2.Turn; } });
+    const service = new CodexService(fake.client);
+    const options = { verbatim: true, additionalContext: { wake_event: { kind: "application" as const, value: "ctx" } } };
+    assert.equal(await service.startExistingThreadTurn("thr_existing", " body ", "/workspace", { mcp_servers: {} },
+      "wake_1", undefined, options), "turn_1");
+    assert.equal(started[0]?.message, " body ");
+    assert.equal(started[0]?.verbatim, true);
+    assert.deepEqual(started[0]?.additionalContext, options.additionalContext);
+    await service.steer("thr_existing", { turnId: "turn_1", message: " next ", clientUserMessageId: "wake_2", ...options });
+    assert.deepEqual(fake.calls.steerTurn.at(-1), { threadId: "thr_existing", turnId: "turn_1", message: " next ",
+      clientUserMessageId: "wake_2", attachments: undefined, skills: undefined, ...options });
+  });
+
   test("wake admission starts only the exact existing thread and keeps its active-turn guard", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
