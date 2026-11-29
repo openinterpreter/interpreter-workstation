@@ -299,7 +299,7 @@
     "minimatch": "11.0.9",
     "motion": "14.14.0",
     "music-metadata": "11.16.0",
-    "nanoid": "5.1.16",
+    "nanoid": "6.0.2",
     "node-pty": "1.1.0",
     "onnxruntime-node": "1.31.1",
     "openai": "6.26.0",
