@@ -1,4 +1,4 @@
-<!-- release-notes-for: 0.2.269 -->
+<!-- release-notes-for: 0.2.270 -->
 ## What's new
 
 - Bounds shared enterprise sign-in admission by tenant.
