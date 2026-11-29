@@ -347,11 +347,14 @@ export const wakeInput = (event: Pick<WakeEvent, 'sourceId' | 'eventId' | 'messa
  * marker and the producer's machine message. Undefined for other inputs. */
 export const wakeContext = (event: Pick<WakeEvent, 'sourceId' | 'eventId' | 'message' | 'human'>) => event.human
   ? `${marker(event.sourceId, event.eventId)}\n${event.message}` : undefined;
-/** True when a native user message text is this input's receipt. A human
- * message must match exactly; other inputs may carry trailing lines. */
+/** True when a native user message text is this input's receipt. Never for
+ * a human message: its text holds no event-unique marker, so two events with
+ * the same sender, time and body read alike. Only its native client ID is its
+ * receipt; without one the offer stays unconfirmed. */
 const isInputText = (event: WakeEvent, text: string) => {
+  if (event.human) return false;
   const input = wakeInput(event);
-  return text === input || (!event.human && text.startsWith(`${input}\n`));
+  return text === input || text.startsWith(`${input}\n`);
 };
 // Native user-message IDs give a second, machine-readable receipt when a
 // steered input is persisted independently of the turn that accepted the RPC.

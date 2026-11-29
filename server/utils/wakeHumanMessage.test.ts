@@ -160,13 +160,27 @@ describe('human message wake inputs', () => {
     } finally { await f.cleanup(); }
   });
 
-  test('without client IDs, only the exact user text is a receipt', async () => {
-    const f = await fixture({ clientIds: false });
+  test('identical human text is never a receipt: two events, one native message, no client IDs', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-human-dup-'));
+    // Native history holds one user message with the shared text and no client IDs.
+    const messages: string[] = [];
+    let active: string | undefined;
+    const record = (message: string) => { if (!messages.includes(message)) messages.push(message); };
+    const native: WakeNative = {
+      inspect: async () => ({ activeTurnId: active, messages: [...messages],
+        messageTurnIds: messages.map(() => 'turn-1') }),
+      start: async (_thread, message) => { record(message); active = 'turn-1'; return 'turn-1'; },
+      steer: async (_thread, turnId, message) => { record(message); return turnId; },
+    };
+    const wake = new WakeSources(native, root, 30_000, MANUAL);
     try {
-      await f.wake.ingest('thread-1', 'peer', 'e1', MACHINE, undefined, HUMAN);
-      await f.admitAll('thread-1');
-      expect(f.wake.list('thread-1').events.map(e => e.status)).toEqual(['admitted']);
-      expect(f.offers.map(offer => offer.message)).toEqual([humanMessageText(HUMAN)]);
-    } finally { await f.cleanup(); }
+      await wake.initialize();
+      await wake.ingestBatch('thread-1', 'provider',
+        [{ id: 'e1', message: MACHINE, human: HUMAN }, { id: 'e2', message: `${MACHINE} 2`, human: HUMAN }]);
+      for (let i = 0; i < 6; i++) await wake.tick();
+      expect(messages).toEqual([humanMessageText(HUMAN)]);
+      // Neither is admitted on text alone: each stays an unconfirmed offer.
+      expect(wake.list('thread-1').events.map(e => [e.eventId, e.status])).toEqual([['e1', 'offered'], ['e2', 'offered']]);
+    } finally { await wake.stop(); await rm(root, { recursive: true, force: true }); }
   });
 });
