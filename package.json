@@ -163,7 +163,7 @@
     "verify:openai-key": "node scripts/verify-openai-realtime-key.mjs"
   },
   "devDependencies": {
-    "@electron/asar": "3.4.1",
+    "@electron/asar": "4.3.4",
     "@electron/rebuild": "4.2.1",
     "@file-viewer/vite-plugin": "3.3.4",
     "@moonshine-ai/moonshine-js": "0.1.29",
