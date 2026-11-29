@@ -26,6 +26,7 @@ import {
   CodexAppServerClient,
   StdioJsonRpcTransport,
   loadCodexRuntimeAccessSnapshot,
+  type NativeInputOptions,
 } from "./app-server-client";
 import type { Profile } from "./profiles";
 import { providerConfigToJsonValue } from "./profiles";
@@ -1867,9 +1868,10 @@ export class CodexService {
     config?: Record<string, JsonValue>,
     clientUserMessageId?: string,
     onAdmissionPhase?: (phase: 'resume' | 'start') => void,
+    options?: NativeInputOptions,
   ): Promise<string> {
     const turn = await this.submitNativeInput({ kind: 'start', params: {
-      threadId, message, cwd, clientUserMessageId,
+      threadId, message, cwd, clientUserMessageId, ...options,
     }, existingThread: { config, onPhase: onAdmissionPhase } });
     return turn.turnId;
   }
@@ -2186,7 +2188,7 @@ export class CodexService {
       clientUserMessageId?: string;
       attachments?: StreamImageAttachment[];
       skills?: StreamSkillReference[];
-    },
+    } & NativeInputOptions,
   ): Promise<string> {
     let activeTurnId = params.turnId ?? this.activeTurns.get(threadId);
     if (!activeTurnId) {
@@ -2202,6 +2204,8 @@ export class CodexService {
           ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
           attachments: params.attachments,
           skills: params.skills,
+          ...(params.verbatim && { verbatim: true }),
+          ...(params.additionalContext && { additionalContext: params.additionalContext }),
         } });
         return response.turnId;
       } catch (error) {

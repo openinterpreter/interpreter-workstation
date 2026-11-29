@@ -588,10 +588,16 @@ async function handleInboundMessage(message: CachedMessage, rawMessage?: WAMessa
   if (binding) {
     // Never deliver messages from a newly paired account to an old binding.
     if (binding.accountId !== normalizeDigits(getPhoneNumber())) return;
-    const text = [inboundPayload.textPart, ...inboundPayload.attachmentMentions].filter(Boolean).join('\n').trim();
     const eventId = createHash('sha256').update(JSON.stringify([canonicalizeChatId(message.chatId), message.id])).digest('hex');
+    // The user turn is only what the owner wrote, under the paired number and
+    // the message time; saved attachments travel as application context.
+    const sentAt = Number.isFinite(message.timestamp) ? message.timestamp : Date.now();
+    const human = { from: `+${binding.accountId}`, at: new Date(sentAt).toISOString(),
+      text: inboundPayload.textPart ?? '' };
+    const context = ['WhatsApp self-chat message.', ...(inboundPayload.attachmentMentions.length
+      ? ['Saved attachments:', ...inboundPayload.attachmentMentions] : [])].join('\n');
     await readyWakeSources();
-    await wakeSources.ingest(binding.threadId, 'whatsapp-self', eventId, text);
+    await wakeSources.ingest(binding.threadId, 'whatsapp-self', eventId, context, undefined, human);
     void wakeSources.tick().catch((error) => console.error('[WhatsAppBridge] Durable wake unavailable:', error));
     return;
   }
