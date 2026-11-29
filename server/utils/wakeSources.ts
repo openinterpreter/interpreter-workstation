@@ -80,6 +80,10 @@ export type WakeEvent = {
   sourceId: string;
   eventId: string;
   message: string;
+  /** A message a person wrote, when the producer supplied one. Its text is
+   * the user turn; `message` then travels as application context instead.
+   * Cleared with `message` once the input is settled. */
+  human?: WakeHumanMessage;
   status: 'pending' | 'offered' | 'admitted' | 'held' | 'refused';
   createdAt: string;
   offeredAt?: string;
@@ -261,8 +265,9 @@ const inspectSince = (createdAt: string): string | undefined => {
   const at = Date.parse(createdAt);
   return Number.isFinite(at) ? new Date(at - INSPECT_MARGIN_MS).toISOString() : undefined;
 };
-const contentDigest = (message: string, sender: SubmissionSender | undefined) =>
-  createHash('sha256').update(JSON.stringify([message, sender ?? null])).digest('hex');
+const contentDigest = (message: string, sender: SubmissionSender | undefined, human?: WakeHumanMessage) =>
+  createHash('sha256').update(JSON.stringify(human ? [message, sender ?? null, human] : [message, sender ?? null]))
+    .digest('hex');
 /** Advertised in the wake-sources listing: command stdout may hold several lines. */
 export const WAKE_COMMAND_OUTPUT = 'ndjson' as const;
 /** Source of programmatic input addressed to an existing thread. It has no
@@ -272,7 +277,31 @@ export const THREAD_INPUT_SOURCE = 'thread-input' as const;
 export const WAKE_MESSAGE_LIMIT = MAX_MESSAGE;
 /** True for a valid thread, source or event ID. */
 export const isWakeId = (value: unknown): value is string => typeof value === 'string' && ID.test(value);
-type WakeBatchItem = { id: string; message: string; sender?: SubmissionSender };
+/** A message a person wrote, as the producer verified it: `from` is the
+ * provenance shown to the agent (for example the sender's phone number), `at`
+ * the provider's ISO 8601 timestamp and `text` the exact body. */
+export type WakeHumanMessage = { from: string; at: string; text: string };
+/** Longest accepted `human.from` and `human.at`, in UTF-16 code units. */
+const MAX_HUMAN_FROM = 200;
+const MAX_HUMAN_AT = 64;
+// One line of visible characters: no control or line/paragraph separators.
+const SINGLE_LINE = /^[^\p{Cc}\u2028\u2029]+$/u;
+/** The validated `human` object of an input, or undefined when it is malformed. */
+export function parseWakeHumanMessage(value: unknown): WakeHumanMessage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const { from, at, text } = value as Record<string, unknown>;
+  if (Object.keys(value).length !== 3 || typeof from !== 'string' || typeof at !== 'string' ||
+      typeof text !== 'string') return undefined;
+  if (!from.trim() || from !== from.trim() || from.length > MAX_HUMAN_FROM || !SINGLE_LINE.test(from) ||
+      at.length > MAX_HUMAN_AT || !SINGLE_LINE.test(at) ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(at) ||
+      !Number.isFinite(Date.parse(at)) || text.length > MAX_MESSAGE) return undefined;
+  return { from, at, text };
+}
+/** The user turn of a human message: provenance line, provider timestamp
+ * line, an empty line, then the body exactly as written. */
+export const humanMessageText = (human: WakeHumanMessage) => `Text from ${human.from}\n${human.at}\n\n${human.text}`;
+type WakeBatchItem = { id: string; message: string; sender?: SubmissionSender; human?: WakeHumanMessage };
 type CommandOutput = { waiting: true } | { waiting: false; events: WakeBatchItem[]; more: boolean };
 /** Newline-delimited JSON: one `{"status":"waiting"}` line, or 1-16 event
  * lines optionally followed by one `{"status":"more"}` line. Every line is
@@ -297,16 +326,36 @@ function parseCommandOutput(stdout: string): CommandOutput {
   if (!items.length || items.length > MAX_COMMAND_EVENTS) throw invalid();
   const ids = new Set<string>();
   const events = items.map(item => {
-    // Exactly `id` and `message`: an unknown key is a format error, not ignored.
-    if (Object.keys(item).length !== 2 || typeof item.id !== 'string' || !ID.test(item.id) || ids.has(item.id) ||
+    // Exactly `id` and `message`, and optionally `human`: an unknown key is a
+    // format error, not ignored.
+    const keys = Object.keys(item);
+    const human = 'human' in item ? parseWakeHumanMessage(item.human) : undefined;
+    if (keys.length !== ('human' in item ? 3 : 2) || ('human' in item && !human) ||
+        typeof item.id !== 'string' || !ID.test(item.id) || ids.has(item.id) ||
         typeof item.message !== 'string' || !item.message.trim() || item.message.length > MAX_MESSAGE) throw invalid();
     ids.add(item.id);
-    return { id: item.id, message: item.message };
+    return { id: item.id, message: item.message, ...(human && { human }) };
   });
   return { waiting: false, events, more };
 }
 const marker = (source: string, id: string) => `[Wake event ${source}/${id}]`;
-export const wakeInput = (event: WakeEvent) => `${marker(event.sourceId, event.eventId)}\n${event.message}`;
+/** The user-role text of an input. A human message is only what its author
+ * wrote, under its provenance and time; any other input is its marker and message. */
+export const wakeInput = (event: Pick<WakeEvent, 'sourceId' | 'eventId' | 'message' | 'human'>) => event.human
+  ? humanMessageText(event.human) : `${marker(event.sourceId, event.eventId)}\n${event.message}`;
+/** The application context sent beside a human message's user turn: its
+ * marker and the producer's machine message. Undefined for other inputs. */
+export const wakeContext = (event: Pick<WakeEvent, 'sourceId' | 'eventId' | 'message' | 'human'>) => event.human
+  ? `${marker(event.sourceId, event.eventId)}\n${event.message}` : undefined;
+/** True when a native user message text is this input's receipt. Never for
+ * a human message: its text holds no event-unique marker, so two events with
+ * the same sender, time and body read alike. Only its native client ID is its
+ * receipt; without one the offer stays unconfirmed. */
+const isInputText = (event: WakeEvent, text: string) => {
+  if (event.human) return false;
+  const input = wakeInput(event);
+  return text === input || text.startsWith(`${input}\n`);
+};
 // Native user-message IDs give a second, machine-readable receipt when a
 // steered input is persisted independently of the turn that accepted the RPC.
 export const wakeClientId = (event: Pick<WakeEvent, 'threadId' | 'sourceId' | 'eventId'>) =>
@@ -388,8 +437,10 @@ export interface WakeNative {
     turnStatus?: string; queuedSubmissionCount: number;
     lastTurnId?: string | null; threadStatus?: string;
   }>;
-  steer(threadId: string, turnId: string, message: string, clientId?: string): Promise<string>;
-  start(threadId: string, message: string, clientId?: string): Promise<string>;
+  /** `message` is the user-role text; `context`, when given, is application
+   * context the runtime places beside it outside the user turn. */
+  steer(threadId: string, turnId: string, message: string, clientId?: string, context?: string): Promise<string>;
+  start(threadId: string, message: string, clientId?: string, context?: string): Promise<string>;
   /** Called after the admission of a sender-attributed input is saved. Resolve
    * true once its outcome return is durably recorded; false or a rejection
    * leaves it to be offered again on the retry interval and at the next
@@ -505,7 +556,7 @@ export class WakeSources {
     // message body is not needed once admitted. Migrate older state as well.
     for (const event of this.state.events) {
       if (event.status === 'admitted') {
-        event.message = '';
+        event.message = ''; delete event.human;
         delete event.error;
         delete event.failure;
         delete event.offeredAt;
@@ -789,8 +840,7 @@ export class WakeSources {
     let turnId = state.clientTurns?.find(item => item.clientId === clientId)?.turnId;
     if (!turnId && state.messageTurnIds) {
       // A receipt found only by its marker: the turn of that message.
-      const input = wakeInput(event);
-      const index = state.messages.findIndex(message => message === input || message.startsWith(`${input}\n`));
+      const index = state.messages.findIndex(message => isInputText(event, message));
       if (index >= 0) turnId = state.messageTurnIds[index];
     }
     if (turnId && ID.test(turnId)) event.turnId = turnId;
@@ -1000,7 +1050,7 @@ export class WakeSources {
 
   private admitObserved(event: WakeEvent, now: number): void {
     this.forgetEvent(event);
-    event.status = 'admitted'; event.message = ''; event.admittedAt = new Date().toISOString();
+    event.status = 'admitted'; event.message = ''; delete event.human; event.admittedAt = new Date().toISOString();
     if (event.turnId) event.goalInputPending = true;
     delete event.error; delete event.failure; delete event.offeredAt; delete event.nextAttemptAt;
     // Without its turn no outcome can be watched: say so instead of staying silent.
@@ -1286,8 +1336,9 @@ export class WakeSources {
   }
 
   async ingest(threadId: string, sourceId: string, eventId: string, message: string,
-    sender?: SubmissionSender): Promise<WakeEvent> {
-    return (await this.ingestBatch(threadId, sourceId, [{ id: eventId, message, ...(sender && { sender }) }]))[0];
+    sender?: SubmissionSender, human?: WakeHumanMessage): Promise<WakeEvent> {
+    return (await this.ingestBatch(threadId, sourceId,
+      [{ id: eventId, message, ...(sender && { sender }), ...(human !== undefined && { human }) }]))[0];
   }
 
   /** Take custody of several inputs of one source, in order, with one atomic
@@ -1350,14 +1401,20 @@ export class WakeSources {
     if (batch.some(item => item.sender !== undefined && !parseSubmissionSender(item.sender))) {
       throw new Error('Invalid wake event');
     }
+    // A human message is not a thread input: those are programmatic tasks.
+    if (batch.some(item => item.human !== undefined &&
+        (sourceId === THREAD_INPUT_SOURCE || !parseWakeHumanMessage(item.human)))) {
+      throw new Error('Invalid wake event');
+    }
   }
 
   /** Caller holds the exclusive section and saves. Throws before any change. */
   private addEvents(threadId: string, sourceId: string, batch: WakeBatchItem[]): { events: WakeEvent[]; fresh: WakeEvent[] } {
     const existing = batch.map(item => this.state.events.find(e => e.threadId === threadId &&
       e.sourceId === sourceId && e.eventId === item.id));
-    const digests = batch.map(item => contentDigest(item.message,
-      item.sender === undefined ? undefined : parseSubmissionSender(item.sender)!));
+    const humans = batch.map(item => item.human === undefined ? undefined : parseWakeHumanMessage(item.human)!);
+    const digests = batch.map((item, index) => contentDigest(item.message,
+      item.sender === undefined ? undefined : parseSubmissionSender(item.sender)!, humans[index]));
     // A caller's own ID must not be reused for different input. A source
     // that re-emits an input it already delivered keeps the stored event
     // whatever it now prints: its wording may differ between runs, and a
@@ -1380,7 +1437,8 @@ export class WakeSources {
     const events = batch.map((item, index) => {
       const prior = existing[index];
       if (prior) return prior;
-      const event: WakeEvent = { threadId, sourceId, eventId: item.id, message: item.message, status: 'pending', createdAt,
+      const event: WakeEvent = { threadId, sourceId, eventId: item.id, message: item.message,
+        ...(humans[index] && { human: humans[index] }), status: 'pending', createdAt,
         ...(item.sender && { sender: parseSubmissionSender(item.sender)! }), contentSha256: digests[index] };
       this.state.events.push(event);
       fresh.push(event);
@@ -1794,8 +1852,8 @@ export class WakeSources {
       if (!offering) return 'ok';
       admissionPhase = target ? 'steer' : 'start';
       const turnId = target
-        ? await this.native.steer(event.threadId, target, wakeInput(event), wakeClientId(event))
-        : await this.native.start(event.threadId, wakeInput(event), wakeClientId(event));
+        ? await this.native.steer(event.threadId, target, wakeInput(event), wakeClientId(event), wakeContext(event))
+        : await this.native.start(event.threadId, wakeInput(event), wakeClientId(event), wakeContext(event));
       admissionPhase = 'persist';
       this.steerRefusals.delete(`${event.threadId}:${event.sourceId}:${event.eventId}`);
       // A turn that just took an input is running, whatever was believed.
@@ -1823,7 +1881,7 @@ export class WakeSources {
       if (event.status === 'offered' && isSubagentDirectInputRefusal(original)) {
         await this.exclusive(async () => {
           this.forgetEvent(event);
-          event.status = 'refused'; event.message = '';
+          event.status = 'refused'; event.message = ''; delete event.human;
           event.refusal = { code: SUBAGENT_DIRECT_INPUT_UNSUPPORTED,
             parentThreadId: original instanceof SubagentDirectInputError ? original.parentThreadId : null };
           event.error = 'The thread takes work only through its parent thread';
@@ -1926,7 +1984,7 @@ export class WakeSources {
 
   private hasReceipt(event: WakeEvent, state: Awaited<ReturnType<WakeNative['inspect']>>): boolean {
     return !!state.clientIds?.includes(wakeClientId(event)) ||
-      state.messages.some(message => message === wakeInput(event) || message.startsWith(`${wakeInput(event)}\n`));
+      state.messages.some(message => isInputText(event, message));
   }
 
   /**
