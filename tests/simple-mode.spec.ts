@@ -1,4 +1,5 @@
 import { expect, type Frame, type Page } from '@playwright/test';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -308,7 +309,7 @@ test('generated React forms submit into durable project state without opening a 
     }), project);
     expect(created.ok).toBe(true);
     await page.evaluate(() => window.dispatchEvent(new Event('simple-project:changed')));
-    await writeFile(path.join(project, 'src', 'App.jsx'), `
+    const generatedSource = `
       import React from 'react';
       import { Page, usePersistentState } from '@interpreter/interface';
       export default function App() {
@@ -322,7 +323,17 @@ test('generated React forms submit into durable project state without opening a 
         <button type="submit" disabled={!draftLoaded}>Save task</button></form>
         <p>Saved tasks: {tasks.join(', ')}</p></Page>;
       }
-    `, 'utf8');
+    `;
+    const sourcePath = path.join(project, 'src', 'App.jsx');
+    const sourceDigest = (source: string) => createHash('sha256').update(source).digest('hex');
+    await writeFile(sourcePath, generatedSource, 'utf8');
+    expect(sourceDigest(await readFile(sourcePath, 'utf8'))).toBe(sourceDigest(generatedSource));
+    const selectedBeforePromotion = await page.evaluate(async () => (window as any).electron.apiRequest({
+      method: 'GET', path: '/api/simple-interface/projects',
+    }));
+    expect(selectedBeforePromotion.ok).toBe(true);
+    expect(selectedBeforePromotion.data.active.path).toBe(project);
+    expect(selectedBeforePromotion.data.active.metadata.id).toBe(created.data.metadata.id);
     const promotionStarted = Date.now();
     const promoted = await page.evaluate(async () => (window as any).electron.apiRequest({
       method: 'POST', path: '/api/simple-interface/promote',
@@ -334,8 +345,34 @@ test('generated React forms submit into durable project state without opening a 
       runtimeUrlPresent: Boolean(promoted.data.runtimeUrl),
       elapsedMs: Date.now() - promotionStarted,
     })).toBe(true);
-    const canvas = await waitForInterfaceFrame(page, async (frame) =>
-      await frame.getByRole('button', { name: 'Save task' }).isVisible());
+    expect(promoted.data.revision).toBe(created.data.metadata.id);
+    let canvas: Frame;
+    try {
+      canvas = await waitForInterfaceFrame(page, async (frame) =>
+        await frame.getByRole('button', { name: 'Save task' }).isVisible());
+    } catch (error) {
+      const selected = await page.evaluate(async () => (window as any).electron.apiRequest({
+        method: 'GET', path: '/api/simple-interface/projects',
+      })).catch(() => null);
+      const sourceAfter = await readFile(sourcePath, 'utf8').catch(() => null);
+      const frame = page.frames().find((candidate) => candidate.url().startsWith(promoted.data.runtimeUrl ?? 'never-a-frame'));
+      // Content-free source/selection and response fingerprints distinguish a
+      // wrong project, a rewritten source, and a stale compiled response.
+      const response = frame ? await page.request.get(frame.url()).catch(() => null) : null;
+      const body = response ? await response.text().catch(() => null) : null;
+      throw new Error(`Generated interface did not render: ${JSON.stringify({
+        expectedSourceSha256: sourceDigest(generatedSource),
+        actualSourceSha256: sourceAfter === null ? null : sourceDigest(sourceAfter),
+        selectedPathMatches: selected?.data?.active?.path === project,
+        selectedRevisionMatches: selected?.data?.active?.metadata?.id === promoted.data.revision,
+        promotedRevisionMatches: promoted.data.revision === created.data?.metadata?.id,
+        promotedSourceRevision: promoted.data.sourceRevision ?? null,
+        frameStatus: response?.status() ?? null,
+        frameResponseSha256: body === null ? null : sourceDigest(body),
+        frameHasForm: body?.includes('Save task') ?? null,
+        priorError: error instanceof Error ? error.message : String(error),
+      })}`);
+    }
     await expect(page.locator('iframe[data-simple-interface-frame]').last()).toHaveAttribute('sandbox', /allow-forms/);
     const formNavigations: string[] = [];
     page.on('request', (request) => {
