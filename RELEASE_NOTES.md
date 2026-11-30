@@ -1,8 +1,9 @@
-<!-- release-notes-for: 0.2.270 -->
+<!-- release-notes-for: 0.2.271 -->
 ## What's new
 
 - Bounds shared enterprise sign-in admission by tenant.
 - Adds an opt-in paged tenant audit dashboard flow.
+- Refreshes the bundled nanoid dependency to 6.0.2.
 
 ## Distribution
 
