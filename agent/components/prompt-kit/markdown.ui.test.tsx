@@ -183,3 +183,16 @@ describe('assistant markdown wikilinks', () => {
     });
   });
 });
+
+describe('human message user turn', () => {
+  test('shows provenance, provider time and body on their own lines, with no event marker', () => {
+    const text = 'Text from +15551234567\n2026-11-29T10:15:30.123Z\n\nFirst line\nsecond line';
+    const { container } = render(<Markdown className="oa-user-message-markdown">{text}</Markdown>);
+    const paragraphs = Array.from(container.querySelectorAll('.oa-thread-markdown-paragraph'));
+    expect(paragraphs.map(p => p.innerHTML.replace(/<br\s*\/?>\n?/g, '\n'))).toEqual([
+      'Text from +15551234567\n2026-11-29T10:15:30.123Z',
+      'First line\nsecond line',
+    ]);
+    expect(container.textContent).not.toContain('Wake event');
+  });
+});
