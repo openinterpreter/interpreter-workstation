@@ -3,7 +3,7 @@ import { nativeTerminalOwnerObserved } from './nativeTurnOwnership';
 import type { v2 } from '../handlers/codex-generated-types/index';
 
 const threadId = '00000000-0000-4000-8000-000000000001';
-const shell = (status: 'idle' | 'active' = 'idle') => ({ thread: {
+const shell = (status: 'idle' | 'active' | 'systemError' | 'notLoaded' = 'idle') => ({ thread: {
   id: threadId, status: { type: status }, turns: [], preview: 'private old instruction',
 } as unknown as v2.Thread });
 const turn = (id: string, status: v2.TurnStatus = 'completed') => ({
@@ -55,5 +55,14 @@ describe('bounded exact native terminal-owner reconciliation', () => {
         page([turn('other'), turn('owned')]))).toBe(false);
     await expect(nativeTerminalOwnerObserved(threadId, 'owned', async () => shell(),
       async () => { throw Error('private native error'); })).rejects.toThrow();
+  });
+
+  it('clears a terminal owner on a failed (systemError) or unloaded thread', async () => {
+    for (const status of ['systemError', 'notLoaded'] as const) {
+      expect(await nativeTerminalOwnerObserved(threadId, 'owned', async () => shell(status),
+        async params => page(params.limit === 1 ? [turn('owned', 'failed')] : [turn('owned', 'failed')]))).toBe(true);
+    }
+    expect(await nativeTerminalOwnerObserved(threadId, 'owned', async () => shell('active'),
+      async () => page([turn('owned', 'failed')]))).toBe(false);
   });
 });
