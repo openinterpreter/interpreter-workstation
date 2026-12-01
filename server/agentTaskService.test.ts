@@ -93,6 +93,38 @@ describe('already-bound native caller policy repair', () => {
       assert.equal(agentTabManager.getBindingForThread(threadId)?.callerToken, 'agtok_replacement');
     } finally { service.readThreadCallerPolicy = read; service.repairThreadCallerPolicy = repair; }
   });
+
+  test('does not confirm a native CAS when the app caller is replaced while it is pending', async () => {
+    const service = getCodexService();
+    const read = service.readThreadCallerPolicy;
+    const repair = service.repairThreadCallerPolicy;
+    const original = agentTabManager.bindThread({ agentId: 'owner', callerToken: 'agtok_original',
+      threadId, workspacePath: workspace });
+    let resolveRepair!: (value: Awaited<ReturnType<typeof repair>>) => void;
+    let reads = 0;
+    service.readThreadCallerPolicy = async () => {
+      reads++;
+      return { contractVersion: 1, threadId, availability: 'available', ownerIdentity: threadId,
+        unavailableReason: null, policyGeneration: generation,
+        keyPresence: { ...allPresent, interpreterCliServerConnection: false } };
+    };
+    service.repairThreadCallerPolicy = async () => new Promise(resolve => { resolveRepair = resolve; });
+    try {
+      const pending = repairBoundAgentCallerPolicy(threadId, workspace);
+      // The pending native request may still complete. Replacing its app owner
+      // cannot turn that late result into authorization for the new caller.
+      await new Promise(resolve => setImmediate(resolve));
+      const replacement = agentTabManager.bindThread({ agentId: 'replacement',
+        callerToken: 'agtok_replacement', threadId, workspacePath: workspace });
+      resolveRepair({ contractVersion: 1, threadId, availability: 'available',
+        ownerIdentity: threadId, unavailableReason: null, policyGeneration: generation,
+        keyPresence: allPresent, repaired: true });
+      await assert.rejects(pending, /owner changed/);
+      assert.notEqual(original, replacement);
+      assert.equal(agentTabManager.getBindingForThread(threadId), replacement);
+      assert.equal(reads, 1, 'no positive readback is attributed to the replacement caller');
+    } finally { service.readThreadCallerPolicy = read; service.repairThreadCallerPolicy = repair; }
+  });
 });
 import { listNativeCallerScopesForThread, persistNativeCallerBinding } from './utils/persistedCallerBinding';
 import { agentTabManager } from './agentTabManager';
