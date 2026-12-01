@@ -45,7 +45,7 @@ distribution from the same source without maintaining a private fork.
 
 ## Requirements
 
-- Node.js 22 (see `.nvmrc`)
+- Node.js 22.19.0 or newer, but below 23 (see `.nvmrc` for the tested version)
 - pnpm 9
 - Bun
 - Rust stable and Cargo
