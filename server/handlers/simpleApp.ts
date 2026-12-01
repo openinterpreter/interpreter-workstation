@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertSimpleProjectChildPath, getActiveSimpleProject } from '../simpleProjects';
@@ -92,9 +92,24 @@ async function appPaths() {
   return { project, projectPath, sourcePath, runtimePath, statePath, uiStatePath };
 }
 
-async function writeIfMissing(path: string, contents: string): Promise<void> {
-  try { await writeFile(path, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+/** Publish a complete default atomically; a concurrent editor owns the path
+ * once it appears. Opening the destination with wx and then writing allowed
+ * the seed to finish after a user had already written generated source. */
+export async function writeIfMissing(
+  path: string,
+  contents: string,
+  publish: typeof link = link,
+): Promise<void> {
+  try { await lstat(path); return; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    try { await publish(temporary, path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  } finally {
+    await rm(temporary, { force: true });
+  }
 }
 
 export async function seedSimpleApp(): Promise<void> {
