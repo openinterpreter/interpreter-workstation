@@ -701,6 +701,17 @@ export function lastAgentMessageText(items: unknown): string {
 
 const MAX_TRACKED_AGENT_MESSAGES = 256;
 
+/** The rollout file of a saved thread ends in `-<threadId>.jsonl`; after a
+ * native history revert it ends in `-<threadId>_<revisionId>.jsonl`. */
+function savedRolloutNameMatches(sessionPath: string, threadId: string): boolean {
+  if (sessionPath.endsWith(`-${threadId}.jsonl`)) return true;
+  const suffix = `-${threadId}_`;
+  const at = sessionPath.lastIndexOf(suffix);
+  if (at < 0) return false;
+  const rest = sessionPath.slice(at + suffix.length);
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/.test(rest);
+}
+
 export class CodexService {
   private readonly activeTurns = new Map<string, string | null>();
   private readonly provisionedProviders = new Set<string>();
@@ -1636,7 +1647,7 @@ export class CodexService {
         !['notLoaded', 'idle', 'active', 'systemError'].includes(thread.status?.type) ||
         thread.ephemeral === true || typeof sessionPath !== 'string' ||
         !/^\/workspace\/home\/(?:sessions|\.codex\/sessions)\/.+\.jsonl$/.test(sessionPath) ||
-        !sessionPath.endsWith(`-${threadId}.jsonl`) || sessionPath.split('/').includes('..') ||
+        !savedRolloutNameMatches(sessionPath, threadId) || sessionPath.split('/').includes('..') ||
         typeof cwd !== 'string' || !cwd.startsWith('/workspace/') || cwd.split('/').includes('..')) {
       throw new SavedThreadIdentityError();
     }

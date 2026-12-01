@@ -3327,6 +3327,11 @@ describe("CodexService", () => {
       threadId: id, path, cwd: '/workspace/projects/interpreter', archived: false,
     });
     assert.deepEqual(fake.calls.threadReadParams, [{ threadId: id, includeTurns: false }]);
+    // A thread whose history was reverted keeps its identity under the revised rollout name.
+    const revised = `/workspace/home/sessions/2026/12/01/rollout-x-${id}_01a2323d-ff8d-738f-aaab-d3e9a2f64e50.jsonl`;
+    native = { ...native, path: revised } as v2.Thread;
+    assert.equal((await service.readSavedThreadIdentity(id)).path, revised);
+    native = { ...native, path } as v2.Thread;
     // A thread whose last turn failed still has a durable identity: input must reach it.
     native = { ...native, status: { type: 'systemError' } } as v2.Thread;
     assert.equal((await service.readSavedThreadIdentity(id)).threadId, id);
@@ -3334,6 +3339,8 @@ describe("CodexService", () => {
     for (const changed of [
       { id: '00000000-0000-4000-8000-000000000002' },
       { path: `/workspace/home/archived_sessions/turn-${id}.jsonl` },
+      { path: `/workspace/home/sessions/2026/12/01/turn-${id}_not-a-uuid.jsonl` },
+      { path: `/workspace/home/sessions/2026/12/01/turn-00000000-0000-4000-8000-000000000002_01a2323d-ff8d-738f-aaab-d3e9a2f64e50.jsonl` },
       { archived: true }, { status: { type: 'unrecognized' } },
       { cwd: '/tmp/private' }, { ephemeral: true },
       { turns: [{ id: 'private', items: [{ text: 'PRIVATE TRANSCRIPT' }] }] },
