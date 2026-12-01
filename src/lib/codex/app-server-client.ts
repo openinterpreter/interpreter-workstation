@@ -2548,7 +2548,7 @@ export class CodexAppServerClient {
     const generation = this.disconnectSequence;
     const version = await this.transport.getSelectedRuntimeVersion();
     if (!this.initialized || this.disconnectSequence !== generation ||
-        !/^0\.0\.(?:6[6-9]|[7-9][0-9]|[1-9][0-9]{2,})$/.test(version ?? '')) {
+        !/^0\.0\.(?:6[5-9]|[7-9][0-9]|[1-9][0-9]{2,})$/.test(version ?? '')) {
       throw new Error('Native caller policy is unavailable on the selected OIX runtime.');
     }
     return generation;

@@ -633,7 +633,7 @@ describe("CodexAppServerClient", () => {
   });
   test('caller policy inspection refuses old runtime without starting or reconnecting', async () => {
     const transport = new FakeTransport();
-    transport.getSelectedRuntimeVersion = async () => '0.0.65';
+    transport.getSelectedRuntimeVersion = async () => '0.0.64';
     const client = new CodexAppServerClient(transport, null);
     await assert.rejects(client.agentCallerPolicyRead({ threadId: 'thread_1' }), /unavailable/);
     assert.equal(transport.sent.length, 0);
@@ -649,7 +649,7 @@ describe("CodexAppServerClient", () => {
 
   test('caller policy read and CAS repair preserve exact owner, generation and presence-only response', async () => {
     const transport = new FakeTransport();
-    transport.getSelectedRuntimeVersion = async () => '0.0.66';
+    transport.getSelectedRuntimeVersion = async () => '0.0.65';
     const client = new CodexAppServerClient(transport, null);
     const connected = client.ensureConnected();
     await waitFor(() => transport.sent.length >= 1);
