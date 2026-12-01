@@ -218,7 +218,7 @@ export async function resumeAgentTaskThread(
 }
 
 const COLD_BIND_CUSTODY_ERROR =
-  'Cold caller bind requires the exact unloaded idle thread, workspace and empty native queues';
+  'Cold caller bind requires the exact unloaded idle thread, workspace and empty target native queue';
 
 /** App CLI shell policy for `callerToken` with the current server connection. */
 function buildCallerShellPolicy(callerToken: string, workspace: string) {
@@ -248,10 +248,10 @@ function assertOpenCallerScope(threadId: string, workspace: string, callerToken:
  * then `commit` on success or `rollback` on failure. */
 async function assertColdBindCustody(service: CodexService, threadId: string) {
   const custody = await service.readNativeCustody(threadId);
-  const global = await service.readGlobalNativeCustody();
-  if (!['idle', 'notLoaded'].includes(custody.status) || custody.queuedSubmissionCount !== 0 ||
-      global.queuedSubmissionCount !== 0 || global.loadedThreadIds.includes(threadId) ||
-      !global.threads.some(row => row.threadId === threadId)) {
+  // The subsequent coldShellPolicy resume checks this same target's loaded
+  // identity twice. Reading every other thread's queue here would let an
+  // unrelated pending input block this owner-bound, exact-thread transition.
+  if (!['idle', 'notLoaded'].includes(custody.status) || custody.queuedSubmissionCount !== 0) {
     throw new Error(COLD_BIND_CUSTODY_ERROR);
   }
 }

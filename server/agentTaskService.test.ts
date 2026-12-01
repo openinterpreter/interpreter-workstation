@@ -225,8 +225,9 @@ describe('coldBindAgentTaskThread caller carrier', () => {
     const resumes: Array<Parameters<CodexService['resumeThread']>[0]> = [];
     service.readThread = (async () => ({ id: threadId, cwd: workspace })) as never;
     service.readNativeCustody = (async () => ({ status: 'notLoaded', queuedSubmissionCount: 0 })) as never;
-    service.readGlobalNativeCustody = (async () => ({ queuedSubmissionCount: 0, loadedThreadIds: [],
-      threads: [{ threadId }] })) as never;
+    service.readGlobalNativeCustody = (async () => {
+      throw new Error('Unrelated native queues must not be inspected');
+    }) as never;
     service.resumeThread = async (options) => {
       resumes.push(options);
       return options.threadId;
@@ -245,6 +246,45 @@ describe('coldBindAgentTaskThread caller carrier', () => {
     assert.equal(agentTabManager.getBindingForThread(threadId)?.callerToken, token);
     // The operator cold bind carries the prior caller's scope, never a wider one.
     assert.equal(agentTabManager.getBindingForThread(threadId)?.toolProfileId, prior.toolProfileId);
+  });
+
+  test('target queue denies before binding; a late native resume refusal restores its prior caller', async () => {
+    const threadId = '00000000-0000-4000-8000-0000000000e4';
+    const workspace = '/tmp/owned-workspace';
+    const priorToken = 'agtok_prior_target_queue';
+    agentTabManager.bindThread({ agentId: 'original-agent', callerToken: priorToken,
+      threadId, workspacePath: workspace, toolProfileId: 'profile-narrow' });
+    const service = getCodexService();
+    const original = {
+      readThread: service.readThread, readNativeCustody: service.readNativeCustody,
+      readGlobalNativeCustody: service.readGlobalNativeCustody, resumeThread: service.resumeThread,
+    };
+    let pending = true;
+    let resumed = 0;
+    service.readThread = (async () => ({ id: threadId, cwd: workspace })) as never;
+    service.readNativeCustody = (async () => ({ status: 'notLoaded',
+      queuedSubmissionCount: pending ? 1 : 0 })) as never;
+    service.readGlobalNativeCustody = (async () => {
+      throw new Error('Unrelated native queues must not be inspected');
+    }) as never;
+    service.resumeThread = async () => {
+      resumed++;
+      throw new Error('Native loaded identity changed before resume');
+    };
+    try {
+      await assert.rejects(coldBindAgentTaskThread({ threadId, workspace }),
+        /Cold caller bind requires/);
+      assert.equal(resumed, 0);
+      assert.equal(agentTabManager.getBindingForThread(threadId)?.callerToken, priorToken);
+      pending = false;
+      await assert.rejects(coldBindAgentTaskThread({ threadId, workspace }),
+        /Native loaded identity changed before resume/);
+      assert.equal(resumed, 1);
+      assert.equal(agentTabManager.getBindingForThread(threadId)?.callerToken, priorToken);
+      assert.equal(agentTabManager.getBindingForThread(threadId)?.toolProfileId, 'profile-narrow');
+    } finally {
+      Object.assign(service, original);
+    }
   });
 });
 
