@@ -529,12 +529,24 @@ describe('goal notices with the outcome-return store', () => {
       // Two later senders: one with a thread, one without.
       await store.watch(thread, 'turn_2', { computer: 'other-host', thread: 'other_thread' }, 'handoff_2');
       await store.watch(thread, 'turn_3', { computer: 'plain-host' }, 'handoff_3');
+      const awaitRecorded = async (count: number) => {
+        // A fake settle timer does not flush the serialized, asynchronous
+        // outcome-store write. Observe its durable receipt before replacing
+        // the Goal status, even on a busy CI runner.
+        for (let attempt = 0; attempt < 300 && goalEntries(store).length < count; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        expect(goalEntries(store).length).toBe(count);
+      };
+      let expectedCount = 0;
       for (const status of ['blocked', 'active', 'paused', 'active', 'complete']) {
         h.goal(status, 'turn_3');
         await h.advance(GOAL_NOTICE_SETTLE_MS);
+        await awaitRecorded(++expectedCount);
         // Repeated observations of the settled state report nothing more.
         h.goal(status, 'turn_3');
         await h.advance(GOAL_NOTICE_SETTLE_MS);
+        expect(goalEntries(store).length).toBe(expectedCount);
       }
       expect(goalEntries(store).map(entry => [entry.goal.status, 'sender' in entry ? entry.sender : null,
         entry.status])).toEqual(['blocked', 'active', 'paused', 'active', 'complete']
