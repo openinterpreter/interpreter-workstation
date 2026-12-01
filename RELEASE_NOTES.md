@@ -1,9 +1,9 @@
-<!-- release-notes-for: 0.2.271 -->
+<!-- release-notes-for: 0.2.272 -->
 ## What's new
 
-- Bounds shared enterprise sign-in admission by tenant.
-- Adds an opt-in paged tenant audit dashboard flow.
-- Refreshes the bundled nanoid dependency to 6.0.2.
+- Prevents delayed default-project setup from overwriting an edited Simple interface.
+- Improves Simple interface frame and project-server diagnostics.
+- Updates the supported Node.js version floor to 22.19.0 and refreshes a vulnerable transitive dependency.
 
 ## Distribution
 
