@@ -361,6 +361,7 @@ async function startProjectAtResolvedPath(
   const existingRuntime = runtimes.get(normalizedPath);
   if (existingRuntime && !existingRuntime.finalized) {
     if (existingRuntime.status === 'running') {
+      console.log(`[projectRunner] start reused-running port=${existingRuntime.port}`);
       return {
         success: true,
         state: toProjectRunnerState(existingRuntime),
@@ -368,6 +369,7 @@ async function startProjectAtResolvedPath(
     }
 
     if (existingRuntime.startupPromise) {
+      console.log(`[projectRunner] start reused-starting port=${existingRuntime.port}`);
       try {
         const state = await existingRuntime.startupPromise;
         return { success: true, state };
@@ -405,6 +407,7 @@ async function startProjectAtResolvedPath(
     detached: process.platform !== 'win32',
     shell: pnpmSpawn.shell,
   });
+  console.log(`[projectRunner] start new port=${port}`);
 
   const runtime: ProjectRuntime = {
     child,
