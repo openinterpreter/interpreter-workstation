@@ -1945,6 +1945,56 @@ export class CodexService {
           deadline = setTimeout(() => reject(new Error('Native caller policy unavailable.')), maxWaitMs);
         }),
       ]);
+      return this.projectCallerPolicyResponse(result, threadId);
+    } catch {
+      throw new Error('Native caller policy unavailable.');
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
+  }
+
+  /** Only a trusted server owner may supply these server-issued carrier values.
+   * A transport deadline does not cancel the native CAS: the result remains
+   * uncertain and must be reconciled by a fresh read, never blindly replayed. */
+  async repairThreadCallerPolicy(threadId: string, expectedPolicyGeneration: string,
+    values: CallerPolicyRepairValues, maxWaitMs = 3_000): Promise<CallerPolicyReadResponse & { repaired: boolean }> {
+    const allowed = ['interpreterCliPath', 'interpreterCliServerConnection',
+      'interpreterCallerToken', 'path'];
+    const keys = Object.keys(values);
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId) ||
+        !/^sha256:[0-9a-f]{64}$/.test(expectedPolicyGeneration) ||
+        !Number.isSafeInteger(maxWaitMs) || maxWaitMs < 1 || maxWaitMs > 3_000 ||
+        keys.length === 0 || keys.some(key => !allowed.includes(key) ||
+          typeof values[key as keyof CallerPolicyRepairValues] !== 'string' ||
+          !values[key as keyof CallerPolicyRepairValues]?.trim()) ||
+        !this.client.agentCallerPolicyRepair) {
+      throw new Error('Native caller policy repair unavailable.');
+    }
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        this.client.agentCallerPolicyRepair({ threadId, expectedPolicyGeneration,
+          expectedOwnerIdentity: threadId, values }),
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('Native caller policy repair uncertain.')), maxWaitMs);
+        }),
+      ]);
+      const projected = this.projectCallerPolicyResponse(result, threadId);
+      if (typeof result.repaired !== 'boolean' || result.repaired !== (projected.availability === 'available') ||
+          (result.repaired && keys.some(key =>
+            !projected.keyPresence?.[key as keyof NonNullable<CallerPolicyReadResponse['keyPresence']>]))) {
+        throw new Error('Native caller policy repair unavailable.');
+      }
+      return { ...projected, repaired: result.repaired };
+    } catch {
+      throw new Error('Native caller policy repair uncertain or unavailable.');
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
+  }
+
+  private projectCallerPolicyResponse(result: CallerPolicyReadResponse,
+    threadId: string): CallerPolicyReadResponse {
       const keys = result.keyPresence;
       if (result.contractVersion !== 1 || result.threadId !== threadId) {
         throw new Error('Native caller policy unavailable.');
@@ -1977,11 +2027,6 @@ export class CodexService {
           interpreterCallerToken: keys.interpreterCallerToken, path: keys.path },
         policyGeneration: result.policyGeneration, ownerIdentity: threadId,
         unavailableReason: null };
-    } catch {
-      throw new Error('Native caller policy unavailable.');
-    } finally {
-      if (deadline) clearTimeout(deadline);
-    }
   }
 
   /** Read exact native CAS identity; an old runtime or contradictory receipt is unavailable. */

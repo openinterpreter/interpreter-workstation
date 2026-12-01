@@ -14,6 +14,10 @@ function service(read?: (request: { threadId: string }) => Promise<CallerPolicyR
   return new CodexService({ subscribe: () => () => {}, agentCallerPolicyRead: read } as unknown as CodexClient);
 }
 
+function repairService(repair: NonNullable<CodexClient['agentCallerPolicyRepair']>) {
+  return new CodexService({ subscribe: () => () => {}, agentCallerPolicyRepair: repair } as unknown as CodexClient);
+}
+
 describe('owner-bound native caller policy attestation', () => {
   test('returns only exact-thread key presence and opaque CAS identity', async () => {
     const result = await service(async request => {
@@ -59,6 +63,63 @@ describe('owner-bound native caller policy attestation', () => {
       .readThreadCallerPolicy(threadId, 5);
     await assert.rejects(reading, /unavailable/);
     resolve(available);
+    await Promise.resolve();
+  });
+
+  test('trusted native CAS repair binds exact owner and suppresses private response fields', async () => {
+    const secret = 'private-connection-value';
+    const values = { interpreterCliServerConnection: secret };
+    const repaired = await repairService(async request => {
+      assert.deepEqual(request, { threadId, expectedOwnerIdentity: threadId,
+        expectedPolicyGeneration: available.policyGeneration, values });
+      return { ...available, keyPresence: { ...presence, interpreterCliServerConnection: true },
+        repaired: true, privateDiagnostic: secret } as CallerPolicyReadResponse & {
+        repaired: boolean };
+    }).repairThreadCallerPolicy(threadId, available.policyGeneration!, values);
+    assert.deepEqual(repaired, { ...available,
+      keyPresence: { ...presence, interpreterCliServerConnection: true }, repaired: true });
+    assert.doesNotMatch(JSON.stringify(repaired), /private-connection-value/);
+  });
+
+  test('repair rejects missing identity, foreign owner, contradictory native success and private errors', async () => {
+    let calls = 0;
+    const native = repairService(async () => { calls++;
+      return { ...available, repaired: true };
+    });
+    await assert.rejects(native.repairThreadCallerPolicy('foreign', available.policyGeneration!,
+      { interpreterCliPath: '/private' }), /unavailable/);
+    await assert.rejects(native.repairThreadCallerPolicy(threadId, 'stale',
+      { interpreterCliPath: '/private' }), /unavailable/);
+    await assert.rejects(native.repairThreadCallerPolicy(threadId, available.policyGeneration!,
+      { interpreterCliPath: '' }), /unavailable/);
+    await assert.rejects(native.repairThreadCallerPolicy(threadId, available.policyGeneration!,
+      { unexpected: '/private' } as never), /unavailable/);
+    assert.equal(calls, 0);
+    await assert.rejects(repairService(async () => ({ ...available, ownerIdentity: 'foreign', repaired: true }))
+      .repairThreadCallerPolicy(threadId, available.policyGeneration!, { path: '/private' }), /unavailable/);
+    await assert.rejects(repairService(async () => ({ ...available, repaired: false }))
+      .repairThreadCallerPolicy(threadId, available.policyGeneration!, { path: '/private' }), /unavailable/);
+    await assert.rejects(repairService(async () => ({ ...available, repaired: true,
+      keyPresence: { ...presence, interpreterCliServerConnection: false } }))
+      .repairThreadCallerPolicy(threadId, available.policyGeneration!,
+        { interpreterCliServerConnection: '/private' }), /unavailable/);
+    const refused = { ...available, availability: 'unavailable' as const, repaired: false,
+      keyPresence: null, ownerIdentity: null, policyGeneration: null,
+      unavailableReason: 'thread_active' as const };
+    assert.deepEqual(await repairService(async () => refused).repairThreadCallerPolicy(
+      threadId, available.policyGeneration!, { path: '/private' }), refused);
+    const privateError = await repairService(async () => { throw new Error('private-connection-value'); })
+      .repairThreadCallerPolicy(threadId, available.policyGeneration!, { path: '/private' })
+      .catch(error => error as Error);
+    assert.doesNotMatch(privateError.message, /private-connection-value/);
+  });
+
+  test('repair deadline is uncertain and a late native success is never reported as confirmed', async () => {
+    let resolve!: (value: CallerPolicyReadResponse & { repaired: boolean }) => void;
+    const pending = repairService(() => new Promise(response => { resolve = response; }))
+      .repairThreadCallerPolicy(threadId, available.policyGeneration!, { path: '/private' }, 5);
+    await assert.rejects(pending, /uncertain/);
+    resolve({ ...available, repaired: true });
     await Promise.resolve();
   });
 });
