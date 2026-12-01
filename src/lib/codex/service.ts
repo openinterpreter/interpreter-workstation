@@ -828,11 +828,40 @@ export class CodexService {
    */
   private async resumeExistingInputThread(options: ExistingThreadResumeOptions): Promise<string> {
     if (options.coldShellPolicy) {
+      // Cold binding needs only this thread's loaded identity. A full global
+      // inventory also reads every other queue twice; unrelated useful work
+      // must not become a prerequisite for this exact-thread transition.
+      const targetLoaded = async () => {
+        let cursor: string | null = null;
+        const seen = new Set<string>();
+        let count = 0;
+        do {
+          const page = await nativeCustodyPhase('loaded_list',
+            () => this.client.threadLoadedList({ cursor, limit: 100 }),
+            NATIVE_CUSTODY_PHASE_DEADLINE_MS);
+          if (!Array.isArray(page.data) || page.data.length > 100 ||
+              page.data.some(id => typeof id !== 'string' ||
+                !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) ||
+              !('nextCursor' in page) ||
+              (page.nextCursor !== null && typeof page.nextCursor !== 'string')) {
+            throw new Error('Native loaded-thread inspection unavailable');
+          }
+          count += page.data.length;
+          if (count > 500) throw new Error('Native loaded-thread inspection unavailable');
+          if (page.data.includes(options.threadId)) return true;
+          cursor = page.nextCursor;
+          if (cursor && (seen.has(cursor) || seen.size >= 5)) {
+            throw new Error('Native loaded-thread inspection unavailable');
+          }
+          if (cursor) seen.add(cursor);
+        } while (cursor);
+        return false;
+      };
+      const loadedBefore = await targetLoaded();
       const custody = await this.readNativeCustody(options.threadId);
-      const global = await this.readGlobalNativeCustody();
+      const loadedAfter = await targetLoaded();
       if (!['idle', 'notLoaded'].includes(custody.status) || custody.queuedSubmissionCount !== 0 ||
-          global.queuedSubmissionCount !== 0 || global.loadedThreadIds.includes(options.threadId) ||
-          !global.threads.some(row => row.threadId === options.threadId) ||
+          loadedBefore || loadedAfter ||
           !options.config?.shell_environment_policy) {
         throw new Error('Cold caller bind requires an unloaded idle thread and empty native queues');
       }

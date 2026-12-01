@@ -2310,7 +2310,7 @@ describe("CodexService", () => {
     assert.equal(nativeClientId, 'wake_stable');
   });
 
-  test('cold carrier includes shell policy only after native idle, unloaded and queue-zero proof', async () => {
+  test('cold carrier requires target queue zero, not unrelated queued work', async () => {
     const id = '00000000-0000-4000-8000-000000000123';
     const fake = createFakeClient({});
     fake.client.threadRead = async () => ({ thread: {
@@ -2328,22 +2328,51 @@ describe("CodexService", () => {
     assert.equal(await service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { mcp_servers: {}, shell_environment_policy: policy }, coldShellPolicy: true }), id);
     assert.equal(fake.calls.resumeThread, 2);
+    const otherId = '00000000-0000-4000-8000-000000000124';
+    fake.client.threadList = async () => ({ data: [id, otherId].map(other => ({ id: other }) as v2.Thread),
+      nextCursor: null });
+    const queueReads: string[] = [];
+    fake.client.threadQueueList = async ({ threadId }) => {
+      queueReads.push(threadId);
+      return { data: threadId === otherId
+        ? [{ id: 'other_queue', clientUserMessageId: 'other_pending', input: [] }]
+        : [], nextCursor: null };
+    };
+    assert.equal(await service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
+      config: { shell_environment_policy: policy }, coldShellPolicy: true }), id);
+    assert.equal(fake.calls.resumeThread, 3);
+    assert.ok(queueReads.length > 0);
+    assert.deepEqual([...new Set(queueReads)], [id]);
+    let loadedReads = 0;
+    fake.client.threadLoadedList = async () => ({ data: ++loadedReads === 2 ? [id] : [],
+      nextCursor: null });
+    await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
+      config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
+    assert.equal(fake.calls.resumeThread, 3);
     fake.client.threadLoadedList = async () => ({ data: [id], nextCursor: null });
     await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
-    assert.equal(fake.calls.resumeThread, 2);
+    assert.equal(fake.calls.resumeThread, 3);
+    fake.client.threadRead = async () => ({ thread: {
+      id, cwd: '/workspace', status: { type: 'idle' }, turns: [],
+    } as v2.Thread });
+    fake.client.threadLoadedList = async () => ({ data: [], nextCursor: 'cycle' });
+    await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
+      config: { shell_environment_policy: policy }, coldShellPolicy: true }),
+    /Native loaded-thread inspection unavailable/);
+    assert.equal(fake.calls.resumeThread, 3);
     fake.client.threadLoadedList = async () => ({ data: [], nextCursor: null });
     fake.client.threadQueueList = async () => ({ data: [{ id: 'queue_1', clientUserMessageId: 'pending_1', input: [] }], nextCursor: null });
     await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
-    assert.equal(fake.calls.resumeThread, 2);
+    assert.equal(fake.calls.resumeThread, 3);
     fake.client.threadQueueList = async () => ({ data: [], nextCursor: null });
     fake.client.threadRead = async () => ({ thread: {
       id, cwd: '/workspace', status: { type: 'systemError' }, turns: [],
     } as v2.Thread });
     await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
-    assert.equal(fake.calls.resumeThread, 2);
+    assert.equal(fake.calls.resumeThread, 3);
   });
 
   test("ordinary stream, idle durable wake and active input share native scope and input IDs", async () => {
