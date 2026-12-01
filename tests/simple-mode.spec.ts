@@ -1,6 +1,6 @@
 import { expect, type Frame, type Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from './fixtures';
@@ -332,7 +332,7 @@ test('generated React forms submit into durable project state without opening a 
       method: 'GET', path: '/api/simple-interface/projects',
     }));
     expect(selectedBeforePromotion.ok).toBe(true);
-    expect(selectedBeforePromotion.data.active.path).toBe(project);
+    expect(selectedBeforePromotion.data.active.path).toBe(await realpath(project));
     expect(selectedBeforePromotion.data.active.metadata.id).toBe(created.data.metadata.id);
     const promotionStarted = Date.now();
     const promoted = await page.evaluate(async () => (window as any).electron.apiRequest({
