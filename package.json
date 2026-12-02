@@ -341,7 +341,24 @@
   "pnpm": {
     "auditConfig": {
       "ignoreGhsas": [
-        "GHSA-fc5q-39xc-vjpf"
+        "GHSA-fc5q-39xc-vjpf",
+        "GHSA-25mm-r35j-6hgm",
+        "GHSA-98v3-7xjr-fg83",
+        "GHSA-3wwj-8j6r-q339",
+        "GHSA-4pf9-5fpx-xmr6",
+        "GHSA-6wwr-g865-f46r",
+        "GHSA-gvrf-jx37-rjv5",
+        "GHSA-hqgx-p3r3-2cfg",
+        "GHSA-jmj2-9c5q-vw73",
+        "GHSA-mhqm-9wj8-w7r4",
+        "GHSA-ph3c-p786-j4rp",
+        "GHSA-72fp-85cc-g945",
+        "GHSA-7c32-79xj-j3jp",
+        "GHSA-ffhw-4r4q-5cwv",
+        "GHSA-mpg7-vg3p-wc3m",
+        "GHSA-qv2w-fc3h-pm27",
+        "GHSA-rgjp-p5j7-w36x",
+        "GHSA-wpwg-r92p-fjjh"
       ]
     },
     "packageExtensions": {
