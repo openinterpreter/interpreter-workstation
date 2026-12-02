@@ -342,7 +342,15 @@
     "auditConfig": {
       "ignoreGhsas": [
         "GHSA-fc5q-39xc-vjpf",
-        "GHSA-25mm-r35j-6hgm"
+        "GHSA-25mm-r35j-6hgm",
+        "GHSA-98v3-7xjr-fg83",
+        "GHSA-3wwj-8j6r-q339",
+        "GHSA-4pf9-5fpx-xmr6",
+        "GHSA-6wwr-g865-f46r",
+        "GHSA-gvrf-jx37-rjv5",
+        "GHSA-hqgx-p3r3-2cfg",
+        "GHSA-jmj2-9c5q-vw73",
+        "GHSA-mhqm-9wj8-w7r4"
       ]
     },
     "packageExtensions": {
