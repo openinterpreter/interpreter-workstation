@@ -23,6 +23,41 @@ test('recorded failure wins over an interrupted marker in projected history', ()
     error: { additionalDetails: 'browserModelTruncated' } });
 });
 
+test('a Pi first turn with a configured system prompt and four tools reaches the model', async () => {
+  const storage = new MemoryPiTranscriptStore();
+  const projectId = 'project_initial_context';
+  const threadId = 'thread_initial_context';
+  const tools = Array.from({ length: 4 }, (_, index) => ({
+    name: `tool_${index}`, label: `Tool ${index}`, description: 'D'.repeat(380),
+    parameters: { type: 'object', properties: {} },
+    execute: async () => ({ content: [{ type: 'text' as const, text: 'done' }], details: null }),
+  }));
+  let modelCalls = 0;
+  const session = await BrowserPiAppServerSession.open({ projectId, threadId, storage,
+    model: { ...model, contextWindow: 8192, maxTokens: 384 },
+    systemPrompt: 'P'.repeat(2235), tools,
+    streamFn: ((_model, context) => {
+      modelCalls++;
+      expect(context.messages[0]?.role).toBe('system');
+      const stream = createAssistantMessageEventStream();
+      const message = { role: 'assistant' as const,
+        content: [{ type: 'text' as const, text: 'Answer' }],
+        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+        stopReason: 'stop' as const,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      queueMicrotask(() => { stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'done', reason: 'stop', message }); });
+      return stream;
+    }) as StreamFn,
+  }, storage);
+  try {
+    await session.send({ workspacePath: `browser-project:${projectId}`, message: 'U'.repeat(250) });
+    expect(modelCalls).toBe(1);
+    expect(session.historyThread().turns[0]?.status).toBe('completed');
+  } finally { session.dispose(); }
+});
+
 test('eight completed single-tool passes report a fixed model-pass limit instead of a generic failure', async () => {
   const storage = new MemoryPiTranscriptStore();
   let modelCalls = 0;
