@@ -31,8 +31,8 @@ export function boundBrowserModelContext(messages: AgentMessage[], budget: Budge
     throw new BrowserContextOverflowError();
   const toolDefinitions = budget.tools.map(({ name, description, label, parameters }) =>
     ({ name, description, label, parameters }));
-  const available = budget.contextWindow - budget.maxTokens - TEMPLATE_RESERVE -
-    bytes({ systemPrompt: budget.systemPrompt, tools: toolDefinitions });
+  const fixedCost = bytes({ systemPrompt: budget.systemPrompt, tools: toolDefinitions });
+  const available = budget.contextWindow - budget.maxTokens - TEMPLATE_RESERVE - fixedCost;
   if (available <= 0) throw new BrowserContextOverflowError();
   const prefix: AgentMessage[] = [];
   const groups: AgentMessage[][] = [];
@@ -42,7 +42,18 @@ export function boundBrowserModelContext(messages: AgentMessage[], budget: Budge
     else groups[groups.length - 1].push(message);
   }
   const cost = (group: AgentMessage[]) => bytes(group.map(modelContent)) + PER_MESSAGE_RESERVE * group.length;
-  let remaining = available - cost(prefix);
+  // Pi inserts the configured prompt as the first system message before this
+  // transform runs. The fixed declaration charge already includes that prompt
+  // and its tools; account for whichever representation is larger, not both.
+  // A different system message (or any additional prefix) remains a separate
+  // cost so unexpected context is never silently discounted.
+  const initialSystem = prefix[0];
+  const overlapsDeclarations = initialSystem?.role === 'system' &&
+    initialSystem.content === budget.systemPrompt;
+  const prefixCost = overlapsDeclarations
+    ? Math.max(fixedCost, cost([initialSystem!])) + cost(prefix.slice(1))
+    : fixedCost + cost(prefix);
+  let remaining = available - (prefixCost - fixedCost);
   if (remaining <= 0) throw new BrowserContextOverflowError();
   // A model turn may depend on the current user's entire chain of tool calls.
   // Keep it whole; then include only the newest contiguous prior groups.
