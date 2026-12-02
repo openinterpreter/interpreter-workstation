@@ -136,6 +136,17 @@ Audit exception (added 2026-12-02, tar extraction advisories):
     extracts.
 - The application source does not import tar and never extracts a tar
   archive from user-supplied or network input.
+- The same reasoning covers tar 7 advisories about parsing malicious
+  archives (PAX and GNU header handling, NUL truncation, size validation,
+  zstd detection, path-reservation exhaustion), published on 2026-12-02
+  and fixed only in tar 8: `GHSA-ph3c-p786-j4rp`, `GHSA-72fp-85cc-g945`,
+  `GHSA-7c32-79xj-j3jp`, `GHSA-ffhw-4r4q-5cwv`, `GHSA-mpg7-vg3p-wc3m`,
+  `GHSA-qv2w-fc3h-pm27`, `GHSA-rgjp-p5j7-w36x` and `GHSA-wpwg-r92p-fjjh`.
+  Every archive the dependents read comes from the trusted origins above.
+  A later tar 7 advisory of the same kind may be added on the same grounds
+  after the consumer list above is checked again; any advisory that a
+  trusted archive could not trigger alone, or any new consumer, needs its
+  own review.
 - Remove these entries together with `GHSA-25mm-r35j-6hgm` when node-gyp,
   app-builder-lib and the other dependents move to tar 8. Review with the
   picomatch entry.
