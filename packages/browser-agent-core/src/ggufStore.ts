@@ -13,6 +13,26 @@ type ModelCache = {
 type ModelLock = { request<T>(key: string, options: { mode: 'exclusive' },
   callback: () => Promise<T>): Promise<T> };
 
+/** A host-supplied, registered model/asset route; never an external asset URL. */
+export type AuthenticatedGgufEndpoint = () => string | Promise<string>;
+
+function authenticatedUrl(value: string, origin: string): string {
+  const current = new URL(origin);
+  // Require a root-relative route or an absolute URL on precisely this origin.
+  if (!value.startsWith('/') || value.startsWith('//')) {
+    if (!value.startsWith(`${current.origin}/`))
+      throw new Error('Invalid authenticated browser model endpoint');
+  }
+  let url: URL;
+  try { url = new URL(value, current.origin); }
+  catch { throw new Error('Invalid authenticated browser model endpoint'); }
+  if (url.origin !== current.origin || url.username || url.password || url.search ||
+      url.hash || !url.pathname.startsWith('/') ||
+      (globalThis.location && globalThis.location.origin !== current.origin))
+    throw new Error('Invalid authenticated browser model endpoint');
+  return url.href;
+}
+
 function aborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DOMException('Browser model acquisition aborted', 'AbortError');
 }
@@ -20,7 +40,8 @@ function aborted(signal?: AbortSignal): void {
 /** Stream bytes into wllama's OPFS cache with no JS-sized model buffer or ambient credentials. */
 export async function acquireGgufAsset(asset: BrowserModelAsset, origin: string,
   signal?: AbortSignal, onProgress?: (completed: number, total: number) => void,
-  suppliedCache?: ModelCache, suppliedLock?: ModelLock): Promise<Blob> {
+  suppliedCache?: ModelCache, suppliedLock?: ModelLock,
+  authenticatedEndpoint?: AuthenticatedGgufEndpoint): Promise<Blob> {
   const url = new URL(asset.url, origin);
   if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && url.origin === origin)) ||
       url.username || url.password || url.hash)
@@ -46,15 +67,21 @@ export async function acquireGgufAsset(asset: BrowserModelAsset, origin: string,
   // The browser cannot validate an external redirect target before Fetch
   // follows it. Only a trusted host-side resolver may acquire an uncached
   // external GGUF; a verified OPFS asset remains usable without network.
-  if (url.origin !== new URL(origin).origin)
+  if (url.origin !== new URL(origin).origin && !authenticatedEndpoint)
     throw new Error('Trusted browser model download host unavailable');
+  // Resolve only after the verified cache check, and validate before Fetch.
+  // Browser Fetch never follows a redirect, so credentials cannot escape.
+  const downloadUrl = authenticatedEndpoint
+    ? authenticatedUrl(await authenticatedEndpoint(), origin) : url.href;
   let wrote = false;
   try {
     aborted(signal);
-    const response = await fetch(url.href, { signal, credentials: 'omit',
+    const response = await fetch(downloadUrl, { signal,
+      credentials: authenticatedEndpoint ? 'same-origin' : 'omit',
       redirect: 'error', cache: 'no-store' });
-    const finalUrl = new URL(response.url || url.href);
-    if (response.redirected || finalUrl.href !== url.href)
+    const finalUrl = new URL(response.url || downloadUrl);
+    if (response.redirected || finalUrl.href !== downloadUrl ||
+        (response.status >= 300 && response.status < 400))
       throw new Error('Browser model asset redirect unavailable');
     if (!response.ok || !response.body) throw new Error('Browser model asset download failed');
     const length = response.headers.get('content-length');
