@@ -209,12 +209,17 @@ async function main() {
     });
   }
   if (!voiceOnly && exitCode === 0) {
-    const runtimeInstallTest = spawn(process.execPath, ['--test',
-      'scripts/simple-runtime-install.test.mjs'], { stdio: 'inherit', env });
-    exitCode = await new Promise((resolveExitCode) => {
-      runtimeInstallTest.on('exit', (code) => resolveExitCode(code ?? 1));
-      runtimeInstallTest.on('error', () => resolveExitCode(1));
-    });
+    for (const testFile of [
+      'scripts/simple-runtime-install.test.mjs',
+      'scripts/ensure-extension-submodules.test.mjs',
+    ]) {
+      const child = spawn(process.execPath, ['--test', testFile], { stdio: 'inherit', env });
+      exitCode = await new Promise((resolveExitCode) => {
+        child.on('exit', (code) => resolveExitCode(code ?? 1));
+        child.on('error', () => resolveExitCode(1));
+      });
+      if (exitCode !== 0) break;
+    }
   }
   process.exit(exitCode);
 }
