@@ -341,7 +341,8 @@
   "pnpm": {
     "auditConfig": {
       "ignoreGhsas": [
-        "GHSA-fc5q-39xc-vjpf"
+        "GHSA-fc5q-39xc-vjpf",
+        "GHSA-25mm-r35j-6hgm"
       ]
     },
     "packageExtensions": {

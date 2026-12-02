@@ -82,11 +82,30 @@ Audit exception (added 2026-11-17):
   attacker-controlled glob pattern; the application's only direct use is the
   file watcher's fixed ignore list, and the other dependents are build and
   test tooling.
-- This is the only ignored advisory. Every other finding at high or above
-  still fails CI.
 - Remove the entry and raise the `picomatch` override as soon as a patched
   release is published. Check the registry at every release; review on
   2026-12-01 and every two weeks after that while it remains.
+
+Audit exception (added 2026-12-02):
+
+- `GHSA-25mm-r35j-6hgm` (tar `>=7.5.22 <8.0.0`: synchronous stream
+  extraction, `x({ sync: true })` without `file` or a direct `UnpackSync`,
+  never ends after a failing entry) is listed in
+  `pnpm.auditConfig.ignoreGhsas` of the root package. The only fix is tar 8,
+  which removes Node.js streams and the `sync` option; the dependents
+  (node-gyp, app-builder-lib, onnxruntime-node's install script,
+  `@openai/agents-core`) still require tar 7 and pipe Node.js streams into
+  it, so an override to tar 8 would break native rebuilds and packaging.
+- No dependent reaches the affected path: node-gyp and app-builder-lib use
+  the async `extract`/`create` on Node.js headers, Electron downloads and the
+  packaged app; onnxruntime-node's install script is not run
+  (`ignoredBuiltDependencies`) and uses async `t`; `@openai/agents-core`
+  only encodes `Header`/`Pax`. The application source does not import tar.
+- Remove the entry when node-gyp, app-builder-lib and the other dependents
+  move to tar 8, or when a fixed 7.x release appears. Review with the
+  picomatch entry.
+- These two are the only ignored advisories. Every other finding at high or
+  above still fails CI.
 
 This file records engineering findings, not legal advice. Enterprise release
 owners should make and document the final distribution decision.
