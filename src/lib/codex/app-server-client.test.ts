@@ -1848,6 +1848,7 @@ describe("CodexAppServerClient", () => {
       "Use interpreter-specific behavior.",
     );
     assert.equal(threadReq.params.cwd, "/workspace/project");
+    assert.equal(threadReq.params.excludeTurns, true);
 
     transport.respond(threadReq, makeThreadResumeResponse("thr_existing"));
 
