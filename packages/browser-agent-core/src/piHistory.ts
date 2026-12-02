@@ -11,7 +11,7 @@ function protocolJson(value: unknown): JsonValue {
 /** Restore a Pi transcript as the *existing* app-server thread history contract. */
 export function projectPiHistory(projectId: string, threadId: string, modelProvider: string,
   modelId: string, messages: readonly AgentMessage[], interruptedTurnIds: readonly string[] = [],
-  failedTurns: Readonly<Record<string, 'failed' | 'truncated' | 'storage' | 'rejected'>> = {}): v2.Thread {
+  failedTurns: Readonly<Record<string, 'failed' | 'truncated' | 'storage' | 'rejected' | 'model-pass-limit'>> = {}): v2.Thread {
   const interrupted = new Set(interruptedTurnIds);
   const turns: v2.Turn[] = [];
   const pending = new Map<string, Extract<v2.ThreadItem, { type: 'mcpToolCall' }>>();
@@ -33,10 +33,12 @@ export function projectPiHistory(projectId: string, threadId: string, modelProvi
       itemsView: 'full', status: failedTurns[`pi-turn-${index}`] ? 'failed' :
         interrupted.has(`pi-turn-${index}`) ? 'interrupted' : 'completed',
       error: failedTurns[`pi-turn-${index}`] ? { message: failedTurns[`pi-turn-${index}`] === 'truncated'
-        ? 'Browser local model output truncated' : failedTurns[`pi-turn-${index}`] === 'storage'
+        ? 'Browser local model output truncated' : failedTurns[`pi-turn-${index}`] === 'model-pass-limit'
+          ? 'Browser local model pass limit reached' : failedTurns[`pi-turn-${index}`] === 'storage'
           ? 'Browser model outcome not recorded; completed tools retained' : 'Browser local model turn failed',
         codexErrorInfo: failedTurns[`pi-turn-${index}`] === 'truncated' ? 'other' : null,
-        additionalDetails: failedTurns[`pi-turn-${index}`] === 'truncated' ? 'browserModelTruncated' : null,
+        additionalDetails: failedTurns[`pi-turn-${index}`] === 'truncated' ? 'browserModelTruncated' :
+          failedTurns[`pi-turn-${index}`] === 'model-pass-limit' ? 'browserModelPassLimit' : null,
         misalignment: null } : null,
       startedAt: lastTimestamp, completedAt: lastTimestamp, durationMs: null };
       turns.push(turn);
@@ -55,10 +57,13 @@ export function projectPiHistory(projectId: string, threadId: string, modelProvi
       const truncated = failedTurns[turn.id] === 'truncated' ||
         message.stopReason === 'error' && message.errorMessage === 'Browser local model output truncated';
       turn.error = turn.status === 'failed' ? { message: truncated
-        ? 'Browser local model output truncated' : failedTurns[turn.id] === 'storage'
+        ? 'Browser local model output truncated' : failedTurns[turn.id] === 'model-pass-limit'
+          ? 'Browser local model pass limit reached' : failedTurns[turn.id] === 'storage'
           ? 'Browser model outcome not recorded; completed tools retained' : 'Browser local model turn failed',
         codexErrorInfo: truncated ? 'other' : null,
-        additionalDetails: truncated ? 'browserModelTruncated' : null, misalignment: null } : null;
+        additionalDetails: truncated ? 'browserModelTruncated' :
+          failedTurns[turn.id] === 'model-pass-limit' ? 'browserModelPassLimit' : null,
+        misalignment: null } : null;
       for (const [partIndex, part] of message.content.entries()) {
         if (part.type === 'text' && part.text) {
           turn.items.push({ type: 'agentMessage', id: `pi-message-${index}-${partIndex}`,
