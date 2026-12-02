@@ -82,11 +82,76 @@ Audit exception (added 2026-11-17):
   attacker-controlled glob pattern; the application's only direct use is the
   file watcher's fixed ignore list, and the other dependents are build and
   test tooling.
-- This is the only ignored advisory. Every other finding at high or above
-  still fails CI.
 - Remove the entry and raise the `picomatch` override as soon as a patched
   release is published. Check the registry at every release; review on
   2026-12-01 and every two weeks after that while it remains.
+
+Audit exception (added 2026-12-02):
+
+- `GHSA-25mm-r35j-6hgm` (tar `>=7.5.22 <8.0.0`: synchronous stream
+  extraction, `x({ sync: true })` without `file` or a direct `UnpackSync`,
+  never ends after a failing entry) is listed in
+  `pnpm.auditConfig.ignoreGhsas` of the root package. The only fix is tar 8,
+  which removes Node.js streams and the `sync` option; the dependents
+  (node-gyp, app-builder-lib, onnxruntime-node's install script,
+  `@openai/agents-core`) still require tar 7 and pipe Node.js streams into
+  it, so an override to tar 8 would break native rebuilds and packaging.
+- No dependent reaches the affected path: node-gyp and app-builder-lib use
+  the async `extract`/`create` on Node.js headers, Electron downloads and the
+  packaged app; onnxruntime-node's install script is not run
+  (`ignoredBuiltDependencies`) and uses async `t`; `@openai/agents-core`
+  only encodes `Header`/`Pax`. The application source does not import tar.
+- Remove the entry when node-gyp, app-builder-lib and the other dependents
+  move to tar 8, or when a fixed 7.x release appears. Review with the
+  picomatch entry.
+
+Audit exception (added 2026-12-02, tar extraction advisories):
+
+- `GHSA-98v3-7xjr-fg83`, `GHSA-3wwj-8j6r-q339`, `GHSA-4pf9-5fpx-xmr6`,
+  `GHSA-6wwr-g865-f46r`, `GHSA-gvrf-jx37-rjv5`, `GHSA-hqgx-p3r3-2cfg`,
+  `GHSA-jmj2-9c5q-vw73` and `GHSA-mhqm-9wj8-w7r4` (tar 7 symlink
+  containment escapes and an extraction deadlock in async `tar.x`) are
+  listed in `pnpm.auditConfig.ignoreGhsas` of the root package. Like
+  `GHSA-25mm-r35j-6hgm`, they are fixed only in tar 8, which the dependents
+  cannot use yet.
+- Every dependent that extracts with tar reads only archives from a fixed
+  upstream origin whose contents the build already trusts to compile or to
+  run, so an escape during extraction gives nothing beyond what the archive
+  already has:
+  - node-gyp, run by `@electron/rebuild` and by package build scripts,
+    extracts the Node.js or Electron header tarball from nodejs.org or
+    electronjs.org/headers (no `dist-url` or `--tarball` override is set).
+    Those headers are compiled into the native modules.
+  - app-builder-lib extracts electron-builder toolsets (7-Zip, AppImage,
+    NSIS, wine and others) from the electron-builder-binaries GitHub
+    releases, checked against checksums pinned in app-builder-lib (no
+    mirror, custom binary or `electronDownload` override is configured).
+    Those tools are executed during packaging. Its `tar.create` packs only
+    our own build output.
+  - onnxruntime-node's install script is the only one that reads tar, and
+    it never runs: the package is in `ignoredBuiltDependencies`, so pnpm
+    skips it in CI and local installs, and packaging uses
+    `npmRebuild: false`.
+  - `@openai/agents-core` only encodes `Header` and `Pax` blocks; it never
+    extracts.
+- The application source does not import tar and never extracts a tar
+  archive from user-supplied or network input.
+- The same reasoning covers tar 7 advisories about parsing malicious
+  archives (PAX and GNU header handling, NUL truncation, size validation,
+  zstd detection, path-reservation exhaustion), published on 2026-12-02
+  and fixed only in tar 8: `GHSA-ph3c-p786-j4rp`, `GHSA-72fp-85cc-g945`,
+  `GHSA-7c32-79xj-j3jp`, `GHSA-ffhw-4r4q-5cwv`, `GHSA-mpg7-vg3p-wc3m`,
+  `GHSA-qv2w-fc3h-pm27`, `GHSA-rgjp-p5j7-w36x` and `GHSA-wpwg-r92p-fjjh`.
+  Every archive the dependents read comes from the trusted origins above.
+  A later tar 7 advisory of the same kind may be added on the same grounds
+  after the consumer list above is checked again; any advisory that a
+  trusted archive could not trigger alone, or any new consumer, needs its
+  own review.
+- Remove these entries together with `GHSA-25mm-r35j-6hgm` when node-gyp,
+  app-builder-lib and the other dependents move to tar 8. Review with the
+  picomatch entry.
+- These, the picomatch entry and `GHSA-25mm-r35j-6hgm` are the only ignored
+  advisories. Every other finding at high or above still fails CI.
 
 This file records engineering findings, not legal advice. Enterprise release
 owners should make and document the final distribution decision.
