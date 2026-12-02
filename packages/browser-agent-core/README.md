@@ -52,6 +52,17 @@ independently versioned package. Its production imports are:
 
 The package uses Pi's normal `Agent` and browser-supplied `StreamFn`. Optional
 telemetry is not configured by the package.
+The browser session bounds only the model input through Pi's `transformContext`:
+it retains the complete durable transcript for history and presentation
+validation, but includes only contiguous recent user-turn groups with every
+dependent assistant tool call and result. It never splits the newest group or
+silently drops the system prompt or tool declarations. The conservative
+UTF-8-byte budget reserves output tokens and template overhead against the
+model's declared context window (8192 for the pinned Qwen3 descriptor); if
+even the newest dependency group cannot fit, the turn fails with the fixed
+`browserContextOverflow` category. This bound is not a tokenizer measurement
+of an arbitrary GGUF template: real-model context-headroom validation remains
+necessary for each model/template before claiming its exact capacity.
 An optional `presentationValidator` can hold every assistant delta and tool or
 assistant item until a complete turn has been validated and its transcript
 transaction has terminated successfully and read back with an identical digest.
@@ -60,7 +71,7 @@ memory store is never eligible. The exclusive lock spans inference, validation,
 storage, and notification publication. The gated session does not expose its
 mutable Pi agent; callers use the app-server request and subscription surface.
 Reload revalidates complete turns, while provisional journals remain incomplete
-and hidden. With no validator the original session behavior is unchanged.
+and hidden. With no validator the original presentation behavior is unchanged.
 This protects an application's presentation paths from its own unverified
 output; it is not a defense against hostile JavaScript running in the same realm.
 Only exact IndexedDB store instances carry the durable capability; subclasses

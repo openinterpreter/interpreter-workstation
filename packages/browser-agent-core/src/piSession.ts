@@ -12,6 +12,7 @@ import { projectPiHistory } from './piHistory';
 import type { BrowserLocalModelCatalog } from './modelCatalog';
 import { BrowserPresentationError, presentationCandidate, transcriptDigest,
   validatePresentation, type PresentationValidator } from './presentationGate';
+import { boundBrowserModelContext, BrowserContextOverflowError } from './contextBudget';
 
 /** Browser transport of the *existing* app-server stream, not an alternate chat protocol. */
 export type BrowserAppServerEventSink = (event: SseStreamEvent, notification?: AppServerNotification) => void;
@@ -80,6 +81,7 @@ export class BrowserPiAppServerSession {
   private sentTurns = 0;
   private modelCalls = 0;
   private modelPassLimitReached = false;
+  private contextOverflowReached = false;
   private toolCalls = 0;
   private readonly storage?: BrowserPiTranscriptStore;
   private gatedStorageOps?: Pick<BrowserPiTranscriptStore, 'read' | 'runExclusive' | 'compareAndSwapTerminal'>;
@@ -103,7 +105,7 @@ export class BrowserPiAppServerSession {
     return new BrowserPresentationError('incomplete');
   }
   private interruptedTurnIds: string[] = [];
-  private failedTurns: Record<string, 'failed' | 'truncated' | 'storage' | 'rejected' | 'model-pass-limit'> = {};
+  private failedTurns: Record<string, 'failed' | 'truncated' | 'storage' | 'rejected' | 'model-pass-limit' | 'context-overflow'> = {};
   private readonly agentOptions: BrowserPiSessionOptions;
   private readonly validatedTurns = new Set<string>();
   private unverifiedHistory = false;
@@ -171,6 +173,16 @@ export class BrowserPiAppServerSession {
     const agent = new Agent({
       initialState: { systemPrompt: options.systemPrompt, model: options.model, tools: options.tools },
       streamFn: options.streamFn,
+      transformContext: async (messages, signal) => {
+        if (signal?.aborted) throw new DOMException('Browser turn aborted', 'AbortError');
+        try { return boundBrowserModelContext(messages, { contextWindow: options.model.contextWindow,
+          maxTokens: options.model.maxTokens, systemPrompt: options.systemPrompt,
+          tools: options.tools }); }
+        catch (error) {
+          if (error instanceof BrowserContextOverflowError) this.contextOverflowReached = true;
+          throw error;
+        }
+      },
       toolExecution: 'sequential',
       beforeToolCall: async ({ args }) => {
         if (this.unavailableReason || agent !== this.internalAgent)
@@ -344,10 +356,12 @@ export class BrowserPiAppServerSession {
       ...turn, status: 'failed' as const, items: turn.items.filter(item => item.type === 'userMessage'),
       error: { message: this.failedTurns[turn.id] === 'rejected'
         ? 'Browser presentation rejected' : this.failedTurns[turn.id] === 'model-pass-limit'
-          ? 'Browser local model pass limit reached' : 'Browser presentation incomplete', codexErrorInfo: null,
+          ? 'Browser local model pass limit reached' : this.failedTurns[turn.id] === 'context-overflow'
+            ? 'Browser model context capacity exceeded' : 'Browser presentation incomplete', codexErrorInfo: null,
         additionalDetails: this.failedTurns[turn.id] === 'rejected'
           ? 'browserPresentation:rejected' : this.failedTurns[turn.id] === 'model-pass-limit'
-            ? 'browserModelPassLimit' : 'browserPresentation:incomplete', misalignment: null },
+            ? 'browserModelPassLimit' : this.failedTurns[turn.id] === 'context-overflow'
+              ? 'browserContextOverflow' : 'browserPresentation:incomplete', misalignment: null },
     }) };
   }
 
@@ -547,6 +561,7 @@ export class BrowserPiAppServerSession {
     this.sentTurns++;
     this.modelCalls = 0;
     this.modelPassLimitReached = false;
+    this.contextOverflowReached = false;
     this.toolCalls = 0;
     const startedAt = Date.now();
     const turn: v2.Turn = { id: turnId, items: [], itemsView: 'full', status: 'inProgress',
@@ -647,6 +662,7 @@ export class BrowserPiAppServerSession {
       if (this.agentOptions.presentationValidator && output.exceeded)
         throw new BrowserPresentationError('buffer');
       if (this.modelPassLimitReached) throw new BrowserModelPassLimitError('Browser model pass budget reached');
+      if (this.contextOverflowReached) throw new BrowserContextOverflowError();
       const finalAssistant = [...agent.state.messages].reverse()
         .find(message => message.role === 'assistant');
       if (completedTools.length && finalAssistant?.role === 'assistant' &&
@@ -808,6 +824,7 @@ export class BrowserPiAppServerSession {
         modelFailure.errorMessage === 'Browser local model output truncated' ||
         failure instanceof Error && failure.message === 'Browser local model output truncated';
       const passLimit = failure instanceof BrowserModelPassLimitError;
+      const contextOverflow = this.contextOverflowReached || failure instanceof BrowserContextOverflowError;
       if (!cleanStoppedJournal && (expired || this.stoppedTurn === turnId || completedTools.length)) {
         // A provider can ignore abort, a later output can fail validation, or
         // the final save can fail. None may erase earlier committed tool results.
@@ -825,7 +842,8 @@ export class BrowserPiAppServerSession {
           if (!expired && this.stoppedTurn !== turnId && !saving && this.storage) {
             // Seal the completed-tool journal as FAILED, not user-interrupted.
             const failedTurns = { ...this.failedTurns,
-              [turnId]: truncated ? 'truncated' as const : passLimit ? 'model-pass-limit' as const : 'failed' as const };
+              [turnId]: truncated ? 'truncated' as const : passLimit ? 'model-pass-limit' as const :
+                contextOverflow ? 'context-overflow' as const : 'failed' as const };
             const next: BrowserPiTranscript = { version: 1, projectId: this.projectId,
               threadId: this.threadId, revision: this.revision + 1, messages: journalMessages,
               interruptedTurnIds: this.interruptedTurnIds, failedTurns,
@@ -839,7 +857,7 @@ export class BrowserPiAppServerSession {
           }
           if (!expired && this.stoppedTurn !== turnId && !saving && !this.storage)
             this.failedTurns = { ...this.failedTurns, [turnId]: truncated ? 'truncated' :
-              passLimit ? 'model-pass-limit' : 'failed' };
+              passLimit ? 'model-pass-limit' : contextOverflow ? 'context-overflow' : 'failed' };
           const replacement = this.newAgent();
           replacement.state.messages = journalMessages;
           this.internalAgent = replacement;
@@ -874,7 +892,9 @@ export class BrowserPiAppServerSession {
             replacement.state.messages = previous.messages;
             this.internalAgent = replacement;
           }
-        } catch { this.unavailableReason = 'Browser conversation storage unavailable; reload before sending'; }
+        } catch {
+          this.unavailableReason = 'Browser conversation storage unavailable; reload before sending';
+        }
       }
       if (this.presentationGated && saving)
         this.unavailableReason = 'Browser conversation storage unavailable; reload before sending';
@@ -896,12 +916,13 @@ export class BrowserPiAppServerSession {
             ? 'Browser model outcome not recorded; completed tools retained' : saving ? 'Browser conversation could not be saved' :
               truncated ? 'Browser local model output truncated' :
               passLimit ? 'Browser local model pass limit reached' :
+              contextOverflow ? 'Browser model context capacity exceeded' :
               failure instanceof BrowserPresentationError ? failure.message : 'Browser local model turn failed',
             codexErrorInfo: truncated ? 'other' : null,
             additionalDetails: gatedStorageFailure ? 'browserPresentation:storage-unavailable' :
               failure instanceof BrowserPresentationError
               ? `browserPresentation:${failure.code}` : truncated ? 'browserModelTruncated' :
-              passLimit ? 'browserModelPassLimit' : null,
+              passLimit ? 'browserModelPassLimit' : contextOverflow ? 'browserContextOverflow' : null,
             misalignment: null }, completedAt: Date.now() / 1000,
           durationMs: Date.now() - startedAt },
       } });

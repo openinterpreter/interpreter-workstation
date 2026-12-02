@@ -12,6 +12,7 @@ const model = { id: 'org/local-gguf', name: 'Local', api: 'browser-local-gguf',
   provider: 'browser', baseUrl: '/', input: ['text'], reasoning: false,
   contextWindow: 2048, maxTokens: 128,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as Model<any>;
+const contextModel = { ...model, contextWindow: 8192 } as Model<any>;
 
 test('generic Pi stream retains two different model-selected numeric calls, tool results and reply', async () => {
   const inputs: string[] = [];
@@ -28,7 +29,7 @@ test('generic Pi stream retains two different model-selected numeric calls, tool
     }
   } };
   const storage = new MemoryPiTranscriptStore();
-  const options = { projectId: 'project_gguf', threadId: 'thread_gguf', model,
+  const options = { projectId: 'project_gguf', threadId: 'thread_gguf', model: contextModel,
     systemPrompt: 'Use measured results.', storage, streamFn: createBrowserGgufStream(engine),
     tools: [{ name: 'measure', label: 'Measure', description: 'Run a measurement',
       parameters: { type: 'object', properties: { value: { type: 'number' } },
@@ -81,7 +82,7 @@ test('two model calls with the same raw ID in one turn retain distinct paired id
   const storage = new MemoryPiTranscriptStore();
   let passes = 0;
   const inputs: string[] = [];
-  const options = { projectId: 'project_repeated_ids', threadId: 'thread_repeated_ids', model,
+  const options = { projectId: 'project_repeated_ids', threadId: 'thread_repeated_ids', model: contextModel,
     systemPrompt: 'Measure twice.', storage,
     streamFn: createBrowserGgufStream({ async complete(messages, _tools, _signal, onChunk) {
       inputs.push(JSON.stringify(messages));
@@ -221,7 +222,7 @@ test('a model repeatedly calling tools reaches a failed pass budget, not a user 
   const events: Array<{ event: string; payload: { status?: string } }> = [];
   const storage = new MemoryPiTranscriptStore();
   const session = await BrowserPiAppServerSession.open({
-    projectId: 'project_passes', threadId: 'thread_passes', model,
+    projectId: 'project_passes', threadId: 'thread_passes', model: contextModel,
     systemPrompt: 'Answer the user.', storage,
     onEvent: event => events.push(event as typeof events[number]),
     streamFn: createBrowserGgufStream({ async complete(_messages, _tools, _signal, onChunk) {
@@ -238,7 +239,7 @@ test('a model repeatedly calling tools reaches a failed pass budget, not a user 
     expect(passes).toBeGreaterThanOrEqual(8);
     expect(events.filter(event => event.event === 'completed').at(-1)?.payload.status).toBe('failed');
     expect(session.historyThread().turns.at(-1)?.status).toBe('failed');
-    const restored = await BrowserPiAppServerSession.open({ projectId: 'project_passes', threadId: 'thread_passes', model,
+    const restored = await BrowserPiAppServerSession.open({ projectId: 'project_passes', threadId: 'thread_passes', model: contextModel,
       systemPrompt: 'Answer the user.', storage, streamFn: createBrowserGgufStream({ async complete() {} }), tools: [] }, storage);
     expect(restored.historyThread().turns.at(-1)?.status).toBe('failed');
     restored.dispose();

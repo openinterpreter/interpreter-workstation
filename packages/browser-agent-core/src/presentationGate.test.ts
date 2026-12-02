@@ -115,6 +115,83 @@ const options = { projectId: 'gate_project', threadId: 'gate_thread',
   model, systemPrompt: '', tools: [], streamFn };
 const request = { workspacePath: 'browser-project:gate_project', message: 'Explain' };
 
+test('repeated gated turns bound only model input while validator and reloaded history keep every turn', async () => {
+  const store = new IndexedDbPiTranscriptStore(`browser-context-gate-${crypto.randomUUID()}`);
+  const modelInputs: string[][] = [];
+  const priorCounts: number[] = [];
+  const boundedModel = { ...model, contextWindow: 8192, maxTokens: 384 } as Model<any>;
+  const session = await BrowserPiAppServerSession.open({ ...options, model: boundedModel,
+    projectId: 'context_gate', threadId: 'context_thread',
+    presentationValidator: candidate => {
+      priorCounts.push(candidate.priorTranscript.messages.filter(message => message.role === 'user').length);
+      return { accept: true };
+    },
+    streamFn: (_model, context) => {
+      modelInputs.push(context.messages.filter(message => message.role === 'user')
+        .map(message => String(message.content)));
+      return streamFn(_model, context);
+    },
+  }, store);
+  try {
+    await session.send({ workspacePath: 'browser-project:context_gate', message: 'first'.repeat(1000) });
+    await session.send({ workspacePath: 'browser-project:context_gate', message: 'second'.repeat(850) });
+    expect(modelInputs.map(input => input.length)).toEqual([1, 1]);
+    expect(priorCounts).toEqual([0, 1]);
+    expect(session.historyThread().turns.map(turn => turn.status)).toEqual(['completed', 'completed']);
+    const restored = await BrowserPiAppServerSession.open({ ...options, model: boundedModel,
+      projectId: 'context_gate', threadId: 'context_thread',
+      presentationValidator: () => ({ accept: true }) }, store);
+    try { expect(restored.historyThread().turns.map(turn => turn.status))
+      .toEqual(['completed', 'completed']); }
+    finally { restored.dispose(); }
+  } finally { session.dispose(); }
+});
+
+test('newest group overflow retains durable tool journal but publishes no unvalidated items', async () => {
+  const store = new IndexedDbPiTranscriptStore(`browser-context-overflow-${crypto.randomUUID()}`);
+  const notifications: AppServerNotification[] = [];
+  let validated = 0;
+  let calls = 0;
+  const constrained = { ...options, projectId: 'gate_context_overflow',
+    threadId: 'thread_context_overflow', model,
+    tools: [{ name: 'measure', label: 'Measure', description: 'Measure',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ content: [{ type: 'text' as const, text: 'r'.repeat(1250) }],
+        details: null }) }],
+    presentationValidator: () => { validated++; return { accept: true as const }; },
+    streamFn: (() => {
+      const output = createAssistantMessageEventStream();
+      const message = { role: 'assistant' as const,
+        content: [{ type: 'toolCall' as const, id: `call_${++calls}`,
+          name: 'measure', arguments: {} }], api: model.api, provider: model.provider,
+        model: model.id, timestamp: Date.now(), stopReason: 'toolUse' as const,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      queueMicrotask(() => { output.push({ type: 'start', partial: message });
+        output.push({ type: 'done', reason: 'toolUse', message }); });
+      return output;
+    }) as StreamFn,
+  };
+  const session = await BrowserPiAppServerSession.open(constrained, store);
+  session.subscribeNotifications(notification => notifications.push(notification));
+  try {
+    await session.send({ workspacePath: 'browser-project:gate_context_overflow', message: 'Measure' });
+    expect(calls).toBeGreaterThan(0);
+    expect(validated).toBe(0);
+    expect(notifications.filter(event => (event.method === 'item/started' ||
+      event.method === 'item/completed') && event.params.item.type !== 'userMessage')).toHaveLength(0);
+    expect(session.historyThread().turns[0].error?.additionalDetails).toBe('browserContextOverflow');
+    const restored = await BrowserPiAppServerSession.open(constrained, store);
+    try {
+      expect(restored.historyThread().turns[0].error?.additionalDetails).toBe('browserContextOverflow');
+      expect(restored.historyThread().turns[0].items.every(item => item.type === 'userMessage'))
+        .toBe(true);
+    } finally { restored.dispose(); }
+    expect((await store.read(constrained.projectId, constrained.threadId))?.messages
+      .some(message => message.role === 'toolResult')).toBe(true);
+  } finally { session.dispose(); }
+});
+
 test('candidate includes ordered assistant text before and after tool use', () => {
   const timestamp = Date.now();
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -289,7 +366,8 @@ test('model-pass exhaustion remains a content-free typed failure live and after 
       output.push({ type: 'done', reason: message.stopReason, message }); });
     return output;
   };
-  const sessionOptions = { projectId, threadId, model, systemPrompt: '', streamFn: stream,
+  const sessionOptions = { projectId, threadId, model: { ...model, contextWindow: 8192 },
+    systemPrompt: '', streamFn: stream,
     presentationValidator: () => { validations++; return { accept: true as const }; },
     tools: [{ name: 'measure', label: 'Measure', description: 'Measure',
       parameters: { type: 'object', properties: {} },
@@ -301,7 +379,8 @@ test('model-pass exhaustion remains a content-free typed failure live and after 
   try {
     await session.send({ workspacePath: `browser-project:${projectId}`, message: 'Measure once' });
     expect(toolCalls).toBe(8);
-    expect(modelCalls).toBe(9);
+    // The context hook never calls the model after the eighth-pass guard.
+    expect(modelCalls).toBe(8);
     expect(validations).toBe(0);
     expect(notifications.filter(item => (item.method === 'item/started' ||
       item.method === 'item/completed') && item.params.item.type !== 'userMessage')).toHaveLength(0);
