@@ -41,6 +41,7 @@ const MAX_BROWSER_TOOL_CALLS = 16;
 const JOURNAL_SETTLE_AFTER_DEADLINE_MS = 2_000;
 const TERMINAL_EVENT_GRACE_MS = 2_000;
 const verifiedGateOpen = Symbol('verified browser presentation store and lock');
+class BrowserModelPassLimitError extends Error {}
 /** Local WASM inference may require more than one model pass before a tool result is grounded. */
 export const DEFAULT_BROWSER_TURN_TIMEOUT_MS = 10 * 60_000;
 /** Explicit opt-in only: slow browser-local CPU models may need multiple passes per turn. */
@@ -102,7 +103,7 @@ export class BrowserPiAppServerSession {
     return new BrowserPresentationError('incomplete');
   }
   private interruptedTurnIds: string[] = [];
-  private failedTurns: Record<string, 'failed' | 'truncated' | 'storage' | 'rejected'> = {};
+  private failedTurns: Record<string, 'failed' | 'truncated' | 'storage' | 'rejected' | 'model-pass-limit'> = {};
   private readonly agentOptions: BrowserPiSessionOptions;
   private readonly validatedTurns = new Set<string>();
   private unverifiedHistory = false;
@@ -342,9 +343,11 @@ export class BrowserPiAppServerSession {
     return { ...thread, turns: thread.turns.map(turn => this.validatedTurns.has(turn.id) ? turn : {
       ...turn, status: 'failed' as const, items: turn.items.filter(item => item.type === 'userMessage'),
       error: { message: this.failedTurns[turn.id] === 'rejected'
-        ? 'Browser presentation rejected' : 'Browser presentation incomplete', codexErrorInfo: null,
+        ? 'Browser presentation rejected' : this.failedTurns[turn.id] === 'model-pass-limit'
+          ? 'Browser local model pass limit reached' : 'Browser presentation incomplete', codexErrorInfo: null,
         additionalDetails: this.failedTurns[turn.id] === 'rejected'
-          ? 'browserPresentation:rejected' : 'browserPresentation:incomplete', misalignment: null },
+          ? 'browserPresentation:rejected' : this.failedTurns[turn.id] === 'model-pass-limit'
+            ? 'browserModelPassLimit' : 'browserPresentation:incomplete', misalignment: null },
     }) };
   }
 
@@ -643,7 +646,7 @@ export class BrowserPiAppServerSession {
       if (this.pendingOverflow) throw new BrowserPresentationError('buffer');
       if (this.agentOptions.presentationValidator && output.exceeded)
         throw new BrowserPresentationError('buffer');
-      if (this.modelPassLimitReached) throw new Error('Browser model pass budget reached');
+      if (this.modelPassLimitReached) throw new BrowserModelPassLimitError('Browser model pass budget reached');
       const finalAssistant = [...agent.state.messages].reverse()
         .find(message => message.role === 'assistant');
       if (completedTools.length && finalAssistant?.role === 'assistant' &&
@@ -804,6 +807,7 @@ export class BrowserPiAppServerSession {
       const truncated = modelFailure?.role === 'assistant' &&
         modelFailure.errorMessage === 'Browser local model output truncated' ||
         failure instanceof Error && failure.message === 'Browser local model output truncated';
+      const passLimit = failure instanceof BrowserModelPassLimitError;
       if (!cleanStoppedJournal && (expired || this.stoppedTurn === turnId || completedTools.length)) {
         // A provider can ignore abort, a later output can fail validation, or
         // the final save can fail. None may erase earlier committed tool results.
@@ -821,7 +825,7 @@ export class BrowserPiAppServerSession {
           if (!expired && this.stoppedTurn !== turnId && !saving && this.storage) {
             // Seal the completed-tool journal as FAILED, not user-interrupted.
             const failedTurns = { ...this.failedTurns,
-              [turnId]: truncated ? 'truncated' as const : 'failed' as const };
+              [turnId]: truncated ? 'truncated' as const : passLimit ? 'model-pass-limit' as const : 'failed' as const };
             const next: BrowserPiTranscript = { version: 1, projectId: this.projectId,
               threadId: this.threadId, revision: this.revision + 1, messages: journalMessages,
               interruptedTurnIds: this.interruptedTurnIds, failedTurns,
@@ -834,7 +838,8 @@ export class BrowserPiAppServerSession {
             this.failedTurns = failedTurns;
           }
           if (!expired && this.stoppedTurn !== turnId && !saving && !this.storage)
-            this.failedTurns = { ...this.failedTurns, [turnId]: truncated ? 'truncated' : 'failed' };
+            this.failedTurns = { ...this.failedTurns, [turnId]: truncated ? 'truncated' :
+              passLimit ? 'model-pass-limit' : 'failed' };
           const replacement = this.newAgent();
           replacement.state.messages = journalMessages;
           this.internalAgent = replacement;
@@ -890,11 +895,13 @@ export class BrowserPiAppServerSession {
             ? 'Browser presentation storage-unavailable' : saving && this.failedTurns[turnId]
             ? 'Browser model outcome not recorded; completed tools retained' : saving ? 'Browser conversation could not be saved' :
               truncated ? 'Browser local model output truncated' :
+              passLimit ? 'Browser local model pass limit reached' :
               failure instanceof BrowserPresentationError ? failure.message : 'Browser local model turn failed',
             codexErrorInfo: truncated ? 'other' : null,
             additionalDetails: gatedStorageFailure ? 'browserPresentation:storage-unavailable' :
               failure instanceof BrowserPresentationError
-              ? `browserPresentation:${failure.code}` : truncated ? 'browserModelTruncated' : null,
+              ? `browserPresentation:${failure.code}` : truncated ? 'browserModelTruncated' :
+              passLimit ? 'browserModelPassLimit' : null,
             misalignment: null }, completedAt: Date.now() / 1000,
           durationMs: Date.now() - startedAt },
       } });

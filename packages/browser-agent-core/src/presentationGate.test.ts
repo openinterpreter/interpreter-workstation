@@ -266,6 +266,59 @@ test('provisional content cannot be read through agent, listeners or stream on r
   restored.dispose();
 });
 
+test('model-pass exhaustion remains a content-free typed failure live and after gated reload', async () => {
+  const store = new DurableTestStore();
+  const projectId = `project_pass_${crypto.randomUUID()}`;
+  const threadId = `thread_pass_${crypto.randomUUID()}`;
+  let modelCalls = 0;
+  let toolCalls = 0;
+  let validations = 0;
+  const notifications: AppServerNotification[] = [];
+  const stream: StreamFn = () => {
+    const pass = ++modelCalls;
+    const output = createAssistantMessageEventStream();
+    const tool = pass <= 8;
+    const message = { role: 'assistant' as const,
+      content: tool ? [{ type: 'toolCall' as const, id: `call_${pass}`,
+        name: 'measure', arguments: {} }] : [{ type: 'text' as const, text: 'Unverified final' }],
+      api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+      stopReason: tool ? 'toolUse' as const : 'stop' as const,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    queueMicrotask(() => { output.push({ type: 'start', partial: message });
+      output.push({ type: 'done', reason: message.stopReason, message }); });
+    return output;
+  };
+  const sessionOptions = { projectId, threadId, model, systemPrompt: '', streamFn: stream,
+    presentationValidator: () => { validations++; return { accept: true as const }; },
+    tools: [{ name: 'measure', label: 'Measure', description: 'Measure',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => { toolCalls++; return {
+        content: [{ type: 'text' as const, text: 'Private result' }], details: null }; } }],
+  };
+  const session = await BrowserPiAppServerSession.open(sessionOptions, store);
+  session.subscribeNotifications(notification => notifications.push(notification));
+  try {
+    await session.send({ workspacePath: `browser-project:${projectId}`, message: 'Measure once' });
+    expect(toolCalls).toBe(8);
+    expect(modelCalls).toBe(9);
+    expect(validations).toBe(0);
+    expect(notifications.filter(item => (item.method === 'item/started' ||
+      item.method === 'item/completed') && item.params.item.type !== 'userMessage')).toHaveLength(0);
+    const completed = notifications.findLast(item => item.method === 'turn/completed');
+    expect(completed?.params.turn.error?.additionalDetails).toBe('browserModelPassLimit');
+    const history = session.historyThread().turns[0];
+    expect(history.items.every(item => item.type === 'userMessage')).toBe(true);
+    expect(history.error?.additionalDetails).toBe('browserModelPassLimit');
+    const restored = await BrowserPiAppServerSession.open(sessionOptions, store);
+    try {
+      const afterReload = restored.historyThread().turns[0];
+      expect(afterReload.items.every(item => item.type === 'userMessage')).toBe(true);
+      expect(afterReload.error?.additionalDetails).toBe('browserModelPassLimit');
+    } finally { restored.dispose(); }
+  } finally { session.dispose(); }
+});
+
 test('accepted answer is visible only after terminal write and digest-matched readback; reload revalidates', async () => {
   const store = new DurableTestStore();
   let validated: PresentationCandidate | undefined;
