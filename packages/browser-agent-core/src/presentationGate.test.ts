@@ -379,7 +379,8 @@ test('model-pass exhaustion remains a content-free typed failure live and after 
   try {
     await session.send({ workspacePath: `browser-project:${projectId}`, message: 'Measure once' });
     expect(toolCalls).toBe(8);
-    expect(modelCalls).toBe(9);
+    // The context hook never calls the model after the eighth-pass guard.
+    expect(modelCalls).toBe(8);
     expect(validations).toBe(0);
     expect(notifications.filter(item => (item.method === 'item/started' ||
       item.method === 'item/completed') && item.params.item.type !== 'userMessage')).toHaveLength(0);

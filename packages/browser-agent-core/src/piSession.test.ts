@@ -57,7 +57,8 @@ test('eight completed single-tool passes report a fixed model-pass limit instead
   try {
     await session.send({ workspacePath: 'browser-project:project_pass_budget', message: 'Measure once' });
     expect(toolCalls).toBe(8);
-    expect(modelCalls).toBe(9);
+    // Pi aborts before invoking an unnecessary ninth model call.
+    expect(modelCalls).toBe(8);
     expect(completed.at(-1)).toMatchObject({ status: 'failed',
       error: { additionalDetails: 'browserModelPassLimit' } });
     expect(session.historyThread().turns[0]).toMatchObject({ status: 'failed',
