@@ -24,6 +24,20 @@ and wllama streams accepted bytes into OPFS. Browser hosts must supply the
 cross-origin isolation headers required by the multithread WASM engine. A
 missing storage or lock capability is an explicit error.
 
+An embedding host may opt into `BrowserModelAuthenticatedSource` when it serves
+a registered pinned GGUF through an authenticated route on the browser's own
+origin. Its `endpoint(modelId, assetKey)` receives only the catalogue's
+registered ID and asset path, never a caller URL, and must return a root-relative
+route or a URL on that same origin. The host must authorize every request,
+serve only the registered pinned bytes, and never redirect or anonymously
+expose the route. The core resolves the endpoint only after checking the
+verified cache, sends credentials only to that same-origin route, refuses
+redirects, and streams and verifies the declared length and SHA-256 before
+using the file. The external pinned URL remains the cache identity. Without
+this opt-in, uncached external models stay unavailable; direct same-origin
+assets and other external fetches still omit credentials. This transport does
+not supply viewer authentication or a host-side resolver by itself.
+
 ## Repository coupling
 
 This package currently relies on source modules in this repository, so it must

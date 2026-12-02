@@ -203,6 +203,72 @@ test('verified external GGUF cache remains usable without a network request', as
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('authenticated source uses only a same-origin endpoint and retains the pinned external cache identity', async () => {
+  const originalFetch = globalThis.fetch;
+  const external = { ...asset, url: 'https://downloads.example/weights.gguf' };
+  const storage = cache();
+  const calls: Array<{ url: string; options: RequestInit | undefined }> = [];
+  globalThis.fetch = async (input, options) => {
+    calls.push({ url: String(input), options });
+    return new Response(bytes, { headers: { 'content-length': String(bytes.length) } });
+  };
+  try {
+    const source = () => '/api/browser-model/org%2Fmodel/weights.gguf';
+    const result = await acquireGgufAsset(external, origin, undefined, undefined, storage, lock, source);
+    expect(result.size).toBe(bytes.length);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ url: `${origin}/api/browser-model/org%2Fmodel/weights.gguf`,
+      options: { credentials: 'same-origin', redirect: 'error', cache: 'no-store' } });
+    expect(storage.deleted).toHaveLength(0);
+    // A verified download remains available when the authenticated host goes away.
+    globalThis.fetch = async () => { throw new Error('offline'); };
+    await acquireGgufAsset(external, origin, undefined, undefined, storage, lock,
+      () => { throw new Error('host endpoint must not be resolved for a verified cache'); });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('authenticated source abort and wrong digest discard only this attempted write', async () => {
+  const originalFetch = globalThis.fetch;
+  const external = { ...asset, url: 'https://downloads.example/weights.gguf' };
+  const controller = new AbortController();
+  const abortedStorage = cache();
+  globalThis.fetch = async () => new Response(bytes);
+  try {
+    await expect(acquireGgufAsset(external, origin, controller.signal,
+      () => controller.abort(), abortedStorage, lock, () => '/api/model'))
+      .rejects.toHaveProperty('name', 'AbortError');
+    expect(abortedStorage.deleted).toEqual([external.url]);
+    const corrupt = cache();
+    globalThis.fetch = async () => new Response('x'.repeat(bytes.length));
+    await expect(acquireGgufAsset(external, origin, undefined, undefined,
+      corrupt, lock, () => '/api/model')).rejects.toThrow('digest');
+    expect(corrupt.deleted).toEqual([external.url]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('authenticated source rejects cross-origin, credentialed and redirecting responses without fallback', async () => {
+  const originalFetch = globalThis.fetch;
+  const external = { ...asset, url: 'https://downloads.example/weights.gguf' };
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; return new Response(bytes); };
+  try {
+    for (const endpoint of ['https://downloads.example/weights.gguf',
+      'https://models.example.evil.test/model', 'https://user:pass@models.example/model',
+      '//downloads.example/model', '/model#fragment']) {
+      await expect(acquireGgufAsset(external, origin, undefined, undefined,
+        cache(), lock, () => endpoint)).rejects.toThrow('Invalid authenticated browser model endpoint');
+    }
+    expect(requests).toBe(0);
+    globalThis.fetch = async () => { requests++;
+      return Response.redirect('https://unlisted.example/model', 302); };
+    const storage = cache();
+    await expect(acquireGgufAsset(external, origin, undefined, undefined,
+      storage, lock, () => '/model')).rejects.toThrow('redirect');
+    expect(storage.deleted).toHaveLength(0);
+    expect(requests).toBe(1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('unverified external cache is discarded without a network fallback', async () => {
   const originalFetch = globalThis.fetch;
   let requests = 0;

@@ -6,8 +6,59 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { BrowserLocalProjectBackend } from './browserBackend';
 import { BrowserPiAppServerSession } from './piSession';
 import { CLIENT_METHOD } from '../../../src/lib/codex/protocol';
+import { CacheManager } from '@wllama/wllama';
 
 const origin = 'https://example.test';
+test('catalog resolves only registered model and asset keys for authenticated acquisition', async () => {
+  const raw = new TextEncoder().encode('verified local model');
+  const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', raw)),
+    byte => byte.toString(16).padStart(2, '0')).join('');
+  const descriptor = { id: 'org/local-model', name: 'Local', revision: 'a'.repeat(40),
+    assets: [{ path: 'weights.gguf', url: 'https://downloads.example/weights.gguf',
+      bytes: raw.length, sha256 }] };
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  const previousLocks = Object.getOwnPropertyDescriptor(globalThis.navigator, 'locks');
+  const originalFetch = globalThis.fetch;
+  let stored: Blob | null = null;
+  const open = spyOn(CacheManager.prototype, 'open').mockImplementation(async () => stored);
+  const name = spyOn(CacheManager.prototype, 'getNameFromURL').mockImplementation(async () => 'key');
+  const write = spyOn(CacheManager.prototype, 'write').mockImplementation(async (_key, stream) => {
+    stored = new Blob([await new Response(stream).arrayBuffer()]);
+  });
+  const remove = spyOn(CacheManager.prototype, 'delete').mockImplementation(async () => {});
+  Object.defineProperty(globalThis.navigator, 'storage', { configurable: true,
+    value: { getDirectory: async () => ({}) } });
+  Object.defineProperty(globalThis.navigator, 'locks', { configurable: true,
+    value: { request: async (_key: string, _options: unknown, callback: () => Promise<Blob>) => callback() } });
+  const resolved: string[][] = [];
+  let requests = 0;
+  globalThis.fetch = async (input, options) => {
+    requests++;
+    expect(String(input)).toBe(`${origin}/api/model`);
+    expect(options).toMatchObject({ credentials: 'same-origin', redirect: 'error' });
+    return new Response(raw);
+  };
+  try {
+    const catalog = new BrowserLocalModelCatalog([descriptor], origin, {
+      endpoint(modelId, assetKey) { resolved.push([modelId, assetKey]); return '/api/model'; },
+    });
+    await expect(catalog.acquire('unknown')).rejects.toThrow('not registered');
+    expect(resolved).toHaveLength(0);
+    await catalog.acquire(descriptor.id);
+    expect(resolved).toEqual([[descriptor.id, descriptor.assets[0].path]]);
+    expect(requests).toBe(1);
+    await catalog.acquire(descriptor.id);
+    expect(resolved).toHaveLength(1);
+    expect(requests).toBe(1);
+  } finally {
+    open.mockRestore(); name.mockRestore(); write.mockRestore(); remove.mockRestore();
+    if (previousStorage) Object.defineProperty(globalThis.navigator, 'storage', previousStorage);
+    else delete (globalThis.navigator as Navigator & { storage?: unknown }).storage;
+    if (previousLocks) Object.defineProperty(globalThis.navigator, 'locks', previousLocks);
+    else delete (globalThis.navigator as Navigator & { locks?: unknown }).locks;
+    globalThis.fetch = originalFetch;
+  }
+});
 test('the shared core registers a pinned default browser-local model without an app picker', () => {
   expect(Object.isFrozen(DEFAULT_BROWSER_GGUF_MODEL)).toBe(true);
   expect(Object.isFrozen(DEFAULT_BROWSER_GGUF_MODEL.assets)).toBe(true);

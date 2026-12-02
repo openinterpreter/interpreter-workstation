@@ -6,6 +6,13 @@ import type { BrowserPiTranscriptStore } from './piTranscript';
 import type { InputModality } from '../../../server/handlers/codex-generated-types/InputModality';
 import { acquireGgufAsset } from './ggufStore';
 
+/** Host capability: map only a registered catalogue ID and asset key to an
+ * authenticated route on this browser origin. The host authorizes every GET.
+ * The pinned descriptor URL remains the model's verified cache identity. */
+export type BrowserModelAuthenticatedSource = Readonly<{
+  endpoint(modelId: string, assetKey: string): string | Promise<string>;
+}>;
+
 export type BrowserModelAsset = Readonly<{
   path: string;
   url: string;
@@ -81,7 +88,8 @@ export class BrowserLocalModelCatalog {
   private readonly entries = new Map<string, BrowserModelDescriptor>();
 
   constructor(descriptors: readonly BrowserModelDescriptor[] = [DEFAULT_BROWSER_GGUF_MODEL],
-    private readonly origin: string = globalThis.location?.origin ?? '') {
+    private readonly origin: string = globalThis.location?.origin ?? '',
+    private readonly authenticatedSource?: BrowserModelAuthenticatedSource) {
     if (!origin) throw new Error('Browser model origin unavailable');
     for (const descriptor of descriptors) {
       browserModelContextTokens(descriptor);
@@ -125,12 +133,20 @@ export class BrowserLocalModelCatalog {
     return caches.open(CACHE_NAME);
   }
 
+  private acquireGguf(descriptor: BrowserModelDescriptor, signal?: AbortSignal,
+    onProgress?: (completed: number, total: number) => void): Promise<Blob> {
+    const asset = descriptor.assets[0];
+    const endpoint = this.authenticatedSource
+      ? () => this.authenticatedSource!.endpoint(descriptor.id, asset.path) : undefined;
+    return acquireGgufAsset(asset, this.origin, signal, onProgress, undefined, undefined, endpoint);
+  }
+
   /** No network request occurs until the caller explicitly requests acquisition. */
   async acquire(modelId: string, signal?: AbortSignal,
     onProgress?: (completedBytes: number, totalBytes: number) => void): Promise<void> {
     const descriptor = this.entry(modelId);
     if (gguf(descriptor)) {
-      await acquireGgufAsset(descriptor.assets[0], this.origin, signal, onProgress);
+      await this.acquireGguf(descriptor, signal, onProgress);
       return;
     }
     const cache = await this.cache();
@@ -216,7 +232,7 @@ export class BrowserLocalModelCatalog {
     let runtime: BrowserModelRuntime;
     if (!options.load) {
       if (!gguf(descriptor)) throw new Error('Browser model format has no registered engine');
-      const blob = await acquireGgufAsset(descriptor.assets[0], this.origin, options.signal);
+      const blob = await this.acquireGguf(descriptor, options.signal);
       const { createWllamaRuntime } = await import('./wllamaEngine');
       runtime = await createWllamaRuntime(descriptor, blob,
         options.providerId ?? 'browser-local', options.signal);
