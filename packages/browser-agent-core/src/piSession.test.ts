@@ -29,7 +29,7 @@ test('eight completed single-tool passes report a fixed model-pass limit instead
   let toolCalls = 0;
   const completed: Array<{ status: string; error: { additionalDetails: string | null } | null }> = [];
   const options = { projectId: 'project_pass_budget', threadId: 'thread_pass_budget',
-    model, systemPrompt: '', storage,
+    model: { ...model, contextWindow: 8192 }, systemPrompt: '', storage,
     onEvent: (_event: SseStreamEvent, notification?: { method: string; params: any }) => {
       if (notification?.method === 'turn/completed') completed.push(notification.params.turn);
     },
@@ -69,6 +69,45 @@ test('eight completed single-tool passes report a fixed model-pass limit instead
     try { expect(restored.historyThread().turns[0].error?.additionalDetails)
       .toBe('browserModelPassLimit'); }
     finally { restored.dispose(); }
+  } finally { session.dispose(); }
+});
+
+test('a full newest tool group fails with a typed context limit and retains completed tools', async () => {
+  const storage = new MemoryPiTranscriptStore();
+  const completed: string[] = [];
+  let modelCalls = 0;
+  const session = await BrowserPiAppServerSession.open({ projectId: 'project_context_limit',
+    threadId: 'thread_context_limit', model, systemPrompt: 'Measure safely', storage,
+    tools: [{ name: 'measure', label: 'Measure', description: 'Measure',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ content: [{ type: 'text' as const, text: 'r'.repeat(1250) }],
+        details: null }) }],
+    onEvent: (_event, notification) => {
+      if (notification?.method === 'turn/completed')
+        completed.push(notification.params.turn.error?.additionalDetails ?? 'none');
+    },
+    streamFn: (() => {
+      const pass = ++modelCalls;
+      const stream = createAssistantMessageEventStream();
+      const message = { role: 'assistant' as const,
+        content: [{ type: 'toolCall' as const, id: `call_${pass}`,
+          name: 'measure', arguments: {} }], api: model.api, provider: model.provider,
+        model: model.id, timestamp: Date.now(), stopReason: 'toolUse' as const,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      queueMicrotask(() => { stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'done', reason: 'toolUse', message }); });
+      return stream;
+    }) as StreamFn,
+  }, storage);
+  try {
+    await session.send({ workspacePath: 'browser-project:project_context_limit', message: 'Measure' });
+    expect(modelCalls).toBeGreaterThan(0);
+    expect(completed.at(-1)).toBe('browserContextOverflow');
+    const history = session.historyThread().turns[0];
+    expect(history.error?.additionalDetails).toBe('browserContextOverflow');
+    expect(history.items.some(item => item.type === 'mcpToolCall' && item.status === 'completed'))
+      .toBe(true);
   } finally { session.dispose(); }
 });
 
