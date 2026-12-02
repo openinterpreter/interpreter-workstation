@@ -208,6 +208,14 @@ async function main() {
       nodeSqlite.on('error', () => resolveExitCode(1));
     });
   }
+  if (!voiceOnly && exitCode === 0) {
+    const runtimeInstallTest = spawn(process.execPath, ['--test',
+      'scripts/simple-runtime-install.test.mjs'], { stdio: 'inherit', env });
+    exitCode = await new Promise((resolveExitCode) => {
+      runtimeInstallTest.on('exit', (code) => resolveExitCode(code ?? 1));
+      runtimeInstallTest.on('error', () => resolveExitCode(1));
+    });
+  }
   process.exit(exitCode);
 }
 
