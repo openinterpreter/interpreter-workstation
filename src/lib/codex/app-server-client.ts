@@ -2325,8 +2325,12 @@ export class CodexAppServerClient {
       `[interpreter-thread] resume threadId=${threadId} model=${model ?? ""} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode}`,
     );
 
+    // Only the thread id is used from the reply. Without excludeTurns the
+    // runtime loads every turn of the history first, which takes minutes on
+    // a long paginated thread and holds every thread/read meanwhile.
     const request: v2.ThreadResumeParams & ExperimentalThreadAccessFields = {
       threadId,
+      excludeTurns: true,
       modelProvider: modelProvider ?? null,
       ...(model ? { model } : {}),
       ...(cwd ? { cwd } : {}),
