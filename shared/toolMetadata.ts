@@ -156,6 +156,7 @@ const TOOL_DISPLAY_INTERNAL = {
   interpreter_refresh_file: { category: 'workstation', verb: { active: 'Refreshing file', past: 'Refreshed file' } },
   interpreter_wake_schedule: { category: 'workstation', verb: { active: 'Managing schedule', past: 'Managed schedule' } },
   interpreter_goal_revision_get: { category: 'workstation', verb: { active: 'Inspecting Goal revision', past: 'Inspected Goal revision' } },
+  interpreter_caller_policy_read: { category: 'workstation', verb: { active: 'Inspecting caller policy', past: 'Inspected caller policy' } },
   interpreter_task_current: { category: 'workstation', verb: { active: 'Inspecting current task', past: 'Inspected current task' } },
   interpreter_thread_inventory: { category: 'workstation', verb: { active: 'Inspecting local threads', past: 'Inspected local threads' } },
   interpreter_goal_resume: { category: 'workstation', verb: { active: 'Resuming Goal', past: 'Resumed Goal' } },
