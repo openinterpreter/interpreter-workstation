@@ -202,6 +202,7 @@ const HEADLESS_BROWSER_TOOL_NAMES = new Set([
   // Thread-scoped durable schedules are hosted by the sidecar, not Electron.
   'interpreter_wake_schedule',
   'interpreter_goal_revision_get',
+  'interpreter_caller_policy_read',
   'interpreter_task_current',
   'interpreter_thread_inventory',
   'interpreter_goal_resume',
