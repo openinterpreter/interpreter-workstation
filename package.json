@@ -392,7 +392,6 @@
       "picomatch@<3": "2.3.2",
       "picomatch@>=4 <5": "4.0.4",
       "shell-quote": "1.11.0",
-      "tar@<8.0.0": "8.0.0",
       "source-map-js@<1.2.2": "1.2.2",
       "proxy-addr@<2.0.8": "2.0.8",
       "@modelcontextprotocol/client@<2.2.0": "2.2.0",
@@ -429,8 +428,7 @@
     "patchedDependencies": {
       "whatsapp-rust-bridge@0.6.0-alpha.42": "patches/whatsapp-rust-bridge@0.6.0-alpha.42.patch",
       "@oxidezap/baileyrs@0.0.32": "patches/@oxidezap__baileyrs@0.0.32.patch",
-      "@jimp/core@0.22.12": "patches/@jimp__core@0.22.12.patch",
-      "node-gyp@12.4.0": "patches/node-gyp@12.4.0.patch"
+      "@jimp/core@0.22.12": "patches/@jimp__core@0.22.12.patch"
     }
   }
 }
