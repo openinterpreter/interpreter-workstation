@@ -567,7 +567,7 @@ function isEqualHex(a: string, b: string): boolean {
   return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
 }
 
-function refuseRelayPort(reason: RelayPortRefusalReason, detail: string): RelayPortPreparationResult {
+function refuseRelayPort(reason: RelayPortRefusalReason, detail: string): RelayPortRefusal {
   return { status: 'refused', code: RELAY_PORT_HELD_BY_FOREIGN_PROCESS, reason, detail };
 }
 
@@ -593,14 +593,17 @@ async function withProbeTimeout<T>(
   }
 }
 
+type RelayPortRefusal = Extract<RelayPortPreparationResult, { status: 'refused' }>;
+
 /**
- * Decide whether the relay port may be used, replacing the current holder only
- * when it is provably and live this service's own older relay. Fails closed.
+ * Prove, live, that the relay port holder is this service's own relay: one
+ * same-uid listener whose identity record matches the live process and which
+ * answers a fresh-nonce HMAC handshake keyed by this home's secret. Fails closed.
  */
-export async function prepareRelayPortForStartup(
-  input: { port: number; runningVersion: string | null; bundledVersion: string },
+async function verifyLiveRelayOwner(
+  input: { port: number; runningVersion: string | null },
   probes: RelayPortOwnershipProbes,
-): Promise<RelayPortPreparationResult> {
+): Promise<{ status: 'free' } | { status: 'own'; pid: number; version: string } | RelayPortRefusal> {
   if (await probes.isPortAvailable()) {
     return { status: 'free' };
   }
@@ -658,9 +661,6 @@ export async function prepareRelayPortForStartup(
   if (identity.version !== input.runningVersion) {
     return refuseRelayPort('identity_mismatch', `identity version ${identity.version} does not match running relay ${input.runningVersion}`);
   }
-  if (compareVersions(input.runningVersion, input.bundledVersion) >= 0) {
-    return refuseRelayPort('version_not_older', `holder version ${input.runningVersion} is not older than ${input.bundledVersion}`);
-  }
 
   const secret = await probes.readHomeSecret().catch(() => null);
   if (!secret || secret.length < 32) {
@@ -688,8 +688,43 @@ export async function prepareRelayPortForStartup(
     return refuseRelayPort('handshake_mismatch', `pid ${pid} did not prove ownership of this home`);
   }
 
-  probes.kill(pid);
-  return { status: 'replaced', pid };
+  return { status: 'own', pid, version: input.runningVersion };
+}
+
+/**
+ * Decide whether the relay port may be used for a new relay, replacing the
+ * holder only when it is provably and live this service's own older relay.
+ */
+export async function prepareRelayPortForStartup(
+  input: { port: number; runningVersion: string | null; bundledVersion: string },
+  probes: RelayPortOwnershipProbes,
+): Promise<RelayPortPreparationResult> {
+  const verified = await verifyLiveRelayOwner(input, probes);
+  if (verified.status !== 'own') {
+    return verified;
+  }
+  if (compareVersions(verified.version, input.bundledVersion) >= 0) {
+    return refuseRelayPort('version_not_older', `holder version ${verified.version} is not older than ${input.bundledVersion}`);
+  }
+  probes.kill(verified.pid);
+  return { status: 'replaced', pid: verified.pid };
+}
+
+export type ExistingRelayReuseResult =
+  | { status: 'free' }
+  | { status: 'reuse'; pid: number }
+  | RelayPortRefusal;
+
+/**
+ * An equal-or-newer relay answering on the port is reused only when it is
+ * provably and live this service's own relay; any other responder is refused.
+ */
+export async function verifyExistingRelayForReuse(
+  input: { port: number; runningVersion: string },
+  probes: RelayPortOwnershipProbes,
+): Promise<ExistingRelayReuseResult> {
+  const verified = await verifyLiveRelayOwner(input, probes);
+  return verified.status === 'own' ? { status: 'reuse', pid: verified.pid } : verified;
 }
 
 function resolveRelayOwnerIdentityDir(uid: number): string {
@@ -2262,12 +2297,12 @@ async function waitForRelayReady(expectedVersion: string, relayLogPath: string):
   );
 }
 
-function refuseRelayPortConflict(detail: string): Extract<RelayPortPreparationResult, { status: 'refused' }> {
+function refuseRelayPortConflict(detail: string): RelayPortRefusal {
   return { status: 'refused', code: RELAY_PORT_HELD_BY_FOREIGN_PROCESS, reason: 'holder_unidentified', detail };
 }
 
 function refuseRelayStartup(
-  refusal: Extract<RelayPortPreparationResult, { status: 'refused' }>,
+  refusal: RelayPortRefusal,
   runtimeDir: string,
 ): never {
   console.warn(
@@ -2292,10 +2327,17 @@ async function startOwnedRelay(): Promise<void> {
   const { runtimeDir, relayVersion } = await resolveRelayRuntimeInstall();
   const existingRelayVersion = await getRelayVersion();
 
-  if (existingRelayVersion === relayVersion || (
-    existingRelayVersion !== null && compareVersions(existingRelayVersion, relayVersion) > 0
-  )) {
-    console.log(`[BrowserExtensionRelay] Reusing existing relay version=${existingRelayVersion}`);
+  const existingRelayReuse = existingRelayVersion !== null && compareVersions(existingRelayVersion, relayVersion) >= 0
+    ? await verifyExistingRelayForReuse(
+      { port: RELAY_PORT, runningVersion: existingRelayVersion },
+      relayPortOwnershipProbesFactory(),
+    )
+    : null;
+  if (existingRelayReuse?.status === 'refused') {
+    refuseRelayStartup(existingRelayReuse, runtimeDir);
+  }
+  if (existingRelayReuse?.status === 'reuse') {
+    console.log(`[BrowserExtensionRelay] Reusing this service's relay pid=${existingRelayReuse.pid} version=${existingRelayVersion}`);
     emitRelayLifecycleEvent('reusing existing relay', 'info', {
       runningVersion: existingRelayVersion,
       bundledVersion: relayVersion,
