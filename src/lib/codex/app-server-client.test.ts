@@ -631,6 +631,99 @@ describe("CodexAppServerClient", () => {
     assert.equal(transport.sent.length, baseline + 1);
     client.shutdown();
   });
+  test('caller policy inspection refuses old runtime without starting or reconnecting', async () => {
+    const transport = new FakeTransport();
+    transport.getSelectedRuntimeVersion = async () => '0.0.64';
+    const client = new CodexAppServerClient(transport, null);
+    await assert.rejects(client.agentCallerPolicyRead({ threadId: 'thread_1' }), /unavailable/);
+    assert.equal(transport.sent.length, 0);
+    const connected = client.ensureConnected();
+    await waitFor(() => transport.sent.length >= 1);
+    completeInitHandshake(transport);
+    await connected;
+    const baseline = transport.sent.length;
+    await assert.rejects(client.agentCallerPolicyRead({ threadId: 'thread_1' }), /unavailable/);
+    assert.equal(transport.sent.length, baseline);
+    client.shutdown();
+  });
+
+  test('caller policy read and CAS repair preserve exact owner, generation and presence-only response', async () => {
+    const transport = new FakeTransport();
+    transport.getSelectedRuntimeVersion = async () => '0.0.65';
+    const client = new CodexAppServerClient(transport, null);
+    const connected = client.ensureConnected();
+    await waitFor(() => transport.sent.length >= 1);
+    completeInitHandshake(transport);
+    await connected;
+    const threadId = '00000000-0000-4000-8000-000000000011';
+    let baseline = transport.sent.length;
+    const reading = client.agentCallerPolicyRead({ threadId });
+    await waitFor(() => transport.sent.length === baseline + 1);
+    const readRpc = assertSentRequest(transport, baseline, CLIENT_METHOD.agentCallerPolicyRead);
+    assert.deepEqual(readRpc.params, { threadId });
+    const attestation = { contractVersion: 1, threadId, availability: 'available' as const,
+      keyPresence: { interpreterCliPath: true, interpreterCliServerConnection: false,
+        interpreterCallerToken: true, path: true }, policyGeneration: `sha256:${'a'.repeat(64)}`,
+      ownerIdentity: threadId, unavailableReason: null };
+    transport.respond(readRpc, attestation);
+    assert.deepEqual(await reading, attestation);
+    baseline = transport.sent.length;
+    const repair = client.agentCallerPolicyRepair({ threadId, expectedPolicyGeneration: `sha256:${'a'.repeat(64)}`,
+      expectedOwnerIdentity: threadId, values: { interpreterCliServerConnection: 'private-value' } });
+    await waitFor(() => transport.sent.length === baseline + 1);
+    const repairRpc = assertSentRequest(transport, baseline, CLIENT_METHOD.agentCallerPolicyRepair);
+    assert.equal(repairRpc.params.expectedPolicyGeneration, `sha256:${'a'.repeat(64)}`);
+    transport.respond(repairRpc, { ...attestation, repaired: false, availability: 'unavailable',
+      keyPresence: null, policyGeneration: null, ownerIdentity: null,
+      unavailableReason: 'pending_incompatible_work' });
+    const result = await repair;
+    assert.equal(result.unavailableReason, 'pending_incompatible_work');
+    assert.doesNotMatch(JSON.stringify(result), /private-value/);
+    client.shutdown();
+  });
+
+  test('caller policy refuses a late version or repair receipt after disconnect without replay', async () => {
+    const transport = new FakeTransport();
+    let resolveVersion!: (version: string) => void;
+    transport.getSelectedRuntimeVersion = () => new Promise((resolve) => { resolveVersion = resolve; });
+    const client = new CodexAppServerClient(transport, null);
+    const connected = client.ensureConnected();
+    await waitFor(() => transport.sent.length >= 1);
+    completeInitHandshake(transport);
+    await connected;
+    const baseline = transport.sent.length;
+    const pending = client.agentCallerPolicyRead({ threadId: 'thread_1' });
+    transport.close(new Error('disconnected'));
+    resolveVersion('0.0.66');
+    await assert.rejects(pending, /unavailable/);
+    assert.equal(transport.sent.length, baseline);
+    client.shutdown();
+
+    const repairTransport = new FakeTransport();
+    repairTransport.getSelectedRuntimeVersion = async () => '0.0.66';
+    const repairClient = new CodexAppServerClient(repairTransport, null);
+    const repairConnected = repairClient.ensureConnected();
+    await waitFor(() => repairTransport.sent.length >= 1);
+    completeInitHandshake(repairTransport);
+    await repairConnected;
+    const beforeRepair = repairTransport.sent.length;
+    const threadId = '00000000-0000-4000-8000-000000000011';
+    const repairing = repairClient.agentCallerPolicyRepair({ threadId,
+      expectedPolicyGeneration: `sha256:${'a'.repeat(64)}`, expectedOwnerIdentity: threadId,
+      values: { interpreterCliPath: '/private/cli' } });
+    await waitFor(() => repairTransport.sent.length === beforeRepair + 1);
+    const repairRpc = assertSentRequest(repairTransport, beforeRepair, CLIENT_METHOD.agentCallerPolicyRepair);
+    repairTransport.close(new Error('disconnected'));
+    repairTransport.respond(repairRpc, { contractVersion: 1, threadId,
+      availability: 'available', repaired: true, keyPresence: {
+        interpreterCliPath: true, interpreterCliServerConnection: true,
+        interpreterCallerToken: true, path: true }, policyGeneration: `sha256:${'b'.repeat(64)}`,
+      ownerIdentity: threadId, unavailableReason: null });
+    await assert.rejects(repairing, /disconnect/);
+    assert.equal(repairTransport.sent.length, beforeRepair + 1, 'late CAS receipt must not reconnect or retry');
+    repairClient.shutdown();
+  });
+
   test('native terminal read does not reconnect when close races asynchronous runtime-version observation', async () => {
     const transport = new FakeTransport();
     let resolveVersion!: (version: string) => void;
