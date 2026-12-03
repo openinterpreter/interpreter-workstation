@@ -81,6 +81,20 @@ describe('same-thread bounded current task tool', () => {
     expect(parse(timeout).available).toBe(false);
   });
 
+  test('active metadata with only a completed saved turn cannot join an old owner as current', async () => {
+    let terminalReads = 0;
+    const priorPage = { ...saved, status: { type: 'active' }, turns: [
+      { id: 'older-turn', status: 'completed', itemsView: 'notLoaded', items: [] },
+    ] } as unknown as v2.Thread;
+    const result = await readCurrentTaskForCaller(owner, async () => priorPage, 3_000, {
+      list: async () => { terminalReads++; return { data: [
+        { ...terminalOwner, turnId: 'older-turn' } ], nextCursor: null }; },
+      status: async () => { terminalReads++; return exited; },
+    });
+    expect(parse(result)).toEqual({ available: false, category: 'observation_unavailable' });
+    expect(terminalReads).toBe(0);
+  });
+
   test('invalid deadline refuses native work; a new verified caller can read after restart', async () => {
     let reads = 0;
     const read = async () => { reads++; return saved; };

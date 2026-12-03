@@ -77,6 +77,11 @@ export async function readCurrentTaskForCaller(
     const thread = await Promise.race([read(threadId), new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('observation deadline')), maxWaitMs);
     })]);
+    // Metadata can advance to an active turn before the bounded saved-turn
+    // page does. A completed page in that state is not a current-turn owner.
+    if (thread.status?.type === 'active' && thread.turns?.at(-1)?.status !== 'inProgress') {
+      throw new Error('Current native turn not yet observed');
+    }
     const projection = projectSupervisorTurn(thread, threadId);
     const terminal = terminalReaders && projection.turn ?
       await observeCurrentTerminal(threadId, projection.turn.id, terminalReaders, maxWaitMs) :
