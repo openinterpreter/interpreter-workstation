@@ -81,7 +81,7 @@ export class NativeCustodyPhaseError extends Error {
 /** Fixed, content-free categories for failures after a native RPC returned. */
 export class NativeGlobalInventoryError extends Error {
   constructor(
-    readonly category: 'invalid_page' | 'invalid_identifiers' | 'invalid_cursor'
+    readonly category: 'incomplete_list' | 'invalid_page' | 'invalid_identifiers' | 'invalid_cursor'
       | 'loaded_missing' | 'inventory_changed' | 'queue_changed',
     message: string,
     readonly missingLoadedThreadDigests?: readonly string[],
@@ -221,6 +221,11 @@ export const THREAD_LIST_DEFAULTS: v2.ThreadListParams = {
   modelProviders: [],
   archived: false,
 };
+
+/** Every native kind of a thread spawned by another thread. */
+export const SUBAGENT_THREAD_SOURCE_KINDS: v2.ThreadSourceKind[] = [
+  'subAgent', 'subAgentReview', 'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther',
+];
 
 export class SavedThreadIdentityError extends Error {
   constructor() { super('Exact durable saved-thread identity unavailable.'); }
@@ -1525,7 +1530,8 @@ export class CodexService {
       const seenCursors = new Set<string>();
       let cursor: string | null = null;
       do {
-        const page: { data: Array<string | v2.Thread>; nextCursor: string | null } = loaded
+        const page: { data: Array<string | v2.Thread>; nextCursor: string | null;
+          completeStateDbList?: boolean } = loaded
           ? await read(verify ? 'verify_loaded_list' : 'loaded_list',
             () => this.client.threadLoadedList({ cursor, limit: 100 }))
           : await read(verify ? 'verify_thread_list' : 'thread_list',
@@ -1534,7 +1540,13 @@ export class CodexService {
             // can scan/repair rollouts and omit DB rows; it is not a complete
             // inventory for a guarded host transition.
             () => this.client.threadList({ sourceKinds, modelProviders: [], archived: false,
-              useStateDbOnly: true, cursor, limit: 100 }));
+              useStateDbOnly: true, includeAttachedThreads: true, includeEmptyPreview: true,
+              cursor, limit: 100 } as v2.ThreadListParams));
+        // Older native runtimes silently ignore unknown list options. Require
+        // the explicit native acknowledgement on EVERY page, including the
+        // verification pass; an empty preview is otherwise excluded by SQL.
+        if (!loaded && page.completeStateDbList !== true)
+          throw new NativeGlobalInventoryError('incomplete_list', 'Complete native inventory unavailable');
         if (!Array.isArray(page.data) || page.data.length > 100)
           throw new NativeGlobalInventoryError('invalid_page', 'Invalid native inventory page');
         ids.push(...page.data.map((item) => loaded ? item as string : (item as v2.Thread).id));
@@ -1585,6 +1597,10 @@ export class CodexService {
     }
     // This is an enumerated snapshot, not an atomic freeze: the operator must
     // repeat it at a quiescent boundary immediately before the service stop.
+    // A session Arc can outlive the native loaded-thread map after removal or
+    // timed-out shutdown. Neither this state-DB/loaded union nor the app-server
+    // running-turn watch proves that such a detached session has no volatile
+    // queued input or command; it must not be used alone as restart clearance.
     return { scope: 'all-enumerated-unarchived-native-threads', atomic: false,
       threadCount: rows.length, loadedThreadIds: loadedAfter,
       queuedSubmissionCount: rows.reduce((sum, row) => sum + row.queuedSubmissionCount, 0), threads: rows };
