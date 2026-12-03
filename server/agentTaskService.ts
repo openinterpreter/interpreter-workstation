@@ -26,6 +26,7 @@ import {
 } from './utils/interpreterCliRuntime';
 import { buildGroqProxyBaseUrl, routeGroqProfileThroughProxy } from './utils/groqResponsesProxy';
 import { getServerPort } from './utils/serverPort';
+import { messageQueueStore } from './utils/messageQueueStore';
 import {
   listNativeCallerScopesForThread,
   revokeOtherNativeCallerBindingsForThread,
@@ -187,6 +188,19 @@ export async function resumeAgentTaskThread(
     throw new Error('Existing thread caller is unavailable or its owner scope differs; use guarded cold bind only when eligible');
   }
   try {
+    // A retained loaded owner may have a shell from before the CLI carrier
+    // existed. This is opportunistic: native custody/refusal never consumes or
+    // blocks an already-admitted input, and no repair is claimed on failure.
+    if (!recovered && !binding.parentOwner && !binding.windowSessionKey) {
+      try {
+        await repairBoundAgentCallerPolicy(options.threadId, workspace);
+      } catch (error) {
+        console.info('[caller-policy repair unavailable]', JSON.stringify({
+          threadId: options.threadId,
+          category: error instanceof CallerPolicyRepairRefusal ? error.category : 'native_unavailable',
+        }));
+      }
+    }
     await ensureOpenAIOAuthAccountReady(service, modelConfig.provider === 'openai-oauth');
     // A resumed thread can outlive this request through native OIX features
     // such as Goal. Provision its provider before resuming it.
@@ -233,26 +247,68 @@ function buildCallerShellPolicy(callerToken: string, workspace: string) {
   );
 }
 
+export class CallerPolicyRepairRefusal extends Error {
+  constructor(readonly category: 'owner_changed' | 'active_or_pending' | 'stale_generation' |
+    'native_unavailable' | 'repair_uncertain') {
+    super(`Caller policy repair ${category}.`);
+  }
+}
+
 /** Repair only the missing CLI keys of an already-bound, exact native owner.
  * This never mints a caller, resumes a thread, or treats a timed-out native
  * CAS as cancelled. A later inspection may observe the same retained token. */
-export async function repairBoundAgentCallerPolicy(threadId: string, workspacePath: string) {
+export async function repairBoundAgentCallerPolicy(threadId: string, workspacePath: string,
+  expectedGeneration?: string) {
   const workspace = normalizeHeadlessTaskWorkspace(workspacePath);
   const binding = agentTabManager.getBindingForThread(threadId);
   if (!workspace || !binding || binding.threadId !== threadId ||
       binding.workspacePath !== workspace || binding.parentOwner || binding.windowSessionKey) {
-    throw new Error('Existing thread caller is unavailable or its owner scope differs');
+    throw new CallerPolicyRepairRefusal('owner_changed');
   }
   const service = getCodexService();
-  const observed = await service.readThreadCallerPolicy(threadId);
+  // The exact target only: neither a global idle gate nor another thread's
+  // ongoing compiler or pending input can veto this owner-bound repair.
+  if (messageQueueStore.hasQueue(binding.agentId) ||
+      agentTabManager.hasPendingInputForThread(threadId, binding.agentId)) {
+    throw new CallerPolicyRepairRefusal('active_or_pending');
+  }
+  const observed = await service.readThreadCallerPolicy(threadId).catch(() => {
+    throw new CallerPolicyRepairRefusal('native_unavailable');
+  });
   if (observed.availability !== 'available' || observed.ownerIdentity !== threadId ||
       !observed.policyGeneration || !observed.keyPresence ||
       agentTabManager.getBindingForThread(threadId) !== binding) {
-    throw new Error('Native caller policy unavailable or owner changed');
+    throw new CallerPolicyRepairRefusal(observed.unavailableReason === 'thread_active' ||
+      observed.unavailableReason === 'pending_incompatible_work' ? 'active_or_pending'
+        : observed.unavailableReason === 'stale_generation' ? 'stale_generation'
+        : observed.unavailableReason === 'thread_not_loaded' ||
+          observed.unavailableReason === 'runtime_unsupported' ||
+          observed.unavailableReason === 'state_unavailable' ? 'native_unavailable'
+        : 'owner_changed');
+  }
+  if (expectedGeneration && observed.policyGeneration !== expectedGeneration) {
+    throw new CallerPolicyRepairRefusal('stale_generation');
   }
   const missing = Object.entries(observed.keyPresence)
     .filter(([, present]) => !present).map(([key]) => key);
-  if (missing.length === 0) return { threadId, repaired: false, keyPresence: observed.keyPresence };
+  const readBefore = { policyGeneration: observed.policyGeneration,
+    keyPresence: observed.keyPresence };
+  if (missing.length === 0) return { threadId, repaired: false, keyPresence: observed.keyPresence,
+    policyGeneration: observed.policyGeneration, readBefore,
+    readAfter: readBefore };
+
+  const custody = await service.readNativeCustody(threadId).catch(() => {
+    throw new CallerPolicyRepairRefusal('native_unavailable');
+  });
+  if (custody.status !== 'idle' || custody.queuedSubmissionCount !== 0 ||
+      messageQueueStore.hasQueue(binding.agentId) ||
+      agentTabManager.hasPendingInputForThread(threadId, binding.agentId) ||
+      agentTabManager.getBindingForThread(threadId) !== binding) {
+    throw new CallerPolicyRepairRefusal(custody.status !== 'idle' ||
+      custody.queuedSubmissionCount !== 0 || messageQueueStore.hasQueue(binding.agentId) ||
+      agentTabManager.hasPendingInputForThread(threadId, binding.agentId)
+      ? 'active_or_pending' : 'owner_changed');
+  }
 
   const set = buildCallerShellPolicy(binding.callerToken, workspace).set;
   const pathKey = Object.keys(set).find(key => key.toUpperCase() === 'PATH');
@@ -265,21 +321,33 @@ export async function repairBoundAgentCallerPolicy(threadId: string, workspacePa
     ...(missing.includes('path') ? { path: pathKey ? set[pathKey] : undefined } : {}),
   };
   if (Object.values(values).some(value => !value) ||
+      messageQueueStore.hasQueue(binding.agentId) ||
+      agentTabManager.hasPendingInputForThread(threadId, binding.agentId) ||
       agentTabManager.getBindingForThread(threadId) !== binding) {
-    throw new Error('Native caller policy unavailable or owner changed');
+    throw new CallerPolicyRepairRefusal(messageQueueStore.hasQueue(binding.agentId) ||
+      agentTabManager.hasPendingInputForThread(threadId, binding.agentId)
+      ? 'active_or_pending' : 'owner_changed');
   }
-  const repaired = await service.repairThreadCallerPolicy(threadId, observed.policyGeneration, values);
+  const repaired = await service.repairThreadCallerPolicy(threadId, observed.policyGeneration, values)
+    .catch(() => { throw new CallerPolicyRepairRefusal('repair_uncertain'); });
   if (!repaired.repaired || agentTabManager.getBindingForThread(threadId) !== binding) {
-    throw new Error('Native caller policy repair unavailable or owner changed');
+    throw new CallerPolicyRepairRefusal(repaired.unavailableReason === 'stale_generation'
+      ? 'stale_generation' : repaired.unavailableReason === 'thread_active' ||
+        repaired.unavailableReason === 'pending_incompatible_work'
+        ? 'active_or_pending' : 'owner_changed');
   }
-  const readback = await service.readThreadCallerPolicy(threadId);
+  const readback = await service.readThreadCallerPolicy(threadId).catch(() => {
+    throw new CallerPolicyRepairRefusal('repair_uncertain');
+  });
   if (readback.availability !== 'available' || readback.ownerIdentity !== threadId ||
       !readback.keyPresence || Object.values(readback.keyPresence).some(present => !present) ||
       readback.policyGeneration !== repaired.policyGeneration ||
       agentTabManager.getBindingForThread(threadId) !== binding) {
-    throw new Error('Native caller policy repair readback unavailable');
+    throw new CallerPolicyRepairRefusal('repair_uncertain');
   }
-  return { threadId, repaired: true, keyPresence: readback.keyPresence };
+  return { threadId, repaired: true, keyPresence: readback.keyPresence,
+    policyGeneration: readback.policyGeneration, readBefore,
+    readAfter: { policyGeneration: readback.policyGeneration, keyPresence: readback.keyPresence } };
 }
 
 /** A thread may only receive an open fresh caller when no prior caller of it
