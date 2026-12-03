@@ -18,6 +18,8 @@ import {
   outcomeReturnId,
   outcomeRetryDelayMs,
   parseOutcomeReturnCommand,
+  unansweredNoticeId,
+  unansweredNoticeSummary,
   type OutcomeReturnsOptions,
 } from './outcomeReturns';
 
@@ -661,7 +663,11 @@ describe('outcome returns', () => {
       await store.turnEnded(thread, 'turn_shared', 'completed', 'Both handled.', [
         userItem('wake_first'), userItem('wake_second'), agentItem('Both handled.')]);
       await store.deliverDue();
-      const received = await f.received() as Array<Record<string, unknown>>;
+      const all = await f.received() as Array<Record<string, unknown>>;
+      // The first input's part holds no reply: its sender also gets the one unanswered notice.
+      expect(all.filter(payload => payload.kind === 'unanswered').map(payload => payload.returnId))
+        .toEqual([outcomeReturnId(thread, 'turn_shared', 'handoff_first')]);
+      const received = all.filter(payload => payload.kind === 'turn');
       expect(received.map(payload => [payload.id, payload.to, payload.clientUserMessageId])).toEqual([
         [outcomeReturnId(thread, 'turn_shared', 'handoff_first'), sender, 'handoff_first'],
         [outcomeReturnId(thread, 'turn_shared', 'handoff_second'), other, 'handoff_second'],
@@ -674,11 +680,11 @@ describe('outcome returns', () => {
       expect(await store.watch(thread, 'turn_shared', { computer: 'third-host' }, 'handoff_third', 'wake_third'))
         .toBe(true);
       expect(await store.watch(thread, 'turn_shared', other, 'outcome-abc')).toBe(true);
-      expect(store.list().map(entry => entry.status)).toEqual(['delivered', 'delivered', 'pending']);
+      expect(store.list().map(entry => entry.status)).toEqual(['delivered', 'delivered', 'delivered', 'pending']);
       await store.stop();
-      // Both kinds of entry reload and validate after a restart.
+      // Every kind of entry reloads and validates after a restart.
       const restarted = await f.make(null);
-      expect(restarted.list()).toHaveLength(3);
+      expect(restarted.list()).toHaveLength(4);
     } finally { await f.cleanup(); }
   }, 30_000);
 
@@ -913,7 +919,8 @@ describe('outcome returns', () => {
 describe('outcome of each input of a turn', () => {
   type Payload = Record<string, unknown> & { summary: string };
   const byInput = async (received: () => Promise<unknown[]>) =>
-    new Map((await received() as Payload[]).map(payload => [payload.clientUserMessageId as string, payload]));
+    new Map((await received() as Payload[]).filter(payload => payload.kind === 'turn')
+      .map(payload => [payload.clientUserMessageId as string, payload]));
 
   test('two inputs steered into one turn and answered in order each get only their own answer', async () => {
     const f = await fixture();
@@ -1230,6 +1237,152 @@ describe('outcome of each input of a turn', () => {
       const restarted = await f.make(null);
       expect(restarted.list().map(entry => entry.reply))
         .toEqual(['unknown', 'unknown', 'unknown', undefined]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+});
+
+describe('result of an assigned turn', () => {
+  type Payload = Record<string, unknown>;
+  const ofKind = async (received: () => Promise<unknown[]>, kind: string) =>
+    (await received() as Payload[]).filter(payload => payload.kind === kind);
+
+  test('a turn whose input has its own reply is delivered and gives no notice', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_answered', sender, 'handoff_answered', 'wake_answered');
+      await store.turnEnded(thread, 'turn_answered', 'completed', 'Result attached.',
+        [userItem('wake_answered'), agentItem('Result attached.')]);
+      await store.deliverDue();
+      expect(store.list()).toEqual([expect.objectContaining({ status: 'delivered', outcome: 'completed',
+        reply: 'own_reply', result: 'delivered' })]);
+      expect(await ofKind(f.received, 'unanswered')).toEqual([]);
+      // The return itself is sent exactly as before.
+      expect(await f.received()).toEqual([{ version: 1, kind: 'turn',
+        id: outcomeReturnId(thread, 'turn_answered', 'handoff_answered'), to: sender,
+        from: { threadId: thread, turnId: 'turn_answered' }, clientUserMessageId: 'handoff_answered',
+        outcome: 'completed', admission: 'started', reply: 'own_reply', summary: 'Result attached.' }]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a closed turn without a reply gives exactly one notice, and a restart gives none again', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.make(null);
+      await first.watch(thread, 'turn_closed', sender, 'handoff_closed', 'wake_closed');
+      const items = [userItem('wake_closed'), { type: 'commandExecution', id: 'cmd_1', aggregatedOutput: 'ok' }];
+      await first.turnEnded(thread, 'turn_closed', 'completed', '', items);
+      // The same end observed again changes nothing.
+      await first.turnEnded(thread, 'turn_closed', 'completed', '', items);
+      const returnId = outcomeReturnId(thread, 'turn_closed', 'handoff_closed');
+      expect(first.list()).toEqual([
+        expect.objectContaining({ id: returnId, status: 'pending', reply: 'no_separate_reply',
+          result: 'closed_unanswered' }),
+        expect.objectContaining({ kind: 'unanswered', id: unansweredNoticeId(returnId), returnId,
+          threadId: thread, turnId: 'turn_closed', sender, status: 'pending', outcome: 'completed' })]);
+      await first.stop();
+      // Pending across a restart, then delivered once.
+      const second = await f.make(0);
+      await second.deliverDue();
+      const notices = await ofKind(f.received, 'unanswered');
+      const summary = unansweredNoticeSummary({ returnId, threadId: thread, turnId: 'turn_closed',
+        clientUserMessageId: 'handoff_closed', outcome: 'completed' });
+      expect(notices).toEqual([{ version: 1, kind: 'unanswered', id: unansweredNoticeId(returnId), returnId,
+        to: sender, from: { threadId: thread, turnId: 'turn_closed' }, clientUserMessageId: 'handoff_closed',
+        outcome: 'completed', summary }]);
+      for (const part of [returnId, thread, 'turn_closed', 'closed without an answer to the assignment',
+        'reconcile this specific outstanding result']) expect(summary).toContain(part);
+      // The return is still sent, unchanged, and never as delivered.
+      expect(await ofKind(f.received, 'turn')).toEqual([expect.objectContaining({ id: returnId,
+        outcome: 'completed', reply: 'no_separate_reply', summary: NO_SEPARATE_REPLY_SUMMARY })]);
+      await second.turnEnded(thread, 'turn_closed', 'completed', '', items);
+      await second.stop();
+      const third = await f.make(0);
+      await third.turnEnded(thread, 'turn_closed', 'completed', '', items);
+      await third.deliverDue();
+      expect(await f.received()).toHaveLength(2);
+      expect(third.list().map(entry => [entry.status, 'result' in entry ? entry.result : entry.kind]))
+        .toEqual([['delivered', 'closed_unanswered'], ['delivered', 'unanswered']]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('an interrupted turn with no reply is closed_unanswered', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_interrupted', sender, 'handoff_interrupted', 'wake_interrupted');
+      await store.turnEnded(thread, 'turn_interrupted', 'interrupted', '', [userItem('wake_interrupted')]);
+      await store.deliverDue();
+      expect(store.list()[0]).toMatchObject({ outcome: 'interrupted', result: 'closed_unanswered' });
+      expect(await ofKind(f.received, 'unanswered')).toEqual([expect.objectContaining({
+        returnId: outcomeReturnId(thread, 'turn_interrupted', 'handoff_interrupted'), outcome: 'interrupted' })]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('usage-limited and failed returns are unchanged and give no notice', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_limited', sender, 'handoff_limited', 'wake_limited');
+      await store.watch(thread, 'turn_failed', sender, 'handoff_failed', 'wake_failed');
+      await store.turnEnded(thread, 'turn_limited', 'failed', '', [userItem('wake_limited')], 'usageLimited');
+      await store.turnEnded(thread, 'turn_failed', 'failed', '', [userItem('wake_failed')]);
+      await store.deliverDue();
+      expect(store.list().map(entry => [entry.outcome, 'result' in entry && entry.result]))
+        .toEqual([['usageLimited', 'usage_limited'], ['failed', 'failed']]);
+      expect(await ofKind(f.received, 'unanswered')).toEqual([]);
+      expect(await f.received()).toEqual([
+        { version: 1, kind: 'turn', id: outcomeReturnId(thread, 'turn_limited', 'handoff_limited'), to: sender,
+          from: { threadId: thread, turnId: 'turn_limited' }, clientUserMessageId: 'handoff_limited',
+          outcome: 'usageLimited', admission: 'started', reply: 'no_separate_reply', summary: NO_SEPARATE_REPLY_SUMMARY },
+        { version: 1, kind: 'turn', id: outcomeReturnId(thread, 'turn_failed', 'handoff_failed'), to: sender,
+          from: { threadId: thread, turnId: 'turn_failed' }, clientUserMessageId: 'handoff_failed',
+          outcome: 'failed', admission: 'started', reply: 'no_separate_reply', summary: NO_SEPARATE_REPLY_SUMMARY }]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('the result follows item structure only, never message text', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_says_done', sender, 'handoff_says_done', 'wake_says_done');
+      await store.watch(thread, 'turn_says_not', sender, 'handoff_says_not', 'wake_says_not');
+      // Text saying "done" everywhere except in an assistant message after the input.
+      await store.turnEnded(thread, 'turn_says_done', 'completed', 'done', [
+        userItem('local_before'), agentItem('done'), userItem('wake_says_done'),
+        { type: 'reasoning', id: 'reasoning_1', summary: ['done'], content: ['done'] },
+        { type: 'commandExecution', id: 'cmd_done', command: 'echo done', aggregatedOutput: 'done' }]);
+      // An assistant message after the input counts, whatever it says.
+      await store.turnEnded(thread, 'turn_says_not', 'completed', 'not answered', [
+        userItem('wake_says_not'), agentItem('not answered')]);
+      expect(store.list().filter(entry => !('kind' in entry && entry.kind)).map(entry => [entry.turnId,
+        'result' in entry && entry.result])).toEqual([['turn_says_done', 'closed_unanswered'],
+        ['turn_says_not', 'delivered']]);
+      await store.deliverDue();
+      expect((await ofKind(f.received, 'unanswered')).map(payload => payload.clientUserMessageId))
+        .toEqual(['handoff_says_done']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a created first turn without an assistant message gives one notice; with one, none', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watchCreated(thread, 'created_silent', sender, 'create_silent');
+      await store.watchCreated(thread, 'created_answered', sender, 'create_answered');
+      await store.turnEnded(thread, 'created_silent', 'completed', '', [userItem('create_silent')]);
+      await store.turnEnded(thread, 'created_answered', 'completed', 'Ready.',
+        [userItem('create_answered'), { type: 'agentMessage', id: 'native_ready', text: 'Ready.' }]);
+      await store.deliverDue();
+      expect(store.list().filter(entry => 'origin' in entry).map(entry => 'result' in entry && entry.result))
+        .toEqual(['closed_unanswered', 'delivered']);
+      const silentId = createdTurnReturnId(thread, 'created_silent', 'create_silent');
+      expect(await ofKind(f.received, 'unanswered')).toEqual([expect.objectContaining({
+        id: unansweredNoticeId(silentId), returnId: silentId, to: sender,
+        from: { threadId: thread, turnId: 'created_silent' }, clientUserMessageId: 'create_silent' })]);
+      // Created-turn payloads themselves are unchanged.
+      expect(await ofKind(f.received, 'created_turn')).toHaveLength(2);
+      expect(JSON.stringify(await ofKind(f.received, 'created_turn'))).not.toContain('result');
     } finally { await f.cleanup(); }
   }, 30_000);
 });
