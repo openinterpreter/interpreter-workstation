@@ -5,6 +5,7 @@ import path from 'node:path';
 import { getInterpreterAppDataDir } from '../configStore';
 import { nextCivilDaily } from './civilSchedule';
 import { parseSubmissionSender, type SubmissionSender } from './nativeSubmissionJournal';
+import { outcomeRetryDelayMs } from './outcomeReturns';
 import { isSubagentDirectInputRefusal, SUBAGENT_DIRECT_INPUT_UNSUPPORTED, SubagentDirectInputError }
   from '../../src/lib/codex/subagent-input';
 
@@ -114,6 +115,8 @@ export type WakeEvent = {
   outcomeReturn?: 'turn_unknown';
   /** Durable handoff for the input-triggered Goal check, never inferred for older events. */
   goalInputPending?: boolean;
+  /** Bounded retry of that check while native custody of its turn is unknown. */
+  goalInputCustodyRetry?: GoalInputCustodyRetry;
 };
 /** An accepted offer: the runtime returned a turn for the steer or start and
  * that turn is saved, but the input's receipt is not yet in thread history. */
@@ -137,12 +140,48 @@ export type GoalInputIntent = { goalId: string; goalCreatedAt: number; goalUpdat
   /** The stopped status the input found; absent in entries that predate it (blocked). */
   goalStatus?: 'blocked' | 'usageLimited';
   phase: 'reserved' | 'confirmed' | 'bounded' | 'rejected'; resultUpdatedAt?: number };
+/** Why the native custody of an admitted input's turn is unknown: the read
+ * failed (threw or timed out), or it returned no usable turn and status. */
+export type GoalInputCustodyFailure = 'read_failed' | 'unreadable';
+export const GOAL_INPUT_CUSTODY_FAILURES: readonly GoalInputCustodyFailure[] = ['read_failed', 'unreadable'];
+/** Custody reads of one admitted input before its terminal notice. On the
+ * outcome-return backoff (1, 2, 4, 8, then every 15 minutes) twelve reads
+ * span about two hours, the window of the automatic capacity resume. */
+export const GOAL_INPUT_CUSTODY_MAX_ATTEMPTS = 12;
+/** Wall-clock bound from the first failed read, so a host that was down or
+ * slow does not stretch the retry further: six hours. */
+export const GOAL_INPUT_CUSTODY_DEADLINE_MS = 6 * 3_600_000;
+/** Persisted with the pending admission. The Goal fields are those observed
+ * at the last failed read; once exhausted they are frozen, so a repeated
+ * terminal notice has the same ID and is stored once. */
+export type GoalInputCustodyRetry = {
+  attemptCount: number;
+  firstFailureAt: string;
+  lastFailureAt: string;
+  nextAttemptAt: string;
+  deadlineAt: string;
+  failure: GoalInputCustodyFailure;
+  goal: Omit<GoalInputIntent, 'phase' | 'resultUpdatedAt'>;
+  /** Attempts or deadline used up: no further custody read is made. */
+  exhaustedAt?: string;
+  /** The terminal notice is stored: the input is never handed over again. */
+  noticedAt?: string;
+};
 export type GoalInputLedger = {
   lookup(): Promise<GoalInputIntent | undefined>;
   reserve(intent: Omit<GoalInputIntent, 'phase' | 'resultUpdatedAt'>):
     Promise<'reserved' | 'bounded' | 'duplicate'>;
   confirm(goalId: string, resultUpdatedAt: number): Promise<void>;
   reject(goalId: string): Promise<void>;
+  /** The persisted custody retry of this input, if any. */
+  custodyRetry(): Promise<GoalInputCustodyRetry | undefined>;
+  /** Record one failed custody read; returns the saved record. */
+  custodyFailed(failure: GoalInputCustodyFailure,
+    goal: Omit<GoalInputIntent, 'phase' | 'resultUpdatedAt'>): Promise<GoalInputCustodyRetry>;
+  /** A custody read answered: forget earlier failures. */
+  custodyRead(): Promise<void>;
+  /** The terminal notice is stored. */
+  custodyNoticed(): Promise<void>;
 };
 export class WakeAdmissionFailure extends Error {
   constructor(readonly phase: 'preflight' | 'resume' | 'start', readonly original: unknown) {
@@ -193,6 +232,50 @@ function nativeFailure(error: unknown, phase: NonNullable<WakeEvent['failure']>[
   const messageSha256 = createHash('sha256').update(message).digest('hex');
   return { phase: error instanceof WakeAdmissionFailure ? error.phase : phase, name, category,
     ...(code ? { code } : {}), messageSha256 };
+}
+const isoTime = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+function validCustodyRetry(value: unknown): value is GoalInputCustodyRetry {
+  const retry = value as GoalInputCustodyRetry;
+  const goal = retry?.goal;
+  return !!retry && typeof retry === 'object' && Number.isSafeInteger(retry.attemptCount) &&
+    retry.attemptCount >= 1 && GOAL_INPUT_CUSTODY_FAILURES.includes(retry.failure) &&
+    [retry.firstFailureAt, retry.lastFailureAt, retry.nextAttemptAt, retry.deadlineAt].every(isoTime) &&
+    (retry.exhaustedAt === undefined || isoTime(retry.exhaustedAt)) &&
+    (retry.noticedAt === undefined || (isoTime(retry.noticedAt) && retry.exhaustedAt !== undefined)) &&
+    !!goal && typeof goal === 'object' && typeof goal.goalId === 'string' &&
+    [goal.goalCreatedAt, goal.goalUpdatedAt].every(Number.isFinite) &&
+    [goal.missionRevision, goal.lifecycleRevision].every(item => Number.isSafeInteger(item) && item >= 0) &&
+    (goal.goalStatus === undefined || goal.goalStatus === 'blocked' || goal.goalStatus === 'usageLimited');
+}
+/** The record after one more failed custody read at `now`: backoff 1, 2, 4,
+ * 8, then 15 minutes (the outcome-return schedule), exhausted at the attempt
+ * bound or the deadline. An exhausted record is returned unchanged. */
+export function nextGoalInputCustodyRetry(prior: GoalInputCustodyRetry | undefined,
+  failure: GoalInputCustodyFailure, goal: GoalInputCustodyRetry['goal'], now: number): GoalInputCustodyRetry {
+  if (prior?.exhaustedAt) return prior;
+  const at = new Date(now).toISOString();
+  const attemptCount = (prior?.attemptCount ?? 0) + 1;
+  const deadlineAt = prior?.deadlineAt ?? new Date(now + GOAL_INPUT_CUSTODY_DEADLINE_MS).toISOString();
+  const exhausted = attemptCount >= GOAL_INPUT_CUSTODY_MAX_ATTEMPTS || now >= Date.parse(deadlineAt);
+  return { attemptCount, firstFailureAt: prior?.firstFailureAt ?? at, lastFailureAt: at,
+    nextAttemptAt: new Date(now + outcomeRetryDelayMs(attemptCount)).toISOString(), deadlineAt,
+    failure, goal: { ...goal }, ...(exhausted && { exhaustedAt: at }) };
+}
+/** The record as of `now`: exhausted once its deadline has passed or its
+ * attempts are used up, so a late pass (after a restart beyond the
+ * deadline) sends the terminal notice without another custody read. */
+export function expireGoalInputCustodyRetry(retry: GoalInputCustodyRetry, now: number): GoalInputCustodyRetry {
+  if (retry.exhaustedAt || (now < Date.parse(retry.deadlineAt) &&
+      retry.attemptCount < GOAL_INPUT_CUSTODY_MAX_ATTEMPTS)) return retry;
+  return { ...retry, goal: { ...retry.goal }, exhaustedAt: new Date(now).toISOString() };
+}
+/** Whether an admitted input's Goal check may run now: never after its
+ * terminal notice, and before exhaustion not until its next attempt time. */
+export function goalInputCustodyDue(retry: GoalInputCustodyRetry | undefined, now: number): boolean {
+  if (!retry) return true;
+  if (retry.noticedAt) return false;
+  return retry.exhaustedAt !== undefined || Date.parse(retry.nextAttemptAt) <= now ||
+    Date.parse(retry.deadlineAt) <= now;
 }
 type GoalResumeAttempt = { threadId: string; goalId: string; inputKey: string; at: number } & GoalInputIntent;
 type State = { sources: WakeSource[]; events: WakeEvent[]; goalResumeAttempts?: GoalResumeAttempt[] };
@@ -547,6 +630,10 @@ export class WakeSources {
             (item.goalStatus !== undefined && item.goalStatus !== 'blocked' && item.goalStatus !== 'usageLimited') ||
             (item.phase === 'confirmed' && !Number.isFinite(item.resultUpdatedAt))))) {
         throw new Error('Invalid wake Goal resume ledger');
+      }
+      if (raw.events.some(event => event?.goalInputCustodyRetry !== undefined &&
+          !validCustodyRetry(event.goalInputCustodyRetry))) {
+        throw new Error('Invalid wake Goal input custody retry');
       }
       this.state = raw;
     } catch (error) {
@@ -929,13 +1016,58 @@ export class WakeSources {
         attempt.phase = 'rejected';
         await this.save();
       }),
+      custodyRetry: () => this.exclusive(async () => {
+        const event = this.goalInputEvent(admission);
+        const prior = event?.goalInputCustodyRetry;
+        if (!event || !prior) return undefined;
+        // Exhaustion is decided before any read, and persisted before the notice.
+        const retry = expireGoalInputCustodyRetry(prior, Date.now());
+        if (retry !== prior) {
+          event.goalInputCustodyRetry = retry;
+          await this.save();
+        }
+        return { ...retry, goal: { ...retry.goal } };
+      }),
+      custodyFailed: (failure, goal) => this.exclusive(async () => {
+        const event = this.goalInputEvent(admission);
+        if (!event) throw new Error('Goal input admission unavailable');
+        const prior = event.goalInputCustodyRetry;
+        const retry = nextGoalInputCustodyRetry(prior, failure, goal, Date.now());
+        if (retry !== prior) {
+          event.goalInputCustodyRetry = retry;
+          await this.save();
+        }
+        return { ...retry, goal: { ...retry.goal } };
+      }),
+      custodyRead: () => this.exclusive(async () => {
+        const event = this.goalInputEvent(admission);
+        if (!event?.goalInputCustodyRetry || event.goalInputCustodyRetry.exhaustedAt) return;
+        delete event.goalInputCustodyRetry;
+        await this.save();
+      }),
+      custodyNoticed: () => this.exclusive(async () => {
+        const retry = this.goalInputEvent(admission)?.goalInputCustodyRetry;
+        if (!retry?.exhaustedAt) throw new Error('Goal input custody retry not exhausted');
+        if (retry.noticedAt) return;
+        retry.noticedAt = new Date().toISOString();
+        await this.save();
+      }),
     };
+  }
+
+  private goalInputEvent(admission: GoalInputAdmission): WakeEvent | undefined {
+    return this.state.events.find(event => event.threadId === admission.threadId &&
+      event.sourceId === admission.sourceId && event.eventId === admission.eventId &&
+      event.status === 'admitted' && event.turnId === admission.turnId);
   }
 
   private handOverGoalInput(event: WakeEvent): void {
     const hook = this.native.onGoalInput;
     if (!hook || this.stopping || event.status !== 'admitted' || !event.turnId ||
         !event.goalInputPending) return;
+    // A custody retry waits for its backoff; after its terminal notice the
+    // admission stays as it is and its Goal is never checked again.
+    if (!goalInputCustodyDue(event.goalInputCustodyRetry, Date.now())) return;
     const key = eventKey(event.threadId, event.sourceId, event.eventId);
     if (this.goalInputHandOvers.has(key)) return;
     const admission: GoalInputAdmission = { threadId: event.threadId, sourceId: event.sourceId,
@@ -949,6 +1081,7 @@ export class WakeSources {
       await this.exclusive(async () => {
         if (!this.state.events.includes(event) || this.released) return;
         event.goalInputPending = false;
+        delete event.goalInputCustodyRetry;
         await this.save();
       });
     })();

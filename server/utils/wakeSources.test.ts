@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, setSystemTime, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -9,7 +9,8 @@ import path from 'node:path';
 import { WakeSources, WakeAdmissionFailure, WakeContentConflictError, WakeSourceCancelledError, WakeUnsavedError,
   wakeClientId, wakeInput, wakeTokenValid, scheduleDefinitionMetadata, type WakeEvent, type WakeNative } from './wakeSources';
 import { nextCivilDaily } from './civilSchedule';
-import { THREAD_INPUT_SOURCE, threadInputCustody, type WakeAdmission } from './wakeSources';
+import { GOAL_INPUT_CUSTODY_MAX_ATTEMPTS, THREAD_INPUT_SOURCE, threadInputCustody,
+  type WakeAdmission } from './wakeSources';
 import { SubagentDirectInputError } from '../../src/lib/codex/subagent-input';
 import { resumeBlockedGoalOnInput } from './goalInputResumeRuntime';
 
@@ -184,21 +185,175 @@ describe('durable thread wake sources', () => {
       await wake.initialize();
       await wake.ingest('thread-1', THREAD_INPUT_SOURCE, 'custody-1', 'text');
       await wake.tick(); await wake.tick();
-      await settle(() => custodyReads === 1);
+      await settle(() => !!wake!.find('thread-1', THREAD_INPUT_SOURCE, 'custody-1')?.goalInputCustodyRetry);
       expect(wake.find('thread-1', THREAD_INPUT_SOURCE, 'custody-1')?.status).toBe('admitted');
       expect(wake.find('thread-1', THREAD_INPUT_SOURCE, 'custody-1')?.goalInputPending).toBe(true);
       expect(custodyReads).toBe(1);
       expect(resumes).toBe(0);
       await wake.stop();
+      const saved = JSON.parse(await readFile(path.join(root, 'wake-sources.json'), 'utf8')) as
+        { events: WakeEvent[] };
+      const retry = saved.events.find(event => event.eventId === 'custody-1')?.goalInputCustodyRetry;
+      expect(retry).toMatchObject({ attemptCount: 1, failure: 'read_failed', goal: { goalId: 'goal-1' } });
       custodyAvailable = true;
+      // A restart inside the backoff makes no read.
+      wake = new WakeSources(native, root, 30_000, MANUAL);
+      await wake.initialize();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(custodyReads).toBe(1);
+      await wake.stop();
+      setSystemTime(new Date(Date.parse(retry!.nextAttemptAt) + 1));
       wake = new WakeSources(native, root, 30_000, MANUAL);
       await wake.initialize();
       await settle(() => wake!.find('thread-1', THREAD_INPUT_SOURCE, 'custody-1')?.goalInputPending === false);
       expect(wake.find('thread-1', THREAD_INPUT_SOURCE, 'custody-1')?.goalInputPending).toBe(false);
+      expect(wake.find('thread-1', THREAD_INPUT_SOURCE, 'custody-1')?.goalInputCustodyRetry).toBeUndefined();
       expect(custodyReads).toBe(2);
       expect(resumes).toBe(1);
       expect(notices).toEqual(['resumed_on_input']);
-    } finally { await wake?.stop(); await rm(root, { recursive: true, force: true }); }
+    } finally { setSystemTime(); await wake?.stop(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  test('a persisted custody retry past its deadline is noticed once after restart without a read', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-goal-custody-deadline-'));
+    const receipts: string[] = [];
+    let custodyReads = 0;
+    let goalReads = 0;
+    let resumes = 0;
+    const notices: unknown[] = [];
+    const native: WakeNative = {
+      inspect: async () => ({ activeTurnId: 'turn-1', messages: [], clientIds: [...receipts],
+        clientTurns: receipts.map(clientId => ({ clientId, turnId: 'turn-1' })) }),
+      steer: async (_thread, _turn, _message, clientId) => {
+        if (clientId) receipts.push(clientId);
+        return 'turn-1';
+      },
+      start: async () => { throw Error('a live turn must be steered'); },
+      onGoalInput: (admission, ledger) => resumeBlockedGoalOnInput(admission, ledger, {
+        read: async () => { goalReads++; return { goal: { threadId: 'thread-1', status: 'blocked',
+          objective: 'test', tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 2 },
+        revision: { goalId: 'goal-1', status: 'blocked', missionRevision: 1, lifecycleRevision: 3 } }; },
+        custody: async () => {
+          custodyReads++;
+          if (custodyReads === 1) throw Error('native custody unavailable');
+          return { status: 'active', lastTurnId: 'turn-1', lastTurnStatus: 'inProgress',
+            queuedSubmissionCount: 0 } as never;
+        },
+        resume: async () => { resumes++; throw Error('unexpected resume'); },
+        notice: async (_admission, _goal, _revision, reason, _updatedAt, _stopped, custody) => {
+          notices.push({ reason, custody });
+        },
+      }),
+    };
+    const event = () => wake!.find('thread-1', THREAD_INPUT_SOURCE, 'custody-deadline');
+    let wake: WakeSources | undefined;
+    try {
+      wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+      await wake.initialize();
+      await wake.ingest('thread-1', THREAD_INPUT_SOURCE, 'custody-deadline', 'text');
+      await wake.tick(); await wake.tick();
+      await settle(() => !!event()?.goalInputCustodyRetry);
+      await wake.stop();
+      const saved = JSON.parse(await readFile(path.join(root, 'wake-sources.json'), 'utf8')) as
+        { events: WakeEvent[] };
+      const retry = saved.events.find(item => item.eventId === 'custody-deadline')!.goalInputCustodyRetry!;
+      expect(retry).toMatchObject({ attemptCount: 1, failure: 'read_failed' });
+      expect(retry.exhaustedAt).toBeUndefined();
+      expect(custodyReads).toBe(1);
+      // The host is down past the deadline; custody would now read as live.
+      setSystemTime(new Date(Date.parse(retry.deadlineAt) + 60_000));
+      wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+      await wake.initialize();
+      await settle(() => !!event()?.goalInputCustodyRetry?.noticedAt);
+      expect(custodyReads).toBe(1);
+      expect(goalReads).toBe(1);
+      expect(resumes).toBe(0);
+      expect(notices).toEqual([{ reason: 'resume_custody_unknown',
+        custody: { failure: 'read_failed', attempts: 1 } }]);
+      expect(event()?.status).toBe('admitted');
+      expect(event()?.goalInputPending).toBe(true);
+      // A further pass sends no second notice.
+      await wake.stop();
+      wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+      await wake.initialize();
+      await wake.tick();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(custodyReads).toBe(1);
+      expect(notices).toHaveLength(1);
+    } finally { setSystemTime(); await wake?.stop(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  test('an unknown Goal custody is retried on backoff across restarts and noticed once', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-goal-custody-bound-'));
+    const receipts: string[] = [];
+    let custodyReads = 0;
+    let resumes = 0;
+    const notices: unknown[] = [];
+    const native: WakeNative = {
+      inspect: async () => ({ activeTurnId: 'turn-1', messages: [], clientIds: [...receipts],
+        clientTurns: receipts.map(clientId => ({ clientId, turnId: 'turn-1' })) }),
+      steer: async (_thread, _turn, _message, clientId) => {
+        if (clientId) receipts.push(clientId);
+        return 'turn-1';
+      },
+      start: async () => { throw Error('a live turn must be steered'); },
+      onGoalInput: (admission, ledger) => resumeBlockedGoalOnInput(admission, ledger, {
+        read: async () => ({ goal: { threadId: 'thread-1', status: 'blocked', objective: 'test',
+          tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 2 },
+          revision: { goalId: 'goal-1', status: 'blocked', missionRevision: 1, lifecycleRevision: 3 } }),
+        // Alternate the two failure classes: a throw and an unreadable result.
+        custody: async () => {
+          custodyReads++;
+          if (custodyReads % 2) throw Error('native custody unavailable');
+          return { status: 'active', lastTurnId: null, lastTurnStatus: null, queuedSubmissionCount: 0 } as never;
+        },
+        resume: async () => { resumes++; throw Error('unexpected resume'); },
+        notice: async (_admission, _goal, _revision, reason, _updatedAt, _stopped, custody) => {
+          notices.push({ reason, custody });
+        },
+      }),
+    };
+    const event = () => wake!.find('thread-1', THREAD_INPUT_SOURCE, 'custody-bound');
+    let wake: WakeSources | undefined;
+    try {
+      wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+      await wake.initialize();
+      await wake.ingest('thread-1', THREAD_INPUT_SOURCE, 'custody-bound', 'text');
+      await wake.tick(); await wake.tick();
+      await settle(() => custodyReads === 1 && !!event()?.goalInputCustodyRetry);
+      // Each restart is one retry pass, made only once the backoff is due.
+      for (let restart = 0; restart < 3 * GOAL_INPUT_CUSTODY_MAX_ATTEMPTS && !event()?.goalInputCustodyRetry?.noticedAt;
+        restart++) {
+        const before = custodyReads;
+        const next = Date.parse(event()!.goalInputCustodyRetry!.nextAttemptAt);
+        await wake.stop();
+        setSystemTime(new Date(next + 1));
+        wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+        await wake.initialize();
+        await settle(() => custodyReads === before + 1 &&
+          event()?.goalInputCustodyRetry?.attemptCount === before + 1 &&
+          (before + 1 < GOAL_INPUT_CUSTODY_MAX_ATTEMPTS || !!event()?.goalInputCustodyRetry?.noticedAt));
+        expect(custodyReads).toBe(before + 1);
+      }
+      expect(custodyReads).toBe(GOAL_INPUT_CUSTODY_MAX_ATTEMPTS);
+      await settle(() => !!event()?.goalInputCustodyRetry?.noticedAt);
+      expect(event()?.goalInputCustodyRetry).toMatchObject({ attemptCount: GOAL_INPUT_CUSTODY_MAX_ATTEMPTS,
+        failure: 'unreadable' });
+      expect(event()?.status).toBe('admitted');
+      expect(event()?.goalInputPending).toBe(true);
+      expect(resumes).toBe(0);
+      expect(notices).toEqual([{ reason: 'resume_custody_unknown',
+        custody: { failure: 'unreadable', attempts: GOAL_INPUT_CUSTODY_MAX_ATTEMPTS } }]);
+      // Later restarts, however late, neither read, resume nor notice again.
+      await wake.stop();
+      setSystemTime(new Date(Date.now() + 24 * 3_600_000));
+      wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+      await wake.initialize();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(custodyReads).toBe(GOAL_INPUT_CUSTODY_MAX_ATTEMPTS);
+      expect(notices).toHaveLength(1);
+      expect(event()?.status).toBe('admitted');
+    } finally { setSystemTime(); await wake?.stop(); await rm(root, { recursive: true, force: true }); }
   });
 
   test('an exact native receipt with no active-turn snapshot gets a Goal handoff', async () => {

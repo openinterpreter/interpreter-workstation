@@ -735,6 +735,35 @@ describe('outcome returns', () => {
     } finally { await f.cleanup(); }
   });
 
+  test('a custody-unknown notice names the input, failure class and attempts, and is stored once', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const goal = { status: 'blocked' as const, reason: 'resume_custody_unknown' as const,
+        createdAt: 1_700_000_000, updatedAt: 1_700_000_500, goalId: '11111111-2222-4333-8444-555555555555',
+        missionRevision: 2, lifecycleRevision: 4, inputId: '7'.repeat(64),
+        custodyFailure: 'read_failed' as const, custodyAttempts: 12 };
+      expect(await store.noticeGoal(thread, { sender }, goal)).toBe(true);
+      expect(await store.noticeGoal(thread, { sender }, goal)).toBe(true);
+      await store.stop();
+      const restarted = await f.make(0);
+      expect(await restarted.noticeGoal(thread, { sender }, goal)).toBe(true);
+      expect(restarted.list().filter(entry => entry.kind === 'goal')).toHaveLength(1);
+      expect(goalNoticeSummary(thread, goal)).toBe(`Goal on thread ${thread} was NOT resumed for input ` +
+        `${'7'.repeat(64)}: native custody of its turn stayed unknown (read_failed) after 12 attempts; ` +
+        'the input itself was delivered (goal 11111111-2222-4333-8444-555555555555, status blocked).');
+      // The custody fields belong to this reason only, and it requires them.
+      const { custodyFailure: _f, ...withoutFailure } = goal;
+      await expect(restarted.noticeGoal(thread, { sender }, withoutFailure)).rejects.toThrow('Invalid Goal notice');
+      await expect(restarted.noticeGoal(thread, { sender }, { ...goal, inputId: undefined }))
+        .rejects.toThrow('Invalid Goal notice');
+      await expect(restarted.noticeGoal(thread, { sender }, { ...goal, reason: 'resume_result_unconfirmed' }))
+        .rejects.toThrow('Invalid Goal notice');
+      await expect(restarted.noticeGoal(thread, { sender }, { ...goal, custodyFailure: 'other' as never }))
+        .rejects.toThrow('Invalid Goal notice');
+    } finally { await f.cleanup(); }
+  });
+
   test('a historical per-input bound refusal survives restart without replaying a new notice', async () => {
     const f = await fixture();
     try {
