@@ -221,6 +221,11 @@ export const THREAD_LIST_DEFAULTS: v2.ThreadListParams = {
   archived: false,
 };
 
+/** Every native kind of a thread spawned by another thread. */
+export const SUBAGENT_THREAD_SOURCE_KINDS: v2.ThreadSourceKind[] = [
+  'subAgent', 'subAgentReview', 'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther',
+];
+
 export class SavedThreadIdentityError extends Error {
   constructor() { super('Exact durable saved-thread identity unavailable.'); }
 }
