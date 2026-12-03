@@ -759,6 +759,16 @@ class AgentTabManager {
     };
   }
 
+  /** Presence-only exact target check. Never exposes a queued message or
+   * treats other agents' pending requests as a fleet-wide repair veto. */
+  hasPendingInputForThread(threadId: string, agentId: string): boolean {
+    return Array.from(this.pendingRequests.values()).some(req =>
+      req.threadId === threadId || req.agentId === agentId) ||
+      Array.from(this.createdRequests.values()).some(req =>
+        req.threadId === threadId || req.agentId === agentId) ||
+      Array.from(this.pendingStartups.values()).some(req => req.agentId === agentId);
+  }
+
   /**
    * Check if a request exists
    * @param requestId The request ID

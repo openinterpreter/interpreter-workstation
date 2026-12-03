@@ -46,6 +46,8 @@ import { buildAgentTurnErrorTrace } from '../utils/agentTurnErrorTrace';
 import {
   forkAgentTaskThread,
   coldBindAgentTaskThread,
+  repairBoundAgentCallerPolicy,
+  CallerPolicyRepairRefusal,
   resumeAgentTaskThread,
   startAgentTask,
   notifyProgrammaticTaskStarted,
@@ -1555,6 +1557,39 @@ router.post('/threads/:threadId/caller/cold-bind', async (req: Request, res: Res
     return res.json(await coldBindAgentTaskThread({ threadId, workspace }));
   } catch {
     return res.status(409).json({ error: 'Cold caller custody or native resume failed; no turn was submitted.' });
+  }
+});
+
+// Operator-only presence repair. No peer or task:read assertion is accepted;
+// the caller never provides shell values or a native caller token.
+router.post('/threads/:threadId/caller-policy/repair', async (req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
+  if (!wakeMutationAllowed(req) ||
+      !wakeTokenValid(process.env.WORKSTATION_WAKE_TOKEN,
+        req.header('authorization')?.replace(/^Bearer /i, ''))) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const threadId = req.params.threadId;
+  const expectedGeneration = req.body?.expectedGeneration;
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId) ||
+      !req.body || Object.keys(req.body).length !== 1 ||
+      typeof expectedGeneration !== 'string' ||
+      !/^sha256:[0-9a-f]{64}$/.test(expectedGeneration)) {
+    return res.status(400).json({ error: 'Exact thread and policy generation required.' });
+  }
+  const binding = agentTabManager.getBindingForThread(threadId);
+  if (!binding?.workspacePath || binding.parentOwner || binding.windowSessionKey) {
+    return res.status(409).json({ category: 'owner_changed', repaired: false });
+  }
+  try {
+    const result = await repairBoundAgentCallerPolicy(threadId, binding.workspacePath,
+      expectedGeneration);
+    return res.json({ ...result,
+      observation: result.repaired ? 'native_readback_verified' : 'native_read_no_change' });
+  } catch (error) {
+    const category = error instanceof CallerPolicyRepairRefusal ? error.category : 'native_unavailable';
+    return res.status(category === 'native_unavailable' || category === 'repair_uncertain' ? 503 : 409)
+      .json({ category, repaired: false });
   }
 });
 
