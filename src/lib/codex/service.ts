@@ -227,6 +227,12 @@ export const SUBAGENT_THREAD_SOURCE_KINDS: v2.ThreadSourceKind[] = [
   'subAgent', 'subAgentReview', 'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther',
 ];
 
+/** `thread/list` with the runtime's experimental `parentThreadId` (granted by
+ * the `experimentalApi` capability this client initializes with; absent from
+ * the generated types). Only the parent-scoped list returns spawned children:
+ * the unparented list requires a user-message preview, which they lack. */
+export type NativeThreadListParams = v2.ThreadListParams & { parentThreadId?: string };
+
 export class SavedThreadIdentityError extends Error {
   constructor() { super('Exact durable saved-thread identity unavailable.'); }
 }
@@ -1492,7 +1498,7 @@ export class CodexService {
   }
 
   async listThreads(
-    params?: v2.ThreadListParams,
+    params?: NativeThreadListParams,
     deadlineMs = THREAD_LIST_OPERATOR_DEADLINE_MS,
   ): Promise<v2.ThreadListResponse> {
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > THREAD_LIST_OPERATOR_DEADLINE_MS) {
