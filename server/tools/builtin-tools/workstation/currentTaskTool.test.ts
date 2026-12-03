@@ -209,6 +209,23 @@ describe('same-thread bounded current task tool', () => {
     }
   });
 
+  test('oversized owner pages and malformed terminal receipts cannot establish a current command', async () => {
+    let statusReads = 0;
+    const oversized = await readCurrentTaskForCaller(owner, async () => saved, 3_000, {
+      list: async () => ({ data: Array.from({ length: 101 }, (_, index) => ({
+        ...terminalOwner, itemId: `item-${index}` })), nextCursor: null }),
+      status: async () => { statusReads++; return exited; },
+    });
+    expect(parse(oversized).terminal).toEqual({ available: false, category: 'owner_page_incomplete' });
+    expect(statusReads).toBe(0);
+    const malformed = await readCurrentTaskForCaller(owner, async () => saved, 3_000, {
+      list: async () => ({ data: [terminalOwner], nextCursor: null }),
+      status: async () => ({ ...exited, outputSha256: 'PRIVATE invalid digest' }),
+    });
+    expect(parse(malformed).terminal).toEqual({ available: false, category: 'observation_unavailable' });
+    expect(JSON.stringify(malformed)).not.toContain('PRIVATE');
+  });
+
   test('unverified caller cannot invoke native snapshot or terminal readers', async () => {
     let reads = 0;
     const result = await readCurrentTaskForCaller({ threadId, verifiedCallerThreadId: otherThread },
