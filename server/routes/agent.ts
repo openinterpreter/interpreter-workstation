@@ -86,6 +86,7 @@ import {
   getSteerErrorCode,
   THREAD_LIST_DEFAULTS,
   SUBAGENT_THREAD_SOURCE_KINDS,
+  type NativeThreadListParams,
 } from '../../src/lib/codex/service';
 import { GoalRevisionConflictError, goalCasExpectedParams,
   type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
@@ -1455,6 +1456,8 @@ export function getAgentServiceTierConfig(
     : undefined;
 }
 
+const NATIVE_THREAD_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 router.get('/threads', async (req: Request, res: Response) => {
   try {
     const archived = req.query.archived === '1' || req.query.archived === 'true';
@@ -1462,16 +1465,27 @@ router.get('/threads', async (req: Request, res: Response) => {
     if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length > 2048)) {
       return res.status(400).json({ error: 'Invalid pagination cursor.' });
     }
-    // `sources=subagents` lists only threads spawned by another thread, so a
-    // supervisor's observer can find finished children; the default list
-    // stays the interactive threads shown in the sidebar.
+    // `sources=subagents&parent=<thread>` lists the threads that thread
+    // spawned, so a supervisor's observer can find finished children; the
+    // default list stays the interactive threads shown in the sidebar.
+    // The parent is required: the runtime's unparented list drops every
+    // thread without a user-message preview, which is every spawned child,
+    // while its parent-scoped list reads the spawn edges and keeps them.
     const sources = req.query.sources;
     if (sources !== undefined && sources !== 'subagents') {
       return res.status(400).json({ error: 'Invalid thread source filter.' });
     }
-    const params = {
+    const parent = req.query.parent;
+    if (sources === 'subagents'
+      ? typeof parent !== 'string' || !NATIVE_THREAD_ID.test(parent)
+      : parent !== undefined) {
+      return res.status(400).json({ error: 'Invalid sub-agent parent thread.' });
+    }
+    const params: NativeThreadListParams = {
       ...THREAD_LIST_DEFAULTS,
-      ...(sources === 'subagents' ? { sourceKinds: SUBAGENT_THREAD_SOURCE_KINDS } : {}),
+      ...(sources === 'subagents'
+        ? { sourceKinds: SUBAGENT_THREAD_SOURCE_KINDS, parentThreadId: parent as string }
+        : {}),
       archived,
       ...(cursor ? { cursor } : {}),
     };
