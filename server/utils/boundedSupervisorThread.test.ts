@@ -39,6 +39,20 @@ describe('bounded supervisor native reader', () => {
       async () => ({ ...page, data: [savedTurn, savedTurn] }))).rejects.toThrow();
   });
 
+  it('does not interpret an incomplete page or an active thread without a turn as idle', async () => {
+    const read = async () => ({ thread: metadata });
+    await expect(boundedSupervisorThread(id, read,
+      async () => ({ ...page, data: [] }))).rejects.toThrow('Incomplete bounded turn page');
+    await expect(boundedSupervisorThread(id,
+      async () => ({ thread: { ...metadata, status: { type: 'active' } } as v2.Thread }),
+      async () => ({ ...page, data: [], nextCursor: null })))
+      .rejects.toThrow('Incomplete bounded turn page');
+    const idle = await boundedSupervisorThread(id,
+      async () => ({ thread: { ...metadata, status: { type: 'idle' } } as v2.Thread }),
+      async () => ({ ...page, data: [], nextCursor: null }));
+    expect(idle.turns).toEqual([]);
+  });
+
   it('does not turn a late native read into an empty or successful observation', async () => {
     let reject!: (error: Error) => void;
     const pending = new Promise<v2.ThreadReadResponse>((_, fail) => { reject = fail; });
