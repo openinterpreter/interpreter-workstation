@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 describe('ToolManager hidden builtin discovery', () => {
-  test('exposes only relay-backed browser and thread-scoped schedule tools in a headless sidecar', () => {
+  test('exposes only scoped built-in tools in a headless sidecar', () => {
     if (process.versions.electron || process.env.INTERPRETER_ENABLE_HEADLESS_BROWSER_TOOLS === '1') return;
     const server = getBuiltinServers().find((entry) => entry.id === 'builtin-interpreter');
     expect(server).toBeDefined();
@@ -38,6 +38,7 @@ describe('ToolManager hidden builtin discovery', () => {
       'interpreter_whole_computer_state_get',
       'interpreter_wake_schedule',
       'interpreter_goal_revision_get',
+      'interpreter_caller_policy_read',
       'interpreter_task_current',
       'interpreter_thread_inventory',
       'interpreter_goal_resume',

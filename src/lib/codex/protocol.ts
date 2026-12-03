@@ -21,6 +21,8 @@ type ClientMethod =
   | "thread/goal/document/get"
   | "thread/goal/document/set"
   | "thread/goal/document/create"
+  | "agent/callerPolicy/read"
+  | "agent/callerPolicy/repair"
   | "mcpServer/tool/call"
   | "mcpServer/resource/read";
 type ServerMethod = ServerNotification["method"];
@@ -39,6 +41,8 @@ export const CLIENT_METHOD = {
   threadGoalDocumentGet: "thread/goal/document/get",
   threadGoalDocumentSet: "thread/goal/document/set",
   threadGoalDocumentCreate: "thread/goal/document/create",
+  agentCallerPolicyRead: "agent/callerPolicy/read",
+  agentCallerPolicyRepair: "agent/callerPolicy/repair",
   threadArchive: "thread/archive",
   threadUnarchive: "thread/unarchive",
   threadBackgroundTerminalsClean: "thread/backgroundTerminals/clean",
@@ -75,6 +79,28 @@ export const CLIENT_METHOD = {
   accountLogout: "account/logout",
   accountLoginCancel: "account/login/cancel",
 } as const satisfies Record<string, ClientMethod>;
+
+/** Exact-thread, presence-only OIX caller-policy contract v1. Never serialize
+ * the repair values into observations or diagnostics. */
+export type CallerPolicyReadResponse = {
+  contractVersion: number;
+  threadId: string;
+  availability: 'available' | 'unavailable' | 'notfound';
+  keyPresence: { interpreterCliPath: boolean; interpreterCliServerConnection: boolean;
+    interpreterCallerToken: boolean; path: boolean } | null;
+  policyGeneration: string | null;
+  ownerIdentity: string | null;
+  unavailableReason: 'caller_not_owner' | 'thread_not_loaded' | 'thread_active' |
+    'pending_incompatible_work' | 'stale_generation' | 'runtime_unsupported' |
+    'state_unavailable' | null;
+};
+
+export type CallerPolicyRepairValues = {
+  interpreterCliPath?: string | null;
+  interpreterCliServerConnection?: string | null;
+  interpreterCallerToken?: string | null;
+  path?: string | null;
+};
 
 export const CLIENT_NOTIFICATION_METHOD = {
   initialized: "initialized",
@@ -222,6 +248,15 @@ export type RequestMap = {
       nativeProcessId?: string | null; terminalGeneration?: number | null;
       command: string; cwd: string; osPid: number | null; cpuPercent: number | null; rssKb: number | null }>;
       nextCursor: string | null };
+  };
+  [CLIENT_METHOD.agentCallerPolicyRead]: {
+    params: { threadId: string };
+    result: CallerPolicyReadResponse;
+  };
+  [CLIENT_METHOD.agentCallerPolicyRepair]: {
+    params: { threadId: string; expectedPolicyGeneration: string; expectedOwnerIdentity: string;
+      values: CallerPolicyRepairValues };
+    result: CallerPolicyReadResponse & { repaired: boolean };
   };
   [CLIENT_METHOD.skillsList]: {
     params: v2.SkillsListParams;
