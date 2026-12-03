@@ -680,11 +680,12 @@ describe('outcome returns', () => {
       expect(await store.watch(thread, 'turn_shared', { computer: 'third-host' }, 'handoff_third', 'wake_third'))
         .toBe(true);
       expect(await store.watch(thread, 'turn_shared', other, 'outcome-abc')).toBe(true);
-      expect(store.list().map(entry => entry.status)).toEqual(['delivered', 'delivered', 'delivered', 'pending']);
+      expect(store.list().map(entry => entry.status)).toEqual(['delivered', 'delivered', 'pending']);
+      expect(store.list()[0]).toMatchObject({ result: 'closed_unanswered', notice: { status: 'delivered' } });
       await store.stop();
-      // Every kind of entry reloads and validates after a restart.
+      // Both kinds of entry reload and validate after a restart.
       const restarted = await f.make(null);
-      expect(restarted.list()).toHaveLength(4);
+      expect(restarted.list()).toHaveLength(3);
     } finally { await f.cleanup(); }
   }, 30_000);
 
@@ -1275,11 +1276,9 @@ describe('result of an assigned turn', () => {
       // The same end observed again changes nothing.
       await first.turnEnded(thread, 'turn_closed', 'completed', '', items);
       const returnId = outcomeReturnId(thread, 'turn_closed', 'handoff_closed');
-      expect(first.list()).toEqual([
-        expect.objectContaining({ id: returnId, status: 'pending', reply: 'no_separate_reply',
-          result: 'closed_unanswered' }),
-        expect.objectContaining({ kind: 'unanswered', id: unansweredNoticeId(returnId), returnId,
-          threadId: thread, turnId: 'turn_closed', sender, status: 'pending', outcome: 'completed' })]);
+      expect(first.list()).toEqual([expect.objectContaining({ id: returnId, status: 'pending',
+        reply: 'no_separate_reply', result: 'closed_unanswered',
+        notice: expect.objectContaining({ status: 'pending', attempts: 0 }) })]);
       await first.stop();
       // Pending across a restart, then delivered once.
       const second = await f.make(0);
@@ -1301,8 +1300,8 @@ describe('result of an assigned turn', () => {
       await third.turnEnded(thread, 'turn_closed', 'completed', '', items);
       await third.deliverDue();
       expect(await f.received()).toHaveLength(2);
-      expect(third.list().map(entry => [entry.status, 'result' in entry ? entry.result : entry.kind]))
-        .toEqual([['delivered', 'closed_unanswered'], ['delivered', 'unanswered']]);
+      expect(third.list()).toEqual([expect.objectContaining({ status: 'delivered', result: 'closed_unanswered',
+        notice: expect.objectContaining({ status: 'delivered' }) })]);
     } finally { await f.cleanup(); }
   }, 30_000);
 
@@ -1395,4 +1394,66 @@ describe('result of an assigned turn', () => {
       expect(JSON.stringify(await ofKind(f.received, 'created_turn'))).not.toContain('result');
     } finally { await f.cleanup(); }
   }, 30_000);
+});
+
+describe('unanswered notice in a full store', () => {
+  test('a closed_unanswered return in a store full of undelivered entries keeps its one notice', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.make(null);
+      // The store is full: every slot is undelivered, so nothing can be dropped.
+      for (let index = 0; index < OUTCOME_RETURN_LIMIT - 1; index++) {
+        expect(await first.watch(thread, `turn_fill_${index}`, secondSender, `handoff_fill_${index}`,
+          `wake_fill_${index}`)).toBe(true);
+      }
+      expect(await first.watch(thread, 'turn_full', sender, 'handoff_full', 'wake_full')).toBe(true);
+      expect(first.list()).toHaveLength(OUTCOME_RETURN_LIMIT);
+      await first.turnEnded(thread, 'turn_full', 'completed', '', [userItem('wake_full')]);
+      const returnId = outcomeReturnId(thread, 'turn_full', 'handoff_full');
+      const owed = () => first.list().find(entry => entry.id === returnId);
+      expect(owed()).toMatchObject({ result: 'closed_unanswered', notice: { status: 'pending' } });
+      await first.stop();
+      // It survives a restart and is delivered once a command runs.
+      const second = await f.make(0);
+      expect(second.list().find(entry => entry.id === returnId))
+        .toMatchObject({ notice: { status: 'pending' } });
+      await second.deliverDue();
+      const notices = (await f.received() as Array<Record<string, unknown>>)
+        .filter(payload => payload.kind === 'unanswered');
+      expect(notices).toEqual([expect.objectContaining({ id: unansweredNoticeId(returnId), returnId })]);
+      // Making room for new entries later never drops it undelivered, nor sends it again.
+      await second.stop();
+      const third = await f.make(0);
+      await third.deliverDue();
+      expect((await f.received() as Array<Record<string, unknown>>)
+        .filter(payload => payload.kind === 'unanswered')).toHaveLength(1);
+    } finally { await f.cleanup(); }
+  }, 60_000);
+
+  test('a store full of returns that still owe a notice evicts none of them', async () => {
+    const f = await fixture();
+    try {
+      // A command that accepts the return but refuses its notice.
+      const script = path.join(f.root, 'refuse-notice.js');
+      await writeFile(script, `let input = '';
+process.stdin.on('data', chunk => { input += chunk; });
+process.stdin.on('end', () => process.exit(JSON.parse(input).kind === 'unanswered' ? 1 : 0));
+`);
+      const store = await f.make(0, { command: JSON.stringify([process.execPath, script]) });
+      await store.watch(thread, 'turn_owed', sender, 'handoff_owed', 'wake_owed');
+      await store.turnEnded(thread, 'turn_owed', 'completed', '', [userItem('wake_owed')]);
+      await store.deliverDue();
+      expect(store.list()[0]).toMatchObject({ status: 'delivered',
+        notice: { status: 'pending', attempts: 1 } });
+      for (let index = 0; index < OUTCOME_RETURN_LIMIT - 1; index++) {
+        await store.noticeGoal(thread, { unrouted: 'no_assigner' }, { status: 'paused', reason: 'unknown',
+          createdAt: 1, updatedAt: index + 2 });
+      }
+      const returnId = outcomeReturnId(thread, 'turn_owed', 'handoff_owed');
+      // Room is made by dropping an unrouted entry, never the return that owes its notice.
+      expect(await store.watch(thread, 'turn_next', sender, 'handoff_next', 'wake_next')).toBe(true);
+      expect(store.list().find(entry => entry.id === returnId))
+        .toMatchObject({ notice: { status: 'pending' } });
+    } finally { await f.cleanup(); }
+  }, 60_000);
 });
