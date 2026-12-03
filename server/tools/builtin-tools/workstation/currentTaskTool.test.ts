@@ -107,6 +107,25 @@ describe('same-thread bounded current task tool', () => {
     expect(JSON.stringify(result)).not.toContain('PRIVATE');
   });
 
+  test('production-style not-loaded items still join the exact native owner without saved command text', async () => {
+    const bounded = { ...saved, turns: [
+      { id: 'current-turn', status: 'inProgress', startedAt: 100, completedAt: null,
+        itemsView: 'notLoaded', items: [] },
+    ] } as unknown as v2.Thread;
+    const result = await readCurrentTaskForCaller(owner, async () => bounded, 3_000, {
+      list: async () => ({ data: [terminalOwner], nextCursor: null }),
+      status: async () => exited,
+    });
+    const body = parse(result);
+    expect(body.available).toBe(true);
+    expect(body.command).toEqual({ observation: 'saved-items-unavailable' });
+    expect(body.latestMessage).toEqual({ relation: 'unavailable' });
+    expect(body.terminal).toEqual({ available: true, owner: {
+      turnId: 'current-turn', itemId: 'exec-item', nativeProcessId: 'native-process',
+      terminalGeneration: 7 }, ...exited });
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+  });
+
   test('incomplete, absent, ambiguous and cross-thread owners never prove current terminal absence', async () => {
     let statuses = 0;
     for (const [data, nextCursor, category] of [
