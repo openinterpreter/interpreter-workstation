@@ -1,10 +1,12 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { cp, mkdtemp, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
+import { cp, lstat, mkdtemp, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import * as net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { killPortProcessSync } from '../../electron/utils/ports';
+import { resolveInterpreterHome } from '../../shared/interpreterHome';
 import {
   resolveBundledResourceCandidates,
 } from './bundledRuntimePaths';
@@ -439,6 +441,367 @@ async function getRelayVersion(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Relay port ownership.
+//
+// The relay listens on a fixed loopback port, so a second Workstation server on
+// the same machine finds the port already held. A holder is replaced only when
+// it is provably this same service's own older relay: same OS uid, an owner
+// identity record naming the same holder pid and the same Interpreter home
+// (sha256 of the canonical home path), and an older version. Anything else is a
+// typed refusal; the foreign holder is never signalled.
+// ---------------------------------------------------------------------------
+
+export const RELAY_PORT_HELD_BY_FOREIGN_PROCESS = 'relay_port_held_by_foreign_process';
+const RELAY_OWNER_IDENTITY_SCHEMA = 1;
+const RELAY_OWNER_IDENTITY_TIMEOUT_MS = 1_500;
+const RELAY_PROCESS_PROBE_TIMEOUT_MS = 1_500;
+
+export type RelayPortRefusalReason =
+  | 'holder_unidentified'
+  | 'multiple_holders'
+  | 'holder_is_current_process'
+  | 'uid_unverifiable'
+  | 'uid_mismatch'
+  | 'identity_missing'
+  | 'identity_timeout'
+  | 'identity_mismatch'
+  | 'version_unknown'
+  | 'version_not_older';
+
+export type RelayPortPreparationResult =
+  | { status: 'free' }
+  | { status: 'replaced'; pid: number }
+  | {
+    status: 'refused';
+    code: typeof RELAY_PORT_HELD_BY_FOREIGN_PROCESS;
+    reason: RelayPortRefusalReason;
+    detail: string;
+  };
+
+/** Identity record published by the process that hosts the relay. Holds no raw paths. */
+export interface RelayOwnerIdentity {
+  schema: typeof RELAY_OWNER_IDENTITY_SCHEMA;
+  port: number;
+  pid: number;
+  uid: number;
+  homeId: string;
+  version: string;
+}
+
+export interface RelayPortOwnershipProbes {
+  currentPid: number;
+  /** null when the platform cannot prove process ownership (Windows): always refuse. */
+  currentUid: number | null;
+  homeId: string;
+  identityTimeoutMs: number;
+  isPortAvailable: () => Promise<boolean>;
+  /** Pids holding a LISTEN socket on the port (never connected clients). */
+  listListenerPids: (port: number) => Promise<number[]>;
+  /** Real uid of the pid, or null when it cannot be read. */
+  readProcessUid: (pid: number) => Promise<number | null>;
+  readOwnerIdentity: (port: number) => Promise<RelayOwnerIdentity | null>;
+  kill: (pid: number) => void;
+}
+
+export class RelayPortRefusalError extends Error {
+  readonly code = RELAY_PORT_HELD_BY_FOREIGN_PROCESS;
+  readonly reason: RelayPortRefusalReason;
+
+  constructor(reason: RelayPortRefusalReason, detail: string) {
+    super(`[BrowserExtensionRelay] ${RELAY_PORT_HELD_BY_FOREIGN_PROCESS} (${reason}): ${detail}`);
+    this.name = 'RelayPortRefusalError';
+    this.reason = reason;
+  }
+}
+
+export function computeRelayHomeId(interpreterHome: string = resolveInterpreterHome()): string {
+  return createHash('sha256').update(path.resolve(interpreterHome)).digest('hex');
+}
+
+function refuseRelayPort(reason: RelayPortRefusalReason, detail: string): RelayPortPreparationResult {
+  return { status: 'refused', code: RELAY_PORT_HELD_BY_FOREIGN_PROCESS, reason, detail };
+}
+
+const IDENTITY_TIMED_OUT = Symbol('relay-identity-timeout');
+
+async function readOwnerIdentityWithTimeout(
+  probes: RelayPortOwnershipProbes,
+  port: number,
+): Promise<RelayOwnerIdentity | null | typeof IDENTITY_TIMED_OUT> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<typeof IDENTITY_TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(IDENTITY_TIMED_OUT), probes.identityTimeoutMs);
+  });
+  try {
+    return await Promise.race([
+      probes.readOwnerIdentity(port).catch(() => null),
+      timeout,
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Decide whether the relay port may be used, replacing the current holder only
+ * when it is provably this service's own older relay. Fails closed.
+ */
+export async function prepareRelayPortForStartup(
+  input: { port: number; runningVersion: string | null; bundledVersion: string },
+  probes: RelayPortOwnershipProbes,
+): Promise<RelayPortPreparationResult> {
+  if (await probes.isPortAvailable()) {
+    return { status: 'free' };
+  }
+
+  const pids = [...new Set(await probes.listListenerPids(input.port).catch(() => [] as number[]))]
+    .filter((pid) => Number.isInteger(pid) && pid > 0);
+  if (pids.length === 0) {
+    return refuseRelayPort('holder_unidentified', `port ${input.port} is held but its listener pid could not be read`);
+  }
+  if (pids.length > 1) {
+    return refuseRelayPort('multiple_holders', `port ${input.port} has ${pids.length} listeners`);
+  }
+  const [pid] = pids;
+  if (pid === probes.currentPid) {
+    return refuseRelayPort('holder_is_current_process', `port ${input.port} is held by this process`);
+  }
+
+  if (probes.currentUid === null) {
+    return refuseRelayPort('uid_unverifiable', 'process ownership cannot be proven on this platform');
+  }
+  const holderUid = await probes.readProcessUid(pid).catch(() => null);
+  if (holderUid === null) {
+    return refuseRelayPort('uid_unverifiable', `uid of pid ${pid} could not be read`);
+  }
+  if (holderUid !== probes.currentUid) {
+    return refuseRelayPort('uid_mismatch', `pid ${pid} runs as a different user`);
+  }
+
+  const identity = await readOwnerIdentityWithTimeout(probes, input.port);
+  if (identity === IDENTITY_TIMED_OUT) {
+    return refuseRelayPort('identity_timeout', `relay owner identity did not answer within ${probes.identityTimeoutMs}ms`);
+  }
+  if (identity === null) {
+    return refuseRelayPort('identity_missing', `pid ${pid} published no relay owner identity`);
+  }
+  if (
+    identity.schema !== RELAY_OWNER_IDENTITY_SCHEMA
+    || identity.port !== input.port
+    || identity.pid !== pid
+    || identity.uid !== probes.currentUid
+    || identity.homeId !== probes.homeId
+  ) {
+    return refuseRelayPort('identity_mismatch', `pid ${pid} is not this service's relay`);
+  }
+
+  const holderVersion = input.runningVersion ?? identity.version;
+  if (input.runningVersion !== null && identity.version !== input.runningVersion) {
+    return refuseRelayPort('identity_mismatch', `identity version ${identity.version} does not match running relay ${input.runningVersion}`);
+  }
+  if (!holderVersion) {
+    return refuseRelayPort('version_unknown', `version of pid ${pid} is unknown`);
+  }
+  if (compareVersions(holderVersion, input.bundledVersion) >= 0) {
+    return refuseRelayPort('version_not_older', `holder version ${holderVersion} is not older than ${input.bundledVersion}`);
+  }
+
+  probes.kill(pid);
+  return { status: 'replaced', pid };
+}
+
+function resolveRelayOwnerIdentityDir(uid: number): string {
+  const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim();
+  return runtimeDir && path.isAbsolute(runtimeDir)
+    ? path.join(runtimeDir, 'interpreter-browser-relay')
+    : path.join(os.tmpdir(), `interpreter-browser-relay-${uid}`);
+}
+
+function resolveRelayOwnerIdentityPath(uid: number, port: number, dir?: string): string {
+  return path.join(dir ?? resolveRelayOwnerIdentityDir(uid), `owner-${port}.json`);
+}
+
+async function isPrivateOwnedPath(target: string, uid: number, kind: 'dir' | 'file'): Promise<boolean> {
+  try {
+    const stats = await lstat(target);
+    if (stats.isSymbolicLink() || stats.uid !== uid) {
+      return false;
+    }
+    if (kind === 'dir') {
+      return stats.isDirectory() && (stats.mode & 0o077) === 0;
+    }
+    return stats.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function parseRelayOwnerIdentity(raw: string): RelayOwnerIdentity | null {
+  try {
+    const value = JSON.parse(raw) as Partial<RelayOwnerIdentity>;
+    if (
+      value.schema !== RELAY_OWNER_IDENTITY_SCHEMA
+      || typeof value.port !== 'number'
+      || typeof value.pid !== 'number'
+      || typeof value.uid !== 'number'
+      || typeof value.homeId !== 'string'
+      || !/^[0-9a-f]{64}$/.test(value.homeId)
+      || typeof value.version !== 'string'
+    ) {
+      return null;
+    }
+    return value as RelayOwnerIdentity;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the owner identity, trusting only a private directory and file owned by `uid`. */
+export async function readRelayOwnerIdentity(
+  uid: number,
+  port: number,
+  dir: string = resolveRelayOwnerIdentityDir(uid),
+): Promise<RelayOwnerIdentity | null> {
+  const filePath = resolveRelayOwnerIdentityPath(uid, port, dir);
+  if (!(await isPrivateOwnedPath(dir, uid, 'dir')) || !(await isPrivateOwnedPath(filePath, uid, 'file'))) {
+    return null;
+  }
+  try {
+    return parseRelayOwnerIdentity(await readFile(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export async function writeRelayOwnerIdentity(
+  identity: RelayOwnerIdentity,
+  dir: string = resolveRelayOwnerIdentityDir(identity.uid),
+): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!(await isPrivateOwnedPath(dir, identity.uid, 'dir'))) {
+    throw new Error('[BrowserExtensionRelay] Relay owner identity directory is not private to this user');
+  }
+  const filePath = resolveRelayOwnerIdentityPath(identity.uid, identity.port, dir);
+  const tempPath = `${filePath}.${identity.pid}.tmp`;
+  await writeFile(tempPath, JSON.stringify(identity), { mode: 0o600 });
+  await rename(tempPath, filePath);
+}
+
+export async function removeRelayOwnerIdentity(
+  uid: number,
+  port: number,
+  pid: number,
+  dir: string = resolveRelayOwnerIdentityDir(uid),
+): Promise<void> {
+  const current = await readRelayOwnerIdentity(uid, port, dir);
+  if (current?.pid === pid) {
+    await rm(resolveRelayOwnerIdentityPath(uid, port, dir), { force: true });
+  }
+}
+
+function getCurrentProcessUid(platform: NodeJS.Platform = process.platform): number | null {
+  if (platform === 'win32' || typeof process.getuid !== 'function') {
+    return null;
+  }
+  return process.getuid();
+}
+
+function runProbeCommand(command: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(command, args, { encoding: 'utf8', timeout: RELAY_PROCESS_PROBE_TIMEOUT_MS }, (error, stdout) => {
+      resolve(error && !stdout ? null : String(stdout));
+    });
+  });
+}
+
+async function listRelayListenerPids(port: number): Promise<number[]> {
+  const output = await runProbeCommand('lsof', ['-nP', `-iTCP@${RELAY_HOST}:${port}`, '-sTCP:LISTEN', '-t']);
+  if (!output) {
+    return [];
+  }
+  return output.split('\n').map((line) => Number(line.trim())).filter((pid) => Number.isInteger(pid) && pid > 0);
+}
+
+export function parseProcStatusRealUid(status: string): number | null {
+  const match = /^Uid:\s+(\d+)\s+(\d+)/m.exec(status);
+  if (!match) {
+    return null;
+  }
+  const realUid = Number(match[1]);
+  const effectiveUid = Number(match[2]);
+  return realUid === effectiveUid ? realUid : null;
+}
+
+async function readProcessUid(pid: number): Promise<number | null> {
+  if (process.platform === 'linux') {
+    try {
+      return parseProcStatusRealUid(await readFile(`/proc/${pid}/status`, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === 'darwin') {
+    const output = await runProbeCommand('ps', ['-o', 'uid=', '-p', String(pid)]);
+    const uid = output === null ? Number.NaN : Number(output.trim());
+    return Number.isInteger(uid) && uid >= 0 ? uid : null;
+  }
+  return null;
+}
+
+function createDefaultRelayPortOwnershipProbes(): RelayPortOwnershipProbes {
+  const currentUid = getCurrentProcessUid();
+  return {
+    currentPid: process.pid,
+    currentUid,
+    homeId: computeRelayHomeId(),
+    identityTimeoutMs: RELAY_OWNER_IDENTITY_TIMEOUT_MS,
+    isPortAvailable: isRelayListenAddressAvailable,
+    listListenerPids: listRelayListenerPids,
+    readProcessUid,
+    readOwnerIdentity: async (port) => (currentUid === null ? null : readRelayOwnerIdentity(currentUid, port)),
+    kill: (pid) => process.kill(pid, 'SIGKILL'),
+  };
+}
+
+let relayPortOwnershipProbesFactory: () => RelayPortOwnershipProbes = createDefaultRelayPortOwnershipProbes;
+
+export function setRelayPortOwnershipProbesFactoryForTests(
+  factory: (() => RelayPortOwnershipProbes) | null,
+): void {
+  relayPortOwnershipProbesFactory = factory ?? createDefaultRelayPortOwnershipProbes;
+}
+
+async function publishOwnedRelayIdentity(version: string): Promise<void> {
+  const uid = getCurrentProcessUid();
+  if (uid === null) {
+    return;
+  }
+  try {
+    await writeRelayOwnerIdentity({
+      schema: RELAY_OWNER_IDENTITY_SCHEMA,
+      port: RELAY_PORT,
+      pid: process.pid,
+      uid,
+      homeId: computeRelayHomeId(),
+      version,
+    });
+  } catch (error) {
+    // Without an identity record a later server can only refuse, never replace: safe.
+    console.warn(`[BrowserExtensionRelay] Could not publish relay owner identity: ${getErrorMessage(error)}`);
+  }
+}
+
+async function withdrawOwnedRelayIdentity(): Promise<void> {
+  const uid = getCurrentProcessUid();
+  if (uid === null) {
+    return;
+  }
+  await removeRelayOwnerIdentity(uid, RELAY_PORT, process.pid).catch(() => undefined);
 }
 
 function coerceString(value: unknown): string | null {
@@ -1592,6 +1955,7 @@ function closeOwnedRelayServerIfPresent(reason: string): void {
   relayServer = null;
   appOwnsRelayProcess = false;
   restoreOwnedRelayProcessEnv();
+  void withdrawOwnedRelayIdentity();
   broadcastBrowserControlChanged('status');
 }
 
@@ -1628,6 +1992,32 @@ async function waitForRelayReady(expectedVersion: string, relayLogPath: string):
   );
 }
 
+function refuseRelayPortConflict(detail: string): Extract<RelayPortPreparationResult, { status: 'refused' }> {
+  return { status: 'refused', code: RELAY_PORT_HELD_BY_FOREIGN_PROCESS, reason: 'holder_unidentified', detail };
+}
+
+function refuseRelayStartup(
+  refusal: Extract<RelayPortPreparationResult, { status: 'refused' }>,
+  runtimeDir: string,
+): never {
+  console.warn(
+    `[BrowserExtensionRelay] Not starting relay: ${refusal.code} reason=${refusal.reason} ${refusal.detail}; the current holder was left running.`,
+  );
+  emitRelayLifecycleEvent('relay port held by another process; relay not started', 'warning', {
+    code: refusal.code,
+    reason: refusal.reason,
+    detail: refusal.detail,
+    port: RELAY_PORT,
+  });
+  updateRelayStatus({
+    phase: 'error',
+    runtimeDir,
+    ownsRelayProcess: false,
+    lastError: `${refusal.code}: ${refusal.detail}`,
+  });
+  throw new RelayPortRefusalError(refusal.reason, refusal.detail);
+}
+
 async function startOwnedRelay(): Promise<void> {
   const { runtimeDir, relayVersion } = await resolveRelayRuntimeInstall();
   const existingRelayVersion = await getRelayVersion();
@@ -1656,26 +2046,24 @@ async function startOwnedRelay(): Promise<void> {
     return;
   }
 
-  if (existingRelayVersion !== null) {
+  closeOwnedRelayServerIfPresent('closing owned relay server before relay startup');
+  const portPreparation = await prepareRelayPortForStartup(
+    { port: RELAY_PORT, runningVersion: existingRelayVersion, bundledVersion: relayVersion },
+    relayPortOwnershipProbesFactory(),
+  );
+  if (portPreparation.status === 'refused') {
+    refuseRelayStartup(portPreparation, runtimeDir);
+  }
+  if (portPreparation.status === 'replaced') {
     console.log(
-      `[BrowserExtensionRelay] Restarting older relay version=${existingRelayVersion} with bundled version=${relayVersion}`,
+      `[BrowserExtensionRelay] Replacing this service's older relay pid=${portPreparation.pid} version=${existingRelayVersion ?? 'unresponsive'} with bundled version=${relayVersion}`,
     );
-    closeOwnedRelayServerIfPresent('closing owned relay server before relay version restart');
-    emitRelayLifecycleEvent('restarting older relay', 'warning', {
+    emitRelayLifecycleEvent('replaced own older relay', 'warning', {
       runningVersion: existingRelayVersion,
       bundledVersion: relayVersion,
+      pid: portPreparation.pid,
       port: RELAY_PORT,
     });
-    killPortProcessSync(RELAY_PORT, { excludePids: [process.pid] });
-    await sleep(250);
-  } else {
-    // `/version` did not identify a healthy relay. Clear any stale listener so startup
-    // does not fail with EADDRINUSE when another process still holds the relay port.
-    closeOwnedRelayServerIfPresent('closing owned relay server before clearing stale relay listener');
-    emitRelayLifecycleEvent('clearing stale relay listener before startup', 'info', {
-      port: RELAY_PORT,
-    });
-    killPortProcessSync(RELAY_PORT, { excludePids: [process.pid] });
     await sleep(250);
   }
 
@@ -1746,10 +2134,9 @@ async function startOwnedRelay(): Promise<void> {
       checkRelayListenAddressAvailable: isRelayListenAddressAvailable,
       handleInitialAddressConflict: async (error) => {
         await logAddressInUseWarning(
-          `Relay port ${RELAY_BIND_ENDPOINT} is already in use; killing listener before retry.`,
+          `Relay port ${RELAY_BIND_ENDPOINT} is already in use; waiting before one retry.`,
           error,
         );
-        killPortProcessSync(RELAY_PORT, { excludePids: [process.pid] });
         await sleep(250);
       },
       handleRetryAddressConflict: async (error) => {
@@ -1760,26 +2147,27 @@ async function startOwnedRelay(): Promise<void> {
         relayServer = null;
         appOwnsRelayProcess = false;
         restoreOwnedRelayProcessEnv();
-        updateRelayStatus({
-          phase: 'error',
-          ownsRelayProcess: false,
-          lastError: `Relay port ${RELAY_BIND_ENDPOINT} is still in use; retry will run on the next invocation.`,
-        });
+        refuseRelayStartup(
+          refuseRelayPortConflict(`port ${RELAY_BIND_ENDPOINT} was taken by another process during startup`),
+          runtimeDir,
+        );
       },
     });
 
     if (listenAddressResult.status === 'blocked') {
-      return;
+      refuseRelayStartup(
+        refuseRelayPortConflict(`port ${RELAY_BIND_ENDPOINT} was taken by another process during startup`),
+        runtimeDir,
+      );
     }
 
     const relayStartupResult = await startRelayServerWithAddressConflictRetry({
       startRelayServer,
       handleInitialAddressConflict: async (error) => {
         await logAddressInUseWarning(
-          `Relay port ${RELAY_BIND_ENDPOINT} is already in use; killing listener before retry.`,
+          `Relay port ${RELAY_BIND_ENDPOINT} is already in use; waiting before one retry.`,
           error,
         );
-        killPortProcessSync(RELAY_PORT, { excludePids: [process.pid] });
         await sleep(250);
       },
       handleRetryAddressConflict: async (error) => {
@@ -1790,16 +2178,18 @@ async function startOwnedRelay(): Promise<void> {
         relayServer = null;
         appOwnsRelayProcess = false;
         restoreOwnedRelayProcessEnv();
-        updateRelayStatus({
-          phase: 'error',
-          ownsRelayProcess: false,
-          lastError: `Relay port ${RELAY_BIND_ENDPOINT} is still in use; retry will run on the next invocation.`,
-        });
+        refuseRelayStartup(
+          refuseRelayPortConflict(`port ${RELAY_BIND_ENDPOINT} was taken by another process during startup`),
+          runtimeDir,
+        );
       },
     });
 
     if (relayStartupResult.status === 'blocked') {
-      return;
+      refuseRelayStartup(
+        refuseRelayPortConflict(`port ${RELAY_BIND_ENDPOINT} was taken by another process during startup`),
+        runtimeDir,
+      );
     }
 
     startedRelayServer = relayStartupResult.server;
@@ -1837,6 +2227,7 @@ async function startOwnedRelay(): Promise<void> {
     relayVersion,
     runtimeDir,
   });
+  await publishOwnedRelayIdentity(relayVersion);
   console.log(`[BrowserExtensionRelay] Relay ready version=${relayVersion}`);
   broadcastBrowserControlChanged('status');
 }
@@ -1927,6 +2318,7 @@ export async function shutdownBrowserExtensionRelay(): Promise<void> {
     relayServer = null;
     appOwnsRelayProcess = false;
     restoreOwnedRelayProcessEnv();
+    await withdrawOwnedRelayIdentity();
     updateRelayStatus({
       phase: 'stopped',
       ownsRelayProcess: false,
