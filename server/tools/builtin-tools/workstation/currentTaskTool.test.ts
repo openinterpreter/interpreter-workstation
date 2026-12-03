@@ -19,6 +19,10 @@ const saved = {
 
 const parse = (result: Awaited<ReturnType<typeof readCurrentTaskForCaller>>) =>
   JSON.parse(result.content[0]!.text);
+const terminalOwner = { threadId, turnId: 'current-turn', itemId: 'exec-item',
+  nativeProcessId: 'native-process', terminalGeneration: 7 };
+const exited = { phase: 'exited' as const, outputBytes: 32, outputSha256: 'a'.repeat(64),
+  outputCapReached: false, exitCode: 0, terminalGeneration: 7, observationTimedOut: false };
 
 describe('same-thread bounded current task tool', () => {
   test('uses a verified original main-agent thread and labels historical messages and saved commands', async () => {
@@ -85,5 +89,59 @@ describe('same-thread bounded current task tool', () => {
     expect(reads).toBe(0);
     expect(parse(await readCurrentTaskForCaller({ ...owner }, read)).turn.id).toBe('current-turn');
     expect(reads).toBe(1);
+  });
+
+  test('joins only one exact current-turn native owner and bounded output receipt', async () => {
+    const statusCalls: unknown[] = [];
+    const result = await readCurrentTaskForCaller(owner, async () => saved, 3_000, {
+      list: async id => {
+        expect(id).toBe(threadId);
+        return { data: [{ ...terminalOwner, turnId: 'older-turn' }, terminalOwner], nextCursor: null };
+      },
+      status: async request => { statusCalls.push(request); return exited; },
+    });
+    expect(statusCalls).toEqual([{ ...terminalOwner, maxWaitMs: 0 }]);
+    expect(parse(result).terminal).toEqual({ available: true, owner: {
+      turnId: terminalOwner.turnId, itemId: terminalOwner.itemId,
+      nativeProcessId: terminalOwner.nativeProcessId, terminalGeneration: 7 }, ...exited });
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+  });
+
+  test('incomplete, absent, ambiguous and cross-thread owners never prove current terminal absence', async () => {
+    let statuses = 0;
+    for (const [data, nextCursor, category] of [
+      [[terminalOwner], 'opaque', 'owner_page_incomplete'],
+      [[{ ...terminalOwner, turnId: 'older-turn' }], null, 'not_observed'],
+      [[terminalOwner, { ...terminalOwner, itemId: 'other-item' }], null, 'ambiguous_owner'],
+      [[{ ...terminalOwner, threadId: otherThread }], null, 'observation_unavailable'],
+    ] as const) {
+      const result = await readCurrentTaskForCaller(owner, async () => saved, 3_000, {
+        list: async () => ({ data: [...data], nextCursor }),
+        status: async () => { statuses++; return exited; },
+      });
+      expect(parse(result).terminal).toEqual({ available: false, category });
+    }
+    expect(statuses).toBe(0);
+  });
+
+  test('stale generation and late native status stay typed unavailable without consuming a result', async () => {
+    const stale = await readCurrentTaskForCaller(owner, async () => saved, 3_000, {
+      list: async () => ({ data: [terminalOwner], nextCursor: null }),
+      status: async () => ({ ...exited, terminalGeneration: 8 }),
+    });
+    expect(parse(stale).terminal).toEqual({ available: true, owner: {
+      turnId: terminalOwner.turnId, itemId: terminalOwner.itemId,
+      nativeProcessId: terminalOwner.nativeProcessId, terminalGeneration: 7 },
+    phase: 'unknown', outputBytes: 0, outputSha256: null, outputCapReached: false,
+    exitCode: null, terminalGeneration: null, observationTimedOut: false });
+    let finish!: (value: typeof exited) => void;
+    const late = await readCurrentTaskForCaller(owner, async () => saved, 5, {
+      list: async () => ({ data: [terminalOwner], nextCursor: null }),
+      status: async () => new Promise(resolve => { finish = resolve; }),
+    });
+    expect(parse(late).terminal).toEqual({ available: false, category: 'observation_unavailable' });
+    finish(exited);
+    await Promise.resolve();
+    expect(parse(late).terminal.available).toBe(false);
   });
 });

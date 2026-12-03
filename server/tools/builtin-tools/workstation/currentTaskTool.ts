@@ -2,8 +2,47 @@ import type { BuiltinToolContext, BuiltinToolDefinition } from '../../builtinToo
 import type { v2 } from '../../../handlers/codex-generated-types/index';
 import { getCodexService } from '../../../../src/lib/codex/service';
 import { projectSupervisorTurn } from '../../../utils/supervisorTurnObservation';
+import { boundNativeTerminalStatus, validateNativeTerminalRequest,
+  type NativeTerminalStatusRequest, type NativeTerminalStatusResponse } from '../../../../src/lib/codex/native-terminal-status';
 
 const THREAD = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+type TerminalOwnerPage = { data: NativeTerminalStatusRequest[]; nextCursor: string | null };
+type TerminalReaders = {
+  list: (threadId: string) => Promise<TerminalOwnerPage>;
+  status: (owner: NativeTerminalStatusRequest) => Promise<NativeTerminalStatusResponse>;
+};
+
+/** A terminal belongs to the current turn only by its exact native owner key.
+ * An incomplete owner page, multiple matches or a failed status read cannot
+ * establish a single current command. Never hydrate command/output content. */
+async function observeCurrentTerminal(threadId: string, turnId: string,
+  readers: TerminalReaders, maxWaitMs: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([(async () => {
+      const page = await readers.list(threadId);
+      if (!page || !Array.isArray(page.data) || page.data.length > 100 ||
+          page.nextCursor !== null) return { available: false, category: 'owner_page_incomplete' };
+      for (const owner of page.data) {
+        validateNativeTerminalRequest(owner);
+        if (owner.threadId !== threadId) throw new Error('Cross-thread terminal');
+      }
+      const matches = page.data.filter(owner => owner.turnId === turnId);
+      if (matches.length !== 1) return { available: false,
+        category: matches.length ? 'ambiguous_owner' : 'not_observed' };
+      const owner = matches[0];
+      const status = boundNativeTerminalStatus(await readers.status({ ...owner, maxWaitMs: 0 }),
+        owner.terminalGeneration);
+      return { available: true, owner: { turnId: owner.turnId, itemId: owner.itemId,
+        nativeProcessId: owner.nativeProcessId, terminalGeneration: owner.terminalGeneration },
+      ...status };
+    })(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Terminal observation deadline')), maxWaitMs);
+    })]);
+  } catch {
+    return { available: false, category: 'observation_unavailable' };
+  } finally { if (timer) clearTimeout(timer); }
+}
 
 /** A saved native turn observation is not live OS process custody. The same
  * server-verified main-agent binding that gates Goal and terminal tools also
@@ -12,6 +51,7 @@ export async function readCurrentTaskForCaller(
   context: BuiltinToolContext | undefined,
   read: (threadId: string) => Promise<v2.Thread>,
   maxWaitMs = 3_000,
+  terminalReaders?: TerminalReaders,
 ) {
   const threadId = context?.verifiedCallerThreadId;
   if (!threadId || !THREAD.test(threadId) || context?.threadId !== threadId ||
@@ -28,8 +68,12 @@ export async function readCurrentTaskForCaller(
     const thread = await Promise.race([read(threadId), new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('observation deadline')), maxWaitMs);
     })]);
+    const projection = projectSupervisorTurn(thread, threadId);
+    const terminal = terminalReaders && projection.turn ?
+      await observeCurrentTerminal(threadId, projection.turn.id, terminalReaders, maxWaitMs) :
+      { available: false, category: 'native_terminal_unavailable' };
     return { content: [{ type: 'text', text: JSON.stringify({ available: true,
-      ...projectSupervisorTurn(thread, threadId) }) }] };
+      ...projection, terminal }) }] };
   } catch {
     // Timeout does not cancel native work or prove an absent task or command.
     return { content: [{ type: 'text', text: JSON.stringify({ available: false,
@@ -39,9 +83,12 @@ export async function readCurrentTaskForCaller(
 
 export const currentTaskTool: BuiltinToolDefinition = {
   name: 'interpreter_task_current',
-  description: 'Read this thread’s bounded saved native turn and command metadata. Historical messages are labeled; saved command state is not live process status.',
+  description: 'Read this thread’s bounded saved turn and exact owner-bound native terminal status when available. Historical messages are labeled; saved command state is not live process status.',
   inputSchema: { type: 'object', properties: {}, required: [] },
   mode: 'read', mainAgentOnly: true, annotations: { readOnlyHint: true },
   handler: (_args, context) => readCurrentTaskForCaller(context,
-    threadId => getCodexService().readSupervisorThreadSnapshot(threadId)),
+    threadId => getCodexService().readSupervisorThreadSnapshot(threadId), 3_000, {
+      list: threadId => getCodexService().listNativeTerminalOwners(threadId),
+      status: owner => getCodexService().readNativeTerminalStatus(owner),
+    }),
 };
