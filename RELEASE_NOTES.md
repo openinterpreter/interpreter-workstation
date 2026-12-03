@@ -6,6 +6,8 @@
 - Improves durable outcome usage handling and saved-turn result reads.
 - Adds an opt-in final-answer correction path after browser tool results.
 - Preserves rejected browser-tool status after a completed tool call.
+- Reports the current task's terminal state without adopting a stale saved turn.
+- Verifies browser relay ownership before reusing a local process or port.
 
 ## Distribution
 
