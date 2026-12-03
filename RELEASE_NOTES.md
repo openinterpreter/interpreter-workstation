@@ -1,8 +1,10 @@
-<!-- release-notes-for: 0.2.275 -->
+<!-- release-notes-for: 0.2.276 -->
 ## What's new
 
-- Adds guarded caller-policy observation for compatible coding runtimes.
-- Keeps native caller-policy results scoped to the requesting thread and declines stale responses.
+- Improves bounded native turn and sub-agent listing, including parent relationships.
+- Keeps Goal input retries and caller-policy repairs bound to the current thread and custody state.
+- Improves durable outcome usage handling and saved-turn result reads.
+- Adds an opt-in final-answer correction path after browser tool results.
 
 ## Distribution
 
