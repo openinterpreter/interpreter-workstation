@@ -46,9 +46,13 @@ try {
   await page.getByRole('log').getByText('Synthetic result verified after 1 tool calls', { exact: false })
     .waitFor({ timeout: 30_000 });
   const after = await page.evaluate(() => ({
+    modelCalls: window.__browserCompositionFixture.modelCalls(),
+    toolCalls: window.__browserCompositionFixture.toolCalls(),
     nativeRequests: window.__browserCompositionFixture.nativeRequests(),
     history: window.__browserCompositionFixture.history(),
   }));
+  assert.equal(after.modelCalls, 0, 'reload must not replay the model');
+  assert.equal(after.toolCalls, 0, 'reload must not re-execute a completed tool');
   assert.equal(after.nativeRequests, 0);
   assert.ok(after.history.turns.some(turn => turn.status === 'completed'),
     'validated turn remains visible after durable reload');
