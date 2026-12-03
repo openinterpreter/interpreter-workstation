@@ -5,6 +5,8 @@ import { createAssistantMessageEventStream, type Model } from '../packages/brows
 import type { StreamFn } from '../packages/browser-agent-core/node_modules/@earendil-works/pi-agent-core';
 import { BrowserPiAppServerSession, IndexedDbPiTranscriptStore } from '../packages/browser-agent-core/src/index';
 import { SimpleBrowserProject } from '../src/browser-project/SimpleBrowserProject';
+import { LowerLeftNoticeProvider } from '../src/contexts/LowerLeftNoticesContext';
+import { ToastProvider } from '../src/contexts/ToastContext';
 import { MemoryProjectFiles } from '../src/browser-project/project';
 import { projectFilesWorkspaceCapability } from '../src/browser-project/workspace';
 import { profiles } from '../src/ipc';
@@ -77,8 +79,10 @@ export async function mountBrowserProjectComposition(projectId: string,
   window.__browserCompositionFixture = { projectId, threadId,
     modelCalls: () => modelCalls, toolCalls: () => toolCalls,
     history: () => session.historyThread(), nativeRequests };
-  createRoot(root).render(<SimpleBrowserProject backend={backend}
-    projectFiles={projectFilesWorkspaceCapability(projectId, new MemoryProjectFiles())}
-    canvas={<div>Fixture canvas</div>} onOpenSettings={() => {}}
-    onCloseSettings={() => {}} onLeaveFeedback={() => {}} />);
+  createRoot(root).render(<LowerLeftNoticeProvider><ToastProvider>
+    <SimpleBrowserProject backend={backend}
+      projectFiles={projectFilesWorkspaceCapability(projectId, new MemoryProjectFiles())}
+      canvas={<div>Fixture canvas</div>} onOpenSettings={() => {}}
+      onCloseSettings={() => {}} onLeaveFeedback={() => {}} />
+  </ToastProvider></LowerLeftNoticeProvider>);
 }

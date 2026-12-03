@@ -20,8 +20,12 @@ try {
   await composer.waitFor({ timeout: 30_000 });
   await composer.fill('Measure once and report the verified fixture result');
   await page.getByTestId('main-composer-send-button').click();
-  await page.getByText('Synthetic result verified after 1 tool calls', { exact: false })
+  await page.getByRole('button', { name: 'Open drawer' }).click();
+  const messageLog = page.getByRole('log');
+  await messageLog.getByText('Synthetic result verified after 1 tool calls', { exact: false })
     .waitFor({ timeout: 30_000 });
+  await messageLog.getByText('Measure once and report the verified fixture result').waitFor();
+  await messageLog.getByRole('button', { name: 'Measure Fixture' }).waitFor();
   const before = await page.evaluate(() => ({
     modelCalls: window.__browserCompositionFixture.modelCalls(),
     toolCalls: window.__browserCompositionFixture.toolCalls(),
@@ -38,7 +42,8 @@ try {
 
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => Boolean(window.__browserCompositionFixture), { timeout: 30_000 });
-  await page.getByText('Synthetic result verified after 1 tool calls', { exact: false })
+  await page.getByRole('button', { name: 'Open drawer' }).click();
+  await page.getByRole('log').getByText('Synthetic result verified after 1 tool calls', { exact: false })
     .waitFor({ timeout: 30_000 });
   const after = await page.evaluate(() => ({
     nativeRequests: window.__browserCompositionFixture.nativeRequests(),
