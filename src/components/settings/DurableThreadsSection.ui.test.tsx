@@ -37,6 +37,14 @@ describe('Advanced durable threads settings', () => {
     expect(screen.queryByRole('button', { name: /Conversation thread/ })).toBeNull();
   });
 
+  it('shows an unavailable native list as an error, not as an empty list', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503,
+      json: async () => ({ error: 'native_thread_list_unavailable' }) })));
+    render(<DurableThreadsSectionContent />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Cannot load conversations (503).');
+    expect(screen.queryByText(/No threads yet/)).toBeNull();
+  });
+
   it('loads a complete paginated list before selecting a later conversation', async () => {
     const fetcher = vi.fn(async (url: string) => ({ ok: true, json: async () => url.includes('cursor=next')
       ? { data: [{ id: 'thread-two', preview: 'The second conversation' }], nextCursor: null }
