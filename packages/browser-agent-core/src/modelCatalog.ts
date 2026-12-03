@@ -225,6 +225,8 @@ export class BrowserLocalModelCatalog {
     providerId?: string; signal?: AbortSignal; tools: AgentTool<any>[];
     systemPrompt: string; storage?: BrowserPiTranscriptStore; timeoutMs?: number; maxTurns?: number;
     presentationValidator?: PresentationValidator;
+    /** Explicit gated opt-in; omitted for every existing browser-local caller. */
+    presentationCorrection?: { enabled: true };
     /** Internal/test seam. The normal browser runtime uses the package's lazy GGUF engine. */
     load?: (model: BrowserModelDescriptor, asset: (path: string) => Promise<Uint8Array>) => Promise<BrowserModelRuntime>;
   }): Promise<BrowserPiAppServerSession> {
@@ -258,7 +260,8 @@ export class BrowserLocalModelCatalog {
       model: runtime.model, streamFn: runtime.streamFn, tools: options.tools,
       systemPrompt: options.systemPrompt, timeoutMs: options.timeoutMs,
       maxTurns: options.maxTurns, catalog: this, onDispose: runtime.dispose,
-      presentationValidator: options.presentationValidator }, options.storage);
+      presentationValidator: options.presentationValidator,
+      presentationCorrection: options.presentationCorrection }, options.storage);
     } catch (error) { runtime.dispose?.(); throw error; }
     try {
       this.select(options.projectId, descriptor.id);

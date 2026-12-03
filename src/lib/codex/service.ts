@@ -227,6 +227,12 @@ export const SUBAGENT_THREAD_SOURCE_KINDS: v2.ThreadSourceKind[] = [
   'subAgent', 'subAgentReview', 'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther',
 ];
 
+/** `thread/list` with the runtime's experimental `parentThreadId` (granted by
+ * the `experimentalApi` capability this client initializes with; absent from
+ * the generated types). Only the parent-scoped list returns spawned children:
+ * the unparented list requires a user-message preview, which they lack. */
+export type NativeThreadListParams = v2.ThreadListParams & { parentThreadId?: string };
+
 export class SavedThreadIdentityError extends Error {
   constructor() { super('Exact durable saved-thread identity unavailable.'); }
 }
@@ -682,6 +688,8 @@ export type TurnEndedEvent = {
   outcome: TurnEndedOutcome;
   /** Final assistant message text of the turn, or "" when none was seen. */
   summary: string;
+  /** The turn's structured error as the runtime reported it, if any. */
+  error?: unknown;
 };
 const turnEndedListeners = new Set<(event: TurnEndedEvent) => void>();
 
@@ -772,7 +780,7 @@ export class CodexService {
     }
     if (notification.method !== SERVER_METHOD.turnCompleted) return;
     const { threadId, turn } = notification.params as { threadId?: unknown;
-      turn?: { id?: unknown; status?: unknown; items?: unknown } };
+      turn?: { id?: unknown; status?: unknown; items?: unknown; error?: unknown } };
     if (typeof threadId !== "string" || !turn || typeof turn.id !== "string") return;
     const key = `${threadId}:${turn.id}`;
     const tracked = this.lastAgentMessages.get(key) ?? "";
@@ -780,7 +788,8 @@ export class CodexService {
     const outcome = turnEndedOutcome(turn.status);
     if (!outcome) return;
     const event: TurnEndedEvent = { threadId, turnId: turn.id, outcome,
-      summary: lastAgentMessageText(turn.items) || tracked };
+      summary: lastAgentMessageText(turn.items) || tracked,
+      ...(turn.error !== undefined && turn.error !== null && { error: turn.error }) };
     for (const listener of turnEndedListeners) {
       try { listener(event); } catch (error) { console.error("[codex-native-turn] turn-ended listener failed", error); }
     }
@@ -1489,7 +1498,7 @@ export class CodexService {
   }
 
   async listThreads(
-    params?: v2.ThreadListParams,
+    params?: NativeThreadListParams,
     deadlineMs = THREAD_LIST_OPERATOR_DEADLINE_MS,
   ): Promise<v2.ThreadListResponse> {
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > THREAD_LIST_OPERATOR_DEADLINE_MS) {
