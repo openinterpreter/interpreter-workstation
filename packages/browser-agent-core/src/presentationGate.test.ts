@@ -223,7 +223,7 @@ test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
 });
 
 test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
-  'default-off', 'transient-tool'] as const)(
+  'default-off', 'transient-tool', 'thinking-overflow', 'thinking-end-overflow'] as const)(
   'correction fails closed for %s without leaking rejected content', async scenario => {
   const store = new IndexedDbPiTranscriptStore(`browser-correction-negative-${crypto.randomUUID()}`);
   const projectId = `correction_${scenario.replace('-', '_')}`;
@@ -271,6 +271,33 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
         queueMicrotask(() => { output.push({ type: 'start', partial });
           output.push({ type: 'toolcall_start', contentIndex: 0, partial });
+          output.push({ type: 'done', reason: 'stop', message: {
+            ...partial, content: [{ type: 'text', text: 'Corrected result' }], stopReason: 'stop' } }); });
+        return output;
+      }
+      if (scenario === 'thinking-overflow') {
+        const output = createAssistantMessageEventStream();
+        const partial = { role: 'assistant' as const,
+          content: [{ type: 'thinking' as const, thinking: 'x'.repeat(33_000) }],
+          api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+          stopReason: 'pending' as const, usage: { input: 0, output: 0, cacheRead: 0,
+            cacheWrite: 0, totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+        queueMicrotask(() => { output.push({ type: 'start', partial });
+          output.push({ type: 'thinking_delta', contentIndex: 0, delta: 'x'.repeat(33_000), partial });
+          output.push({ type: 'done', reason: 'stop', message: {
+            ...partial, content: [{ type: 'text', text: 'Corrected result' }], stopReason: 'stop' } }); });
+        return output;
+      }
+      if (scenario === 'thinking-end-overflow') {
+        const output = createAssistantMessageEventStream();
+        const partial = { role: 'assistant' as const, content: [],
+          api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+          stopReason: 'pending' as const, usage: { input: 0, output: 0, cacheRead: 0,
+            cacheWrite: 0, totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+        queueMicrotask(() => { output.push({ type: 'start', partial });
+          output.push({ type: 'thinking_end', contentIndex: 0, content: 'x'.repeat(33_000), partial });
           output.push({ type: 'done', reason: 'stop', message: {
             ...partial, content: [{ type: 'text', text: 'Corrected result' }], stopReason: 'stop' } }); });
         return output;

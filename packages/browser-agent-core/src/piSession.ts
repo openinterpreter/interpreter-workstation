@@ -516,15 +516,20 @@ export class BrowserPiAppServerSession {
       const consume = async () => {
         let deltaBytes = 0;
         for await (const event of stream) {
-          if (event.type.startsWith('toolcall_') ||
-              (event.type === 'done' ? event.message.content :
-                event.type === 'error' ? event.error.content : event.partial.content)
-                .some(part => part.type === 'toolCall'))
+          const content = event.type === 'done' ? event.message.content :
+            event.type === 'error' ? event.error.content : event.partial.content;
+          if (event.type.startsWith('toolcall_') || content.some(part => part.type === 'toolCall'))
             throw new BrowserPresentationError('rejected');
-          if (event.type === 'text_delta') {
+          if (event.type === 'text_delta' || event.type === 'thinking_delta') {
             deltaBytes += textEncoder.encode(event.delta).byteLength;
-            if (deltaBytes > MAX_ASSISTANT_TEXT_BYTES) throw new BrowserPresentationError('buffer');
           }
+          // A provider can supply a complete reasoning part without deltas,
+          // or replace a large partial before the final result is read.
+          if (deltaBytes > MAX_ASSISTANT_TEXT_BYTES ||
+              textEncoder.encode(JSON.stringify(content)).byteLength > MAX_ASSISTANT_TEXT_BYTES ||
+              ((event.type === 'text_end' || event.type === 'thinking_end') &&
+                textEncoder.encode(event.content).byteLength > MAX_ASSISTANT_TEXT_BYTES))
+            throw new BrowserPresentationError('buffer');
         }
         return stream.result();
       };
