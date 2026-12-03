@@ -87,6 +87,7 @@ import {
   getCodexService,
   getSteerErrorCode,
   THREAD_LIST_DEFAULTS,
+  SUBAGENT_THREAD_SOURCE_KINDS,
 } from '../../src/lib/codex/service';
 import { GoalRevisionConflictError, goalCasExpectedParams,
   type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
@@ -1463,8 +1464,16 @@ router.get('/threads', async (req: Request, res: Response) => {
     if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length > 2048)) {
       return res.status(400).json({ error: 'Invalid pagination cursor.' });
     }
+    // `sources=subagents` lists only threads spawned by another thread, so a
+    // supervisor's observer can find finished children; the default list
+    // stays the interactive threads shown in the sidebar.
+    const sources = req.query.sources;
+    if (sources !== undefined && sources !== 'subagents') {
+      return res.status(400).json({ error: 'Invalid thread source filter.' });
+    }
     const params = {
       ...THREAD_LIST_DEFAULTS,
+      ...(sources === 'subagents' ? { sourceKinds: SUBAGENT_THREAD_SOURCE_KINDS } : {}),
       archived,
       ...(cursor ? { cursor } : {}),
     };
