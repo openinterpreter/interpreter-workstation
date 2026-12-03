@@ -8,4 +8,4 @@ export { BrowserLocalProjectBackend } from './browserBackend';
 export { IndexedDbPiTranscriptStore, MemoryPiTranscriptStore,
   validatePiTranscript, type BrowserPiTranscriptStore } from './piTranscript';
 export { BrowserPresentationError, type PresentationValidator,
-  type PresentationCandidate } from './presentationGate';
+  type PresentationCandidate, type PresentationCorrectionCategory } from './presentationGate';

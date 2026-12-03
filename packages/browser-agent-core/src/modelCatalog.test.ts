@@ -225,7 +225,26 @@ test('explicit acquisition verifies bytes, persists cache and binds selection pe
     });
     expect((await backend.request(CLIENT_METHOD.interpreterModelList,
       { modelProvider: 'browser' })).data[0]?.id).toBe('model_one');
-    expect((await backend.openSession('model_one')).model.id).toBe('model_one');
+    const sessionOpen = spyOn(BrowserPiAppServerSession, 'open');
+    try {
+      expect((await backend.openSession('model_one')).model.id).toBe('model_one');
+      expect(sessionOpen.mock.calls.at(-1)?.[0].presentationCorrection).toBeUndefined();
+      sessionOpen.mockImplementation(async options => ({ model: options.model,
+        threadId: options.threadId, appServer: {}, stream: () => {}, dispose: () => {},
+      }) as unknown as BrowserPiAppServerSession);
+      const optedBackend = new BrowserLocalProjectBackend('project_one', 'browser', catalog, {
+        threadId: 'thread_opted', tools: [], systemPrompt: '', storage: new MemoryPiTranscriptStore(),
+        presentationValidator: () => ({ accept: true }),
+        presentationCorrection: { enabled: true },
+        load: async () => ({
+          model: { id: 'model_one', name: 'Local model', provider: 'browser', api: 'browser-local',
+            input: ['text'] } as Model<any>, streamFn: () => createAssistantMessageEventStream(),
+        }),
+      });
+      expect((await optedBackend.openSession('model_one')).model.id).toBe('model_one');
+      expect(sessionOpen.mock.calls.at(-1)?.[0].presentationCorrection)
+        .toEqual({ enabled: true });
+    } finally { sessionOpen.mockRestore(); }
     const mismatchedBackend = new BrowserLocalProjectBackend('project_mismatch', 'other', catalog, {
       threadId: 'thread_mismatch', tools: [], systemPrompt: '',
       storage: new MemoryPiTranscriptStore(), load: async () => ({
