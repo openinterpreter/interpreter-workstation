@@ -940,6 +940,8 @@ export class BrowserPiAppServerSession {
         failure instanceof Error && failure.message === 'Browser local model output truncated';
       const passLimit = failure instanceof BrowserModelPassLimitError;
       const contextOverflow = this.contextOverflowReached || failure instanceof BrowserContextOverflowError;
+      const rejected = this.presentationGated && failure instanceof BrowserPresentationError &&
+        failure.code === 'rejected';
       if (!cleanStoppedJournal && (expired || this.stoppedTurn === turnId || completedTools.length)) {
         // A provider can ignore abort, a later output can fail validation, or
         // the final save can fail. None may erase earlier committed tool results.
@@ -957,7 +959,8 @@ export class BrowserPiAppServerSession {
           if (!expired && this.stoppedTurn !== turnId && !saving && this.storage) {
             // Seal the completed-tool journal as FAILED, not user-interrupted.
             const failedTurns = { ...this.failedTurns,
-              [turnId]: truncated ? 'truncated' as const : passLimit ? 'model-pass-limit' as const :
+              [turnId]: rejected ? 'rejected' as const : truncated ? 'truncated' as const :
+                passLimit ? 'model-pass-limit' as const :
                 contextOverflow ? 'context-overflow' as const : 'failed' as const };
             const next: BrowserPiTranscript = { version: 1, projectId: this.projectId,
               threadId: this.threadId, revision: this.revision + 1, messages: journalMessages,
@@ -975,7 +978,8 @@ export class BrowserPiAppServerSession {
               this.#presentationCorrections = next.presentationCorrections ?? {};
           }
           if (!expired && this.stoppedTurn !== turnId && !saving && !this.storage)
-            this.failedTurns = { ...this.failedTurns, [turnId]: truncated ? 'truncated' :
+            this.failedTurns = { ...this.failedTurns, [turnId]: rejected ? 'rejected' :
+              truncated ? 'truncated' :
               passLimit ? 'model-pass-limit' : contextOverflow ? 'context-overflow' : 'failed' };
           const replacement = this.newAgent();
           replacement.state.messages = journalMessages;
@@ -994,8 +998,6 @@ export class BrowserPiAppServerSession {
         // partial tool trace that a later reload mistakes for an interruption.
         try {
           await journalWrites;
-          const rejected = this.presentationGated && failure instanceof BrowserPresentationError &&
-            failure.code === 'rejected';
           const previous: BrowserPiTranscript = { version: 1, projectId: this.projectId,
             threadId: this.threadId, revision: this.revision + 1,
             messages: rejected ? journalMessages : priorMessages,
