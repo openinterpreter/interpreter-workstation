@@ -4,8 +4,12 @@ import type { BrowserPiTranscript } from './piTranscript';
 
 export type PresentationFailure = 'capability' | 'busy' | 'rejected' | 'timeout' |
   'buffer' | 'storage-unavailable' | 'incomplete';
+/** Closed set of non-content reasons safe to pass to one isolated correction. */
+export type PresentationCorrectionCategory = 'unit-claim' | 'numeric-claim' | 'format';
+const correctionCategories = new Set<string>(['unit-claim', 'numeric-claim', 'format']);
 export class BrowserPresentationError extends Error {
-  constructor(readonly code: PresentationFailure) {
+  constructor(readonly code: PresentationFailure,
+    readonly correctionCategory?: PresentationCorrectionCategory) {
     super(`Browser presentation ${code}`);
     this.name = 'BrowserPresentationError';
   }
@@ -104,7 +108,9 @@ export async function validatePresentation(validator: PresentationValidator,
     });
     const result = await Promise.race([Promise.resolve().then(() => validator(candidate)), expiry]);
     if (signal?.aborted) throw new BrowserPresentationError('timeout');
-    if (result?.accept !== true) throw new BrowserPresentationError('rejected');
+    if (result?.accept !== true) throw new BrowserPresentationError('rejected',
+      result && 'reason' in result && correctionCategories.has(result.reason)
+        ? result.reason as PresentationCorrectionCategory : undefined);
   } catch (error) {
     if (error instanceof BrowserPresentationError) throw error;
     throw new BrowserPresentationError('rejected');

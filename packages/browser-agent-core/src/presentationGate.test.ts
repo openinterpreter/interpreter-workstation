@@ -115,6 +115,174 @@ const options = { projectId: 'gate_project', threadId: 'gate_thread',
   model, systemPrompt: '', tools: [], streamFn };
 const request = { workspacePath: 'browser-project:gate_project', message: 'Explain' };
 
+test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
+  'context-overflow'] as const)(
+  'opt-in correction %s keeps rejected output hidden and tools single-execution', async scenario => {
+  class AmbiguousStore extends DurableTestStore {
+    override async compareAndSwapTerminal(value: BrowserPiTranscript, revision: number,
+      signal?: AbortSignal): Promise<void> {
+      if (Object.keys(value.presentationRuns ?? {}).length) return new Promise(() => {});
+      return super.compareAndSwapTerminal(value, revision, signal);
+    }
+  }
+  class MismatchedJournalStore extends DurableTestStore {
+    private reads = 0;
+    override async read(projectId: string, threadId: string) {
+      const value = await super.read(projectId, threadId);
+      return ++this.reads === 3 && value ? { ...value, revision: value.revision + 1 } : value;
+    }
+  }
+  const store = scenario === 'ambiguous-cas' ? new AmbiguousStore() :
+    scenario === 'mismatched-journal' ? new MismatchedJournalStore() :
+    new IndexedDbPiTranscriptStore(`browser-correction-${crypto.randomUUID()}`);
+  const notices: AppServerNotification[] = [];
+  const contexts: Array<{ roles: string[]; toolCount: number; toolChoice: unknown }> = [];
+  const correctionInputs: string[] = [];
+  let modelCalls = 0;
+  let executions = 0;
+  let validations = 0;
+  let session!: BrowserPiAppServerSession;
+  const emit = (text: string, tool = false) => {
+    const output = createAssistantMessageEventStream();
+    const message = { role: 'assistant' as const,
+      content: tool ? [{ type: 'toolCall' as const, id: 'one', name: 'measure', arguments: {} }] :
+        [{ type: 'text' as const, text }], api: model.api, provider: model.provider,
+      model: model.id, timestamp: Date.now(), stopReason: tool ? 'toolUse' as const : 'stop' as const,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    queueMicrotask(() => { output.push({ type: 'start', partial: message });
+      output.push({ type: 'done', reason: message.stopReason, message }); });
+    return output;
+  };
+  const settings = { ...options, projectId: 'correction_project', threadId: 'correction_thread',
+    timeoutMs: scenario === 'ambiguous-cas' ? 100 : 10_000,
+    model: { ...model, contextWindow: scenario === 'context-overflow' ? 2120 : 4096 },
+    tools: [{ name: 'measure', label: 'Measure', description: 'measure',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => { executions++; return {
+        content: [{ type: 'text' as const, text: 'Verified measurement' }], details: null }; } }],
+    presentationValidator: (candidate: PresentationCandidate) => {
+      validations++;
+      return candidate.answer === 'Corrected result' ? { accept: true as const } :
+        { accept: false as const, reason: 'unit-claim' };
+    },
+    presentationCorrection: { enabled: true as const },
+    streamFn: ((_model: unknown, context: { messages: Array<{ role: string }> },
+      config?: { toolChoice?: unknown }) => {
+      modelCalls++;
+      if (modelCalls === 3) correctionInputs.push(JSON.stringify(context.messages));
+      contexts.push({ roles: context.messages.map(message => message.role),
+        toolCount: context.messages[0]?.role === 'system' ?
+          (context.messages[0] as { toolsAdded?: unknown[] }).toolsAdded?.length ?? 0 : 0,
+        toolChoice: config?.toolChoice });
+      if (modelCalls === 3 && scenario === 'cancel') {
+        const pending = createAssistantMessageEventStream();
+        queueMicrotask(() => session.stop({ threadId: settings.threadId }));
+        return pending;
+      }
+      return modelCalls === 1 ? emit('', true) : modelCalls === 2 ?
+        emit('Unverified number 25 mmol') : emit('Corrected result');
+    }) as StreamFn,
+  };
+  session = await BrowserPiAppServerSession.open(settings, store);
+  session.subscribeNotifications(n => notices.push(n));
+  try {
+    await session.send({ workspacePath: 'browser-project:correction_project', message: 'Measure once' });
+    expect(modelCalls).toBe(scenario === 'mismatched-journal' ||
+      scenario === 'context-overflow' ? 2 : 3);
+    expect(executions).toBe(1);
+    if (scenario === 'context-overflow') {
+      expect(validations).toBe(1);
+      expect(JSON.stringify(notices)).toContain('browserContextOverflow');
+    }
+    if (scenario !== 'mismatched-journal' && scenario !== 'context-overflow') {
+      expect(contexts[2]?.roles[contexts[2].roles.length - 1]).toBe('toolResult');
+      expect(contexts[2]?.toolCount).toBe(0);
+      expect(contexts[2]?.toolChoice).toBe('none');
+    }
+    expect(JSON.stringify(notices)).not.toContain('Unverified number');
+    expect(correctionInputs.join('')).not.toContain('Unverified number');
+    if (scenario !== 'success') expect(JSON.stringify(notices)).not.toContain('Corrected result');
+    if (scenario === 'ambiguous-cas') {
+      expect(JSON.stringify(notices)).toContain('browserPresentation:storage-unavailable');
+      expect(() => session.historyThread()).toThrow();
+    } else {
+      expect(JSON.stringify(session.historyThread())).not.toContain('Unverified number');
+      if (scenario === 'cancel') expect(session.historyThread().turns[0].status)
+        .not.toBe('completed');
+    }
+    expect(JSON.stringify(await IndexedDbPiTranscriptStore.prototype.read.call(store,
+      settings.projectId, settings.threadId)))
+      .not.toContain('Unverified number');
+    if (scenario === 'success') {
+      const restored = await BrowserPiAppServerSession.open(settings, store);
+      try { expect(restored.historyThread().turns[0].status).toBe('completed'); }
+      finally { restored.dispose(); }
+    }
+  } finally { session.dispose(); }
+});
+
+test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
+  'default-off'] as const)(
+  'correction fails closed for %s without leaking rejected content', async scenario => {
+  const store = new IndexedDbPiTranscriptStore(`browser-correction-negative-${crypto.randomUUID()}`);
+  const projectId = `correction_${scenario.replace('-', '_')}`;
+  const notices: AppServerNotification[] = [];
+  let calls = 0;
+  let executed = 0;
+  const complete = (content: Array<{ type: 'text'; text: string } | {
+    type: 'toolCall'; id: string; name: string; arguments: Record<string, unknown> }>,
+    stopReason: 'stop' | 'toolUse') => {
+    const output = createAssistantMessageEventStream();
+    const message = { role: 'assistant' as const, content, api: model.api,
+      provider: model.provider, model: model.id, timestamp: Date.now(), stopReason,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    queueMicrotask(() => { output.push({ type: 'start', partial: message });
+      output.push({ type: 'done', reason: stopReason, message }); });
+    return output;
+  };
+  const settings = { ...options, projectId, threadId: 'correction_thread',
+    model: { ...model, contextWindow: 8192 },
+    tools: [{ name: 'measure', label: 'Measure', description: 'measure',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => { executed++; return { content: [{ type: 'text' as const,
+        text: 'Verified result' }], details: null }; } }],
+    ...(scenario === 'default-off' ? {} : { presentationCorrection: { enabled: true as const } }),
+    presentationValidator: () => ({ accept: false as const,
+      reason: scenario === 'unrecognized-category' ? 'Private rejected answer text' : 'unit-claim' }),
+    streamFn: (() => {
+      calls++;
+      if (scenario === 'no-result' && calls === 1) return complete([
+        { type: 'text', text: 'Unverified number 25' }], 'stop');
+      if (calls === 1) return complete([{ type: 'toolCall', id: 'call_one',
+        name: 'measure', arguments: {} }], 'toolUse');
+      if (calls === 2) return complete([{ type: 'text',
+        text: 'Unverified number 25' }], 'stop');
+      return scenario === 'tool' ? complete([{ type: 'toolCall', id: 'call_two',
+        name: 'measure', arguments: {} }], 'toolUse') :
+        complete([{ type: 'text', text: scenario === 'overflow' ? 'x'.repeat(33_000) :
+          'Still unverified' }], 'stop');
+    }) as StreamFn,
+  };
+  const session = await BrowserPiAppServerSession.open(settings, store);
+  session.subscribeNotifications(n => notices.push(n));
+  try {
+    await session.send({ workspacePath: `browser-project:${projectId}`, message: 'Measure' });
+    expect(executed).toBe(scenario === 'no-result' ? 0 : 1);
+    expect(calls).toBe(scenario === 'no-result' ? 1 :
+      scenario === 'unrecognized-category' || scenario === 'default-off' ? 2 : 3);
+    expect(JSON.stringify(notices)).not.toContain('Unverified number');
+    expect(JSON.stringify(session.historyThread())).not.toContain('Unverified number');
+    expect(session.historyThread().turns[0].status).not.toBe('completed');
+    const stored = await store.read(projectId, settings.threadId);
+    expect(JSON.stringify(stored)).not.toContain('Unverified number');
+    const restored = await BrowserPiAppServerSession.open(settings, store);
+    try { expect(JSON.stringify(restored.historyThread())).not.toContain('Unverified number'); }
+    finally { restored.dispose(); }
+  } finally { session.dispose(); }
+});
+
 test('repeated gated turns bound only model input while validator and reloaded history keep every turn', async () => {
   const store = new IndexedDbPiTranscriptStore(`browser-context-gate-${crypto.randomUUID()}`);
   const modelInputs: string[][] = [];

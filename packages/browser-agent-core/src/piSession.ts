@@ -1,5 +1,5 @@
 import { Agent, type AgentEvent, type AgentMessage, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
-import type { Model } from '@earendil-works/pi-ai';
+import { normalizeContext, type Message, type Model } from '@earendil-works/pi-ai';
 import type { StreamRequestBody, StopRequestBody } from '../../../src/lib/codex/api-types';
 import type { SseStreamEvent } from '../../../src/lib/codex/event-mapper';
 import type { AppServerNotification } from '../../../src/lib/codex/protocol';
@@ -11,7 +11,7 @@ import { IndexedDbPiTranscriptStore, isReviewedPersistentStore, isReviewedTestSt
 import { projectPiHistory } from './piHistory';
 import type { BrowserLocalModelCatalog } from './modelCatalog';
 import { BrowserPresentationError, presentationCandidate, transcriptDigest,
-  validatePresentation, type PresentationValidator } from './presentationGate';
+  validatePresentation, type PresentationValidator, type PresentationCorrectionCategory } from './presentationGate';
 import { boundBrowserModelContext, BrowserContextOverflowError } from './contextBudget';
 
 /** Browser transport of the *existing* app-server stream, not an alternate chat protocol. */
@@ -33,6 +33,8 @@ export type BrowserPiSessionOptions = {
   onDispose?: () => void;
   /** Opt-in: nothing assistant/tool authored becomes visible before durable validation. */
   presentationValidator?: PresentationValidator;
+  /** Gated only: allow exactly one isolated final-only correction after a fixed rejection category. */
+  presentationCorrection?: { enabled: true };
 };
 
 const identity = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -107,6 +109,7 @@ export class BrowserPiAppServerSession {
   private interruptedTurnIds: string[] = [];
   private failedTurns: Record<string, 'failed' | 'truncated' | 'storage' | 'rejected' | 'model-pass-limit' | 'context-overflow'> = {};
   private readonly agentOptions: BrowserPiSessionOptions;
+  private readonly correctionEnabled: boolean;
   private readonly validatedTurns = new Set<string>();
   private unverifiedHistory = false;
   private presentationRuns: Record<string, string> = {};
@@ -156,6 +159,9 @@ export class BrowserPiAppServerSession {
     this.threadId = options.threadId;
     // A caller may reuse or mutate its options object after opening a session.
     this.agentOptions = { ...options };
+    this.correctionEnabled = options.presentationCorrection?.enabled === true;
+    if (this.correctionEnabled && !options.presentationValidator)
+      throw new BrowserPresentationError('capability');
     this.storage = options.storage;
     if (options.onEvent) this.listeners.add(options.onEvent);
     this.maxTurns = options.maxTurns ?? 32;
@@ -472,6 +478,47 @@ export class BrowserPiAppServerSession {
     }
   }
 
+  /** No Agent.prompt, synthetic user, tool execution, or publication in this isolated pass. */
+  private async correctFinalOnly(journal: AgentMessage[], category: PresentationCorrectionCategory,
+    signal: AbortSignal, deadline: Promise<never>, interrupted: Promise<never>): Promise<AgentMessage> {
+    const lastResult = journal[journal.length - 1];
+    if (!this.correctionEnabled || lastResult?.role !== 'toolResult' || lastResult.isError ||
+        !this.knownDurableDigest) throw new BrowserPresentationError('rejected');
+    // A successful write promise alone is not proof that this is the tool
+    // result in the committed journal. Compare exact durable bytes before
+    // using the result for another model pass.
+    const durable = await Promise.race([this.readTranscript(), deadline, interrupted]);
+    if (!durable || durable.revision !== this.revision ||
+        transcriptDigest(durable) !== this.knownDurableDigest ||
+        JSON.stringify(durable.messages) !== JSON.stringify(journal))
+      throw new BrowserPresentationError('storage-unavailable');
+    if (++this.modelCalls > 8) throw new BrowserModelPassLimitError('Browser model pass budget reached');
+    const instruction = `\nFinal-only correction category: ${category}. Use only verified tool results. Do not call tools. Make no unverified numeric or unit claims.`;
+    const original = journal[0];
+    if (original?.role !== 'system' || typeof original.content !== 'string')
+      throw new BrowserPresentationError('incomplete');
+    const prompt = original.content + instruction;
+    const contextMessages = journal.map((message, index) => index === 0 ?
+      { ...original, content: prompt, toolsAdded: [] } : message) as AgentMessage[];
+    let bounded: AgentMessage[];
+    try { bounded = boundBrowserModelContext(contextMessages, {
+      contextWindow: this.agentOptions.model.contextWindow, maxTokens: this.agentOptions.model.maxTokens,
+      systemPrompt: prompt, tools: [] }); }
+    catch (error) { if (error instanceof BrowserContextOverflowError) throw error;
+      throw new BrowserPresentationError('incomplete'); }
+    const stream = await Promise.race([Promise.resolve(this.agentOptions.streamFn(this.agentOptions.model,
+      normalizeContext({ messages: bounded as Message[] }), { signal, toolChoice: 'none' })),
+    deadline, interrupted]);
+    const answer = await Promise.race([stream.result(), deadline, interrupted]);
+    if (signal.aborted) throw new BrowserPresentationError('timeout');
+    if (answer.stopReason !== 'stop' || answer.content.some(part => part.type === 'toolCall') ||
+        !answer.content.some(part => part.type === 'text' && !!part.text.trim()))
+      throw new BrowserPresentationError('rejected');
+    if (textEncoder.encode(JSON.stringify(answer.content)).byteLength > MAX_ASSISTANT_TEXT_BYTES)
+      throw new BrowserPresentationError('buffer');
+    return answer;
+  }
+
   async send(request: StreamRequestBody, signal?: AbortSignal): Promise<string> {
     if (this.unavailableReason) throw this.presentationGated
       ? this.unavailablePresentationError() : new Error(this.unavailableReason);
@@ -705,10 +752,22 @@ export class BrowserPiAppServerSession {
         if (this.agentOptions.presentationValidator)
           projectedTurn = projected.turns.find(turn => turn.id === turnId);
         if (this.agentOptions.presentationValidator) {
-          const candidate = presentationCandidate(next, priorMessages.length, next.messages.length,
-            assistantId, priorRevision);
-          await Promise.race([validatePresentation(this.agentOptions.presentationValidator,
-            candidate, writeAbort.signal), deadline, interrupted]);
+          const validateNext = () => Promise.race([validatePresentation(this.agentOptions.presentationValidator!,
+            presentationCandidate(next, priorMessages.length, next.messages.length,
+              assistantId, priorRevision), writeAbort.signal), deadline, interrupted]);
+          try { await validateNext(); }
+          catch (error) {
+            if (!(error instanceof BrowserPresentationError) || error.code !== 'rejected' ||
+                !error.correctionCategory || !this.correctionEnabled || !completedTools.length)
+              throw error;
+            const correctedFinal = await this.correctFinalOnly(journalMessages, error.correctionCategory,
+              writeAbort.signal, deadline, interrupted);
+            next.messages = [...journalMessages, correctedFinal];
+            await validateNext();
+            projectedTurn = projectPiHistory(this.projectId, this.threadId, this.model.provider,
+              this.model.id, next.messages, next.interruptedTurnIds, next.failedTurns)
+              .turns.find(turn => turn.id === turnId);
+          }
           if (this.pendingOverflow) throw new BrowserPresentationError('buffer');
         }
         if (completedTools.length && this.agentOptions.presentationValidator) {

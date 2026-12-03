@@ -72,6 +72,18 @@ storage, and notification publication. The gated session does not expose its
 mutable Pi agent; callers use the app-server request and subscription surface.
 Reload revalidates complete turns, while provisional journals remain incomplete
 and hidden. With no validator the original presentation behavior is unchanged.
+An independently opt-in `presentationCorrection: { enabled: true }` on a gated
+session permits one final-only model pass after a validator rejects with exactly
+one of the fixed non-content reasons `unit-claim`, `numeric-claim`, or `format`.
+Only a durably read-back successful final tool result is eligible. The isolated
+pass supplies the last verified tool result and a fixed category instruction,
+but no rejected text, tools or synthetic user message. Any attempted tool call,
+second rejection, context/output limit, cancellation or uncertain storage
+fails closed; the final answer remains hidden until revalidation and terminal
+CAS readback. The option is off by default, and hosts must explicitly map their
+domain validation failures to a fixed category rather than passing arbitrary
+reason prose. This is not a general autonomous retry or a relaxation of the
+validator; the embedding host still owns domain rules.
 This protects an application's presentation paths from its own unverified
 output; it is not a defense against hostile JavaScript running in the same realm.
 Only exact IndexedDB store instances carry the durable capability; subclasses
