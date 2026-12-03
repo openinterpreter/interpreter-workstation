@@ -506,17 +506,37 @@ export class BrowserPiAppServerSession {
       systemPrompt: prompt, tools: [] }); }
     catch (error) { if (error instanceof BrowserContextOverflowError) throw error;
       throw new BrowserPresentationError('incomplete'); }
-    const stream = await Promise.race([Promise.resolve(this.agentOptions.streamFn(this.agentOptions.model,
-      normalizeContext({ messages: bounded as Message[] }), { signal, toolChoice: 'none' })),
-    deadline, interrupted]);
-    const answer = await Promise.race([stream.result(), deadline, interrupted]);
-    if (signal.aborted) throw new BrowserPresentationError('timeout');
-    if (answer.stopReason !== 'stop' || answer.content.some(part => part.type === 'toolCall') ||
-        !answer.content.some(part => part.type === 'text' && !!part.text.trim()))
-      throw new BrowserPresentationError('rejected');
-    if (textEncoder.encode(JSON.stringify(answer.content)).byteLength > MAX_ASSISTANT_TEXT_BYTES)
-      throw new BrowserPresentationError('buffer');
-    return answer;
+    const correctionAbort = new AbortController();
+    const abort = () => correctionAbort.abort();
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      const stream = await Promise.race([Promise.resolve(this.agentOptions.streamFn(this.agentOptions.model,
+        normalizeContext({ messages: bounded as Message[] }),
+        { signal: correctionAbort.signal, toolChoice: 'none' })), deadline, interrupted]);
+      const consume = async () => {
+        let deltaBytes = 0;
+        for await (const event of stream) {
+          if (event.type.startsWith('toolcall_') ||
+              (event.type === 'done' ? event.message.content :
+                event.type === 'error' ? event.error.content : event.partial.content)
+                .some(part => part.type === 'toolCall'))
+            throw new BrowserPresentationError('rejected');
+          if (event.type === 'text_delta') {
+            deltaBytes += textEncoder.encode(event.delta).byteLength;
+            if (deltaBytes > MAX_ASSISTANT_TEXT_BYTES) throw new BrowserPresentationError('buffer');
+          }
+        }
+        return stream.result();
+      };
+      const answer = await Promise.race([consume(), deadline, interrupted]);
+      if (signal.aborted) throw new BrowserPresentationError('timeout');
+      if (answer.stopReason !== 'stop' ||
+          !answer.content.some(part => part.type === 'text' && !!part.text.trim()))
+        throw new BrowserPresentationError('rejected');
+      if (textEncoder.encode(JSON.stringify(answer.content)).byteLength > MAX_ASSISTANT_TEXT_BYTES)
+        throw new BrowserPresentationError('buffer');
+      return answer;
+    } finally { correctionAbort.abort(); signal.removeEventListener('abort', abort); }
   }
 
   async send(request: StreamRequestBody, signal?: AbortSignal): Promise<string> {

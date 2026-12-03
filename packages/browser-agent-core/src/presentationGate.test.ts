@@ -223,7 +223,7 @@ test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
 });
 
 test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
-  'default-off'] as const)(
+  'default-off', 'transient-tool'] as const)(
   'correction fails closed for %s without leaking rejected content', async scenario => {
   const store = new IndexedDbPiTranscriptStore(`browser-correction-negative-${crypto.randomUUID()}`);
   const projectId = `correction_${scenario.replace('-', '_')}`;
@@ -249,8 +249,10 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
       execute: async () => { executed++; return { content: [{ type: 'text' as const,
         text: 'Verified result' }], details: null }; } }],
     ...(scenario === 'default-off' ? {} : { presentationCorrection: { enabled: true as const } }),
-    presentationValidator: () => ({ accept: false as const,
-      reason: scenario === 'unrecognized-category' ? 'Private rejected answer text' : 'unit-claim' }),
+    presentationValidator: (candidate: PresentationCandidate) =>
+      candidate.answer === 'Corrected result' ? { accept: true as const } :
+        { accept: false as const,
+          reason: scenario === 'unrecognized-category' ? 'Private rejected answer text' : 'unit-claim' },
     streamFn: (() => {
       calls++;
       if (scenario === 'no-result' && calls === 1) return complete([
@@ -259,6 +261,20 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
         name: 'measure', arguments: {} }], 'toolUse');
       if (calls === 2) return complete([{ type: 'text',
         text: 'Unverified number 25' }], 'stop');
+      if (scenario === 'transient-tool') {
+        const output = createAssistantMessageEventStream();
+        const partial = { role: 'assistant' as const,
+          content: [{ type: 'toolCall' as const, id: 'call_two', name: 'measure', arguments: {} }],
+          api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+          stopReason: 'pending' as const, usage: { input: 0, output: 0, cacheRead: 0,
+            cacheWrite: 0, totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+        queueMicrotask(() => { output.push({ type: 'start', partial });
+          output.push({ type: 'toolcall_start', contentIndex: 0, partial });
+          output.push({ type: 'done', reason: 'stop', message: {
+            ...partial, content: [{ type: 'text', text: 'Corrected result' }], stopReason: 'stop' } }); });
+        return output;
+      }
       return scenario === 'tool' ? complete([{ type: 'toolCall', id: 'call_two',
         name: 'measure', arguments: {} }], 'toolUse') :
         complete([{ type: 'text', text: scenario === 'overflow' ? 'x'.repeat(33_000) :
