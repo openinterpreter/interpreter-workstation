@@ -51,6 +51,37 @@ describe('thread list HTTP', () => {
     } finally { service.listThreads = original; }
   });
 
+  test('sources=subagents lists only spawned threads; any other source filter is refused', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    const calls: v2.ThreadListParams[] = [];
+    const child = { id: 'child', parentThreadId: 'parent',
+      source: { subAgent: { thread_spawn: { parent_thread_id: 'parent', depth: 1, agent_path: '/root/worker',
+        agent_nickname: 'Worker', agent_role: null } } }, agentNickname: 'Worker' } as unknown as v2.Thread;
+    service.listThreads = async (params) => {
+      calls.push(params!);
+      return params?.sourceKinds?.includes('subAgent') ? { data: [child], nextCursor: 'next' } : page(['top']);
+    };
+    try {
+      const result = await request(app).get('/api/agent/threads?sources=subagents&cursor=c1');
+      expect(result.status).toBe(200);
+      // Parent identity and spawn source pass through unchanged.
+      expect(result.body).toEqual({ data: [child], nextCursor: 'next' });
+      expect(calls[0]).toMatchObject({ sourceKinds: ['subAgent', 'subAgentReview', 'subAgentCompact',
+        'subAgentThreadSpawn', 'subAgentOther'], modelProviders: [], archived: false, cursor: 'c1',
+        useStateDbOnly: true });
+      const defaultList = await request(app).get('/api/agent/threads');
+      expect(defaultList.body).toEqual({ data: [{ id: 'top' }], nextCursor: null });
+      expect(calls[1]!.sourceKinds).toEqual(['vscode', 'appServer']);
+      expect(calls[1]!.sourceKinds!.some((kind) => kind.startsWith('subAgent'))).toBe(false);
+      for (const bad of ['all', 'vscode', '']) {
+        const refused = await request(app).get(`/api/agent/threads?sources=${bad}`);
+        expect(refused.status).toBe(400);
+      }
+      expect(calls).toHaveLength(2);
+    } finally { service.listThreads = original; }
+  });
+
   test('DB pages preserve source kinds, providers, sort, archive filter and cursor', async () => {
     const service = getCodexService();
     const original = service.listThreads;
