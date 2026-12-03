@@ -261,12 +261,21 @@ export function nextGoalInputCustodyRetry(prior: GoalInputCustodyRetry | undefin
     nextAttemptAt: new Date(now + outcomeRetryDelayMs(attemptCount)).toISOString(), deadlineAt,
     failure, goal: { ...goal }, ...(exhausted && { exhaustedAt: at }) };
 }
+/** The record as of `now`: exhausted once its deadline has passed or its
+ * attempts are used up, so a late pass (after a restart beyond the
+ * deadline) sends the terminal notice without another custody read. */
+export function expireGoalInputCustodyRetry(retry: GoalInputCustodyRetry, now: number): GoalInputCustodyRetry {
+  if (retry.exhaustedAt || (now < Date.parse(retry.deadlineAt) &&
+      retry.attemptCount < GOAL_INPUT_CUSTODY_MAX_ATTEMPTS)) return retry;
+  return { ...retry, goal: { ...retry.goal }, exhaustedAt: new Date(now).toISOString() };
+}
 /** Whether an admitted input's Goal check may run now: never after its
  * terminal notice, and before exhaustion not until its next attempt time. */
 export function goalInputCustodyDue(retry: GoalInputCustodyRetry | undefined, now: number): boolean {
   if (!retry) return true;
   if (retry.noticedAt) return false;
-  return retry.exhaustedAt !== undefined || Date.parse(retry.nextAttemptAt) <= now;
+  return retry.exhaustedAt !== undefined || Date.parse(retry.nextAttemptAt) <= now ||
+    Date.parse(retry.deadlineAt) <= now;
 }
 type GoalResumeAttempt = { threadId: string; goalId: string; inputKey: string; at: number } & GoalInputIntent;
 type State = { sources: WakeSource[]; events: WakeEvent[]; goalResumeAttempts?: GoalResumeAttempt[] };
@@ -1007,10 +1016,18 @@ export class WakeSources {
         attempt.phase = 'rejected';
         await this.save();
       }),
-      custodyRetry: async () => {
-        const retry = this.goalInputEvent(admission)?.goalInputCustodyRetry;
-        return retry ? { ...retry, goal: { ...retry.goal } } : undefined;
-      },
+      custodyRetry: () => this.exclusive(async () => {
+        const event = this.goalInputEvent(admission);
+        const prior = event?.goalInputCustodyRetry;
+        if (!event || !prior) return undefined;
+        // Exhaustion is decided before any read, and persisted before the notice.
+        const retry = expireGoalInputCustodyRetry(prior, Date.now());
+        if (retry !== prior) {
+          event.goalInputCustodyRetry = retry;
+          await this.save();
+        }
+        return { ...retry, goal: { ...retry.goal } };
+      }),
       custodyFailed: (failure, goal) => this.exclusive(async () => {
         const event = this.goalInputEvent(admission);
         if (!event) throw new Error('Goal input admission unavailable');

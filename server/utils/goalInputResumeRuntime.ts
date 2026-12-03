@@ -21,7 +21,8 @@ export type GoalInputResumeDeps = {
 type CustodyNotice = { failure: GoalInputCustodyFailure; attempts: number };
 type StoppedStatus = NonNullable<GoalInputIntent['goalStatus']>;
 
-function observedGoal(admission: GoalInputAdmission, intent: GoalInputIntent) {
+function observedGoal(admission: GoalInputAdmission,
+  intent: Pick<GoalInputIntent, 'goalCreatedAt' | 'goalUpdatedAt'>) {
   return { threadId: admission.threadId, createdAt: intent.goalCreatedAt,
     updatedAt: intent.goalUpdatedAt } as NonNullable<Read['goal']>;
 }
@@ -85,8 +86,9 @@ export async function resumeBlockedGoalOnInput(admission: GoalInputAdmission,
     if (existing.phase !== 'rejected') await noticeIntent(admission, existing, deps);
     return true;
   }
-  // An exhausted custody retry makes no native read: it only owes its one
-  // notice, and stays pending (never resumed, never dropped) after it.
+  // An exhausted custody retry (attempts used up or deadline passed, decided
+  // by the ledger before any read) makes no native read: it only owes its
+  // one notice, and stays pending (never resumed, never dropped) after it.
   const retry = await ledger.custodyRetry();
   if (retry?.noticedAt) return false;
   if (retry?.exhaustedAt) {

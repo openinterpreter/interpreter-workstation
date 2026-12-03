@@ -104,8 +104,11 @@ attempt and deadline, kept in `wake-sources.json` across restarts) after 1, 2,
 4 and 8 minutes and then every 15 minutes. After 12 reads, or 6 hours from the
 first failure, it stops reading and records one `resume_custody_unknown`
 notice for the Goal's assigner naming the input, the failure class and the
-attempt count; the Goal stays as it was and the input stays delivered. A
-later readable custody clears the record. Usage-limited
+attempt count; the Goal stays as it was and the input stays delivered. The
+deadline is checked before every read, so a pass after a restart beyond it
+sends that notice without reading custody. Before exhaustion, a readable
+custody clears the record; after the terminal notice the record stays, no
+further read is made, and the input remains delivered as it was. Usage-limited
 Goals are found again at startup from threads with wake sources or recent
 senders. Each poll and attempt is logged with a `[usage-resume]` prefix.
 

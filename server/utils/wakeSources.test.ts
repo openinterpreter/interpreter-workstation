@@ -214,6 +214,75 @@ describe('durable thread wake sources', () => {
     } finally { setSystemTime(); await wake?.stop(); await rm(root, { recursive: true, force: true }); }
   });
 
+  test('a persisted custody retry past its deadline is noticed once after restart without a read', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-goal-custody-deadline-'));
+    const receipts: string[] = [];
+    let custodyReads = 0;
+    let goalReads = 0;
+    let resumes = 0;
+    const notices: unknown[] = [];
+    const native: WakeNative = {
+      inspect: async () => ({ activeTurnId: 'turn-1', messages: [], clientIds: [...receipts],
+        clientTurns: receipts.map(clientId => ({ clientId, turnId: 'turn-1' })) }),
+      steer: async (_thread, _turn, _message, clientId) => {
+        if (clientId) receipts.push(clientId);
+        return 'turn-1';
+      },
+      start: async () => { throw Error('a live turn must be steered'); },
+      onGoalInput: (admission, ledger) => resumeBlockedGoalOnInput(admission, ledger, {
+        read: async () => { goalReads++; return { goal: { threadId: 'thread-1', status: 'blocked',
+          objective: 'test', tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 2 },
+        revision: { goalId: 'goal-1', status: 'blocked', missionRevision: 1, lifecycleRevision: 3 } }; },
+        custody: async () => {
+          custodyReads++;
+          if (custodyReads === 1) throw Error('native custody unavailable');
+          return { status: 'active', lastTurnId: 'turn-1', lastTurnStatus: 'inProgress',
+            queuedSubmissionCount: 0 } as never;
+        },
+        resume: async () => { resumes++; throw Error('unexpected resume'); },
+        notice: async (_admission, _goal, _revision, reason, _updatedAt, _stopped, custody) => {
+          notices.push({ reason, custody });
+        },
+      }),
+    };
+    const event = () => wake!.find('thread-1', THREAD_INPUT_SOURCE, 'custody-deadline');
+    let wake: WakeSources | undefined;
+    try {
+      wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+      await wake.initialize();
+      await wake.ingest('thread-1', THREAD_INPUT_SOURCE, 'custody-deadline', 'text');
+      await wake.tick(); await wake.tick();
+      await settle(() => !!event()?.goalInputCustodyRetry);
+      await wake.stop();
+      const saved = JSON.parse(await readFile(path.join(root, 'wake-sources.json'), 'utf8')) as
+        { events: WakeEvent[] };
+      const retry = saved.events.find(item => item.eventId === 'custody-deadline')!.goalInputCustodyRetry!;
+      expect(retry).toMatchObject({ attemptCount: 1, failure: 'read_failed' });
+      expect(retry.exhaustedAt).toBeUndefined();
+      expect(custodyReads).toBe(1);
+      // The host is down past the deadline; custody would now read as live.
+      setSystemTime(new Date(Date.parse(retry.deadlineAt) + 60_000));
+      wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+      await wake.initialize();
+      await settle(() => !!event()?.goalInputCustodyRetry?.noticedAt);
+      expect(custodyReads).toBe(1);
+      expect(goalReads).toBe(1);
+      expect(resumes).toBe(0);
+      expect(notices).toEqual([{ reason: 'resume_custody_unknown',
+        custody: { failure: 'read_failed', attempts: 1 } }]);
+      expect(event()?.status).toBe('admitted');
+      expect(event()?.goalInputPending).toBe(true);
+      // A further pass sends no second notice.
+      await wake.stop();
+      wake = new WakeSources(native, root, 30_000, { ...MANUAL, retryMs: 0 });
+      await wake.initialize();
+      await wake.tick();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(custodyReads).toBe(1);
+      expect(notices).toHaveLength(1);
+    } finally { setSystemTime(); await wake?.stop(); await rm(root, { recursive: true, force: true }); }
+  });
+
   test('an unknown Goal custody is retried on backoff across restarts and noticed once', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'wake-goal-custody-bound-'));
     const receipts: string[] = [];

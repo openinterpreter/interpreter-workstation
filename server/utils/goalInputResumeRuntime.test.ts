@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { resumeBlockedGoalOnInput, type GoalInputResumeDeps } from './goalInputResumeRuntime';
-import { GOAL_INPUT_CUSTODY_DEADLINE_MS, GOAL_INPUT_CUSTODY_MAX_ATTEMPTS, goalInputCustodyDue,
-  nextGoalInputCustodyRetry, type GoalInputAdmission, type GoalInputCustodyRetry, type GoalInputIntent,
+import { GOAL_INPUT_CUSTODY_DEADLINE_MS, GOAL_INPUT_CUSTODY_MAX_ATTEMPTS, expireGoalInputCustodyRetry,
+  goalInputCustodyDue, nextGoalInputCustodyRetry, type GoalInputAdmission, type GoalInputCustodyRetry, type GoalInputIntent,
   type GoalInputLedger } from './wakeSources';
 import { GoalRevisionConflictError } from '../../src/lib/codex/goal-revision';
 
@@ -25,7 +25,10 @@ function fixture(status: 'blocked' | 'paused' | 'usageLimited' | 'budgetLimited'
   let now = Date.parse('2026-12-03T00:00:00.000Z');
   const custodyNotices: unknown[] = [];
   const ledger: GoalInputLedger = {
-    custodyRetry: async () => retry && { ...retry, goal: { ...retry.goal } },
+    custodyRetry: async () => {
+      if (retry) retry = expireGoalInputCustodyRetry(retry, now);
+      return retry && { ...retry, goal: { ...retry.goal } };
+    },
     custodyFailed: async (failure, observed) => {
       retry = nextGoalInputCustodyRetry(retry, failure, observed, now);
       return { ...retry, goal: { ...retry.goal } };
@@ -309,6 +312,24 @@ describe('bounded custody retry before a Goal resume on input', () => {
       expect(f.reads()).toBe(GOAL_INPUT_CUSTODY_MAX_ATTEMPTS);
       expect(f.notices).toEqual(['resume_custody_unknown']);
     });
+
+  test('a pass after the deadline sends the one notice without a custody read', async () => {
+    const f = fixture();
+    let custodyReads = 0;
+    f.deps.custody = async () => { custodyReads++; throw Error('native custody unavailable'); };
+    await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps);
+    expect(custodyReads).toBe(1);
+    f.advance(GOAL_INPUT_CUSTODY_DEADLINE_MS);
+    f.deps.custody = async () => { custodyReads++; return { status: 'active', lastTurnId: TURN,
+      lastTurnStatus: 'inProgress', queuedSubmissionCount: 0 } as never; };
+    expect(goalInputCustodyDue(f.retry(), f.now())).toBe(true);
+    expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(false);
+    expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(false);
+    expect(custodyReads).toBe(1);
+    expect(f.resumes()).toBe(0);
+    expect(f.notices).toEqual(['resume_custody_unknown']);
+    expect(f.custodyNotices).toEqual([{ failure: 'read_failed', attempts: 1 }]);
+  });
 
   test('a notice that failed after exhaustion is retried without a native read', async () => {
     const f = fixture();
