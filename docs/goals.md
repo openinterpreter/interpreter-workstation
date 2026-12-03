@@ -96,7 +96,16 @@ next wake pass, and nothing is replayed or dropped. An input admitted into a
 running turn of a usage-limited thread also resumes its Goal once, under the
 same bound of three resumes per Goal per hour as for a blocked Goal. A
 delivered outcome or Goal notice (client message ID `outcome-<id>`) never
-resumes a Goal and never records a notice. Usage-limited
+resumes a Goal and never records a notice. Before that resume, native custody
+must show the input's turn still running. When the custody read fails or
+returns no usable turn and status, the Goal is not resumed and the check is
+retried with the input's saved record (attempt count, first failure, next
+attempt and deadline, kept in `wake-sources.json` across restarts) after 1, 2,
+4 and 8 minutes and then every 15 minutes. After 12 reads, or 6 hours from the
+first failure, it stops reading and records one `resume_custody_unknown`
+notice for the Goal's assigner naming the input, the failure class and the
+attempt count; the Goal stays as it was and the input stays delivered. A
+later readable custody clears the record. Usage-limited
 Goals are found again at startup from threads with wake sources or recent
 senders. Each poll and attempt is logged with a `[usage-resume]` prefix.
 

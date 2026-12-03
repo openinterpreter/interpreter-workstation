@@ -51,7 +51,9 @@ export type GoalNoticeStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' 
 /** Fixed vocabulary for why a Goal changed; never free text. */
 export type GoalNoticeReason = 'turn_error' | 'model_capacity_exhausted' | 'capacity_retry_pending' |
   'usage_limit' | 'budget_limit' | 'changed_during_turn' | 'changed_outside_turn' | 'unknown' |
-  'resumed_on_input' | 'resume_bound_reached' | 'resume_result_unconfirmed';
+  'resumed_on_input' | 'resume_bound_reached' | 'resume_result_unconfirmed' | 'resume_custody_unknown';
+/** Why the native custody of an admitted input's turn stayed unknown. */
+export type GoalNoticeCustodyFailure = 'read_failed' | 'unreadable';
 /** Reason of the one transient notice for a block the automatic capacity
  * resume is about to retry; the block's outcome is reported after it. */
 export const CAPACITY_RETRY_PENDING = 'capacity_retry_pending';
@@ -71,6 +73,9 @@ export type GoalNotice = {
   lifecycleRevision?: number;
   /** Hash of an admitted input. Replayed bounded refusals dedupe by native Goal revision instead. */
   inputId?: string;
+  /** `resume_custody_unknown` only: the failure class and the custody reads made. */
+  custodyFailure?: GoalNoticeCustodyFailure;
+  custodyAttempts?: number;
 };
 /** Why a Goal has no agent to tell: no sender of its thread named a thread,
  * or several did and none is known to have assigned it. */
@@ -160,12 +165,13 @@ export const GOAL_NOTICE_STATUSES: readonly GoalNoticeStatus[] =
   ['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'];
 const GOAL_NOTICE_REASONS: readonly GoalNoticeReason[] = ['turn_error', 'model_capacity_exhausted',
   CAPACITY_RETRY_PENDING, 'usage_limit', 'budget_limit', 'changed_during_turn', 'changed_outside_turn',
-  'unknown', 'resumed_on_input', 'resume_bound_reached', 'resume_result_unconfirmed'];
+  'unknown', 'resumed_on_input', 'resume_bound_reached', 'resume_result_unconfirmed', 'resume_custody_unknown'];
+const GOAL_NOTICE_CUSTODY_FAILURES: readonly GoalNoticeCustodyFailure[] = ['read_failed', 'unreadable'];
 const GOAL_UNROUTED_REASONS: readonly GoalUnroutedReason[] = ['no_assigner', 'ambiguous_assigner'];
 const GOAL_ASSIGNER_SOURCES: readonly string[] = ['turn', 'sole_sender'];
 const GOAL_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const GOAL_NOTICE_KEYS = ['status', 'previousStatus', 'reason', 'createdAt', 'updatedAt', 'goalId',
-  'missionRevision', 'lifecycleRevision', 'inputId'];
+  'missionRevision', 'lifecycleRevision', 'inputId', 'custodyFailure', 'custodyAttempts'];
 
 /** Stable delivery ID of one turn's outcome for one sender's input: every
  * input that started or steered the turn gets its own return. */
@@ -254,6 +260,12 @@ const GOAL_STATUS_WORDS: Record<GoalNoticeStatus, string> = { active: 'active ag
 /** The plain sentence a receiver can deliver for a Goal notice. Built only
  * from status words, IDs and revisions. */
 export function goalNoticeSummary(threadId: string, goal: GoalNotice): string {
+  if (goal.reason === 'resume_custody_unknown') {
+    return `Goal on thread ${threadId} was NOT resumed for input ${goal.inputId ?? 'unknown'}: ` +
+      `native custody of its turn stayed unknown (${goal.custodyFailure ?? 'unreadable'}) after ` +
+      `${goal.custodyAttempts ?? 0} attempts; the input itself was delivered` +
+      (goal.goalId ? ` (goal ${goal.goalId}, status ${goal.status}).` : ` (status ${goal.status}).`);
+  }
   if (goal.reason === 'resume_result_unconfirmed') {
     return `Goal resume on thread ${threadId} has an unconfirmed result` +
       (goal.goalId ? ` (goal ${goal.goalId}).` : '.');
@@ -277,6 +289,11 @@ function validGoalNotice(value: unknown): value is GoalNotice {
     (goal.goalId === undefined || (typeof goal.goalId === 'string' && GOAL_ID.test(goal.goalId))) &&
     validRevision(goal.missionRevision) && validRevision(goal.lifecycleRevision) &&
     (goal.inputId === undefined || /^[0-9a-f]{64}$/.test(goal.inputId)) &&
+    (goal.custodyFailure === undefined || GOAL_NOTICE_CUSTODY_FAILURES.includes(goal.custodyFailure)) &&
+    (goal.custodyAttempts === undefined || (Number.isSafeInteger(goal.custodyAttempts) && goal.custodyAttempts > 0)) &&
+    (goal.reason === 'resume_custody_unknown') === (goal.custodyFailure !== undefined) &&
+    (goal.reason === 'resume_custody_unknown') === (goal.custodyAttempts !== undefined) &&
+    (goal.reason !== 'resume_custody_unknown' || goal.inputId !== undefined) &&
     Object.keys(goal).every(key => GOAL_NOTICE_KEYS.includes(key));
 }
 

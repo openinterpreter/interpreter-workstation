@@ -237,6 +237,7 @@ The payload carries no objective and no message text:
 | `changed_during_turn` | Changed during a turn that did not fail: usually the agent's own Goal update, but also a runtime stop after repeated empty responses. The two are not distinguishable from the notification. |
 | `changed_outside_turn` | Changed through the Goal API with no turn: a person, an app control, a peer, or the automatic resume. |
 | `unknown` | Found at startup; the change happened while the server was not observing it. |
+| `resume_custody_unknown` | An admitted input found the Goal stopped, but native custody of its turn could not be read (`custodyFailure`: `read_failed`) or returned no usable turn and status (`unreadable`) for `custodyAttempts` reads, so the Goal was **not** resumed. Sent once per input (`inputId`); the input itself was delivered. See [Goals](goals.md). |
 
 Notices use the same store, retry schedule, attempt limit and at-least-once delivery as outcomes. At startup, the 50 threads with the most recently attributed turns are each read once (one native Goal read per thread, bounded to 5 seconds) and a notice is queued (or recorded unrouted) for any Goal whose current status is due by the rules above, for example one that stopped while the server was down. Nothing is read when no thread has a recorded sender. If a thread's last notice was dropped by the 500-entry limit, a later startup can report its current state again; receivers deduplicate on `id`.
 

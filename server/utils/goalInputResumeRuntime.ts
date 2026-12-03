@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { getCodexService } from '../../src/lib/codex/service';
 import { GoalRevisionConflictError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import { outcomeReturns, readyOutcomeReturns } from './outcomeReturnsRuntime';
-import type { GoalInputAdmission, GoalInputIntent, GoalInputLedger } from './wakeSources';
+import type { GoalInputAdmission, GoalInputCustodyFailure, GoalInputCustodyRetry, GoalInputIntent,
+  GoalInputLedger } from './wakeSources';
 import { isOutcomeDelivery, type GoalNotice, type GoalNoticeReason } from './outcomeReturns';
 
 type Read = Awaited<ReturnType<ReturnType<typeof getCodexService>['getThreadGoalWithRevision']>>;
@@ -15,8 +16,9 @@ export type GoalInputResumeDeps = {
   resume(threadId: string, expected: ThreadGoalRevision): Promise<Resume>;
   notice(admission: GoalInputAdmission, goal: NonNullable<Read['goal']>,
     revision: ThreadGoalRevision, reason: GoalNoticeReason, updatedAt?: number,
-    stoppedStatus?: StoppedStatus): Promise<void>;
+    stoppedStatus?: StoppedStatus, custody?: CustodyNotice): Promise<void>;
 };
+type CustodyNotice = { failure: GoalInputCustodyFailure; attempts: number };
 type StoppedStatus = NonNullable<GoalInputIntent['goalStatus']>;
 
 function observedGoal(admission: GoalInputAdmission, intent: GoalInputIntent) {
@@ -33,6 +35,31 @@ async function noticeIntent(admission: GoalInputAdmission, intent: GoalInputInte
     missionRevision: intent.missionRevision, lifecycleRevision: intent.lifecycleRevision +
       (intent.phase === 'confirmed' ? 1 : 0),
   }, reason, intent.resultUpdatedAt ?? intent.goalUpdatedAt, intent.goalStatus ?? 'blocked');
+}
+
+/** The one terminal notice of an exhausted custody retry, from its frozen
+ * record: the Goal was not resumed, and no further custody read is made. */
+async function noticeCustodyUnknown(admission: GoalInputAdmission, retry: GoalInputCustodyRetry,
+  ledger: GoalInputLedger, deps: GoalInputResumeDeps): Promise<void> {
+  const goal = retry.goal;
+  const status = goal.goalStatus ?? 'blocked';
+  await deps.notice(admission, observedGoal(admission, goal), {
+    goalId: goal.goalId, status, missionRevision: goal.missionRevision,
+    lifecycleRevision: goal.lifecycleRevision,
+  }, 'resume_custody_unknown', goal.goalUpdatedAt, status,
+  { failure: retry.failure, attempts: retry.attemptCount });
+  await ledger.custodyNoticed();
+}
+
+const THREAD_STATUSES: ReadonlySet<unknown> = new Set(['notLoaded', 'idle', 'systemError', 'active']);
+const TURN_STATUSES: ReadonlySet<unknown> = new Set(['inProgress', 'completed', 'interrupted', 'failed']);
+/** A custody result says whether the admitting turn is live only with a
+ * known thread status and a saved latest turn with a known status. The
+ * admission itself names a turn, so a result without one is not evidence. */
+function custodyKnown(custody: Custody | null | undefined): custody is Custody {
+  return !!custody && typeof custody === 'object' && THREAD_STATUSES.has(custody.status) &&
+    typeof custody.lastTurnId === 'string' && custody.lastTurnId.length > 0 &&
+    TURN_STATUSES.has(custody.lastTurnStatus);
 }
 
 /** Goal statuses an admitted input may resume. A usage-limited Goal never
@@ -58,23 +85,40 @@ export async function resumeBlockedGoalOnInput(admission: GoalInputAdmission,
     if (existing.phase !== 'rejected') await noticeIntent(admission, existing, deps);
     return true;
   }
+  // An exhausted custody retry makes no native read: it only owes its one
+  // notice, and stays pending (never resumed, never dropped) after it.
+  const retry = await ledger.custodyRetry();
+  if (retry?.noticedAt) return false;
+  if (retry?.exhaustedAt) {
+    await noticeCustodyUnknown(admission, retry, ledger, deps);
+    return false;
+  }
   const { goal, revision } = await deps.read(admission.threadId);
   if (!goal || !revision || goal.threadId !== admission.threadId ||
       !RESUMABLE_ON_INPUT.has(goal.status) || revision.status !== goal.status) return true;
-  // Most inputs have no stopped Goal. Native custody can reject long turns;
-  // it is only needed before mutating a blocked Goal, never for delivery.
-  let custody: Custody;
-  try { custody = await deps.custody(admission.threadId); }
-  // The admission is durable, but an unavailable custody read cannot prove
-  // whether its turn is live. Keep this input's hand-over pending for a later
-  // pass instead of silently losing its one opportunity to resume the Goal.
-  catch { return false; }
-  if (custody.lastTurnId !== admission.turnId || custody.lastTurnStatus !== 'inProgress' ||
-      custody.status !== 'active') return true;
   const intent = { goalId: revision.goalId, goalCreatedAt: goal.createdAt,
     goalUpdatedAt: goal.updatedAt, missionRevision: revision.missionRevision,
     lifecycleRevision: revision.lifecycleRevision,
     ...(revision.status === 'usageLimited' && { goalStatus: 'usageLimited' as const }) };
+  // Most inputs have no stopped Goal. Native custody can reject long turns;
+  // it is only needed before mutating a blocked Goal, never for delivery.
+  // The admission is durable, but a failed or unreadable custody read cannot
+  // prove whether its turn is live: never CAS on it. Keep the hand-over
+  // pending and retry on a bounded backoff; when that is used up, tell the
+  // Goal's assigner once that the Goal was not resumed.
+  let custody: Custody | undefined;
+  let failure: GoalInputCustodyFailure | undefined;
+  try { custody = await deps.custody(admission.threadId); }
+  catch { failure = 'read_failed'; }
+  if (!failure && !custodyKnown(custody)) failure = 'unreadable';
+  if (failure || !custody) {
+    const saved = await ledger.custodyFailed(failure ?? 'unreadable', intent);
+    if (saved.exhaustedAt) await noticeCustodyUnknown(admission, saved, ledger, deps);
+    return false;
+  }
+  if (retry) await ledger.custodyRead();
+  if (custody.lastTurnId !== admission.turnId || custody.lastTurnStatus !== 'inProgress' ||
+      custody.status !== 'active') return true;
   const decision = await ledger.reserve(intent);
   if (decision === 'duplicate') {
     const saved = await ledger.lookup();
@@ -107,7 +151,7 @@ export async function resumeBlockedGoalOnInput(admission: GoalInputAdmission,
 /** Record fixed, input-specific notices; never relay message text or logs. */
 async function noticeGoalInput(admission: GoalInputAdmission, goal: NonNullable<Read['goal']>,
   revision: ThreadGoalRevision, reason: GoalNoticeReason, updatedAt = goal.updatedAt,
-  stoppedStatus: StoppedStatus = 'blocked'): Promise<void> {
+  stoppedStatus: StoppedStatus = 'blocked', custody?: CustodyNotice): Promise<void> {
   await readyOutcomeReturns();
   const assigner = outcomeReturns.existingGoalAssigner(admission.threadId, goal.createdAt);
   const inputId = createHash('sha256').update(JSON.stringify([
@@ -117,7 +161,7 @@ async function noticeGoalInput(admission: GoalInputAdmission, goal: NonNullable<
     previousStatus: reason === 'resumed_on_input' ? stoppedStatus : undefined,
     reason, createdAt: goal.createdAt, updatedAt, goalId: revision.goalId,
     missionRevision: revision.missionRevision, lifecycleRevision: revision.lifecycleRevision,
-    inputId };
+    inputId, ...(custody && { custodyFailure: custody.failure, custodyAttempts: custody.attempts }) };
   const stored = await outcomeReturns.noticeGoal(admission.threadId,
     assigner && 'sender' in assigner ? { sender: assigner.sender } :
       { unrouted: assigner && 'unrouted' in assigner ? assigner.unrouted : 'no_assigner' }, notice);
