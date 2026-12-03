@@ -358,6 +358,18 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
     expect(session.historyThread().turns[0].status).not.toBe('completed');
     const stored = await store.read(projectId, settings.threadId);
     expect(JSON.stringify(stored?.messages)).not.toContain('Unverified number');
+    if (scenario === 'rejected' || scenario === 'default-off') {
+      expect(stored?.failedTurns?.['pi-turn-1']).toBe('rejected');
+      expect(session.historyThread().turns[0]).toMatchObject({ status: 'failed',
+        error: { additionalDetails: 'browserPresentation:rejected' } });
+      const immediateReload = await BrowserPiAppServerSession.open(settings, store);
+      try {
+        expect(immediateReload.historyThread().turns[0]).toMatchObject({ status: 'failed',
+          error: { additionalDetails: 'browserPresentation:rejected' } });
+        expect(JSON.stringify(immediateReload.historyThread())).not.toContain('Unverified number');
+        expect(JSON.stringify(immediateReload.historyThread())).not.toContain('Verified result');
+      } finally { immediateReload.dispose(); }
+    }
     if (scenario === 'rejected') {
       const audit = stored?.presentationCorrections?.['pi-turn-1'];
       expect(audit?.category).toBe('unit-claim');
@@ -376,9 +388,12 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
     const restored = await BrowserPiAppServerSession.open(settings, store);
     try {
       expect(JSON.stringify(restored.historyThread())).not.toContain('Unverified number');
-      if (scenario === 'rejected')
-        expect((await store.read(projectId, settings.threadId))?.presentationCorrections?.['pi-turn-1']
-          ?.secondFailure?.reason).toBe('numeric-claim');
+      if (scenario === 'rejected') {
+        expect(restored.historyThread().turns[0]).toMatchObject({ status: 'failed',
+          error: { additionalDetails: 'browserPresentation:rejected' } });
+        expect((await store.read(projectId, settings.threadId))?.presentationCorrections
+          ?.['pi-turn-1']?.secondFailure?.reason).toBe('numeric-claim');
+      }
     }
     finally { restored.dispose(); }
   } finally { session.dispose(); }
