@@ -54,8 +54,15 @@ try {
   assert.equal(after.modelCalls, 0, 'reload must not replay the model');
   assert.equal(after.toolCalls, 0, 'reload must not re-execute a completed tool');
   assert.equal(after.nativeRequests, 0);
-  assert.ok(after.history.turns.some(turn => turn.status === 'completed'),
-    'validated turn remains visible after durable reload');
+  const restoredTurn = after.history.turns.find(turn => turn.id === durableTurn.id);
+  assert.ok(restoredTurn, 'the newly submitted turn retains its identity after durable reload');
+  assert.equal(restoredTurn.status, 'completed');
+  assert.match(JSON.stringify(restoredTurn), /measure_fixture/,
+    'the registered tool call remains in the durable turn');
+  assert.match(JSON.stringify(restoredTurn), /Measurement 1/,
+    'its tool result remains in the durable turn');
+  assert.match(JSON.stringify(restoredTurn), /Synthetic result verified after 1 tool calls/,
+    'the validated answer remains in the durable turn');
   assert.deepEqual(failures, [], 'no uncaught browser error');
   process.stdout.write('Mounted browser composition send/tool/result/reload passed\n');
 } finally {
