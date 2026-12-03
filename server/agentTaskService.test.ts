@@ -22,6 +22,11 @@ describe('already-bound native caller policy repair', () => {
   const generation = `sha256:${'a'.repeat(64)}`;
   const allPresent = { interpreterCliPath: true, interpreterCliServerConnection: true,
     interpreterCallerToken: true, path: true };
+  const service = getCodexService();
+  const realCustody = service.readNativeCustody;
+  beforeEach(() => { service.readNativeCustody = async id => ({ threadId: id,
+    status: 'idle', queuedSubmissionCount: 0 }) as any; });
+  afterEach(() => { service.readNativeCustody = realCustody; });
 
   test('repairs missing keys with the same retained owner and verifies native readback', async () => {
     const service = getCodexService();
@@ -57,7 +62,7 @@ describe('already-bound native caller policy repair', () => {
     const service = getCodexService();
     const read = service.readThreadCallerPolicy;
     const repair = service.repairThreadCallerPolicy;
-    await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /caller is unavailable/);
+    await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /owner_changed/);
     const binding = agentTabManager.bindThread({ agentId: 'owner', callerToken: 'agtok_retained',
       threadId, workspacePath: workspace });
     service.readThreadCallerPolicy = async () => ({ contractVersion: 1, threadId,
@@ -66,9 +71,9 @@ describe('already-bound native caller policy repair', () => {
       keyPresence: { ...allPresent, interpreterCliServerConnection: false } });
     service.repairThreadCallerPolicy = async () => { throw new Error('Native CAS uncertain'); };
     try {
-      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /uncertain/);
+      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /repair_uncertain/);
       assert.equal(agentTabManager.getBindingForThread(threadId), binding);
-      await assert.rejects(repairBoundAgentCallerPolicy(threadId, '/tmp/foreign'), /scope differs/);
+      await assert.rejects(repairBoundAgentCallerPolicy(threadId, '/tmp/foreign'), /owner_changed/);
     } finally { service.readThreadCallerPolicy = read; service.repairThreadCallerPolicy = repair; }
   });
 
@@ -88,7 +93,7 @@ describe('already-bound native caller policy repair', () => {
     };
     service.repairThreadCallerPolicy = async () => { submitted = true; throw new Error('unexpected'); };
     try {
-      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /owner changed/);
+      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /owner_changed/);
       assert.equal(submitted, false);
       assert.equal(agentTabManager.getBindingForThread(threadId)?.callerToken, 'agtok_replacement');
     } finally { service.readThreadCallerPolicy = read; service.repairThreadCallerPolicy = repair; }
@@ -119,10 +124,69 @@ describe('already-bound native caller policy repair', () => {
       resolveRepair({ contractVersion: 1, threadId, availability: 'available',
         ownerIdentity: threadId, unavailableReason: null, policyGeneration: generation,
         keyPresence: allPresent, repaired: true });
-      await assert.rejects(pending, /owner changed/);
+      await assert.rejects(pending, /owner_changed/);
       assert.notEqual(original, replacement);
       assert.equal(agentTabManager.getBindingForThread(threadId), replacement);
       assert.equal(reads, 1, 'no positive readback is attributed to the replacement caller');
+    } finally { service.readThreadCallerPolicy = read; service.repairThreadCallerPolicy = repair; }
+  });
+
+  test('active, queued and stale exact targets never submit repair', async () => {
+    const read = service.readThreadCallerPolicy;
+    const repair = service.repairThreadCallerPolicy;
+    const binding = agentTabManager.bindThread({ agentId: 'pending-owner',
+      callerToken: 'agtok_original', threadId, workspacePath: workspace });
+    let repairs = 0;
+    service.readThreadCallerPolicy = async () => ({ contractVersion: 1, threadId,
+      availability: 'available', ownerIdentity: threadId, unavailableReason: null,
+      policyGeneration: generation,
+      keyPresence: { ...allPresent, interpreterCliServerConnection: false } });
+    service.repairThreadCallerPolicy = async () => { repairs++; throw Error('unexpected'); };
+    try {
+      service.readNativeCustody = async id => ({ threadId: id,
+        status: 'active', queuedSubmissionCount: 0 }) as any;
+      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /active_or_pending/);
+      service.readNativeCustody = async id => ({ threadId: id,
+        status: 'idle', queuedSubmissionCount: 1 }) as any;
+      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /active_or_pending/);
+      service.readNativeCustody = async id => ({ threadId: id,
+        status: 'idle', queuedSubmissionCount: 0 }) as any;
+      messageQueueStore.add(binding.agentId, 'private pending text');
+      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /active_or_pending/);
+      messageQueueStore.clear(binding.agentId);
+      const pending = (agentTabManager as unknown as { pendingRequests: Map<string,
+        { threadId: string; agentId: string }> }).pendingRequests;
+      pending.set('synthetic-target-input', { threadId, agentId: binding.agentId });
+      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace), /active_or_pending/);
+      pending.delete('synthetic-target-input');
+      await assert.rejects(repairBoundAgentCallerPolicy(threadId, workspace,
+        `sha256:${'b'.repeat(64)}`), /stale_generation/);
+      assert.equal(repairs, 0);
+    } finally {
+      messageQueueStore.clear(binding.agentId);
+      (agentTabManager as unknown as { pendingRequests: Map<string, unknown> }).pendingRequests
+        .delete('synthetic-target-input');
+      service.readThreadCallerPolicy = read;
+      service.repairThreadCallerPolicy = repair;
+    }
+  });
+
+  test('a complete policy is read without CAS or unrelated-thread custody', async () => {
+    const read = service.readThreadCallerPolicy;
+    const repair = service.repairThreadCallerPolicy;
+    agentTabManager.bindThread({ agentId: 'owner', callerToken: 'agtok_original',
+      threadId, workspacePath: workspace });
+    let custodyReads = 0;
+    service.readNativeCustody = async () => { custodyReads++; throw Error('not needed'); };
+    service.readThreadCallerPolicy = async () => ({ contractVersion: 1, threadId,
+      availability: 'available', ownerIdentity: threadId, unavailableReason: null,
+      policyGeneration: generation, keyPresence: allPresent });
+    service.repairThreadCallerPolicy = async () => { throw Error('no repair needed'); };
+    try {
+      const result = await repairBoundAgentCallerPolicy(threadId, workspace);
+      assert.equal(result.repaired, false);
+      assert.deepEqual(result.readBefore, result.readAfter);
+      assert.equal(custodyReads, 0);
     } finally { service.readThreadCallerPolicy = read; service.repairThreadCallerPolicy = repair; }
   });
 });
@@ -137,6 +201,7 @@ import {
   INTERPRETER_CLI_SERVER_CONNECTION_ENV,
 } from './utils/interpreterCliRuntime';
 import { setServerPort } from './utils/serverPort';
+import { messageQueueStore } from './utils/messageQueueStore';
 
 type CreateHeadedTask = NonNullable<Parameters<typeof startAgentTask>[0]['createHeadedTask']>;
 
@@ -290,6 +355,69 @@ describe('resumeAgentTaskThread shell environment', () => {
     // The caller identity and binding are unchanged.
     assert.equal(agentTabManager.getBindingForThread(threadId), original);
     assert.equal(agentTabManager.getBindingForCallerToken('agtok_existing_caller')?.threadId, threadId);
+  });
+
+  test('a bound idle resume verifies sparse native repair before resuming without replacing its owner', async () => {
+    const service = getCodexService();
+    const original = { readNativeCustody: service.readNativeCustody,
+      readThreadCallerPolicy: service.readThreadCallerPolicy,
+      repairThreadCallerPolicy: service.repairThreadCallerPolicy };
+    const generation = `sha256:${'a'.repeat(64)}`;
+    const nextGeneration = `sha256:${'b'.repeat(64)}`;
+    const binding = agentTabManager.bindThread({ agentId: 'original-agent',
+      callerToken: 'agtok_existing_caller', threadId, workspacePath: workspace, modelConfig });
+    const steps: string[] = [];
+    let reads = 0;
+    service.readNativeCustody = async () => ({ status: 'idle', queuedSubmissionCount: 0 }) as any;
+    service.readThreadCallerPolicy = async () => {
+      steps.push('read');
+      return { contractVersion: 1, threadId, availability: 'available', ownerIdentity: threadId,
+        unavailableReason: null, policyGeneration: reads++ ? nextGeneration : generation,
+        keyPresence: { interpreterCliPath: true, interpreterCliServerConnection: reads > 1,
+          interpreterCallerToken: true, path: true } };
+    };
+    service.repairThreadCallerPolicy = async (_id, expected, values) => {
+      steps.push('repair');
+      assert.equal(expected, generation);
+      assert.deepEqual(Object.keys(values), ['interpreterCliServerConnection']);
+      return { contractVersion: 1, threadId, availability: 'available', ownerIdentity: threadId,
+        unavailableReason: null, policyGeneration: nextGeneration,
+        keyPresence: { interpreterCliPath: true, interpreterCliServerConnection: true,
+          interpreterCallerToken: true, path: true }, repaired: true };
+    };
+    try {
+      await withStubbedResume(async resumes => {
+        await resumeAgentTaskThread({ threadId, workspace, modelConfig });
+        steps.push('resumed');
+        assert.equal(resumes.length, 1);
+      });
+      assert.deepEqual(steps, ['read', 'repair', 'read', 'resumed']);
+      assert.equal(agentTabManager.getBindingForThread(threadId), binding);
+    } finally { Object.assign(service, original); }
+  });
+
+  test('native active refusal does not prevent the ordinary admitted resume', async () => {
+    const service = getCodexService();
+    const original = { readNativeCustody: service.readNativeCustody,
+      readThreadCallerPolicy: service.readThreadCallerPolicy,
+      repairThreadCallerPolicy: service.repairThreadCallerPolicy };
+    agentTabManager.bindThread({ agentId: 'original-agent',
+      callerToken: 'agtok_existing_caller', threadId, workspacePath: workspace, modelConfig });
+    let repairs = 0;
+    service.readNativeCustody = async () => ({ status: 'active', queuedSubmissionCount: 0 }) as any;
+    service.readThreadCallerPolicy = async () => ({ contractVersion: 1, threadId,
+      availability: 'available', ownerIdentity: threadId, unavailableReason: null,
+      policyGeneration: `sha256:${'a'.repeat(64)}`,
+      keyPresence: { interpreterCliPath: true, interpreterCliServerConnection: false,
+        interpreterCallerToken: true, path: true } });
+    service.repairThreadCallerPolicy = async () => { repairs++; throw Error('unexpected'); };
+    try {
+      await withStubbedResume(async resumes => {
+        await resumeAgentTaskThread({ threadId, workspace, modelConfig });
+        assert.equal(resumes.length, 1);
+      });
+      assert.equal(repairs, 0);
+    } finally { Object.assign(service, original); }
   });
 
   test('keeps a delegated caller on its ordinary resume without a shell policy', async () => {
