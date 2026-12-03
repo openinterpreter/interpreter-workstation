@@ -1,3 +1,4 @@
+/// <reference path="../packages/browser-agent-core/src/wasm-url.d.ts" />
 /** Test-only browser entry: exercise the real Simple/AgentThread/composer/messages stack without a model download. */
 import { createRoot } from 'react-dom/client';
 // These Pi dependencies belong to the nested browser-core workspace package.
@@ -21,7 +22,7 @@ let toolCalls = 0;
 let modelCalls = 0;
 const streamFn: StreamFn = (_model, context) => {
   modelCalls++;
-  const afterTool = context.messages.at(-1)?.role === 'toolResult';
+  const afterTool = context.messages[context.messages.length - 1]?.role === 'toolResult';
   const content = afterTool
     ? [{ type: 'text' as const, text: `Synthetic result verified after ${toolCalls} tool calls` }]
     : [{ type: 'toolCall' as const, id: `fixture_${modelCalls}`,
@@ -60,7 +61,8 @@ export async function mountBrowserProjectComposition(projectId: string,
       candidate.tools[0]?.success && candidate.answer.includes('Synthetic result verified')
       ? { accept: true } : { accept: false, reason: 'Fixture result not verified' },
   }, storage);
-  if (!(await profiles.list()).profiles.some(profile => profile.modelId === model.id)) {
+  if (!(await profiles.list()).profiles.some((profile: { modelId: string }) =>
+    profile.modelId === model.id)) {
     const profile = { id: 'composition_fixture_profile', name: model.name, provider: 'local' as const,
       modelId: model.id, isBuiltin: false };
     await profiles.create(profile);
