@@ -53,6 +53,9 @@ patchedDependencies:
   '@oxidezap/baileyrs@0.0.32':
     hash: ckgxziy6uxvzjkxxap5rdgovlm
     path: patches/@oxidezap__baileyrs@0.0.32.patch
+  node-gyp@12.4.0:
+    hash: ldwapzmtx5waynaluac3spg6qi
+    path: patches/node-gyp@12.4.0.patch
   whatsapp-rust-bridge@0.6.0-alpha.42:
     hash: yh4pqya7t45lhhrwczokoiso5u
     path: patches/whatsapp-rust-bridge@0.6.0-alpha.42.patch
@@ -9774,7 +9777,7 @@ snapshots:
       debug: 4.4.3
       node-abi: 4.31.0
       node-api-version: 0.2.1
-      node-gyp: 12.4.0
+      node-gyp: 12.4.0(patch_hash=ldwapzmtx5waynaluac3spg6qi)
       read-binary-file-arch: 1.0.6
     transitivePeerDependencies:
       - supports-color
@@ -16413,7 +16416,7 @@ snapshots:
 
   node-gyp-build@4.8.4: {}
 
-  node-gyp@12.4.0:
+  node-gyp@12.4.0(patch_hash=ldwapzmtx5waynaluac3spg6qi):
     dependencies:
       env-paths: 2.2.1
       exponential-backoff: 3.1.3
