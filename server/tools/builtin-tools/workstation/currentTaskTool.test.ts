@@ -145,6 +145,21 @@ describe('same-thread bounded current task tool', () => {
     expect(parse(late).terminal.available).toBe(false);
   });
 
+  test('a list settling after the deadline cannot dispatch a late status request', async () => {
+    let finishList!: (page: { data: typeof terminalOwner[]; nextCursor: null }) => void;
+    let statusCalls = 0;
+    const result = await readCurrentTaskForCaller(owner, async () => saved, 5, {
+      list: async () => new Promise(resolve => { finishList = resolve; }),
+      status: async () => { statusCalls++; return exited; },
+    });
+    expect(parse(result).terminal).toEqual({ available: false, category: 'observation_unavailable' });
+    finishList({ data: [terminalOwner], nextCursor: null });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(statusCalls).toBe(0);
+    expect(parse(result).terminal.available).toBe(false);
+  });
+
   test('native list or status refusal cannot erase the saved turn or disclose private errors', async () => {
     for (const readers of [
       { list: async () => { throw new Error('PRIVATE list refusal'); },

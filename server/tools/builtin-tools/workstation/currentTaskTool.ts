@@ -18,9 +18,13 @@ type TerminalReaders = {
 async function observeCurrentTerminal(threadId: string, turnId: string,
   readers: TerminalReaders, maxWaitMs: number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
   try {
     return await Promise.race([(async () => {
       const page = await readers.list(threadId);
+      // A late list is still allowed to settle, but must never dispatch a
+      // second native request after this observation has already timed out.
+      if (closed) return { available: false, category: 'observation_unavailable' };
       if (!page || !Array.isArray(page.data) || page.data.length > 100 ||
           page.nextCursor !== null) return { available: false, category: 'owner_page_incomplete' };
       for (const owner of page.data) {
@@ -31,17 +35,22 @@ async function observeCurrentTerminal(threadId: string, turnId: string,
       if (matches.length !== 1) return { available: false,
         category: matches.length ? 'ambiguous_owner' : 'not_observed' };
       const owner = matches[0];
-      const status = boundNativeTerminalStatus(await readers.status({ ...owner, maxWaitMs: 0 }),
+      const response = await readers.status({ ...owner, maxWaitMs: 0 });
+      if (closed) return { available: false, category: 'observation_unavailable' };
+      const status = boundNativeTerminalStatus(response,
         owner.terminalGeneration);
       return { available: true, owner: { turnId: owner.turnId, itemId: owner.itemId,
         nativeProcessId: owner.nativeProcessId, terminalGeneration: owner.terminalGeneration },
       ...status };
     })(), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('Terminal observation deadline')), maxWaitMs);
+      timer = setTimeout(() => {
+        closed = true;
+        reject(new Error('Terminal observation deadline'));
+      }, maxWaitMs);
     })]);
   } catch {
     return { available: false, category: 'observation_unavailable' };
-  } finally { if (timer) clearTimeout(timer); }
+  } finally { closed = true; if (timer) clearTimeout(timer); }
 }
 
 /** A saved native turn observation is not live OS process custody. The same
