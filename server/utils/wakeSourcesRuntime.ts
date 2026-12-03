@@ -1,14 +1,24 @@
 import { getCodexService } from '../../src/lib/codex/service';
+import type { NativeInputOptions } from '../../src/lib/codex/app-server-client';
 import type { v2 } from '../handlers/codex-generated-types/index';
 import { isSubagentDirectInputRefusal, SubagentDirectInputError } from '../../src/lib/codex/subagent-input';
 import { WakeSources, WakeAdmissionFailure, wakeClientId, type WakeNative } from './wakeSources';
 import { recordOutcomeReturn } from './outcomeReturnsRuntime';
+import { resumeBlockedGoalOnNativeInput } from './goalInputResumeRuntime';
+
+/** The runtime's additional-context key for a wake input's application context. */
+export const WAKE_CONTEXT_KEY = 'wake_event';
+/** A human message's text goes to the runtime unchanged, its application
+ * context beside it as developer-role context, never in the user turn. */
+export const wakeNativeInput = (context?: string): NativeInputOptions | undefined => context === undefined
+  ? undefined : { verbatim: true, additionalContext: { [WAKE_CONTEXT_KEY]: { kind: 'application', value: context } } };
 
 export async function startWakeThreadTurn(
   threadId: string,
   message: string,
   service = getCodexService(),
   clientUserMessageId?: string,
+  context?: string,
 ): Promise<string> {
   let thread;
   try { thread = await service.readThreadShell(threadId); }
@@ -23,7 +33,7 @@ export async function startWakeThreadTurn(
   let phase: 'resume' | 'start' = 'resume';
   try { return await service.startExistingThreadTurn(threadId, message, thread.cwd ?? undefined, {
     mcp_servers: {},
-  }, clientUserMessageId, next => { phase = next; }); }
+  }, clientUserMessageId, next => { phase = next; }, wakeNativeInput(context)); }
   catch (error) { throw new WakeAdmissionFailure(phase, error); }
 }
 
@@ -79,6 +89,7 @@ const TERMINAL_TURN = ['completed', 'interrupted', 'failed'];
 
 /** The production native adapter of the wake queue. Exported for route tests. */
 export const wakeNative: WakeNative = {
+  onGoalInput: resumeBlockedGoalOnNativeInput,
   inspect(threadId, since) {
     return inspectThread(threadId, since);
   },
@@ -106,9 +117,10 @@ export const wakeNative: WakeNative = {
       threadStatus: custody.status,
     };
   },
-  async steer(threadId, turnId, message, clientUserMessageId) {
+  async steer(threadId, turnId, message, clientUserMessageId, context) {
     try {
-      return await getCodexService().steer(threadId, { turnId, message, clientUserMessageId });
+      return await getCodexService().steer(threadId,
+        { turnId, message, clientUserMessageId, ...wakeNativeInput(context) });
     } catch (error) {
       if (!isSubagentDirectInputRefusal(error) || error instanceof SubagentDirectInputError) throw error;
       // Name the parent thread, so the sender can hand the work to it instead.
@@ -118,8 +130,8 @@ export const wakeNative: WakeNative = {
       throw new SubagentDirectInputError(threadId, parentThreadId);
     }
   },
-  async start(threadId, message, clientUserMessageId) {
-    return startWakeThreadTurn(threadId, message, getCodexService(), clientUserMessageId);
+  async start(threadId, message, clientUserMessageId, context) {
+    return startWakeThreadTurn(threadId, message, getCodexService(), clientUserMessageId, context);
   },
   // The outcome of the turn that admitted a sender-attributed input goes back
   // to its sender. The event ID is the sender's client message ID, so an

@@ -673,6 +673,35 @@ describe("CodexAppServerClient", () => {
     assert.equal(transport.sent.length, baseline + 1, 'late response must not initiate a second process or RPC');
     client.shutdown();
   });
+  test('a verbatim steer keeps exact text and sends application context outside the user input', async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null);
+    const connected = client.ensureConnected();
+    await waitFor(() => transport.sent.length >= 1);
+    completeInitHandshake(transport);
+    await connected;
+    const text = 'Text from +15551234567\n2026-11-29T10:00:00Z\n\n  two\n lines  \n';
+    const additionalContext = { wake_event: { kind: 'application' as const, value: '[Wake event provider/e1]\n{"id":1}' } };
+    let baseline = transport.sent.length;
+    const steer = client.steerTurn({ threadId: 'thread_1', turnId: 'turn_1', message: text,
+      clientUserMessageId: 'wake_1', verbatim: true, additionalContext });
+    await waitFor(() => transport.sent.length === baseline + 1);
+    const steerReq = assertSentRequest(transport, baseline, CLIENT_METHOD.turnSteer);
+    assert.deepEqual(steerReq.params.input, [{ type: 'text', text, text_elements: [] }]);
+    assert.deepEqual((steerReq.params as { additionalContext?: unknown }).additionalContext, additionalContext);
+    transport.respond(steerReq, { turnId: 'turn_1' });
+    await steer;
+    // Without the options nothing changes: trimmed text and no context field.
+    baseline = transport.sent.length;
+    const plain = client.steerTurn({ threadId: 'thread_1', turnId: 'turn_1', message: '  hello  ' });
+    await waitFor(() => transport.sent.length === baseline + 1);
+    const plainReq = assertSentRequest(transport, baseline, CLIENT_METHOD.turnSteer);
+    assert.deepEqual(plainReq.params.input, [{ type: 'text', text: 'hello', text_elements: [] }]);
+    assert.equal('additionalContext' in plainReq.params, false);
+    transport.respond(plainReq, { turnId: 'turn_1' });
+    await plain;
+    client.shutdown();
+  });
   test("uses stdio transport handshake and typed methods", async () => {
     setConfigOverride({
       agents: {},
@@ -1819,6 +1848,7 @@ describe("CodexAppServerClient", () => {
       "Use interpreter-specific behavior.",
     );
     assert.equal(threadReq.params.cwd, "/workspace/project");
+    assert.equal(threadReq.params.excludeTurns, true);
 
     transport.respond(threadReq, makeThreadResumeResponse("thr_existing"));
 

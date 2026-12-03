@@ -26,6 +26,7 @@ import {
   CodexAppServerClient,
   StdioJsonRpcTransport,
   loadCodexRuntimeAccessSnapshot,
+  type NativeInputOptions,
 } from "./app-server-client";
 import type { Profile } from "./profiles";
 import { providerConfigToJsonValue } from "./profiles";
@@ -45,6 +46,7 @@ const ACTIVE_TURN_MISMATCH_PREFIX = "expected active turn id `";
 const ACTIVE_TURN_MISMATCH_SEPARATOR = "` but found `";
 const DEFAULT_RUN_TURN_IDLE_TIMEOUT_MS = 3 * 60 * 1000;
 const NATIVE_CUSTODY_PHASE_DEADLINE_MS = 12_000;
+export const THREAD_LIST_OPERATOR_DEADLINE_MS = 12_000;
 // Keep the exact-thread operator HTTP read bounded independently of the native
 // RPC's lifetime. Two sequential reads reserve response time for an operator
 // with an eight-second HTTP deadline; this cannot diagnose a request that
@@ -294,6 +296,8 @@ type ResumeThreadOptions = {
    * applied only when the exact thread is verified not loaded; a loaded thread
    * keeps its live shell environment. */
   callerBoundShellPolicy?: boolean;
+  /** A verified unloaded caller carrier must be installed, not silently omitted. */
+  requireUnloadedShellPolicy?: boolean;
 };
 
 /** Whether a live thread owns an active Goal after it was resumed.
@@ -456,6 +460,7 @@ export type CodexClient = {
   ): Promise<McpResourceReadResponse>;
   loginWithChatGPT(): Promise<{ loginId: string; authUrl: string }>;
   getAccount(refreshToken?: boolean): Promise<v2.GetAccountResponse>;
+  accountRateLimitsRead?(params?: v2.GetAccountRateLimitsParams): Promise<v2.GetAccountRateLimitsResponse>;
   cancelLogin(loginId: string): Promise<void>;
   logout(): Promise<void>;
   modelList(params?: v2.ModelListParams): Promise<v2.ModelListResponse>;
@@ -696,6 +701,17 @@ export function lastAgentMessageText(items: unknown): string {
 
 const MAX_TRACKED_AGENT_MESSAGES = 256;
 
+/** The rollout file of a saved thread ends in `-<threadId>.jsonl`; after a
+ * native history revert it ends in `-<threadId>_<revisionId>.jsonl`. */
+function savedRolloutNameMatches(sessionPath: string, threadId: string): boolean {
+  if (sessionPath.endsWith(`-${threadId}.jsonl`)) return true;
+  const suffix = `-${threadId}_`;
+  const at = sessionPath.lastIndexOf(suffix);
+  if (at < 0) return false;
+  const rest = sessionPath.slice(at + suffix.length);
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/.test(rest);
+}
+
 export class CodexService {
   private readonly activeTurns = new Map<string, string | null>();
   private readonly provisionedProviders = new Set<string>();
@@ -823,11 +839,40 @@ export class CodexService {
    */
   private async resumeExistingInputThread(options: ExistingThreadResumeOptions): Promise<string> {
     if (options.coldShellPolicy) {
+      // Cold binding needs only this thread's loaded identity. A full global
+      // inventory also reads every other queue twice; unrelated useful work
+      // must not become a prerequisite for this exact-thread transition.
+      const targetLoaded = async () => {
+        let cursor: string | null = null;
+        const seen = new Set<string>();
+        let count = 0;
+        do {
+          const page = await nativeCustodyPhase('loaded_list',
+            () => this.client.threadLoadedList({ cursor, limit: 100 }),
+            NATIVE_CUSTODY_PHASE_DEADLINE_MS);
+          if (!Array.isArray(page.data) || page.data.length > 100 ||
+              page.data.some(id => typeof id !== 'string' ||
+                !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) ||
+              !('nextCursor' in page) ||
+              (page.nextCursor !== null && typeof page.nextCursor !== 'string')) {
+            throw new Error('Native loaded-thread inspection unavailable');
+          }
+          count += page.data.length;
+          if (count > 500) throw new Error('Native loaded-thread inspection unavailable');
+          if (page.data.includes(options.threadId)) return true;
+          cursor = page.nextCursor;
+          if (cursor && (seen.has(cursor) || seen.size >= 5)) {
+            throw new Error('Native loaded-thread inspection unavailable');
+          }
+          if (cursor) seen.add(cursor);
+        } while (cursor);
+        return false;
+      };
+      const loadedBefore = await targetLoaded();
       const custody = await this.readNativeCustody(options.threadId);
-      const global = await this.readGlobalNativeCustody();
+      const loadedAfter = await targetLoaded();
       if (!['idle', 'notLoaded'].includes(custody.status) || custody.queuedSubmissionCount !== 0 ||
-          global.queuedSubmissionCount !== 0 || global.loadedThreadIds.includes(options.threadId) ||
-          !global.threads.some(row => row.threadId === options.threadId) ||
+          loadedBefore || loadedAfter ||
           !options.config?.shell_environment_policy) {
         throw new Error('Cold caller bind requires an unloaded idle thread and empty native queues');
       }
@@ -954,6 +999,13 @@ export class CodexService {
 
   async loginWithChatGPT() { return this.client.loginWithChatGPT(); }
   async getAccount(refreshToken?: boolean) { return this.client.getAccount(refreshToken); }
+  /** The account's current usage allowance from the runtime's backend usage
+   * read; it does not run the model. Throws when the runtime cannot read it
+   * (for example an API-key account). */
+  async readAccountRateLimits(): Promise<v2.GetAccountRateLimitsResponse> {
+    if (!this.client.accountRateLimitsRead) throw new Error('Account usage read unavailable');
+    return this.client.accountRateLimitsRead({ excludeResetCreditDetails: true });
+  }
   async cancelLogin(loginId: string) { await this.client.cancelLogin(loginId); }
   async logout() { await this.client.logout(); }
   async listModels(params?: v2.ModelListParams) {
@@ -1076,6 +1128,9 @@ export class CodexService {
     // Loading a saved thread fixes its shell environment for every later turn,
     // including the runtime's own Goal continuations. Give it the existing
     // caller's policy when it is not loaded; never mint a carrier here.
+    if (options.requireUnloadedShellPolicy && isJsonObject(runConfig.shell_environment_policy)) {
+      return this.resumeExistingInputThread({ ...existing, unloadedShellPolicy: true });
+    }
     if (options.callerBoundShellPolicy && !options.coldShellPolicy &&
         isJsonObject(runConfig.shell_environment_policy)) {
       return this.resumeExistingThreadForInput(existing, true);
@@ -1424,8 +1479,16 @@ export class CodexService {
     }
   }
 
-  async listThreads(params?: v2.ThreadListParams): Promise<v2.ThreadListResponse> {
-    return this.client.threadList(params ?? {});
+  async listThreads(
+    params?: v2.ThreadListParams,
+    deadlineMs = THREAD_LIST_OPERATOR_DEADLINE_MS,
+  ): Promise<v2.ThreadListResponse> {
+    if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > THREAD_LIST_OPERATOR_DEADLINE_MS) {
+      throw new NativeCustodyPhaseError('thread_list', 'native_unavailable');
+    }
+    // The native RPC can finish after the HTTP request expires. Its late result
+    // must never be substituted with a successful empty list.
+    return nativeCustodyPhase('thread_list', () => this.client.threadList(params ?? {}), deadlineMs);
   }
 
   /** Read-only, bounded inventory from the existing app-server client. No thread resumes. */
@@ -1621,10 +1684,10 @@ export class CodexService {
     const archived = (thread as v2.Thread & { archived?: unknown }).archived;
     if (thread.id !== threadId || !Array.isArray(thread.turns) || thread.turns.length !== 0 ||
         (archived !== undefined && archived !== false) ||
-        !['notLoaded', 'idle', 'active'].includes(thread.status?.type) ||
+        !['notLoaded', 'idle', 'active', 'systemError'].includes(thread.status?.type) ||
         thread.ephemeral === true || typeof sessionPath !== 'string' ||
         !/^\/workspace\/home\/(?:sessions|\.codex\/sessions)\/.+\.jsonl$/.test(sessionPath) ||
-        !sessionPath.endsWith(`-${threadId}.jsonl`) || sessionPath.split('/').includes('..') ||
+        !savedRolloutNameMatches(sessionPath, threadId) || sessionPath.split('/').includes('..') ||
         typeof cwd !== 'string' || !cwd.startsWith('/workspace/') || cwd.split('/').includes('..')) {
       throw new SavedThreadIdentityError();
     }
@@ -1856,9 +1919,10 @@ export class CodexService {
     config?: Record<string, JsonValue>,
     clientUserMessageId?: string,
     onAdmissionPhase?: (phase: 'resume' | 'start') => void,
+    options?: NativeInputOptions,
   ): Promise<string> {
     const turn = await this.submitNativeInput({ kind: 'start', params: {
-      threadId, message, cwd, clientUserMessageId,
+      threadId, message, cwd, clientUserMessageId, ...options,
     }, existingThread: { config, onPhase: onAdmissionPhase } });
     return turn.turnId;
   }
@@ -1990,7 +2054,10 @@ export class CodexService {
     }
     if (thread.id !== threadId) return notStarted('thread_identity_mismatch');
     if (thread.status.type === 'active') return 'already_running';
-    if (thread.status.type === 'idle') return 'already_loaded';
+    // A thread whose last turn failed (for example on a usage limit) reports
+    // systemError but is still loaded and idle: the runtime starts the
+    // continuation of the now active Goal itself, so it must not be resumed.
+    if (thread.status.type === 'idle' || thread.status.type === 'systemError') return 'already_loaded';
     if (thread.status.type !== 'notLoaded') return notStarted('thread_unavailable');
     try {
       // The same resume ordinary input to a saved, unloaded thread uses.
@@ -2172,7 +2239,7 @@ export class CodexService {
       clientUserMessageId?: string;
       attachments?: StreamImageAttachment[];
       skills?: StreamSkillReference[];
-    },
+    } & NativeInputOptions,
   ): Promise<string> {
     let activeTurnId = params.turnId ?? this.activeTurns.get(threadId);
     if (!activeTurnId) {
@@ -2188,6 +2255,8 @@ export class CodexService {
           ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
           attachments: params.attachments,
           skills: params.skills,
+          ...(params.verbatim && { verbatim: true }),
+          ...(params.additionalContext && { additionalContext: params.additionalContext }),
         } });
         return response.turnId;
       } catch (error) {

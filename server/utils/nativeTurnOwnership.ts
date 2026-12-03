@@ -4,6 +4,10 @@ const TERMINAL = new Set<v2.TurnStatus>(['completed', 'failed', 'interrupted']);
 
 /** Prove that an exact saved owner and the latest turn are terminal. Ambiguity
  * retains the caller guard; no native input, queue, or process is modified. */
+/** Thread states in which no turn can be running: idle, a thread whose last
+ * turn failed (systemError), and a saved thread that is not loaded. */
+const NOT_RUNNING = new Set(['idle', 'systemError', 'notLoaded']);
+
 export async function nativeTerminalOwnerObserved(
   threadId: string,
   ownerTurnId: string,
@@ -11,7 +15,7 @@ export async function nativeTerminalOwnerObserved(
   readTurns: (params: v2.ThreadTurnsListParams) => Promise<v2.ThreadTurnsListResponse>,
 ): Promise<boolean> {
   const metadata = await readMetadata();
-  if (metadata.thread.id !== threadId || metadata.thread.status.type !== 'idle' ||
+  if (metadata.thread.id !== threadId || !NOT_RUNNING.has(metadata.thread.status.type) ||
       metadata.thread.turns.length !== 0) return false;
   let cursor: string | null = null;
   const seen = new Set<string>();
@@ -35,7 +39,7 @@ export async function nativeTerminalOwnerObserved(
     if (owned) {
       if (!TERMINAL.has(owned.status)) return false;
       const after = await readMetadata();
-      if (after.thread.id !== threadId || after.thread.status.type !== 'idle' ||
+      if (after.thread.id !== threadId || !NOT_RUNNING.has(after.thread.status.type) ||
           after.thread.turns.length !== 0) return false;
       const latest = await readTurns({ threadId, limit: 1, sortDirection: 'desc',
         itemsView: 'notLoaded' });

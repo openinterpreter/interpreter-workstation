@@ -6,6 +6,9 @@ Before opening a change, read `AGENTS.md` and the subsystem documentation it
 points to. Keep changes focused, preserve the OIX/runtime boundary, and include
 tests that prove the real behavior being changed.
 
+Use Node.js 22.19.0 or newer (below 23) for the commands below. The checked-in
+`.nvmrc` selects a tested version in that range.
+
 ```bash
 git submodule update --init --recursive
 pnpm install

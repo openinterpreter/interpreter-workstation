@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { link } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearConfigCache, setInterpreterHomeDir } from '../configStore';
@@ -10,6 +11,7 @@ import {
   renameSimpleAppTempWithRetry,
   resolveSimpleAppFile,
   seedSimpleApp,
+  writeIfMissing,
   updateSimpleAppState,
   writeSimpleAppState,
   writeSimpleAppUiState,
@@ -36,6 +38,52 @@ describe('Windows project-state writes', () => {
       throw locked;
     }, 'win32', async () => {})).rejects.toBe(locked);
     expect(attempts).toBe(8);
+  });
+});
+
+describe('atomic Simple source defaults', () => {
+  test('does not finish a delayed default over generated source during first scaffold', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'interpreter-simple-seed-race-')));
+    const target = join(root, 'App.jsx');
+    let release!: () => void;
+    let reached!: () => void;
+    const reachedPublish = new Promise<void>((resolve) => { reached = resolve; });
+    const allowPublish = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      const seeding = writeIfMissing(target, 'default scaffold', async (from, to) => {
+        reached();
+        await allowPublish;
+        await link(from, to);
+      });
+      await reachedPublish;
+      // The complete default exists only in its private temp file. A user
+      // write during that delay wins the destination without a truncated view.
+      writeFileSync(target, 'generated Save task form', { mode: 0o600 });
+      release();
+      await seeding;
+      expect(readFileSync(target, 'utf8')).toBe('generated Save task form');
+      expect(readdirSync(root)).toEqual(['App.jsx']);
+      if (process.platform !== 'win32') expect(statSync(target).mode & 0o777).toBe(0o600);
+    } finally {
+      release?.();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('publishes one complete default to concurrent first readers', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'interpreter-simple-seed-once-')));
+    const target = join(root, 'App.jsx');
+    try {
+      await Promise.all([
+        writeIfMissing(target, 'one complete default'),
+        writeIfMissing(target, 'another default'),
+      ]);
+      expect(['one complete default', 'another default']).toContain(readFileSync(target, 'utf8'));
+      expect(readdirSync(root)).toEqual(['App.jsx']);
+      if (process.platform !== 'win32') expect(statSync(target).mode & 0o777).toBe(0o600);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

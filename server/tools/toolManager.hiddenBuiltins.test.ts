@@ -39,6 +39,7 @@ describe('ToolManager hidden builtin discovery', () => {
       'interpreter_wake_schedule',
       'interpreter_goal_revision_get',
       'interpreter_task_current',
+      'interpreter_thread_inventory',
       'interpreter_goal_resume',
       'interpreter_goal_document_get',
       'interpreter_goal_document_create',
@@ -54,6 +55,9 @@ describe('ToolManager hidden builtin discovery', () => {
       'interpreter_browser_page_type',
       'interpreter_browser_page_select',
       'interpreter_browser_page_scroll',
+      'interpreter_device_connection_create',
+      'interpreter_device_connections_list',
+      'interpreter_device_connection_revoke',
     ].sort());
     expect(server!.tools.some((tool) => tool.name === 'interpreter_layout_set')).toBe(false);
   });

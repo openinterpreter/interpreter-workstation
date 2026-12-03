@@ -17,6 +17,7 @@ import { goalResumeTool, goalRevisionTool } from './goalRevisionTool';
 import { goalDocumentCreateTool, goalDocumentReadTool, goalDocumentUpdateTool } from './goalDocumentTool';
 import { nativeTerminalListTool, nativeTerminalStatusTool } from './nativeTerminalStatusTool';
 import { currentTaskTool } from './currentTaskTool';
+import { threadInventoryTool } from './threadInventoryTool';
 import { threadArtifactCreateTool, threadArtifactReadTool } from './threadArtifactTool';
 import { settingsGetTool } from './settingsGetTool';
 import { settingsSetTool } from './settingsSetTool';
@@ -37,6 +38,11 @@ import { browserPageSelectTool } from './browserPageSelectTool';
 import { browserPageScrollTool } from './browserPageScrollTool';
 import { readImageTool } from './readImageTool';
 import { displayInSimpleModeTool } from './displayInSimpleModeTool';
+import {
+  deviceConnectionCreateTool,
+  deviceConnectionRevokeTool,
+  deviceConnectionsListTool,
+} from './deviceConnectionTools';
 
 export const interpreterServerDefinition: BuiltinServerDefinition = {
   id: 'builtin-interpreter',
@@ -58,6 +64,7 @@ export const interpreterServerDefinition: BuiltinServerDefinition = {
     goalDocumentUpdateTool,
     nativeTerminalStatusTool,
     currentTaskTool,
+    threadInventoryTool,
     threadArtifactCreateTool,
     threadArtifactReadTool,
     nativeTerminalListTool,
@@ -78,6 +85,9 @@ export const interpreterServerDefinition: BuiltinServerDefinition = {
     browserPageSelectTool,
     browserPageScrollTool,
     usageGetTool,
+    deviceConnectionCreateTool,
+    deviceConnectionsListTool,
+    deviceConnectionRevokeTool,
   ],
   resources: [],
   prompts: [],

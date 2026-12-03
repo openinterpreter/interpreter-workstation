@@ -3,12 +3,12 @@
 // Build the platform's complete Simple-mode dependency tree before packaging.
 // The installed application copies this tree into each new project; opening a
 // project never contacts a package registry.
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { installSimpleRuntime } from './simple-runtime-install.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const runtime = path.join(root, 'resources', 'simple-interface-runtime');
@@ -56,12 +56,7 @@ function valid() {
 
 if (!valid()) {
   const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-  execFileSync(pnpm, ['install', '--frozen-lockfile', '--prod'], {
-    cwd: runtime,
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-    env: { ...process.env, npm_config_manage_package_manager_versions: 'false' },
-  });
+  installSimpleRuntime({ command: pnpm, cwd: runtime });
   writeFileSync(manifestPath, `${JSON.stringify(expected, null, 2)}\n`);
   if (!valid()) throw new Error('The bundled Simple interface runtime is incomplete.');
 }

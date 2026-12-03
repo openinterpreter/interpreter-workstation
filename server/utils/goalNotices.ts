@@ -2,7 +2,8 @@ import type { GoalAutoResumeState } from '../../src/lib/codex/goal-auto-resume';
 import type { ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import type { AppServerNotification } from '../../src/lib/codex/protocol';
 import { CAPACITY_RETRY_PENDING, GOAL_NOTICE_STATUSES, type GoalAssigner, type GoalNotice, type GoalNoticeReason,
-  type GoalNoticeStatus } from './outcomeReturns';
+  type GoalNoticeStatus, type GoalUnroutedReason } from './outcomeReturns';
+import type { SubmissionSender } from './nativeSubmissionJournal';
 
 /**
  * Tells the agent that assigned a thread's Goal when that Goal stops (paused,
@@ -30,9 +31,11 @@ const RECONCILE_CONCURRENCY = 5;
 const TRACKED_THREAD_LIMIT = 1_000;
 const FAILED_TURNS_KEPT = 4;
 const STOPPED: ReadonlySet<GoalNoticeStatus> = new Set(['paused', 'blocked', 'usageLimited', 'budgetLimited']);
+/** A usage-limit stop with an ambiguous assigner goes to at most this many recent senders. */
+export const AMBIGUOUS_USAGE_NOTICE_RECIPIENTS = 3;
 
 /** The native Goal fields a notice uses. */
-export type ObservedGoal = { status: GoalNoticeStatus; createdAt: number; updatedAt: number };
+export type ObservedGoal = { status: GoalNoticeStatus; createdAt: number; updatedAt: number; goalId?: string };
 
 export type GoalNoticesDeps = {
   now(): number;
@@ -40,17 +43,27 @@ export type GoalNoticesDeps = {
   clearTimer(handle: unknown): void;
   /** The Goal's assigner record, bound on first call and immutable after;
    * null for a thread with no recorded attributed input. */
-  bindAssigner(threadId: string, goalCreatedAt: number, turnId: string | null): Promise<GoalAssigner | null>;
+  bindAssigner(threadId: string, goalCreatedAt: number, turnId: string | null,
+    goalId?: string): Promise<GoalAssigner | null>;
   /** The last notice recorded for the thread, or null. */
   lastNotice(threadId: string): Promise<GoalNotice | null>;
-  /** Durably queue a notice for delivery to the assigner, or record it unrouted. */
-  record(threadId: string, assigner: GoalAssigner, notice: GoalNotice): Promise<void>;
+  /** Durably queue a notice for delivery to the assigner, or record it unrouted.
+   * `perRecipient` gives each of several recipients of one change its own entry. */
+  record(threadId: string, route: { sender: SubmissionSender } | { unrouted: GoalUnroutedReason },
+    notice: GoalNotice, options?: { perRecipient?: boolean }): Promise<void>;
+  /** The thread's most recent distinct senders that named a thread, newest first. */
+  recentSenders?(threadId: string, limit: number): Promise<SubmissionSender[]>;
   /** The thread's current native Goal identity and revisions; may throw. */
   readRevision(threadId: string): Promise<{ createdAt: number; revision: ThreadGoalRevision } | null>;
   /** The automatic capacity resume's view of the thread. */
   autoResumeState(threadId: string): GoalAutoResumeState | null;
+  /** Recheck an exhausted episode's exact native Goal/failed-turn identity
+   * after a transient read failure; never submits or retries a Goal CAS. */
+  refreshAutoResumeIdentity?(threadId: string): Promise<void>;
   /** Startup only: threads with a known sender, most recent first. */
   recentSenderThreads(limit: number): Promise<string[]>;
+  /** Persisted capacity episodes must not be omitted by the recent-sender cap. */
+  capacityThreads?(): string[];
   /** Startup only: the thread's current Goal, or null when it has none. */
   readGoal(threadId: string): Promise<ObservedGoal | null>;
   log(line: string): void;
@@ -61,8 +74,9 @@ export type GoalNoticesDeps = {
  * reported only to correct an earlier stopped notice; a completed Goal stays
  * reported as complete. After a notice that an automatic resume is pending,
  * the same block is reported again once with its final reason. */
-export function goalNoticeDue(current: Pick<ObservedGoal, 'status' | 'createdAt'> & { reason?: GoalNoticeReason },
+export function goalNoticeDue(current: Pick<ObservedGoal, 'status' | 'createdAt' | 'goalId'> & { reason?: GoalNoticeReason },
   last: GoalNotice | null): boolean {
+  if (last && 'goalId' in current && current.goalId !== last.goalId) return current.status !== 'active';
   if (current.status === 'active') return !!last && STOPPED.has(last.status);
   if (!last || last.status !== current.status || last.createdAt !== current.createdAt) return true;
   return last.reason === CAPACITY_RETRY_PENDING && current.reason !== undefined &&
@@ -75,7 +89,9 @@ export function goalChangeReason(status: GoalNoticeStatus, turnId: string | null
   if (status === 'usageLimited') return 'usage_limit';
   if (status === 'budgetLimited') return 'budget_limit';
   if (status === 'blocked' && turnId && turnFailed) {
-    return autoResume?.state === 'exhausted' ? 'model_capacity_exhausted' : 'turn_error';
+    return autoResume?.state === 'exhausted'
+      ? autoResume.outcome === 'unconfirmed' ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
+      : 'turn_error';
   }
   return turnId ? 'changed_during_turn' : 'changed_outside_turn';
 }
@@ -98,7 +114,7 @@ type Pending = {
 };
 type ThreadState = { lastSeen?: GoalNoticeStatus; failedTurns: string[]; pending?: Pending; generation: number;
   /** Creation time of the Goal whose assigner record is known to exist. */
-  boundGoal?: number };
+  boundGoal?: string };
 
 export class GoalNotices {
   private readonly threads = new Map<string, ThreadState>();
@@ -138,13 +154,22 @@ export class GoalNotices {
     if (method !== 'thread/goal/updated') return;
     const goal = observedGoal(params?.goal);
     if (!goal) return;
+    // Native IDs come from the event's own Goal, not a later read of the
+    // thread, which may already refer to a replacement in the same second.
+    if (params && Object.prototype.hasOwnProperty.call(params, 'goalId')) {
+      if (typeof params.goalId !== 'string' ||
+          !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(params.goalId)) return;
+      goal.goalId = params.goalId;
+    }
     const turnId = typeof params?.turnId === 'string' ? params.turnId : null;
     const state = this.state(threadId);
-    if (state.boundGoal !== goal.createdAt) this.bind(threadId, state, goal.createdAt, turnId);
+    const goalKey = JSON.stringify([goal.createdAt, goal.goalId ?? null]);
+    if (state.boundGoal !== goalKey) this.bind(threadId, state, goal, turnId);
     const previous = state.lastSeen;
     state.lastSeen = goal.status;
     if (state.pending) {
-      const statusChanged = state.pending.goal.status !== goal.status;
+      const statusChanged = state.pending.goal.status !== goal.status ||
+        state.pending.goal.goalId !== goal.goalId;
       state.pending.goal = goal;
       // Usage accounting refreshes an unchanged status; only a real change restarts the settle delay.
       if (!statusChanged) return;
@@ -154,7 +179,7 @@ export class GoalNotices {
       this.arm(threadId, state, this.settleMs);
       return;
     }
-    if (previous === goal.status) return;
+    if (previous === goal.status && state.boundGoal === goalKey) return;
     state.pending = { goal, turnId, from: previous, waitingChecks: 0 };
     this.arm(threadId, state, this.settleMs);
   }
@@ -162,7 +187,8 @@ export class GoalNotices {
   /** Once at startup: report a Goal that stopped, completed or resumed while
    * this server was not running and was never reported. */
   async reconcile(): Promise<void> {
-    const threads = await this.deps.recentSenderThreads(GOAL_NOTICE_RECONCILE_LIMIT);
+    const threads = [...new Set([...(this.deps.capacityThreads?.() ?? []),
+      ...await this.deps.recentSenderThreads(GOAL_NOTICE_RECONCILE_LIMIT)])].slice(0, 500);
     let next = 0;
     const worker = async () => {
       while (!this.stopped && next < threads.length) {
@@ -175,7 +201,50 @@ export class GoalNotices {
         }
         // A live notification since startup is newer than this read.
         if (!goal || this.stopped || this.threads.has(threadId)) continue;
-        try { await this.serialize(() => this.decide(threadId, goal, { reason: 'unknown' }, null)); }
+        let capacity = goal.status === 'blocked' ? this.deps.autoResumeState(threadId) : null;
+        const terminalCapacity = capacity?.state === 'exhausted';
+        if (terminalCapacity) {
+          if (capacity?.state === 'exhausted' && !capacity.expected) {
+            try { await this.deps.refreshAutoResumeIdentity?.(threadId); } catch { /* Keep the exact notice pending. */ }
+            if (this.stopped || this.threads.has(threadId)) continue;
+            capacity = this.deps.autoResumeState(threadId);
+            if (capacity?.state !== 'exhausted' || !capacity.expected) {
+              // A startup read may also fail. Keep this thread in the normal
+              // notice timer so the exact terminal outcome is not stranded.
+              const state = this.state(threadId);
+              state.pending = { goal, turnId: null, waitingChecks: 0 };
+              this.arm(threadId, state, Math.max(this.settleMs, 5 * 60_000));
+              continue;
+            }
+          }
+          // A terminal capacity notice must carry the native identity, not
+          // silently degrade into an unbound status when custody is down.
+          try {
+            const read = await this.deps.readRevision(threadId);
+            if (this.stopped || this.threads.has(threadId)) continue;
+            const expected = capacity?.state === 'exhausted' ? capacity.expected : undefined;
+            if (!read || !expected || read.createdAt !== goal.createdAt ||
+                read.revision.goalId !== expected.goalId ||
+                read.revision.missionRevision !== expected.missionRevision ||
+                read.revision.lifecycleRevision !== expected.lifecycleRevision ||
+                read.revision.status !== 'blocked') continue;
+          } catch {
+            if (this.stopped || this.threads.has(threadId)) continue;
+            // A transient post-rebind custody failure must not discard the
+            // startup terminal notice. The next settled check revalidates it.
+            const state = this.state(threadId);
+            state.pending = { goal, turnId: null, waitingChecks: 0 };
+            this.arm(threadId, state, Math.max(this.settleMs, 5 * 60_000));
+            continue;
+          }
+        }
+        if (this.stopped || this.threads.has(threadId)) continue;
+        try { await this.serialize(() => this.decide(threadId, goal,
+          { reason: terminalCapacity
+            ? capacity?.state === 'exhausted' && capacity.outcome === 'unconfirmed'
+              ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
+            : 'unknown' }, null, () => !this.stopped && !this.threads.has(threadId),
+          terminalCapacity)); }
         catch (error) { this.deps.log(`[goal-notices] failed threadId=${threadId} error=${String(error)}`); }
       }
     };
@@ -204,10 +273,11 @@ export class GoalNotices {
 
   /** Bind the Goal's assigner when it is first observed, in the turn that
    * shows it, before any later decision about that Goal. */
-  private bind(threadId: string, state: ThreadState, goalCreatedAt: number, turnId: string | null): void {
+  private bind(threadId: string, state: ThreadState, goal: ObservedGoal, turnId: string | null): void {
+    const goalKey = JSON.stringify([goal.createdAt, goal.goalId ?? null]);
     void this.serialize(async () => {
-      if (this.stopped || state.boundGoal === goalCreatedAt) return;
-      if (await this.deps.bindAssigner(threadId, goalCreatedAt, turnId)) state.boundGoal = goalCreatedAt;
+      if (this.stopped || state.boundGoal === goalKey) return;
+      if (await this.deps.bindAssigner(threadId, goal.createdAt, turnId, goal.goalId)) state.boundGoal = goalKey;
     }).catch(error => this.deps.log(`[goal-notices] failed threadId=${threadId} error=${String(error)}`));
   }
 
@@ -231,7 +301,7 @@ export class GoalNotices {
     if (this.stopped || state.generation !== generation || !pending) return;
     pending.timer = undefined;
     const { goal, turnId } = pending;
-    const autoResume = goal.status === 'blocked' ? this.deps.autoResumeState(threadId) : null;
+    let autoResume = goal.status === 'blocked' ? this.deps.autoResumeState(threadId) : null;
     if (autoResume?.state === 'scheduled' || (autoResume?.state === 'waiting' && pending.waitingChecks < 1)) {
       // The automatic resume acts first. Report the block once as pending
       // that resume, then look again after its attempt settles.
@@ -247,21 +317,67 @@ export class GoalNotices {
       }
       return;
     }
+    if (goal.status === 'blocked' && autoResume?.state === 'exhausted' && !autoResume.expected) {
+      try { await this.deps.refreshAutoResumeIdentity?.(threadId); } catch { /* Retry only the read later. */ }
+      if (this.stopped || state.generation !== generation || state.pending !== pending) return;
+      autoResume = this.deps.autoResumeState(threadId);
+    }
+    if (goal.status === 'blocked' && autoResume?.state === 'exhausted' && !autoResume.expected) {
+      // The last capacity block's identity has not survived a native read
+      // yet. Keep the same pending notice instead of recording an unbound
+      // terminal outcome; a later settled check may bind it.
+      this.arm(threadId, state, Math.max(this.settleMs, 5 * 60_000));
+      return;
+    }
     state.pending = undefined;
-    const reason = goalChangeReason(goal.status, turnId, !!turnId && state.failedTurns.includes(turnId), autoResume);
-    await this.decide(threadId, goal, { reason, from: pending.from }, turnId, () => state.generation === generation);
+    const reason = autoResume?.state === 'exhausted' && goal.status === 'blocked'
+      ? autoResume.outcome === 'unconfirmed' ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
+      : goalChangeReason(goal.status, turnId, !!turnId && state.failedTurns.includes(turnId), autoResume);
+    await this.decide(threadId, goal, { reason, from: pending.from }, turnId,
+      () => state.generation === generation, reason === 'model_capacity_exhausted');
   }
 
   private async decide(threadId: string, goal: ObservedGoal, cause: { reason: GoalNoticeReason;
-    from?: GoalNoticeStatus }, turnId: string | null, current: () => boolean = () => true): Promise<void> {
-    const assigner = await this.deps.bindAssigner(threadId, goal.createdAt, turnId);
+    from?: GoalNoticeStatus }, turnId: string | null, current: () => boolean = () => true,
+    requireIdentity = false): Promise<void> {
+    if (requireIdentity && !goal.goalId) {
+      const autoResume = this.deps.autoResumeState(threadId);
+      const expected = autoResume?.state === 'exhausted' ? autoResume.expected : undefined;
+      if (!expected) return;
+      try {
+        const read = await this.deps.readRevision(threadId);
+        if (!read || read.createdAt !== goal.createdAt || read.revision.goalId !== expected.goalId ||
+            read.revision.missionRevision !== expected.missionRevision ||
+            read.revision.lifecycleRevision !== expected.lifecycleRevision ||
+            read.revision.status !== goal.status) return;
+        goal = { ...goal, goalId: expected.goalId };
+      } catch { return; }
+    }
+    const assigner = await this.deps.bindAssigner(threadId, goal.createdAt, turnId, goal.goalId);
     if (!assigner || this.stopped || !current()) return;
-    const due = goalNoticeDue({ ...goal, reason: cause.reason }, await this.deps.lastNotice(threadId));
+    const last = await this.deps.lastNotice(threadId);
+    const due = goalNoticeDue({ ...goal, reason: cause.reason }, last);
     if (!due || this.stopped || !current()) return;
     const notice: GoalNotice = { status: goal.status, reason: cause.reason, createdAt: goal.createdAt,
       updatedAt: goal.updatedAt, ...(cause.from && cause.from !== goal.status && { previousStatus: cause.from }),
       ...await this.identity(threadId, goal) };
+    if (requireIdentity && !notice.goalId) return;
     if (this.stopped || !current()) return;
+    // A usage limit stops every agent on the account at once and nothing in
+    // the thread resumes it, so its stop (and the later resume) is not left
+    // undelivered when several senders could have assigned the Goal: each of
+    // the few most recent ones is told.
+    if ('unrouted' in assigner && assigner.unrouted === 'ambiguous_assigner' && this.deps.recentSenders &&
+        (goal.status === 'usageLimited' || (goal.status === 'active' && last?.status === 'usageLimited'))) {
+      const senders = await this.deps.recentSenders(threadId, AMBIGUOUS_USAGE_NOTICE_RECIPIENTS);
+      if (this.stopped || !current()) return;
+      if (senders.length) {
+        for (const sender of senders) await this.deps.record(threadId, { sender }, notice, { perRecipient: true });
+        this.deps.log(`[goal-notices] ambiguous assigner threadId=${threadId} status=${goal.status} ` +
+          `reason=${cause.reason} recipients=${senders.length}`);
+        return;
+      }
+    }
     await this.deps.record(threadId, assigner, notice);
     this.deps.log('unrouted' in assigner
       ? `[goal-notices] unrouted threadId=${threadId} status=${goal.status} reason=${assigner.unrouted}`
@@ -272,9 +388,11 @@ export class GoalNotices {
    * same Goal (creation time) in this same status. */
   private async identity(threadId: string, goal: ObservedGoal):
     Promise<Pick<GoalNotice, 'goalId' | 'missionRevision' | 'lifecycleRevision'>> {
+    if (!goal.goalId) return {};
     try {
       const read = await this.deps.readRevision(threadId);
-      if (!read || read.createdAt !== goal.createdAt || read.revision.status !== goal.status) return {};
+      if (!read || read.createdAt !== goal.createdAt || read.revision.status !== goal.status ||
+          (goal.goalId && read.revision.goalId !== goal.goalId)) return {};
       const { goalId, missionRevision, lifecycleRevision } = read.revision;
       return { goalId, missionRevision, lifecycleRevision };
     } catch {

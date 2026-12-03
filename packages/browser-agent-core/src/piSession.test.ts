@@ -23,6 +23,130 @@ test('recorded failure wins over an interrupted marker in projected history', ()
     error: { additionalDetails: 'browserModelTruncated' } });
 });
 
+test('a Pi first turn with a configured system prompt and four tools reaches the model', async () => {
+  const storage = new MemoryPiTranscriptStore();
+  const projectId = 'project_initial_context';
+  const threadId = 'thread_initial_context';
+  const tools = Array.from({ length: 4 }, (_, index) => ({
+    name: `tool_${index}`, label: `Tool ${index}`, description: 'D'.repeat(380),
+    parameters: { type: 'object', properties: {} },
+    execute: async () => ({ content: [{ type: 'text' as const, text: 'done' }], details: null }),
+  }));
+  let modelCalls = 0;
+  const session = await BrowserPiAppServerSession.open({ projectId, threadId, storage,
+    model: { ...model, contextWindow: 8192, maxTokens: 384 },
+    systemPrompt: 'P'.repeat(2235), tools,
+    streamFn: ((_model, context) => {
+      modelCalls++;
+      expect(context.messages[0]?.role).toBe('system');
+      const stream = createAssistantMessageEventStream();
+      const message = { role: 'assistant' as const,
+        content: [{ type: 'text' as const, text: 'Answer' }],
+        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+        stopReason: 'stop' as const,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      queueMicrotask(() => { stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'done', reason: 'stop', message }); });
+      return stream;
+    }) as StreamFn,
+  }, storage);
+  try {
+    await session.send({ workspacePath: `browser-project:${projectId}`, message: 'U'.repeat(250) });
+    expect(modelCalls).toBe(1);
+    expect(session.historyThread().turns[0]?.status).toBe('completed');
+  } finally { session.dispose(); }
+});
+
+test('eight completed single-tool passes report a fixed model-pass limit instead of a generic failure', async () => {
+  const storage = new MemoryPiTranscriptStore();
+  let modelCalls = 0;
+  let toolCalls = 0;
+  const completed: Array<{ status: string; error: { additionalDetails: string | null } | null }> = [];
+  const options = { projectId: 'project_pass_budget', threadId: 'thread_pass_budget',
+    model: { ...model, contextWindow: 8192 }, systemPrompt: '', storage,
+    onEvent: (_event: SseStreamEvent, notification?: { method: string; params: any }) => {
+      if (notification?.method === 'turn/completed') completed.push(notification.params.turn);
+    },
+    tools: [{ name: 'measure', label: 'Measure', description: 'Measure',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => { toolCalls++; return {
+        content: [{ type: 'text' as const, text: 'Measured' }], details: null }; } }],
+    streamFn: (() => {
+      const pass = ++modelCalls;
+      const stream = createAssistantMessageEventStream();
+      const tool = pass <= 8;
+      const message = { role: 'assistant' as const,
+        content: tool ? [{ type: 'toolCall' as const, id: `call_${pass}`,
+          name: 'measure', arguments: {} }] : [{ type: 'text' as const, text: 'Final answer' }],
+        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+        stopReason: tool ? 'toolUse' as const : 'stop' as const,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      queueMicrotask(() => { stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'done', reason: message.stopReason, message }); });
+      return stream;
+    }) as StreamFn,
+  };
+  const session = await BrowserPiAppServerSession.open(options, storage);
+  try {
+    await session.send({ workspacePath: 'browser-project:project_pass_budget', message: 'Measure once' });
+    expect(toolCalls).toBe(8);
+    // Pi aborts before invoking an unnecessary ninth model call.
+    expect(modelCalls).toBe(8);
+    expect(completed.at(-1)).toMatchObject({ status: 'failed',
+      error: { additionalDetails: 'browserModelPassLimit' } });
+    expect(session.historyThread().turns[0]).toMatchObject({ status: 'failed',
+      error: { additionalDetails: 'browserModelPassLimit' } });
+    const turnId = session.historyThread().turns[0].id;
+    expect((await storage.read(options.projectId, options.threadId))?.failedTurns)
+      .toEqual({ [turnId]: 'model-pass-limit' });
+    const restored = await BrowserPiAppServerSession.open(options, storage);
+    try { expect(restored.historyThread().turns[0].error?.additionalDetails)
+      .toBe('browserModelPassLimit'); }
+    finally { restored.dispose(); }
+  } finally { session.dispose(); }
+});
+
+test('a full newest tool group fails with a typed context limit and retains completed tools', async () => {
+  const storage = new MemoryPiTranscriptStore();
+  const completed: string[] = [];
+  let modelCalls = 0;
+  const session = await BrowserPiAppServerSession.open({ projectId: 'project_context_limit',
+    threadId: 'thread_context_limit', model, systemPrompt: 'Measure safely', storage,
+    tools: [{ name: 'measure', label: 'Measure', description: 'Measure',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ content: [{ type: 'text' as const, text: 'r'.repeat(1250) }],
+        details: null }) }],
+    onEvent: (_event, notification) => {
+      if (notification?.method === 'turn/completed')
+        completed.push(notification.params.turn.error?.additionalDetails ?? 'none');
+    },
+    streamFn: (() => {
+      const pass = ++modelCalls;
+      const stream = createAssistantMessageEventStream();
+      const message = { role: 'assistant' as const,
+        content: [{ type: 'toolCall' as const, id: `call_${pass}`,
+          name: 'measure', arguments: {} }], api: model.api, provider: model.provider,
+        model: model.id, timestamp: Date.now(), stopReason: 'toolUse' as const,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      queueMicrotask(() => { stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'done', reason: 'toolUse', message }); });
+      return stream;
+    }) as StreamFn,
+  }, storage);
+  try {
+    await session.send({ workspacePath: 'browser-project:project_context_limit', message: 'Measure' });
+    expect(modelCalls).toBeGreaterThan(0);
+    expect(completed.at(-1)).toBe('browserContextOverflow');
+    const history = session.historyThread().turns[0];
+    expect(history.error?.additionalDetails).toBe('browserContextOverflow');
+    expect(history.items.some(item => item.type === 'mcpToolCall' && item.status === 'completed'))
+      .toBe(true);
+  } finally { session.dispose(); }
+});
+
 test('reused completed tool-call IDs within a turn remain distinct after history restore', () => {
   const timestamp = Date.now();
   const toolUse = (value: number): AgentMessage => ({ role: 'assistant',
@@ -100,6 +224,16 @@ test('assistant pre-tool commentary cannot be mistaken for the final answer', as
     await session.send({ workspacePath: 'browser-project:project_commentary', message: 'Measure' });
     expect(events.filter(event => event.event === 'completed').at(-1)?.payload.status).toBe('failed');
   } finally { session.dispose(); }
+});
+
+test('ungated agent property remains assignable for existing session integrations', () => {
+  const session = new BrowserPiAppServerSession({ projectId: 'ungated_assignment',
+    threadId: 'ungated_assignment', model, systemPrompt: '', tools: [],
+    streamFn: () => createAssistantMessageEventStream() });
+  const agent = session.agent;
+  session.agent = agent;
+  expect(session.agent).toBe(agent);
+  session.dispose();
 });
 
 test('valid retained tool histories beyond old 256-message and 256-KB limits remain usable', async () => {

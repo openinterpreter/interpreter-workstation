@@ -208,6 +208,19 @@ async function main() {
       nodeSqlite.on('error', () => resolveExitCode(1));
     });
   }
+  if (!voiceOnly && exitCode === 0) {
+    for (const testFile of [
+      'scripts/simple-runtime-install.test.mjs',
+      'scripts/ensure-extension-submodules.test.mjs',
+    ]) {
+      const child = spawn(process.execPath, ['--test', testFile], { stdio: 'inherit', env });
+      exitCode = await new Promise((resolveExitCode) => {
+        child.on('exit', (code) => resolveExitCode(code ?? 1));
+        child.on('error', () => resolveExitCode(1));
+      });
+      if (exitCode !== 0) break;
+    }
+  }
   process.exit(exitCode);
 }
 

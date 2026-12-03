@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertSimpleProjectChildPath, getActiveSimpleProject } from '../simpleProjects';
+import type { SimpleInterfaceProblemKind } from '../../shared/simpleInterfaceProblem';
 
 const MAX_STATE_BYTES = 512 * 1024;
 const MAX_UI_STATE_BYTES = 256 * 1024;
@@ -12,6 +13,7 @@ export type SimpleAppStatus = {
   sourceRevision: string;
   assetRevision?: number;
   diagnostic: string | null;
+  problemKind?: SimpleInterfaceProblemKind | null;
   ready: boolean;
   runtimeUrl?: string | null;
 };
@@ -90,9 +92,24 @@ async function appPaths() {
   return { project, projectPath, sourcePath, runtimePath, statePath, uiStatePath };
 }
 
-async function writeIfMissing(path: string, contents: string): Promise<void> {
-  try { await writeFile(path, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+/** Publish a complete default atomically; a concurrent editor owns the path
+ * once it appears. Opening the destination with wx and then writing allowed
+ * the seed to finish after a user had already written generated source. */
+export async function writeIfMissing(
+  path: string,
+  contents: string,
+  publish: typeof link = link,
+): Promise<void> {
+  try { await lstat(path); return; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    try { await publish(temporary, path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  } finally {
+    await rm(temporary, { force: true });
+  }
 }
 
 export async function seedSimpleApp(): Promise<void> {
@@ -220,6 +237,8 @@ export async function resolveSimpleAppFile(inputPath: unknown): Promise<{ path: 
 
 export async function recordSimpleAppRuntimeError(message: unknown): Promise<{ success: true }> {
   const text = String(message ?? 'Interface runtime error').slice(0, 4000);
+  // The only record of a frame that failed to mount; keep it in the log too.
+  console.warn(`[simpleApp] interface runtime error: ${text.slice(0, 300)}`);
   const { runtimePath } = await appPaths();
   await atomicWrite(join(runtimePath, 'runtime-error.json'), `${JSON.stringify({ error: text, at: new Date().toISOString() }, null, 2)}\n`);
   return { success: true };

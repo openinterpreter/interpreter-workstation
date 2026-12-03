@@ -229,17 +229,16 @@ test.describe('Reasoning and profile switching', () => {
       await expect(thread.getByText('Something went wrong')).toHaveCount(0);
       await expect(page.locator(sel('typingIndicator'))).toBeHidden({ timeout: 10000 });
 
-      await settingsButton.press('Enter');
+      await settingsButton.click();
       await expect(popover).toBeVisible({ timeout: 5000 });
       await popover.locator(sel.profileCard(profileB.id)).press('Enter');
 
       await expectPopoverClosed(popover);
       expect(await page.locator(sel.agentTabAny()).count()).toBe(initialTabCount);
 
-      // Wait for Radix's exit animation to remove the previous popover before
-      // opening it again; its closed state alone is not a stable reentry point.
-      await expect(popover).toHaveCount(0, { timeout: 5000 });
-      await settingsButton.press('Enter');
+      // Radix may retain a closed popover in the DOM after its exit animation.
+      // Reopen through the settings trigger rather than requiring unmounting.
+      await settingsButton.click();
       await expect(popover).toBeVisible({ timeout: 5000 });
 
       const settingsFooterButton = popover.getByRole('button', { name: 'Settings' });

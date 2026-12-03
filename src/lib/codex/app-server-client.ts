@@ -164,17 +164,26 @@ export async function loadCodexRuntimeAccessSnapshot(): Promise<CodexRuntimeAcce
   };
 }
 
+/** Optional handling of one native input. `verbatim` sends the text exactly
+ * as given instead of trimmed. `additionalContext` is the runtime's
+ * client-provided context, keyed by source: an `application` entry reaches the
+ * model as developer-role context, outside the user message and its display. */
+export type NativeInputOptions = {
+  verbatim?: boolean;
+  additionalContext?: Record<string, v2.AdditionalContextEntry>;
+};
+
 function buildUserInput(params: {
   message?: string;
   attachments?: StreamImageAttachment[];
   skills?: StreamSkillReference[];
-}): v2.UserInput[] {
+} & NativeInputOptions): v2.UserInput[] {
   const input: v2.UserInput[] = [];
 
   if (params.message?.trim()) {
     input.push({
       type: "text",
-      text: params.message.trim(),
+      text: params.verbatim ? params.message : params.message.trim(),
       text_elements: [],
     });
   }
@@ -926,6 +935,7 @@ function isCodexReauthCloseError(reason: string): boolean {
 // side effect or hide an upstream app-server lifecycle bug.
 const RETRYABLE_RPC_METHODS = new Set<keyof RequestMap>([
   CLIENT_METHOD.accountRead,
+  CLIENT_METHOD.accountRateLimitsRead,
   CLIENT_METHOD.configRead,
   CLIENT_METHOD.configValueWrite,
   CLIENT_METHOD.mcpServerReload,
@@ -1457,6 +1467,7 @@ type ExperimentalThreadAccessFields = {
 type ExperimentalTurnAccessFields = {
   permissions?: string;
   runtimeWorkspaceRoots?: string[];
+  additionalContext?: Record<string, v2.AdditionalContextEntry>;
 };
 
 // How recent a stderr line must be (ms before the process exit) to be treated as
@@ -2314,8 +2325,12 @@ export class CodexAppServerClient {
       `[interpreter-thread] resume threadId=${threadId} model=${model ?? ""} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode}`,
     );
 
+    // Only the thread id is used from the reply. Without excludeTurns the
+    // runtime loads every turn of the history first, which takes minutes on
+    // a long paginated thread and holds every thread/read meanwhile.
     const request: v2.ThreadResumeParams & ExperimentalThreadAccessFields = {
       threadId,
+      excludeTurns: true,
       modelProvider: modelProvider ?? null,
       ...(model ? { model } : {}),
       ...(cwd ? { cwd } : {}),
@@ -2639,7 +2654,7 @@ export class CodexAppServerClient {
     effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
     summary?: "auto" | "concise" | "detailed" | "none" | null;
     additionalWritableRoots?: string[];
-  }) {
+  } & NativeInputOptions) {
     const input = buildUserInput(params);
 
     const turnApprovalPolicy = await getConfigApprovalPolicy();
@@ -2693,6 +2708,7 @@ export class CodexAppServerClient {
       ...(params.effort ? { effort: params.effort } : {}),
       ...(params.summary ? { summary: params.summary } : {}),
       ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
+      ...(params.additionalContext ? { additionalContext: params.additionalContext } : {}),
     };
     const result = await this.rpcRequest(CLIENT_METHOD.turnStart, request);
 
@@ -2710,14 +2726,16 @@ export class CodexAppServerClient {
     clientUserMessageId?: string;
     attachments?: StreamImageAttachment[];
     skills?: StreamSkillReference[];
-  }) {
+  } & NativeInputOptions) {
     const input = buildUserInput(params);
-    return this.rpcRequest(CLIENT_METHOD.turnSteer, {
+    const request: v2.TurnSteerParams & Pick<ExperimentalTurnAccessFields, "additionalContext"> = {
       threadId: params.threadId,
       input,
       expectedTurnId: params.turnId,
       ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
-    });
+      ...(params.additionalContext ? { additionalContext: params.additionalContext } : {}),
+    };
+    return this.rpcRequest(CLIENT_METHOD.turnSteer, request);
   }
 
   async interruptTurn(threadId: string, turnId: string) {
@@ -2859,6 +2877,13 @@ export class CodexAppServerClient {
 
   async getAccount(refreshToken = false): Promise<v2.GetAccountResponse> {
     return this.rpcRequest(CLIENT_METHOD.accountRead, { refreshToken });
+  }
+
+  /** The account's current usage allowance. A backend usage read, never a model call. */
+  async accountRateLimitsRead(
+    params: v2.GetAccountRateLimitsParams = {},
+  ): Promise<v2.GetAccountRateLimitsResponse> {
+    return this.rpcRequest(CLIENT_METHOD.accountRateLimitsRead, params);
   }
 
   async cancelLogin(loginId: string): Promise<void> {

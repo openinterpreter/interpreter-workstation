@@ -1,14 +1,17 @@
 import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  CREATED_WATCH_MAX_AGE_MS,
   GOAL_ASSIGNER_LIMIT,
   NO_SEPARATE_REPLY_SUMMARY,
   OUTCOME_RETURN_LIMIT,
   UNKNOWN_REPLY_SUMMARY,
   OUTCOME_SUMMARY_LIMIT,
   OutcomeReturns,
+  createdTurnReturnId,
   earlierOutcomeReturnId,
   goalNoticeId,
   goalNoticeSummary,
@@ -58,6 +61,126 @@ process.stdin.on('end', () => {
 }
 
 describe('outcome returns', () => {
+  test('created first turn sends only IDs and status for all native terminal outcomes', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      for (const outcome of ['completed', 'failed', 'interrupted', 'usageLimited'] as const) {
+        const turnId = `created_${outcome}`;
+        expect(await store.watchCreated(thread, turnId, sender, `create_${outcome}`)).toBe(true);
+        await store.turnEnded(thread, turnId, outcome === 'usageLimited' ? 'failed' : outcome,
+          'PRIVATE_MARKER never delivered', [userItem(`create_${outcome}`),
+            { type: 'agentMessage', id: `native_${outcome}`, text: 'PRIVATE_MARKER never delivered' }], outcome);
+      }
+      expect(await store.createdWithoutTurn(thread, sender, 'create_unknown')).toBe(true);
+      await store.deliverDue();
+      const received = await f.received();
+      expect(received).toHaveLength(5);
+      for (const outcome of ['completed', 'failed', 'interrupted', 'usageLimited'] as const) {
+        expect(received).toContainEqual({ version: 1, kind: 'created_turn', origin: 'create',
+          id: createdTurnReturnId(thread, `created_${outcome}`, `create_${outcome}`), to: sender,
+          from: { threadId: thread, turnId: `created_${outcome}` },
+          clientUserMessageId: `create_${outcome}`, outcome });
+      }
+      expect(received).toContainEqual({ version: 1, kind: 'created_turn', origin: 'create',
+        id: createdTurnReturnId(thread, null, 'create_unknown'), to: sender,
+        from: { threadId: thread }, clientUserMessageId: 'create_unknown',
+        outcome: 'unknown' });
+      expect(new Set(received.map(value => (value as { outcome: string }).outcome))).toEqual(
+        new Set(['completed', 'failed', 'interrupted', 'usageLimited', 'unknown']));
+      expect(JSON.stringify(received)).not.toContain('lastAgentMessageItemId');
+      expect(JSON.stringify(received)).not.toContain('PRIVATE_MARKER');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a created watch receives the classified terminal outcome from its saved read', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0, { readTurn: async () => ({ outcome: 'failed',
+        terminalOutcome: 'usageLimited', summary: 'PRIVATE_MARKER',
+        items: [userItem('create_saved'), agentItem('PRIVATE_MARKER')] }) });
+      expect(await store.watchCreated(thread, 'created_saved', sender, 'create_saved')).toBe(true);
+      await store.deliverDue();
+      expect(await f.received()).toEqual([{ version: 1, kind: 'created_turn', origin: 'create',
+        id: createdTurnReturnId(thread, 'created_saved', 'create_saved'), to: sender,
+        from: { threadId: thread, turnId: 'created_saved' },
+        clientUserMessageId: 'create_saved', outcome: 'usageLimited' }]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('created watch waits for saved turn items; reopens and delivers once without outcome loop', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.make(null);
+      expect(await first.watchCreated(thread, 'created_restart', sender, 'create_restart')).toBe(true);
+      await first.turnEnded(thread, 'created_restart', 'completed', 'PRIVATE_MARKER');
+      expect(first.list()[0]?.status).toBe('watching');
+      await first.stop();
+      const second = await f.make(0, { readTurn: async () => ({ outcome: 'completed', summary: 'PRIVATE_MARKER',
+        items: [userItem('create_restart'), { type: 'agentMessage', id: 'native_1', text: 'PRIVATE_MARKER' }] }) });
+      await second.deliverDue();
+      await second.deliverDue();
+      expect(await f.received()).toHaveLength(1);
+      expect(await second.watchCreated(thread, 'loop', sender, 'outcome-abc')).toBe(true);
+      expect(second.list()).toHaveLength(1);
+      expect(JSON.stringify(await f.received())).not.toContain('PRIVATE_MARKER');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('created turn resolves a mismatched saved input as unknown without a pointer', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      expect(await store.watchCreated(thread, 'turn_mismatch', sender, 'create_owner')).toBe(true);
+      await store.turnEnded(thread, 'turn_mismatch', 'completed', 'Other answer',
+        [userItem('someone_else'), agentItem('Other answer')]);
+      expect(store.list()[0]).toMatchObject({ status: 'pending', outcome: 'unknown',
+        lastAgentMessageItemId: null });
+      await store.deliverDue();
+      expect(await f.received()).toEqual([{ version: 1, kind: 'created_turn', origin: 'create',
+        id: createdTurnReturnId(thread, 'turn_mismatch', 'create_owner'), to: sender,
+        from: { threadId: thread, turnId: 'turn_mismatch' }, clientUserMessageId: 'create_owner',
+        outcome: 'unknown' }]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a create without a native turn ID persists one honest unknown notice', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.make(null);
+      expect(await first.createdWithoutTurn(thread, sender, 'create_missing')).toBe(true);
+      expect(await first.createdWithoutTurn(thread, sender, 'create_missing')).toBe(true);
+      await first.stop();
+      const second = await f.make(0);
+      await second.deliverDue();
+      await second.deliverDue();
+      expect(await f.received()).toEqual([{ version: 1, kind: 'created_turn', origin: 'create',
+        id: createdTurnReturnId(thread, null, 'create_missing'), to: sender,
+        from: { threadId: thread }, clientUserMessageId: 'create_missing',
+        outcome: 'unknown' }]);
+      expect(JSON.stringify(await f.received())).not.toContain('"turnId"');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('an unanswered created watch expires to unknown once after 24 hours including restart', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.make(null);
+      expect(await first.watchCreated(thread, 'created_expiry', sender, 'create_expiry')).toBe(true);
+      await first.stop();
+      f.advance(CREATED_WATCH_MAX_AGE_MS + 1);
+      const second = await f.make(0, { readTurn: async () => null });
+      await second.deliverDue();
+      expect(await f.received()).toEqual([{ version: 1, kind: 'created_turn', origin: 'create',
+        id: createdTurnReturnId(thread, 'created_expiry', 'create_expiry'), to: sender,
+        from: { threadId: thread, turnId: 'created_expiry' }, clientUserMessageId: 'create_expiry',
+        outcome: 'unknown' }]);
+      await second.stop();
+      const third = await f.make(0);
+      await third.deliverDue();
+      expect(await f.received()).toHaveLength(1);
+    } finally { await f.cleanup(); }
+  }, 30_000);
   test('watch, turn end and delivery write the exact JSON to the command', async () => {
     const f = await fixture();
     try {
@@ -268,6 +391,9 @@ describe('outcome returns', () => {
       await store.watch(thread, 'turn_1', first, 'handoff_1');
       await store.watch(thread, 'turn_1', { computer: 'plain-host' }, 'handoff_plain');
       await store.watch(thread, 'turn_2', second, 'handoff_2');
+      // A later retry peer never becomes the Goal's assigner merely by
+      // supplying the first input observed after a restart.
+      expect(store.existingGoalAssigner(thread, 10)).toBeNull();
       // The turn's one sender with a thread, although the thread has two.
       expect(await store.bindGoalAssigner(thread, 10, 'turn_1')).toEqual({ threadId: thread, goalCreatedAt: 10,
         sender: first, source: 'turn' });
@@ -276,6 +402,7 @@ describe('outcome returns', () => {
         unrouted: 'ambiguous_assigner' });
       // Bound once: later calls and senders never change it.
       expect(await store.bindGoalAssigner(thread, 10, 'turn_2')).toMatchObject({ sender: first, source: 'turn' });
+      expect(store.existingGoalAssigner(thread, 10)).toMatchObject({ sender: first, source: 'turn' });
       const other = '00000000-0000-4000-8000-000000000002';
       await store.watch(other, 'turn_3', { computer: 'plain-host' }, 'handoff_3');
       expect(await store.bindGoalAssigner(other, 30, null)).toEqual({ threadId: other, goalCreatedAt: 30,
@@ -295,6 +422,26 @@ describe('outcome returns', () => {
       expect(await restarted.bindGoalAssigner(other, 30, null)).toMatchObject({ unrouted: 'no_assigner' });
       const state = JSON.parse(await readFile(path.join(f.root, 'outcome-returns-2.json'), 'utf8'));
       expect(state.goalAssigners).toHaveLength(4);
+    } finally { await f.cleanup(); }
+  });
+
+  test('distinct native Goals created in the same second bind to their own assigners across restart', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(null);
+      const first = { computer: 'first-host', thread: 'first_thread' };
+      const second = { computer: 'second-host', thread: 'second_thread' };
+      const idA = '11111111-2222-4333-8444-555555555555';
+      const idB = '11111111-2222-4333-8444-666666666666';
+      await store.watch(thread, 'turn_a', first, 'handoff_a');
+      expect(await store.bindGoalAssigner(thread, 10, 'turn_a', idA)).toMatchObject({ sender: first, goalId: idA });
+      await store.watch(thread, 'turn_b', second, 'handoff_b');
+      expect(await store.bindGoalAssigner(thread, 10, 'turn_b', idB)).toMatchObject({ sender: second, goalId: idB });
+      expect(store.existingGoalAssigner(thread, 10, idA)).toMatchObject({ sender: first });
+      await store.stop();
+      const restarted = await f.make(null);
+      expect(await restarted.bindGoalAssigner(thread, 10, 'turn_b', idA)).toMatchObject({ sender: first });
+      expect(await restarted.bindGoalAssigner(thread, 10, 'turn_a', idB)).toMatchObject({ sender: second });
     } finally { await f.cleanup(); }
   });
 
@@ -505,6 +652,99 @@ describe('outcome returns', () => {
       // A repeated watch reads nothing again.
       await store.watch(thread, 'turn_running', sender, 'handoff_live', 'wake_live');
       expect(reads).toHaveLength(2);
+    } finally { await f.cleanup(); }
+  });
+
+  test('replayed bound refusal is one notice per immutable Goal revision, but new transitions remain distinct', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const goalId = '11111111-2222-4333-8444-555555555555';
+      const base = { status: 'blocked' as const, reason: 'resume_bound_reached' as const,
+        createdAt: 1_700_000_000, updatedAt: 1_700_000_500, goalId,
+        missionRevision: 2, lifecycleRevision: 4 };
+      const first = { ...base, inputId: '1'.repeat(64) };
+      const second = { ...base, inputId: '2'.repeat(64) };
+      const revised = { ...base, lifecycleRevision: 5, inputId: '4'.repeat(64) };
+      const replacement = { ...base, goalId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        inputId: '6'.repeat(64) };
+      const uncertain = { ...base, reason: 'resume_result_unconfirmed' as const, inputId: '5'.repeat(64) };
+      const resumed = { ...base, status: 'active' as const, previousStatus: 'blocked' as const,
+        reason: 'resumed_on_input' as const, inputId: '3'.repeat(64) };
+      expect(await store.noticeGoal(thread, { unrouted: 'no_assigner' }, first)).toBe(true);
+      expect(await store.noticeGoal(thread, { unrouted: 'no_assigner' }, second)).toBe(true);
+      expect(await store.noticeGoal(thread, { unrouted: 'no_assigner' }, revised)).toBe(true);
+      expect(await store.noticeGoal(thread, { unrouted: 'no_assigner' }, replacement)).toBe(true);
+      expect(await store.noticeGoal(thread, { unrouted: 'no_assigner' }, uncertain)).toBe(true);
+      expect(await store.noticeGoal(thread, { unrouted: 'no_assigner' }, resumed)).toBe(true);
+      expect(store.list().map(entry => [entry.kind, entry.goal?.reason, entry.goal?.lifecycleRevision]))
+        .toEqual([['goal', 'resume_bound_reached', 4], ['goal', 'resume_bound_reached', 5],
+          ['goal', 'resume_bound_reached', 4],
+          ['goal', 'resume_result_unconfirmed', 4], ['goal', 'resumed_on_input', 4]]);
+      expect(JSON.stringify(store.list())).not.toContain('unreported project');
+      await store.stop();
+      expect((await f.make(null)).list()).toHaveLength(5);
+    } finally { await f.cleanup(); }
+  });
+
+  test('a historical per-input bound refusal survives restart without replaying a new notice', async () => {
+    const f = await fixture();
+    try {
+      const goal = { status: 'blocked' as const, reason: 'resume_bound_reached' as const,
+        createdAt: 1_700_000_000, updatedAt: 1_700_000_500,
+        goalId: '11111111-2222-4333-8444-555555555555', missionRevision: 2,
+        lifecycleRevision: 4, inputId: '1'.repeat(64) };
+      const store = await f.make(null);
+      expect(await store.noticeGoal(thread, { sender }, goal)).toBe(true);
+      await store.stop();
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const persisted = JSON.parse(await readFile(file, 'utf8'));
+      persisted.entries[0].id = createHash('sha256').update(
+        `goal:${thread}:${goal.createdAt}:${goal.status}:${goal.updatedAt}:${goal.reason}:${goal.inputId}`)
+        .digest('hex');
+      await writeFile(file, JSON.stringify(persisted));
+      const restarted = await f.make(null);
+      expect(restarted.list()).toHaveLength(1);
+      expect(await restarted.noticeGoal(thread, { sender }, { ...goal, inputId: '2'.repeat(64) })).toBe(true);
+      expect(restarted.list()).toHaveLength(1);
+    } finally { await f.cleanup(); }
+  });
+
+  test('a bounded revision is delivered once per distinct recipient, even across restart', async () => {
+    const f = await fixture();
+    try {
+      const goal = { status: 'blocked' as const, reason: 'resume_bound_reached' as const,
+        createdAt: 1_700_000_000, updatedAt: 1_700_000_500,
+        goalId: '11111111-2222-4333-8444-555555555555', missionRevision: 2,
+        lifecycleRevision: 4, inputId: '1'.repeat(64) };
+      const store = await f.make(null);
+      expect(await store.noticeGoal(thread, { sender }, goal, { perRecipient: true })).toBe(true);
+      expect(await store.noticeGoal(thread, { sender: secondSender }, { ...goal, inputId: '2'.repeat(64) },
+        { perRecipient: true })).toBe(true);
+      expect(await store.noticeGoal(thread, { sender }, { ...goal, inputId: '3'.repeat(64) },
+        { perRecipient: true })).toBe(true);
+      expect(store.list().map(entry => entry.sender)).toEqual([sender, secondSender]);
+      await store.stop();
+      expect((await f.make(null)).list().map(entry => entry.sender)).toEqual([sender, secondSender]);
+    } finally { await f.cleanup(); }
+  });
+
+  test('an unrouted bounded revision cannot suppress its first later routed delivery', async () => {
+    const f = await fixture();
+    try {
+      const goal = { status: 'blocked' as const, reason: 'resume_bound_reached' as const,
+        createdAt: 1_700_000_000, updatedAt: 1_700_000_500,
+        goalId: '11111111-2222-4333-8444-555555555555', missionRevision: 2,
+        lifecycleRevision: 4, inputId: '1'.repeat(64) };
+      const store = await f.make(null);
+      expect(await store.noticeGoal(thread, { unrouted: 'no_assigner' }, goal)).toBe(true);
+      expect(await store.noticeGoal(thread, { sender }, { ...goal, inputId: '2'.repeat(64) })).toBe(true);
+      expect(store.list().map(entry => entry.status)).toEqual(['unrouted', 'pending']);
+      const replacement = { ...goal, goalId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' };
+      expect(await store.noticeGoal(thread, { sender }, replacement)).toBe(true);
+      expect(await store.noticeGoal(thread, { unrouted: 'no_assigner' },
+        { ...replacement, inputId: '3'.repeat(64) })).toBe(true);
+      expect(store.list().map(entry => entry.status)).toEqual(['unrouted', 'pending', 'pending', 'unrouted']);
     } finally { await f.cleanup(); }
   });
 

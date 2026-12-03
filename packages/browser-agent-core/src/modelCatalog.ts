@@ -1,21 +1,31 @@
 import type { Model } from '@earendil-works/pi-ai';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import { BrowserPiAppServerSession } from './piSession';
+import type { PresentationValidator } from './presentationGate';
 import type { BrowserPiTranscriptStore } from './piTranscript';
 import type { InputModality } from '../../../server/handlers/codex-generated-types/InputModality';
 import { acquireGgufAsset } from './ggufStore';
+
+/** Host capability: map only a registered catalogue ID and asset key to an
+ * authenticated route on this browser origin. The host authorizes every GET.
+ * The pinned descriptor URL remains the model's verified cache identity. */
+export type BrowserModelAuthenticatedSource = Readonly<{
+  endpoint(modelId: string, assetKey: string): string | Promise<string>;
+}>;
 
 export type BrowserModelAsset = Readonly<{
   path: string;
   url: string;
   sha256: string;
   bytes: number;
-  /** Exact HTTPS response hosts permitted after a public model download redirect. */
+  /** Pinned response hosts for a future trusted resolver; browser Fetch does not follow them. */
   redirectHosts?: readonly string[];
 }>;
 export type BrowserModelDescriptor = Readonly<{
   id: string;
   name: string;
+  /** CPU/WASM context allocation; omitted preserves the existing 2048-token default. */
+  contextTokens?: number;
   /** Pinned source revision of a GGUF model; asset SHA-256 pins its actual bytes. */
   revision?: string;
   /** Disable optional model reasoning in templates that declare this setting. */
@@ -29,6 +39,7 @@ export type BrowserModelRuntime = Readonly<{ model: Model<any>; streamFn: Stream
 /** Public, revision- and digest-pinned CPU/WASM browser default; weights are fetched on demand. */
 export const DEFAULT_BROWSER_GGUF_MODEL: BrowserModelDescriptor = Object.freeze({
   id: 'ggml-org/Qwen3-1.7B-GGUF', name: 'Qwen3 1.7B (local)',
+  contextTokens: 8192,
   revision: 'daeb8e2d528a760970442092f6bf1e55c3b659eb',
   inputModalities: Object.freeze(['text' as const]), disableThinking: true,
   assets: Object.freeze([Object.freeze({ path: 'Qwen3-1.7B-Q4_K_M.gguf',
@@ -47,6 +58,14 @@ const assetPath = /^[a-zA-Z0-9_.-]{1,100}$/;
 const MAX_ASSET_BYTES = 8 * 1024 * 1024;
 const MAX_MODEL_BYTES = 32 * 1024 * 1024;
 const MAX_GGUF_BYTES = 2 * 1024 * 1024 * 1024;
+const DEFAULT_CONTEXT_TOKENS = 2048;
+const MAX_CONTEXT_TOKENS = 8192;
+export function browserModelContextTokens(descriptor: BrowserModelDescriptor): number {
+  const value = descriptor.contextTokens === undefined ? DEFAULT_CONTEXT_TOKENS : descriptor.contextTokens;
+  if (!Number.isSafeInteger(value) || value < DEFAULT_CONTEXT_TOKENS || value > MAX_CONTEXT_TOKENS)
+    throw new Error('Invalid browser model context');
+  return value;
+}
 const gguf = (descriptor: BrowserModelDescriptor) =>
   descriptor.assets.length === 1 && descriptor.assets[0].path.toLowerCase().endsWith('.gguf');
 const CACHE_NAME = 'workstation-browser-model-v1';
@@ -69,9 +88,11 @@ export class BrowserLocalModelCatalog {
   private readonly entries = new Map<string, BrowserModelDescriptor>();
 
   constructor(descriptors: readonly BrowserModelDescriptor[] = [DEFAULT_BROWSER_GGUF_MODEL],
-    private readonly origin: string = globalThis.location?.origin ?? '') {
+    private readonly origin: string = globalThis.location?.origin ?? '',
+    private readonly authenticatedSource?: BrowserModelAuthenticatedSource) {
     if (!origin) throw new Error('Browser model origin unavailable');
     for (const descriptor of descriptors) {
+      browserModelContextTokens(descriptor);
       if (!modelIdentity.test(descriptor.id) || descriptor.id.includes('..') ||
           !descriptor.name || descriptor.name.length > 160 ||
           (gguf(descriptor) && !/^[a-f0-9]{40}$/.test(descriptor.revision ?? '')) ||
@@ -112,12 +133,20 @@ export class BrowserLocalModelCatalog {
     return caches.open(CACHE_NAME);
   }
 
+  private acquireGguf(descriptor: BrowserModelDescriptor, signal?: AbortSignal,
+    onProgress?: (completed: number, total: number) => void): Promise<Blob> {
+    const asset = descriptor.assets[0];
+    const endpoint = this.authenticatedSource
+      ? () => this.authenticatedSource!.endpoint(descriptor.id, asset.path) : undefined;
+    return acquireGgufAsset(asset, this.origin, signal, onProgress, undefined, undefined, endpoint);
+  }
+
   /** No network request occurs until the caller explicitly requests acquisition. */
   async acquire(modelId: string, signal?: AbortSignal,
     onProgress?: (completedBytes: number, totalBytes: number) => void): Promise<void> {
     const descriptor = this.entry(modelId);
     if (gguf(descriptor)) {
-      await acquireGgufAsset(descriptor.assets[0], this.origin, signal, onProgress);
+      await this.acquireGguf(descriptor, signal, onProgress);
       return;
     }
     const cache = await this.cache();
@@ -195,6 +224,7 @@ export class BrowserLocalModelCatalog {
   async openSession(options: { projectId: string; modelId?: string; threadId: string;
     providerId?: string; signal?: AbortSignal; tools: AgentTool<any>[];
     systemPrompt: string; storage?: BrowserPiTranscriptStore; timeoutMs?: number; maxTurns?: number;
+    presentationValidator?: PresentationValidator;
     /** Internal/test seam. The normal browser runtime uses the package's lazy GGUF engine. */
     load?: (model: BrowserModelDescriptor, asset: (path: string) => Promise<Uint8Array>) => Promise<BrowserModelRuntime>;
   }): Promise<BrowserPiAppServerSession> {
@@ -202,7 +232,7 @@ export class BrowserLocalModelCatalog {
     let runtime: BrowserModelRuntime;
     if (!options.load) {
       if (!gguf(descriptor)) throw new Error('Browser model format has no registered engine');
-      const blob = await acquireGgufAsset(descriptor.assets[0], this.origin, options.signal);
+      const blob = await this.acquireGguf(descriptor, options.signal);
       const { createWllamaRuntime } = await import('./wllamaEngine');
       runtime = await createWllamaRuntime(descriptor, blob,
         options.providerId ?? 'browser-local', options.signal);
@@ -227,7 +257,8 @@ export class BrowserLocalModelCatalog {
       threadId: options.threadId,
       model: runtime.model, streamFn: runtime.streamFn, tools: options.tools,
       systemPrompt: options.systemPrompt, timeoutMs: options.timeoutMs,
-      maxTurns: options.maxTurns, catalog: this, onDispose: runtime.dispose }, options.storage);
+      maxTurns: options.maxTurns, catalog: this, onDispose: runtime.dispose,
+      presentationValidator: options.presentationValidator }, options.storage);
     } catch (error) { runtime.dispose?.(); throw error; }
     try {
       this.select(options.projectId, descriptor.id);

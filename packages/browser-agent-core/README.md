@@ -15,10 +15,28 @@ application-specific picker or a second chat protocol.
 
 With no descriptors supplied, the catalogue registers one public, immutable
 revision- and SHA-256-pinned Qwen3 GGUF model. The weights remain external until
-explicit acquisition. Downloads use an exact final-host allow-list, the Web
-Locks API to serialize tabs, and wllama's streamed OPFS storage; browser hosts
-must supply the cross-origin isolation headers required by the multithread
-WASM engine. A missing storage or lock capability is an explicit error.
+explicit acquisition. Verified GGUF files already in wllama's OPFS cache remain
+usable. A new external GGUF download is unavailable until a trusted,
+catalogue-ID-only host service can validate each redirect before requesting
+its target. Browser Fetch never automatically follows model redirects; a
+same-origin asset may download without redirects. Web Locks serialize tabs,
+and wllama streams accepted bytes into OPFS. Browser hosts must supply the
+cross-origin isolation headers required by the multithread WASM engine. A
+missing storage or lock capability is an explicit error.
+
+An embedding host may opt into `BrowserModelAuthenticatedSource` when it serves
+a registered pinned GGUF through an authenticated route on the browser's own
+origin. Its `endpoint(modelId, assetKey)` receives only the catalogue's
+registered ID and asset path, never a caller URL, and must return a root-relative
+route or a URL on that same origin. The host must authorize every request,
+serve only the registered pinned bytes, and never redirect or anonymously
+expose the route. The core resolves the endpoint only after checking the
+verified cache, sends credentials only to that same-origin route, refuses
+redirects, and streams and verifies the declared length and SHA-256 before
+using the file. The external pinned URL remains the cache identity. Without
+this opt-in, uncached external models stay unavailable; direct same-origin
+assets and other external fetches still omit credentials. This transport does
+not supply viewer authentication or a host-side resolver by itself.
 
 ## Repository coupling
 
@@ -34,6 +52,30 @@ independently versioned package. Its production imports are:
 
 The package uses Pi's normal `Agent` and browser-supplied `StreamFn`. Optional
 telemetry is not configured by the package.
+The browser session bounds only the model input through Pi's `transformContext`:
+it retains the complete durable transcript for history and presentation
+validation, but includes only contiguous recent user-turn groups with every
+dependent assistant tool call and result. It never splits the newest group or
+silently drops the system prompt or tool declarations. The conservative
+UTF-8-byte budget reserves output tokens and template overhead against the
+model's declared context window (8192 for the pinned Qwen3 descriptor); if
+even the newest dependency group cannot fit, the turn fails with the fixed
+`browserContextOverflow` category. This bound is not a tokenizer measurement
+of an arbitrary GGUF template: real-model context-headroom validation remains
+necessary for each model/template before claiming its exact capacity.
+An optional `presentationValidator` can hold every assistant delta and tool or
+assistant item until a complete turn has been validated and its transcript
+transaction has terminated successfully and read back with an identical digest.
+It requires an explicitly durable transcript store and a cross-tab lock; the
+memory store is never eligible. The exclusive lock spans inference, validation,
+storage, and notification publication. The gated session does not expose its
+mutable Pi agent; callers use the app-server request and subscription surface.
+Reload revalidates complete turns, while provisional journals remain incomplete
+and hidden. With no validator the original presentation behavior is unchanged.
+This protects an application's presentation paths from its own unverified
+output; it is not a defense against hostile JavaScript running in the same realm.
+Only exact IndexedDB store instances carry the durable capability; subclasses
+cannot opt in by inheriting its constructor.
 The package-local `protocolWire` contains only the emitted app-server method
 strings and their SSE projection. Tests compare every emitted notification to
 the canonical mapper; no root application code is imported at runtime. The

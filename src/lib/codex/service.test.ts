@@ -659,6 +659,7 @@ function createFakeClient(overrides: {
   forkThread?: (...args: Parameters<CodexClient["forkThread"]>) => Promise<string>;
   threadRead?: (params: Parameters<CodexClient["threadRead"]>[0]) => Promise<v2.ThreadReadResponse>;
   threadTurnsList?: (params: v2.ThreadTurnsListParams) => Promise<v2.ThreadTurnsListResponse>;
+  threadList?: (params: v2.ThreadListParams) => Promise<v2.ThreadListResponse>;
   configValueWrite?: (keyPath: string, value: JsonValue) => Promise<void>;
   configRead?: () => Promise<v2.ConfigReadResponse>;
 } = {}) {
@@ -859,6 +860,7 @@ function createFakeClient(overrides: {
     },
     async threadList(params) {
       calls.threadListParams.push(params ?? {});
+      if (overrides.threadList) return overrides.threadList(params ?? {});
       return { data: [], nextCursor: null };
     },
     async threadLoadedList() {
@@ -2064,6 +2066,22 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurn, 0);
   });
 
+  test("a human-message wake passes verbatim text and application context to start and steer", async () => {
+    const started: Array<Parameters<CodexClient["startTurn"]>[0]> = [];
+    const fake = createFakeClient({ startTurn: async (params) => { started.push(params);
+      return { id: "turn_1", items: [], status: "inProgress", error: null } as unknown as v2.Turn; } });
+    const service = new CodexService(fake.client);
+    const options = { verbatim: true, additionalContext: { wake_event: { kind: "application" as const, value: "ctx" } } };
+    assert.equal(await service.startExistingThreadTurn("thr_existing", " body ", "/workspace", { mcp_servers: {} },
+      "wake_1", undefined, options), "turn_1");
+    assert.equal(started[0]?.message, " body ");
+    assert.equal(started[0]?.verbatim, true);
+    assert.deepEqual(started[0]?.additionalContext, options.additionalContext);
+    await service.steer("thr_existing", { turnId: "turn_1", message: " next ", clientUserMessageId: "wake_2", ...options });
+    assert.deepEqual(fake.calls.steerTurn.at(-1), { threadId: "thr_existing", turnId: "turn_1", message: " next ",
+      clientUserMessageId: "wake_2", attachments: undefined, skills: undefined, ...options });
+  });
+
   test("wake admission starts only the exact existing thread and keeps its active-turn guard", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
@@ -2303,6 +2321,19 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurn, 0);
   });
 
+  test('strict unloaded resume refuses a loaded thread without replacing its shell', async () => {
+    const id = '00000000-0000-4000-8000-000000000135';
+    const fake = createFakeClient({
+      async threadRead() { return { thread: { id, cwd: '/workspace', status: { type: 'idle' },
+        turns: [] } as v2.Thread }; },
+    });
+    const service = new CodexService(fake.client);
+    await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
+      config: { shell_environment_policy: { set: { INTERPRETER_CALLER_TOKEN: 'agtok_prior' } } },
+      requireUnloadedShellPolicy: true }), /Thread is loaded/);
+    assert.equal(fake.calls.resumeThread, 0);
+  });
+
   test('unloaded existing-thread input without a registered carrier keeps the ordinary resume', async () => {
     const id = '00000000-0000-4000-8000-000000000126';
     const fake = createFakeClient({
@@ -2343,7 +2374,7 @@ describe("CodexService", () => {
     assert.equal(nativeClientId, 'wake_stable');
   });
 
-  test('cold carrier includes shell policy only after native idle, unloaded and queue-zero proof', async () => {
+  test('cold carrier requires target queue zero, not unrelated queued work', async () => {
     const id = '00000000-0000-4000-8000-000000000123';
     const fake = createFakeClient({});
     fake.client.threadRead = async () => ({ thread: {
@@ -2362,22 +2393,51 @@ describe("CodexService", () => {
     assert.equal(await service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { mcp_servers: {}, shell_environment_policy: policy }, coldShellPolicy: true }), id);
     assert.equal(fake.calls.resumeThread, 2);
+    const otherId = '00000000-0000-4000-8000-000000000124';
+    fake.client.threadList = async () => ({ data: [id, otherId].map(other => ({ id: other }) as v2.Thread),
+      nextCursor: null });
+    const queueReads: string[] = [];
+    fake.client.threadQueueList = async ({ threadId }) => {
+      queueReads.push(threadId);
+      return { data: threadId === otherId
+        ? [{ id: 'other_queue', clientUserMessageId: 'other_pending', input: [] }]
+        : [], nextCursor: null };
+    };
+    assert.equal(await service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
+      config: { shell_environment_policy: policy }, coldShellPolicy: true }), id);
+    assert.equal(fake.calls.resumeThread, 3);
+    assert.ok(queueReads.length > 0);
+    assert.deepEqual([...new Set(queueReads)], [id]);
+    let loadedReads = 0;
+    fake.client.threadLoadedList = async () => ({ data: ++loadedReads === 2 ? [id] : [],
+      nextCursor: null });
+    await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
+      config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
+    assert.equal(fake.calls.resumeThread, 3);
     fake.client.threadLoadedList = async () => ({ data: [id], nextCursor: null });
     await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
-    assert.equal(fake.calls.resumeThread, 2);
+    assert.equal(fake.calls.resumeThread, 3);
+    fake.client.threadRead = async () => ({ thread: {
+      id, cwd: '/workspace', status: { type: 'idle' }, turns: [],
+    } as v2.Thread });
+    fake.client.threadLoadedList = async () => ({ data: [], nextCursor: 'cycle' });
+    await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
+      config: { shell_environment_policy: policy }, coldShellPolicy: true }),
+    /Native loaded-thread inspection unavailable/);
+    assert.equal(fake.calls.resumeThread, 3);
     fake.client.threadLoadedList = async () => ({ data: [], nextCursor: null });
     fake.client.threadQueueList = async () => ({ data: [{ id: 'queue_1', clientUserMessageId: 'pending_1', input: [] }], nextCursor: null });
     await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
-    assert.equal(fake.calls.resumeThread, 2);
+    assert.equal(fake.calls.resumeThread, 3);
     fake.client.threadQueueList = async () => ({ data: [], nextCursor: null });
     fake.client.threadRead = async () => ({ thread: {
       id, cwd: '/workspace', status: { type: 'systemError' }, turns: [],
     } as v2.Thread });
     await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
-    assert.equal(fake.calls.resumeThread, 2);
+    assert.equal(fake.calls.resumeThread, 3);
   });
 
   test("ordinary stream, idle durable wake and active input share native scope and input IDs", async () => {
@@ -3323,6 +3383,23 @@ describe("CodexService", () => {
     assert.equal(fake.calls.threadListParams[0]?.archived, false);
   });
 
+  test('native thread-list deadline fails closed and does not accept a late page', async () => {
+    let finish!: (value: v2.ThreadListResponse) => void;
+    const client = createFakeClient({ threadList: () => new Promise((resolve) => { finish = resolve; }) });
+    const service = new CodexService(client.client);
+    await assert.rejects(service.listThreads({}, 10), (error: unknown) =>
+      error instanceof NativeCustodyPhaseError && error.phase === 'thread_list' && error.category === 'deadline');
+    finish({ data: [], nextCursor: null });
+  });
+
+  test('native thread-list error never becomes an empty success page or exposes native prose', async () => {
+    const client = createFakeClient({ threadList: async () => { throw new Error('PRIVATE native failure'); } });
+    const service = new CodexService(client.client);
+    await assert.rejects(service.listThreads({}, 100), (error: unknown) =>
+      error instanceof NativeCustodyPhaseError && error.phase === 'thread_list' &&
+      error.category === 'native_unavailable' && !error.message.includes('PRIVATE'));
+  });
+
   test("should_pass_readThread_params_to_client", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
@@ -3344,11 +3421,21 @@ describe("CodexService", () => {
       threadId: id, path, cwd: '/workspace/projects/interpreter', archived: false,
     });
     assert.deepEqual(fake.calls.threadReadParams, [{ threadId: id, includeTurns: false }]);
+    // A thread whose history was reverted keeps its identity under the revised rollout name.
+    const revised = `/workspace/home/sessions/2026/12/01/rollout-x-${id}_01a2323d-ff8d-738f-aaab-d3e9a2f64e50.jsonl`;
+    native = { ...native, path: revised } as v2.Thread;
+    assert.equal((await service.readSavedThreadIdentity(id)).path, revised);
+    native = { ...native, path } as v2.Thread;
+    // A thread whose last turn failed still has a durable identity: input must reach it.
+    native = { ...native, status: { type: 'systemError' } } as v2.Thread;
+    assert.equal((await service.readSavedThreadIdentity(id)).threadId, id);
+    native = { ...native, status: { type: 'idle' } } as v2.Thread;
     for (const changed of [
       { id: '00000000-0000-4000-8000-000000000002' },
       { path: `/workspace/home/archived_sessions/turn-${id}.jsonl` },
+      { path: `/workspace/home/sessions/2026/12/01/turn-${id}_not-a-uuid.jsonl` },
+      { path: `/workspace/home/sessions/2026/12/01/turn-00000000-0000-4000-8000-000000000002_01a2323d-ff8d-738f-aaab-d3e9a2f64e50.jsonl` },
       { archived: true }, { status: { type: 'unrecognized' } },
-      { status: { type: 'systemError' } },
       { cwd: '/tmp/private' }, { ephemeral: true },
       { turns: [{ id: 'private', items: [{ text: 'PRIVATE TRANSCRIPT' }] }] },
     ]) {
