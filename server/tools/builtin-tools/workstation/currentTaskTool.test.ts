@@ -95,6 +95,17 @@ describe('same-thread bounded current task tool', () => {
     expect(terminalReads).toBe(0);
   });
 
+  test('idle metadata with an in-progress saved turn cannot join a stale owner as current', async () => {
+    let terminalReads = 0;
+    const inconsistent = { ...saved, status: { type: 'idle' } } as unknown as v2.Thread;
+    const result = await readCurrentTaskForCaller(owner, async () => inconsistent, 3_000, {
+      list: async () => { terminalReads++; return { data: [terminalOwner], nextCursor: null }; },
+      status: async () => { terminalReads++; return exited; },
+    });
+    expect(parse(result)).toEqual({ available: false, category: 'observation_unavailable' });
+    expect(terminalReads).toBe(0);
+  });
+
   test('invalid deadline refuses native work; a new verified caller can read after restart', async () => {
     let reads = 0;
     const read = async () => { reads++; return saved; };
