@@ -147,6 +147,13 @@ Audit exception (added 2026-12-02, tar extraction advisories):
   after the consumer list above is checked again; any advisory that a
   trusted archive could not trigger alone, or any new consumer, needs its
   own review.
+- Added 2026-12-03 under the rule above, after re-checking the consumer
+  list (lockfile unchanged since the original exception):
+  `GHSA-9hmx-4f52-v64x` (decompression buffered without backpressure;
+  zero-size entries queue without bound) and `GHSA-xm6h-2993-3ch9`
+  (quadratic memory in path reservations via deep symlink linkpaths). Both
+  are resource exhaustion on a malicious archive, fixed only in tar 8; the
+  dependents read only the trusted-origin archives listed above.
 - Remove these entries together with `GHSA-25mm-r35j-6hgm` when node-gyp,
   app-builder-lib and the other dependents move to tar 8. Review with the
   picomatch entry.
