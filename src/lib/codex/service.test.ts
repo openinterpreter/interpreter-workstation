@@ -943,12 +943,17 @@ describe("CodexService", () => {
           items: [{ type: "agentMessage", id: "msg_3", text: "From items.", phase: null }] } } } as AppServerNotification);
       fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
         threadId: "thr_1", turn: createTurn("turn_3", "inProgress") } } as AppServerNotification);
+      fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+        threadId: "thr_1", turn: { ...createTurn("turn_5", "failed"),
+          error: { message: "limit", codexErrorInfo: "usageLimitExceeded" } } } } as AppServerNotification);
     } finally { stop(); }
     fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
       threadId: "thr_1", turn: createTurn("turn_4", "failed") } } as AppServerNotification);
     assert.deepEqual(ended, [
       { threadId: "thr_1", turnId: "turn_1", outcome: "completed", summary: "Final answer." },
       { threadId: "thr_1", turnId: "turn_2", outcome: "interrupted", summary: "From items." },
+      { threadId: "thr_1", turnId: "turn_5", outcome: "failed", summary: "",
+        error: { message: "limit", codexErrorInfo: "usageLimitExceeded" } },
     ]);
   });
 

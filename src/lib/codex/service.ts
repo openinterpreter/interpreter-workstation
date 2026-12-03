@@ -777,7 +777,8 @@ export class CodexService {
     const outcome = turnEndedOutcome(turn.status);
     if (!outcome) return;
     const event: TurnEndedEvent = { threadId, turnId: turn.id, outcome,
-      summary: lastAgentMessageText(turn.items) || tracked, error: turn.error };
+      summary: lastAgentMessageText(turn.items) || tracked,
+      ...(turn.error !== undefined && turn.error !== null && { error: turn.error }) };
     for (const listener of turnEndedListeners) {
       try { listener(event); } catch (error) { console.error("[codex-native-turn] turn-ended listener failed", error); }
     }
