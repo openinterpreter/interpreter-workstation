@@ -16,5 +16,10 @@ export async function boundedSupervisorThread(
   if (page.data.length > 1 || page.data.some(turn => turn.itemsView !== 'notLoaded' || turn.items.length)) {
     throw new Error('Invalid bounded turn page');
   }
+  // An empty page with a continuation cursor is not evidence that this thread
+  // has no turn. Nor is an empty page while native metadata says it is active.
+  if (page.data.length === 0 && (page.nextCursor !== null || thread.status.type === 'active')) {
+    throw new Error('Incomplete bounded turn page');
+  }
   return { ...thread, turns: page.data };
 }
