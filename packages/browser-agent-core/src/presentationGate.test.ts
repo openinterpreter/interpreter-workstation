@@ -335,6 +335,8 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
             ...partial, content: [{ type: 'text', text: 'Corrected result' }], stopReason: 'stop' } }); });
         return output;
       }
+      if (scenario === 'rejected' && calls === 4)
+        return complete([{ type: 'text', text: 'Corrected result' }], 'stop');
       return scenario === 'tool' ? complete([{ type: 'toolCall', id: 'call_two',
         name: 'measure', arguments: {} }], 'toolUse') :
         complete([{ type: 'text', text: scenario === 'overflow' ? 'x'.repeat(33_000) :
@@ -365,6 +367,11 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
         reason: 'numeric-claim' });
       expect(audit?.secondFailure?.atUtc).toMatch(/^\d{4}-\d\d-\d\dT/);
       expect(JSON.stringify(notices)).toContain('browserPresentation:rejected');
+      await session.send({ workspacePath: `browser-project:${projectId}`,
+        message: 'A separate follow-up' });
+      expect(session.historyThread().turns.at(-1)?.status).toBe('completed');
+      expect((await store.read(projectId, settings.threadId))?.presentationCorrections
+        ?.['pi-turn-1']?.secondFailure?.reason).toBe('numeric-claim');
     }
     const restored = await BrowserPiAppServerSession.open(settings, store);
     try {

@@ -927,6 +927,7 @@ export class BrowserPiAppServerSession {
           this.internalAgent = replacement;
           this.interruptedTurnIds = persisted?.interruptedTurnIds ?? [];
           this.failedTurns = persisted?.failedTurns ?? {};
+          this.#presentationCorrections = persisted?.presentationCorrections ?? {};
           cleanStoppedJournal = true;
         } catch {
           this.unavailableReason = 'Browser conversation storage unavailable; reload before sending';
@@ -970,6 +971,8 @@ export class BrowserPiAppServerSession {
             await this.writeTranscript(next, writeAbort.signal);
             this.revision = next.revision;
             this.failedTurns = failedTurns;
+            if (this.agentOptions.presentationValidator)
+              this.#presentationCorrections = next.presentationCorrections ?? {};
           }
           if (!expired && this.stoppedTurn !== turnId && !saving && !this.storage)
             this.failedTurns = { ...this.failedTurns, [turnId]: truncated ? 'truncated' :
@@ -1006,6 +1009,7 @@ export class BrowserPiAppServerSession {
           this.revision = previous.revision;
           if (this.presentationGated) {
             this.failedTurns = previous.failedTurns ?? {};
+            this.#presentationCorrections = previous.presentationCorrections ?? {};
             const replacement = this.newAgent();
             replacement.state.messages = previous.messages;
             this.internalAgent = replacement;
