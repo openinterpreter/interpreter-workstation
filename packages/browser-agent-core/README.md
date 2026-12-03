@@ -84,6 +84,10 @@ CAS readback. The option is off by default, and hosts must explicitly map their
 domain validation failures to a fixed category rather than passing arbitrary
 reason prose. This is not a general autonomous retry or a relaxation of the
 validator; the embedding host still owns domain rules.
+The same bounded durable transcript privately audits the original rejected
+final, fixed category, corrected final identity and UTC time, plus any second
+rejection reason. Neither history, the next model input nor validator candidates
+include that audit; the embedding host must protect its persistent store.
 This protects an application's presentation paths from its own unverified
 output; it is not a defense against hostile JavaScript running in the same realm.
 Only exact IndexedDB store instances carry the durable capability; subclasses

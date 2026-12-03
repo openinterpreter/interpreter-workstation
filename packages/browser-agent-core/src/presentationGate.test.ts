@@ -138,6 +138,8 @@ test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
   const notices: AppServerNotification[] = [];
   const contexts: Array<{ roles: string[]; toolCount: number; toolChoice: unknown }> = [];
   const correctionInputs: string[] = [];
+  const modelInputs: string[] = [];
+  let privateAuditInValidator = false;
   let modelCalls = 0;
   let executions = 0;
   let validations = 0;
@@ -155,7 +157,7 @@ test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
     return output;
   };
   const settings = { ...options, projectId: 'correction_project', threadId: 'correction_thread',
-    timeoutMs: scenario === 'ambiguous-cas' ? 100 : 10_000,
+    timeoutMs: scenario === 'ambiguous-cas' ? 3_000 : 10_000,
     model: { ...model, contextWindow: scenario === 'context-overflow' ? 2120 : 4096 },
     tools: [{ name: 'measure', label: 'Measure', description: 'measure',
       parameters: { type: 'object', properties: {} },
@@ -163,6 +165,8 @@ test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
         content: [{ type: 'text' as const, text: 'Verified measurement' }], details: null }; } }],
     presentationValidator: (candidate: PresentationCandidate) => {
       validations++;
+      privateAuditInValidator ||= Object.prototype.hasOwnProperty.call(
+        candidate.priorTranscript, 'presentationCorrections');
       return candidate.answer === 'Corrected result' ? { accept: true as const } :
         { accept: false as const, reason: 'unit-claim' };
     },
@@ -170,6 +174,7 @@ test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
     streamFn: ((_model: unknown, context: { messages: Array<{ role: string }> },
       config?: { toolChoice?: unknown }) => {
       modelCalls++;
+      modelInputs.push(JSON.stringify(context.messages));
       if (modelCalls === 3) correctionInputs.push(JSON.stringify(context.messages));
       contexts.push({ roles: context.messages.map(message => message.role),
         toolCount: context.messages[0]?.role === 'system' ?
@@ -211,19 +216,43 @@ test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
       if (scenario === 'cancel') expect(session.historyThread().turns[0].status)
         .not.toBe('completed');
     }
-    expect(JSON.stringify(await IndexedDbPiTranscriptStore.prototype.read.call(store,
-      settings.projectId, settings.threadId)))
+    expect(JSON.stringify((await IndexedDbPiTranscriptStore.prototype.read.call(store,
+      settings.projectId, settings.threadId))?.messages))
       .not.toContain('Unverified number');
     if (scenario === 'success') {
+      const durable = await store.read(settings.projectId, settings.threadId) as
+        (BrowserPiTranscript & { presentationCorrections?: Record<string, {
+          category: string; rejected: { content: unknown[] }; corrected: { content: unknown[] }
+        }> }) | null;
+      const audit = durable?.presentationCorrections?.['pi-turn-1'];
+      expect(audit?.category).toBe('unit-claim');
+      expect(JSON.stringify(audit?.rejected.content)).toContain('Unverified number');
+      expect(JSON.stringify(audit?.corrected.content)).toContain('Corrected result');
+      expect(audit?.correctedFinalId).toMatch(/^[a-zA-Z0-9_-]+$/);
+      expect(audit?.correctedAtUtc).toMatch(/^\d{4}-\d\d-\d\dT/);
+      expect(() => publicTranscript.validatePiTranscript({ ...durable,
+        presentationCorrections: { ...durable?.presentationCorrections,
+          'pi-turn-1': { ...audit, corrected: { ...audit?.corrected,
+            content: [{ type: 'text', text: 'Tampered final' }] } } } },
+      settings.projectId, settings.threadId)).toThrow('Invalid browser Pi correction journal');
       const restored = await BrowserPiAppServerSession.open(settings, store);
-      try { expect(restored.historyThread().turns[0].status).toBe('completed'); }
+      try {
+        expect(Object.keys(restored)).not.toContain('presentationCorrections');
+        expect(restored.historyThread().turns[0].status).toBe('completed');
+        expect(JSON.stringify(restored.historyThread())).not.toContain('Unverified number');
+        await restored.send({ workspacePath: 'browser-project:correction_project',
+          message: 'Ask a later question' });
+        expect(modelInputs[3]).not.toContain('Unverified number');
+        expect(privateAuditInValidator).toBe(false);
+      }
       finally { restored.dispose(); }
     }
   } finally { session.dispose(); }
-});
+}, 15_000);
 
 test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
-  'default-off', 'transient-tool', 'thinking-overflow', 'thinking-end-overflow'] as const)(
+  'default-off', 'transient-tool', 'thinking-overflow', 'thinking-end-overflow',
+  'deadline'] as const)(
   'correction fails closed for %s without leaking rejected content', async scenario => {
   const store = new IndexedDbPiTranscriptStore(`browser-correction-negative-${crypto.randomUUID()}`);
   const projectId = `correction_${scenario.replace('-', '_')}`;
@@ -243,6 +272,7 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
     return output;
   };
   const settings = { ...options, projectId, threadId: 'correction_thread',
+    timeoutMs: scenario === 'deadline' ? 3_000 : 10_000,
     model: { ...model, contextWindow: 8192 },
     tools: [{ name: 'measure', label: 'Measure', description: 'measure',
       parameters: { type: 'object', properties: {} },
@@ -252,7 +282,9 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
     presentationValidator: (candidate: PresentationCandidate) =>
       candidate.answer === 'Corrected result' ? { accept: true as const } :
         { accept: false as const,
-          reason: scenario === 'unrecognized-category' ? 'Private rejected answer text' : 'unit-claim' },
+          reason: scenario === 'unrecognized-category' ? 'Private rejected answer text' :
+            scenario === 'rejected' && candidate.answer === 'Still unverified' ?
+              'numeric-claim' : 'unit-claim' },
     streamFn: (() => {
       calls++;
       if (scenario === 'no-result' && calls === 1) return complete([
@@ -261,6 +293,7 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
         name: 'measure', arguments: {} }], 'toolUse');
       if (calls === 2) return complete([{ type: 'text',
         text: 'Unverified number 25' }], 'stop');
+      if (scenario === 'deadline') return createAssistantMessageEventStream();
       if (scenario === 'transient-tool') {
         const output = createAssistantMessageEventStream();
         const partial = { role: 'assistant' as const,
@@ -316,15 +349,33 @@ test.each(['tool', 'rejected', 'overflow', 'no-result', 'unrecognized-category',
     expect(calls).toBe(scenario === 'no-result' ? 1 :
       scenario === 'unrecognized-category' || scenario === 'default-off' ? 2 : 3);
     expect(JSON.stringify(notices)).not.toContain('Unverified number');
+    if (scenario === 'deadline')
+      expect(notices.find(notice => notice.method === 'turn/completed')?.params.turn.status)
+        .toBe('interrupted');
     expect(JSON.stringify(session.historyThread())).not.toContain('Unverified number');
     expect(session.historyThread().turns[0].status).not.toBe('completed');
     const stored = await store.read(projectId, settings.threadId);
-    expect(JSON.stringify(stored)).not.toContain('Unverified number');
+    expect(JSON.stringify(stored?.messages)).not.toContain('Unverified number');
+    if (scenario === 'rejected') {
+      const audit = stored?.presentationCorrections?.['pi-turn-1'];
+      expect(audit?.category).toBe('unit-claim');
+      expect(JSON.stringify(audit?.rejected.content)).toContain('Unverified number');
+      expect(JSON.stringify(audit?.corrected?.content)).toContain('Still unverified');
+      expect(audit?.secondFailure).toMatchObject({ category: 'numeric-claim',
+        reason: 'numeric-claim' });
+      expect(audit?.secondFailure?.atUtc).toMatch(/^\d{4}-\d\d-\d\dT/);
+      expect(JSON.stringify(notices)).toContain('browserPresentation:rejected');
+    }
     const restored = await BrowserPiAppServerSession.open(settings, store);
-    try { expect(JSON.stringify(restored.historyThread())).not.toContain('Unverified number'); }
+    try {
+      expect(JSON.stringify(restored.historyThread())).not.toContain('Unverified number');
+      if (scenario === 'rejected')
+        expect((await store.read(projectId, settings.threadId))?.presentationCorrections?.['pi-turn-1']
+          ?.secondFailure?.reason).toBe('numeric-claim');
+    }
     finally { restored.dispose(); }
   } finally { session.dispose(); }
-});
+}, 15_000);
 
 test('repeated gated turns bound only model input while validator and reloaded history keep every turn', async () => {
   const store = new IndexedDbPiTranscriptStore(`browser-context-gate-${crypto.randomUUID()}`);

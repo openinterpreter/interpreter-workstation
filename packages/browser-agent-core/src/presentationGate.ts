@@ -82,7 +82,9 @@ export function presentationCandidate(transcript: BrowserPiTranscript, start: nu
     const index = Number(id.slice('pi-turn-'.length));
     return /^pi-turn-\d+$/.test(id) && index < start;
   };
-  const priorTranscript: BrowserPiTranscript = { ...transcript,
+  // Private correction evidence must never enter a validator candidate.
+  const { presentationCorrections: _privateCorrections, ...visibleTranscript } = transcript;
+  const priorTranscript: BrowserPiTranscript = { ...visibleTranscript,
     revision: priorRevision, messages: transcript.messages.slice(0, start),
     interruptedTurnIds: transcript.interruptedTurnIds?.filter(earlier),
     presentationRuns: Object.fromEntries(Object.entries(transcript.presentationRuns ?? {})
@@ -96,7 +98,8 @@ export function presentationCandidate(transcript: BrowserPiTranscript, start: nu
 }
 
 export async function validatePresentation(validator: PresentationValidator,
-  candidate: PresentationCandidate, signal?: AbortSignal): Promise<void> {
+  candidate: PresentationCandidate, signal?: AbortSignal,
+  onRejectedReason?: (reason: string) => void): Promise<void> {
   if (signal?.aborted) throw new BrowserPresentationError('timeout');
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: (() => void) | undefined;
@@ -108,9 +111,13 @@ export async function validatePresentation(validator: PresentationValidator,
     });
     const result = await Promise.race([Promise.resolve().then(() => validator(candidate)), expiry]);
     if (signal?.aborted) throw new BrowserPresentationError('timeout');
-    if (result?.accept !== true) throw new BrowserPresentationError('rejected',
+    if (result?.accept !== true) {
+      if (result && 'reason' in result && typeof result.reason === 'string')
+        onRejectedReason?.(result.reason);
+      throw new BrowserPresentationError('rejected',
       result && 'reason' in result && correctionCategories.has(result.reason)
         ? result.reason as PresentationCorrectionCategory : undefined);
+    }
   } catch (error) {
     if (error instanceof BrowserPresentationError) throw error;
     throw new BrowserPresentationError('rejected');

@@ -114,6 +114,7 @@ export class BrowserPiAppServerSession {
   private unverifiedHistory = false;
   private presentationRuns: Record<string, string> = {};
   private presentationPriorRevisions: Record<string, number> = {};
+  #presentationCorrections: NonNullable<BrowserPiTranscript['presentationCorrections']> = {};
   private pendingItems: AppServerNotification[] = [];
   private pendingBytes = 0;
   private pendingOverflow = false;
@@ -266,6 +267,7 @@ export class BrowserPiAppServerSession {
       session.failedTurns = transcript.failedTurns ?? {};
       session.presentationRuns = transcript.presentationRuns ?? {};
       session.presentationPriorRevisions = transcript.presentationPriorRevisions ?? {};
+      session.#presentationCorrections = transcript.presentationCorrections ?? {};
       if (openedOptions.presentationValidator) session.knownDurableDigest = transcriptDigest(transcript);
       // Reopening a tab must not reset the per-thread turn budget while the
       // model context and its durable revision are retained.
@@ -658,6 +660,7 @@ export class BrowserPiAppServerSession {
     const completedTools: Array<{ item: Extract<v2.ThreadItem, { type: 'mcpToolCall' }>;
       toolCallId: string }> = [];
     let journalMessages: AgentMessage[] = [];
+    let correctionAttempt: NonNullable<BrowserPiTranscript['presentationCorrections']>[string] | undefined;
     let projectedTurn: v2.Turn | undefined;
     let journalWrites: Promise<void> = Promise.resolve();
     const snapshot = (): AgentMessage[] => {
@@ -689,7 +692,8 @@ export class BrowserPiAppServerSession {
           threadId: this.threadId, revision: this.revision + 1, messages, interruptedTurnIds,
           failedTurns: this.failedTurns,
           ...(this.agentOptions.presentationValidator ? { presentationRuns: this.presentationRuns,
-            presentationPriorRevisions: this.presentationPriorRevisions } : {}) };
+            presentationPriorRevisions: this.presentationPriorRevisions,
+            presentationCorrections: this.#presentationCorrections } : {}) };
         await this.writeTranscript(next, writeAbort.signal);
         this.revision = next.revision;
         journalMessages = messages;
@@ -770,7 +774,8 @@ export class BrowserPiAppServerSession {
           interruptedTurnIds: this.interruptedTurnIds, failedTurns: finalFailures,
           ...(this.agentOptions.presentationValidator ? { presentationRuns: {
             ...this.presentationRuns, [turnId]: assistantId }, presentationPriorRevisions: {
-            ...this.presentationPriorRevisions, [turnId]: priorRevision } } : {}),
+            ...this.presentationPriorRevisions, [turnId]: priorRevision },
+            presentationCorrections: this.#presentationCorrections } : {}),
         };
         const projected = projectPiHistory(this.projectId, this.threadId, this.model.provider,
           this.model.id, next.messages, next.interruptedTurnIds, next.failedTurns);
@@ -785,10 +790,33 @@ export class BrowserPiAppServerSession {
             if (!(error instanceof BrowserPresentationError) || error.code !== 'rejected' ||
                 !error.correctionCategory || !this.correctionEnabled || !completedTools.length)
               throw error;
+            correctionAttempt = { category: error.correctionCategory,
+              rejected: finalAssistant as Extract<AgentMessage, { role: 'assistant' }> };
             const correctedFinal = await this.correctFinalOnly(journalMessages, error.correctionCategory,
-              writeAbort.signal, deadline, interrupted);
+              writeAbort.signal, deadline, interrupted) as Extract<AgentMessage, { role: 'assistant' }>;
+            correctionAttempt = { ...correctionAttempt, corrected: correctedFinal,
+              correctedFinalId: assistantId, correctedAtUtc: new Date().toISOString() };
             next.messages = [...journalMessages, correctedFinal];
-            await validateNext();
+            next.presentationCorrections = { ...this.#presentationCorrections, [turnId]: correctionAttempt };
+            let secondReason = '';
+            try {
+              await Promise.race([validatePresentation(this.agentOptions.presentationValidator!,
+                presentationCandidate(next, priorMessages.length, next.messages.length,
+                  assistantId, priorRevision), writeAbort.signal,
+                reason => { secondReason = reason; }), deadline, interrupted]);
+            } catch (secondFailure) {
+              if (secondFailure instanceof BrowserPresentationError && secondFailure.code === 'rejected') {
+                const reasonBytes = textEncoder.encode(secondReason);
+                const boundedReason = reasonBytes.byteLength <= 8192 ? secondReason :
+                  new TextDecoder().decode(reasonBytes.slice(0, 8188));
+                correctionAttempt.secondFailure = { category: secondFailure.correctionCategory,
+                  reason: boundedReason,
+                  ...(reasonBytes.byteLength > 8192 ? { reasonWasTruncated: true as const } : {}),
+                  atUtc: new Date().toISOString() };
+                throw error;
+              }
+              throw secondFailure;
+            }
             projectedTurn = projectPiHistory(this.projectId, this.threadId, this.model.provider,
               this.model.id, next.messages, next.interruptedTurnIds, next.failedTurns)
               .turns.find(turn => turn.id === turnId);
@@ -804,7 +832,8 @@ export class BrowserPiAppServerSession {
             threadId: this.threadId, revision: this.revision + 1,
             messages: journalMessages, interruptedTurnIds: this.interruptedTurnIds, failedTurns,
             presentationRuns: this.presentationRuns,
-            presentationPriorRevisions: this.presentationPriorRevisions };
+            presentationPriorRevisions: this.presentationPriorRevisions,
+            presentationCorrections: this.#presentationCorrections };
           await this.writeTranscript(sealed, writeAbort.signal);
           this.revision = sealed.revision;
           this.failedTurns = failedTurns;
@@ -831,6 +860,7 @@ export class BrowserPiAppServerSession {
         if (this.agentOptions.presentationValidator) {
           this.presentationRuns = next.presentationRuns ?? {};
           this.presentationPriorRevisions = next.presentationPriorRevisions ?? {};
+          this.#presentationCorrections = next.presentationCorrections ?? {};
           this.validatedTurns.add(turnId);
         }
         // The next turn's provisional journal snapshots in-memory Pi state;
@@ -932,7 +962,9 @@ export class BrowserPiAppServerSession {
               threadId: this.threadId, revision: this.revision + 1, messages: journalMessages,
               interruptedTurnIds: this.interruptedTurnIds, failedTurns,
               ...(this.agentOptions.presentationValidator ? { presentationRuns: this.presentationRuns,
-                presentationPriorRevisions: this.presentationPriorRevisions } : {}) };
+                presentationPriorRevisions: this.presentationPriorRevisions,
+                presentationCorrections: { ...this.#presentationCorrections,
+                  ...(correctionAttempt ? { [turnId]: correctionAttempt } : {}) } } : {}) };
             projectPiHistory(this.projectId, this.threadId, agent.state.model.provider,
               agent.state.model.id, next.messages, next.interruptedTurnIds, next.failedTurns);
             await this.writeTranscript(next, writeAbort.signal);
@@ -967,7 +999,9 @@ export class BrowserPiAppServerSession {
             interruptedTurnIds: this.interruptedTurnIds,
             failedTurns: rejected ? { ...this.failedTurns, [turnId]: 'rejected' } : this.failedTurns,
             ...(this.agentOptions.presentationValidator ? { presentationRuns: this.presentationRuns,
-              presentationPriorRevisions: this.presentationPriorRevisions } : {}) };
+              presentationPriorRevisions: this.presentationPriorRevisions,
+              presentationCorrections: { ...this.#presentationCorrections,
+                ...(correctionAttempt ? { [turnId]: correctionAttempt } : {}) } } : {}) };
           await this.writeTranscript(previous, writeAbort.signal);
           this.revision = previous.revision;
           if (this.presentationGated) {

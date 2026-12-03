@@ -14,6 +14,16 @@ export type BrowserPiTranscript = {
   presentationRuns?: Record<string, string>;
   /** Exact revision of the pre-turn durable transcript supplied to the validator. */
   presentationPriorRevisions?: Record<string, number>;
+  /** Private durable correction evidence, never included in projected history or model context. */
+  presentationCorrections?: Record<string, {
+    category: 'unit-claim' | 'numeric-claim' | 'format';
+    rejected: Extract<AgentMessage, { role: 'assistant' }>;
+    corrected?: Extract<AgentMessage, { role: 'assistant' }>;
+    correctedFinalId?: string;
+    correctedAtUtc?: string;
+    secondFailure?: { category?: 'unit-claim' | 'numeric-claim' | 'format';
+      reason: string; reasonWasTruncated?: true; atUtc: string };
+  }>;
 };
 export type BrowserPiTranscriptStore = {
   /** Reviewed persistent stores opt in to the presentation gate; volatile stores never do. */
@@ -87,7 +97,8 @@ export function validatePiTranscript(value: unknown, projectId: string, threadId
     throw new Error('Browser conversation exceeds finite capacity; start a new thread');
   const keys = Object.keys(record);
   if (keys.some(key => !['messages', 'projectId', 'revision', 'threadId', 'version',
-    'interruptedTurnIds', 'failedTurns', 'presentationRuns', 'presentationPriorRevisions']
+    'interruptedTurnIds', 'failedTurns', 'presentationRuns', 'presentationPriorRevisions',
+    'presentationCorrections']
       .includes(key)) || keys.length < 5 ||
       record.version !== 1 || record.projectId !== projectId || record.threadId !== threadId ||
       !Number.isSafeInteger(record.revision) || (record.revision as number) < 0 ||
@@ -111,6 +122,39 @@ export function validatePiTranscript(value: unknown, projectId: string, threadId
           Object.keys(record.presentationPriorRevisions).length > 64 ||
           Object.entries(record.presentationPriorRevisions).some(([id, revision]) =>
             !/^pi-turn-\d+$/.test(id) || !Number.isSafeInteger(revision) || Number(revision) < 0))) ||
+      (record.presentationCorrections !== undefined &&
+        (!plain(record.presentationCorrections) ||
+          Object.keys(record.presentationCorrections).length > 64 ||
+          Object.entries(record.presentationCorrections).some(([id, audit]) =>
+            !/^pi-turn-\d+$/.test(id) || !plain(audit) ||
+            Object.keys(audit).some(key => !['category', 'rejected', 'corrected',
+              'correctedFinalId', 'correctedAtUtc', 'secondFailure'].includes(key)) ||
+            !['unit-claim', 'numeric-claim', 'format'].includes(String(audit.category)) ||
+            !plain(audit.rejected) || !messageShape(audit.rejected) ||
+            audit.rejected.role !== 'assistant' ||
+            audit.rejected.stopReason !== 'stop' ||
+            (audit.corrected !== undefined &&
+              (!plain(audit.corrected) || !messageShape(audit.corrected) ||
+                audit.corrected.role !== 'assistant' ||
+                audit.corrected.stopReason !== 'stop')) ||
+            (audit.corrected === undefined ? audit.correctedFinalId !== undefined ||
+              audit.correctedAtUtc !== undefined :
+              typeof audit.correctedFinalId !== 'string' ||
+              !/^[a-zA-Z0-9_-]{1,160}$/.test(audit.correctedFinalId) ||
+              typeof audit.correctedAtUtc !== 'string' ||
+              !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(audit.correctedAtUtc)) ||
+            (audit.secondFailure !== undefined &&
+              (!plain(audit.secondFailure) || !audit.corrected ||
+                Object.keys(audit.secondFailure).some(key =>
+                  !['category', 'reason', 'reasonWasTruncated', 'atUtc'].includes(key)) ||
+                (audit.secondFailure.category !== undefined &&
+                  !['unit-claim', 'numeric-claim', 'format'].includes(String(audit.secondFailure.category))) ||
+                typeof audit.secondFailure.reason !== 'string' ||
+                encoder.encode(audit.secondFailure.reason).byteLength > 8192 ||
+                (audit.secondFailure.reasonWasTruncated !== undefined &&
+                  audit.secondFailure.reasonWasTruncated !== true) ||
+                typeof audit.secondFailure.atUtc !== 'string' ||
+                !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(audit.secondFailure.atUtc)))))) ||
       Object.keys(record.presentationRuns ?? {}).some(id =>
         !plain(record.presentationPriorRevisions) ||
         !Object.prototype.hasOwnProperty.call(record.presentationPriorRevisions, id)))
@@ -135,6 +179,24 @@ export function validatePiTranscript(value: unknown, projectId: string, threadId
     if (Object.keys(record.presentationRuns).some(id => !userTurnIds.has(id)) ||
       Object.keys(record.presentationPriorRevisions ?? {}).some(id => !userTurnIds.has(id)))
       throw new Error('Invalid browser presentation turn identity');
+  }
+  if (record.presentationCorrections !== undefined) {
+    const messages = record.messages as AgentMessage[];
+    const audits = record.presentationCorrections as NonNullable<BrowserPiTranscript['presentationCorrections']>;
+    for (const [id, audit] of Object.entries(audits)) {
+      const start = Number(id.slice('pi-turn-'.length));
+      const nextUser = messages.findIndex((message, index) => index > start && message.role === 'user');
+      const end = nextUser < 0 ? messages.length : nextUser;
+      const accepted = Object.prototype.hasOwnProperty.call(record.presentationRuns ?? {}, id);
+      const failed = Object.prototype.hasOwnProperty.call(record.failedTurns ?? {}, id);
+      const finals = messages.slice(start + 1, end).filter(message =>
+        message.role === 'assistant' && message.stopReason === 'stop');
+      const final = finals[finals.length - 1];
+      if (messages[start]?.role !== 'user' || (!accepted && !failed) ||
+          (accepted && (!audit.corrected || JSON.stringify(final) !== JSON.stringify(audit.corrected))) ||
+          encoder.encode(JSON.stringify(audit)).byteLength > 2 * 64 * 1024)
+        throw new Error('Invalid browser Pi correction journal');
+    }
   }
   return structuredClone(record) as BrowserPiTranscript;
 }
