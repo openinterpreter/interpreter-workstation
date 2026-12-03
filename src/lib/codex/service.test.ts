@@ -347,6 +347,14 @@ describe('native custody metadata', () => {
     let listCalls = 0;
     client.threadList = async (params) => {
       listCalls++;
+      // Both the initial and verification passes must request exactly the
+      // unarchived census attested by the paired native runtime.
+      assert.equal(params.archived, false);
+      assert.equal(params.useStateDbOnly, true);
+      assert.equal((params as v2.ThreadListParams & { includeAttachedThreads?: boolean }).includeAttachedThreads, true);
+      assert.equal((params as v2.ThreadListParams & { includeEmptyPreview?: boolean }).includeEmptyPreview, true);
+      assert.deepEqual(params.modelProviders, []);
+      assert.equal(params.sourceKinds?.length, 10);
       // The non-DB list omits a durable row, as an incomplete rollout index can.
       const ids = params.useStateDbOnly ? [loadedId, unindexedId] : [loadedId];
       return { data: ids.map((id) => ({ id }) as v2.Thread), nextCursor: null, backwardsCursor: null,
