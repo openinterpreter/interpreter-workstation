@@ -49,7 +49,8 @@ export function readyOutcomeReturns(): Promise<void> {
 /** Started beside the wake-source runtime; only a started runtime records outcomes. */
 export function startOutcomeReturns(): void {
   unsubscribe ??= onTurnEnded(event => {
-    void initialization?.then(() => outcomeReturns.turnEnded(event.threadId, event.turnId, event.outcome, event.summary))
+    void initialization?.then(() => outcomeReturns.turnEnded(event.threadId, event.turnId, event.outcome, event.summary,
+      undefined, createdTurnOutcome(event.outcome, event.error)))
       .catch(error => console.error('[Outcome returns] Could not record a turn ending.', error));
   });
   void readyOutcomeReturns().catch(error => {
