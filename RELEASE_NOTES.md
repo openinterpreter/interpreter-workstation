@@ -5,6 +5,7 @@
 - Keeps Goal input retries and caller-policy repairs bound to the current thread and custody state.
 - Improves durable outcome usage handling and saved-turn result reads.
 - Adds an opt-in final-answer correction path after browser tool results.
+- Preserves rejected browser-tool status after a completed tool call.
 
 ## Distribution
 
