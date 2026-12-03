@@ -392,6 +392,7 @@
       "picomatch@<3": "2.3.2",
       "picomatch@>=4 <5": "4.0.4",
       "shell-quote": "1.11.0",
+      "tar@<8.0.0": "8.0.0",
       "source-map-js@<1.2.2": "1.2.2",
       "proxy-addr@<2.0.8": "2.0.8",
       "@modelcontextprotocol/client@<2.2.0": "2.2.0",
