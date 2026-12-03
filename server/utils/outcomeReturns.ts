@@ -36,7 +36,8 @@ export type OutcomeReturn = {
    * entries recorded without it. */
   inputClientId?: string;
   status: OutcomeReturnStatus;
-  outcome?: TurnOutcome;
+  /** `usageLimited` only from the turn's structured error, never its text. */
+  outcome?: TerminalOutcome;
   /** Set with the outcome; absent on entries resolved by earlier releases. */
   admission?: InputAdmission;
   reply?: OutcomeReply;
@@ -117,7 +118,7 @@ export type OutcomeReturnPayload = {
   to: SubmissionSender;
   from: { threadId: string; turnId: string };
   clientUserMessageId: string;
-  outcome: TurnOutcome;
+  outcome: TerminalOutcome;
   admission: InputAdmission;
   reply: OutcomeReply;
   summary: string;
@@ -447,7 +448,7 @@ function validEntry(value: unknown): value is StoredEntry {
     (entry.id === outcomeReturnId(entry.threadId, entry.turnId, entry.clientUserMessageId) ||
       entry.id === earlierOutcomeReturnId(entry.threadId, entry.turnId)) &&
     STATUSES.includes(entry.status) &&
-    (entry.outcome === undefined || OUTCOMES.includes(entry.outcome)) &&
+    (entry.outcome === undefined || [...OUTCOMES, 'usageLimited'].includes(entry.outcome)) &&
     (entry.summary === undefined || typeof entry.summary === 'string') &&
     Number.isInteger(entry.attempts) && entry.attempts >= 0 &&
     (entry.nextAttemptAt === undefined || typeof entry.nextAttemptAt === 'string') &&
@@ -589,7 +590,7 @@ export class OutcomeReturns {
       const ended = this.recentlyEnded.get(turnKey(threadId, turnId));
       const resolved = ended && inputOutcome(inputClientId, ended);
       if (ended && resolved) {
-        Object.assign(entry, { status: 'pending', outcome: ended.outcome, ...resolved, nextAttemptAt: at });
+        Object.assign(entry, { status: 'pending', outcome: ended.terminalOutcome, ...resolved, nextAttemptAt: at });
       }
       this.entries.push(entry);
       // A watch that is not on disk is not kept: a retry records it again
@@ -709,7 +710,8 @@ export class OutcomeReturns {
         }
         const resolved = inputOutcome(entry.inputClientId, ended);
         if (!resolved) { waiting = true; continue; }
-        Object.assign(entry, { status: 'pending', outcome, ...resolved, nextAttemptAt: at, updatedAt: at });
+        Object.assign(entry, { status: 'pending', outcome: ended.terminalOutcome, ...resolved, nextAttemptAt: at,
+          updatedAt: at });
         changed = true;
       }
       if (changed) await this.save();

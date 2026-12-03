@@ -202,6 +202,54 @@ describe('outcome returns', () => {
     } finally { await f.cleanup(); }
   }, 30_000);
 
+  test('a usage-limited message turn returns usageLimited; another failure stays failed', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_limit', sender, 'handoff_limit', 'wake_limit');
+      await store.watch(thread, 'turn_fail', sender, 'handoff_fail', 'wake_fail');
+      await store.turnEnded(thread, 'turn_limit', 'failed', '', [userItem('wake_limit')], 'usageLimited');
+      await store.turnEnded(thread, 'turn_fail', 'failed', '', [userItem('wake_fail')], 'failed');
+      await store.deliverDue();
+      const outcomes = new Map((await f.received() as { clientUserMessageId: string; kind: string; outcome: string }[])
+        .map(payload => [payload.clientUserMessageId, [payload.kind, payload.outcome]]));
+      expect(outcomes.get('handoff_limit')).toEqual(['turn', 'usageLimited']);
+      expect(outcomes.get('handoff_fail')).toEqual(['turn', 'failed']);
+      expect(store.list().map(entry => entry.outcome)).toEqual(['usageLimited', 'failed']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a message watch takes the classified outcome from its saved read and from a watch after the end', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0, { readTurn: async (_thread, turnId) => ({ outcome: 'failed',
+        terminalOutcome: 'usageLimited', summary: '', items: [userItem(`wake_${turnId}`)] }) });
+      await store.watch(thread, 'read', sender, 'handoff_read', 'wake_read');
+      await store.turnEnded(thread, 'read', 'failed', '');
+      // Ended before its watch was recorded.
+      await store.turnEnded(thread, 'late', 'failed', '', [userItem('wake_late')], 'usageLimited');
+      await store.watch(thread, 'late', sender, 'handoff_late', 'wake_late');
+      expect(store.list().map(entry => [entry.turnId, entry.status, entry.outcome]))
+        .toEqual([['read', 'pending', 'usageLimited'], ['late', 'pending', 'usageLimited']]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a pending usageLimited message entry reloads after a restart and is delivered as such', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.make(null);
+      await first.watch(thread, 'turn_reload', sender, 'handoff_reload', 'wake_reload');
+      await first.turnEnded(thread, 'turn_reload', 'failed', '', [userItem('wake_reload')], 'usageLimited');
+      await first.stop();
+      const second = await f.make(0);
+      expect(second.list()).toEqual([expect.objectContaining({ turnId: 'turn_reload', status: 'pending',
+        outcome: 'usageLimited' })]);
+      await second.deliverDue();
+      expect(await f.received()).toEqual([expect.objectContaining({ kind: 'turn',
+        clientUserMessageId: 'handoff_reload', outcome: 'usageLimited' })]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
   test('a turn started by the delivery of an outcome is never watched', async () => {
     const f = await fixture();
     try {
