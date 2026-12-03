@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import express from 'express';
 import request from 'supertest';
-import { getCodexService, NativeCustodyPhaseError } from '../../src/lib/codex/service';
+import { getCodexService, NativeCustodyPhaseError, type NativeThreadListParams } from '../../src/lib/codex/service';
 import type { v2 } from '../handlers/codex-generated-types/index';
 import agentRouter from './agent';
 
@@ -51,34 +51,47 @@ describe('thread list HTTP', () => {
     } finally { service.listThreads = original; }
   });
 
-  test('sources=subagents lists only spawned threads; any other source filter is refused', async () => {
+  test('sources=subagents lists the parent\'s spawned children through the native parent filter', async () => {
     const service = getCodexService();
     const original = service.listThreads;
-    const calls: v2.ThreadListParams[] = [];
-    const child = { id: 'child', parentThreadId: 'parent',
-      source: { subAgent: { thread_spawn: { parent_thread_id: 'parent', depth: 1, agent_path: '/root/worker',
-        agent_nickname: 'Worker', agent_role: null } } }, agentNickname: 'Worker' } as unknown as v2.Thread;
+    const calls: NativeThreadListParams[] = [];
+    const parent = '01a0d435-bb2b-7047-afe7-0a639be8e5d4';
+    // A spawned child as the 0.0.65 state DB holds it: no user event, so an
+    // empty preview, and a spawn edge to its parent.
+    const child = { id: '01a23d1c-6141-76cd-b261-0f9561e8d6f0', parentThreadId: parent, preview: '',
+      source: { subAgent: { thread_spawn: { parent_thread_id: parent, depth: 1,
+        agent_path: '/root/oix_integration_queue_reconcile', agent_nickname: 'Pascal', agent_role: null } } },
+      agentNickname: 'Pascal' } as unknown as v2.Thread;
+    // The runtime's unparented list keeps only rows with a preview (state
+    // `threads.preview <> ''`, rollout scan `summary.preview.is_some()`), so
+    // it never returns a spawned child; only `parentThreadId` reads the edges.
     service.listThreads = async (params) => {
       calls.push(params!);
-      return params?.sourceKinds?.includes('subAgent') ? { data: [child], nextCursor: 'next' } : page(['top']);
+      if (params?.parentThreadId === parent) return { data: [child], nextCursor: 'next' };
+      return params?.sourceKinds?.includes('subAgent') ? page([]) : page(['top']);
     };
     try {
-      const result = await request(app).get('/api/agent/threads?sources=subagents&cursor=c1');
+      const result = await request(app).get(`/api/agent/threads?sources=subagents&parent=${parent}&cursor=c1`);
       expect(result.status).toBe(200);
       // Parent identity and spawn source pass through unchanged.
       expect(result.body).toEqual({ data: [child], nextCursor: 'next' });
       expect(calls[0]).toMatchObject({ sourceKinds: ['subAgent', 'subAgentReview', 'subAgentCompact',
-        'subAgentThreadSpawn', 'subAgentOther'], modelProviders: [], archived: false, cursor: 'c1',
-        useStateDbOnly: true });
+        'subAgentThreadSpawn', 'subAgentOther'], parentThreadId: parent, modelProviders: [], archived: false,
+        cursor: 'c1', useStateDbOnly: true });
+      expect(calls).toHaveLength(1);
       const defaultList = await request(app).get('/api/agent/threads');
       expect(defaultList.body).toEqual({ data: [{ id: 'top' }], nextCursor: null });
       expect(calls[1]!.sourceKinds).toEqual(['vscode', 'appServer']);
       expect(calls[1]!.sourceKinds!.some((kind) => kind.startsWith('subAgent'))).toBe(false);
-      for (const bad of ['all', 'vscode', '']) {
-        const refused = await request(app).get(`/api/agent/threads?sources=${bad}`);
+      expect(calls[1]!.parentThreadId).toBeUndefined();
+      const callsBefore = calls.length;
+      for (const query of ['sources=all', 'sources=vscode', 'sources=', 'sources=subagents',
+        'sources=subagents&parent=', 'sources=subagents&parent=not-a-thread',
+        `sources=subagents&parent=${parent.toUpperCase()}`, `parent=${parent}`]) {
+        const refused = await request(app).get(`/api/agent/threads?${query}`);
         expect(refused.status).toBe(400);
       }
-      expect(calls).toHaveLength(2);
+      expect(calls).toHaveLength(callsBefore);
     } finally { service.listThreads = original; }
   });
 
