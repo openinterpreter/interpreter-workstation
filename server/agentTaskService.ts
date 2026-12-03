@@ -20,6 +20,9 @@ import {
 import {
   buildInterpreterCliServerConnection,
   buildInterpreterCliShellEnvironmentPolicy,
+  INTERPRETER_CALLER_TOKEN_ENV,
+  INTERPRETER_CLI_PATH_ENV,
+  INTERPRETER_CLI_SERVER_CONNECTION_ENV,
 } from './utils/interpreterCliRuntime';
 import { buildGroqProxyBaseUrl, routeGroqProfileThroughProxy } from './utils/groqResponsesProxy';
 import { getServerPort } from './utils/serverPort';
@@ -228,6 +231,55 @@ function buildCallerShellPolicy(callerToken: string, workspace: string) {
       transport: resolveAgentInterpreterCliTransport(process.platform),
     }),
   );
+}
+
+/** Repair only the missing CLI keys of an already-bound, exact native owner.
+ * This never mints a caller, resumes a thread, or treats a timed-out native
+ * CAS as cancelled. A later inspection may observe the same retained token. */
+export async function repairBoundAgentCallerPolicy(threadId: string, workspacePath: string) {
+  const workspace = normalizeHeadlessTaskWorkspace(workspacePath);
+  const binding = agentTabManager.getBindingForThread(threadId);
+  if (!workspace || !binding || binding.threadId !== threadId ||
+      binding.workspacePath !== workspace || binding.parentOwner || binding.windowSessionKey) {
+    throw new Error('Existing thread caller is unavailable or its owner scope differs');
+  }
+  const service = getCodexService();
+  const observed = await service.readThreadCallerPolicy(threadId);
+  if (observed.availability !== 'available' || observed.ownerIdentity !== threadId ||
+      !observed.policyGeneration || !observed.keyPresence ||
+      agentTabManager.getBindingForThread(threadId) !== binding) {
+    throw new Error('Native caller policy unavailable or owner changed');
+  }
+  const missing = Object.entries(observed.keyPresence)
+    .filter(([, present]) => !present).map(([key]) => key);
+  if (missing.length === 0) return { threadId, repaired: false, keyPresence: observed.keyPresence };
+
+  const set = buildCallerShellPolicy(binding.callerToken, workspace).set;
+  const pathKey = Object.keys(set).find(key => key.toUpperCase() === 'PATH');
+  const values = {
+    ...(missing.includes('interpreterCliPath') ? { interpreterCliPath: set[INTERPRETER_CLI_PATH_ENV] } : {}),
+    ...(missing.includes('interpreterCliServerConnection')
+      ? { interpreterCliServerConnection: set[INTERPRETER_CLI_SERVER_CONNECTION_ENV] } : {}),
+    ...(missing.includes('interpreterCallerToken')
+      ? { interpreterCallerToken: set[INTERPRETER_CALLER_TOKEN_ENV] } : {}),
+    ...(missing.includes('path') ? { path: pathKey ? set[pathKey] : undefined } : {}),
+  };
+  if (Object.values(values).some(value => !value) ||
+      agentTabManager.getBindingForThread(threadId) !== binding) {
+    throw new Error('Native caller policy unavailable or owner changed');
+  }
+  const repaired = await service.repairThreadCallerPolicy(threadId, observed.policyGeneration, values);
+  if (!repaired.repaired || agentTabManager.getBindingForThread(threadId) !== binding) {
+    throw new Error('Native caller policy repair unavailable or owner changed');
+  }
+  const readback = await service.readThreadCallerPolicy(threadId);
+  if (readback.availability !== 'available' || readback.ownerIdentity !== threadId ||
+      !readback.keyPresence || Object.values(readback.keyPresence).some(present => !present) ||
+      readback.policyGeneration !== repaired.policyGeneration ||
+      agentTabManager.getBindingForThread(threadId) !== binding) {
+    throw new Error('Native caller policy repair readback unavailable');
+  }
+  return { threadId, repaired: true, keyPresence: readback.keyPresence };
 }
 
 /** A thread may only receive an open fresh caller when no prior caller of it

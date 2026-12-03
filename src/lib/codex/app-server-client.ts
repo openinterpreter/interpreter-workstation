@@ -2517,6 +2517,43 @@ export class CodexAppServerClient {
     return result;
   }
 
+  /** Presence-only owner inspection. A version observation may resolve after
+   * disconnect; recheck its generation before issuing any native request. */
+  async agentCallerPolicyRead(params: RequestMap[typeof CLIENT_METHOD.agentCallerPolicyRead]['params']) {
+    const generation = await this.callerPolicyGeneration();
+    const result = await this.rpcRequest(CLIENT_METHOD.agentCallerPolicyRead, params,
+      { skipEnsureConnected: true });
+    if (!this.initialized || this.disconnectSequence !== generation) {
+      throw new Error('Native caller policy observation crossed a runtime disconnect.');
+    }
+    return result;
+  }
+
+  /** Native CAS enforces owner, idle, pending-work and policy generation. A
+   * lost receipt is uncertain: this transport must never reconnect or retry. */
+  async agentCallerPolicyRepair(params: RequestMap[typeof CLIENT_METHOD.agentCallerPolicyRepair]['params']) {
+    const generation = await this.callerPolicyGeneration();
+    const result = await this.rpcRequest(CLIENT_METHOD.agentCallerPolicyRepair, params,
+      { skipEnsureConnected: true });
+    if (!this.initialized || this.disconnectSequence !== generation) {
+      throw new Error('Native caller policy repair result crossed a runtime disconnect.');
+    }
+    return result;
+  }
+
+  private async callerPolicyGeneration(): Promise<number> {
+    if (!this.initialized || !this.transport.getSelectedRuntimeVersion) {
+      throw new Error('Native caller policy is unavailable on the selected OIX runtime.');
+    }
+    const generation = this.disconnectSequence;
+    const version = await this.transport.getSelectedRuntimeVersion();
+    if (!this.initialized || this.disconnectSequence !== generation ||
+        !/^0\.0\.(?:6[5-9]|[7-9][0-9]|[1-9][0-9]{2,})$/.test(version ?? '')) {
+      throw new Error('Native caller policy is unavailable on the selected OIX runtime.');
+    }
+    return generation;
+  }
+
   async threadGoalClear(params: v2.ThreadGoalClearParams): Promise<v2.ThreadGoalClearResponse> {
     return this.rpcRequest(CLIENT_METHOD.threadGoalClear, params);
   }

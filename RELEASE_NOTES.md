@@ -1,9 +1,8 @@
-<!-- release-notes-for: 0.2.274 -->
+<!-- release-notes-for: 0.2.275 -->
 ## What's new
 
-- Supports authenticated same-origin acquisition of browser-agent model assets.
-- Bounds browser-agent context to complete recent groups and distinguishes model-pass exhaustion from tool failures.
-- Bounds Simple interface runtime installation during builds and avoids redundant extension submodule updates.
+- Adds guarded caller-policy observation for compatible coding runtimes.
+- Keeps native caller-policy results scoped to the requesting thread and declines stale responses.
 
 ## Distribution
 
