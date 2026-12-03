@@ -808,8 +808,9 @@ export class OutcomeReturns {
   }
 
   /** Set a created first turn's outcome and result; queue its unanswered
-   * notice. The first turn answered when any assistant message follows its
-   * creating input, the same structure its message pointer is taken from. */
+   * notice. The creating input is answered only by an assistant message in its
+   * own part (before the next input); a reply to a later steered input never
+   * counts for it. */
   private resolveCreated(entry: CreatedTurnReturn,
     ended: { terminalOutcome: TerminalOutcome; inputs: TurnInputReply[] | null; lastAgentMessageItemId: string | null },
     at: string) {
@@ -819,7 +820,7 @@ export class OutcomeReturns {
     const outcome: CreatedTurnOutcome = matches ? ended.terminalOutcome : 'unknown';
     Object.assign(entry, { status: 'pending', outcome,
       lastAgentMessageItemId: matches ? ended.lastAgentMessageItemId : null,
-      result: outcomeResult(outcome, matches ? inputs.some(input => input.reply !== '') : null),
+      result: outcomeResult(outcome, matches ? inputs[0]!.reply !== '' : null),
       nextAttemptAt: at, updatedAt: at });
     return this.noticeUnanswered(entry, at);
   }

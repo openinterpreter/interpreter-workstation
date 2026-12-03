@@ -1380,8 +1380,18 @@ describe('result of an assigned turn', () => {
       expect(await ofKind(f.received, 'unanswered')).toEqual([expect.objectContaining({
         id: unansweredNoticeId(silentId), returnId: silentId, to: sender,
         from: { threadId: thread, turnId: 'created_silent' }, clientUserMessageId: 'create_silent' })]);
+      // A reply to a later steered input never answers the creating input.
+      await store.watchCreated(thread, 'created_steered', sender, 'create_steered');
+      await store.turnEnded(thread, 'created_steered', 'completed', 'Steer answered.', [
+        userItem('create_steered'), userItem('local_steer'),
+        { type: 'agentMessage', id: 'native_steer', text: 'Steer answered.' }]);
+      await store.deliverDue();
+      const steeredId = createdTurnReturnId(thread, 'created_steered', 'create_steered');
+      expect(store.list().find(entry => entry.id === steeredId)).toMatchObject({ result: 'closed_unanswered' });
+      expect((await ofKind(f.received, 'unanswered')).map(payload => payload.returnId))
+        .toEqual([silentId, steeredId]);
       // Created-turn payloads themselves are unchanged.
-      expect(await ofKind(f.received, 'created_turn')).toHaveLength(2);
+      expect(await ofKind(f.received, 'created_turn')).toHaveLength(3);
       expect(JSON.stringify(await ofKind(f.received, 'created_turn'))).not.toContain('result');
     } finally { await f.cleanup(); }
   }, 30_000);
