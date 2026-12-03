@@ -6,7 +6,7 @@ import { boundNativeTerminalStatus, validateNativeTerminalRequest,
   type NativeTerminalStatusRequest, type NativeTerminalStatusResponse } from '../../../../src/lib/codex/native-terminal-status';
 
 const THREAD = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-type TerminalOwnerPage = { data: NativeTerminalStatusRequest[]; nextCursor: string | null };
+type TerminalOwnerPage = { data: unknown[]; nextCursor: string | null };
 type TerminalReaders = {
   list: (threadId: string) => Promise<TerminalOwnerPage>;
   status: (owner: NativeTerminalStatusRequest) => Promise<NativeTerminalStatusResponse>;
@@ -27,11 +27,14 @@ async function observeCurrentTerminal(threadId: string, turnId: string,
       if (closed) return { available: false, category: 'observation_unavailable' };
       if (!page || !Array.isArray(page.data) || page.data.length > 100 ||
           page.nextCursor !== null) return { available: false, category: 'owner_page_incomplete' };
-      for (const owner of page.data) {
+      const owners: NativeTerminalStatusRequest[] = [];
+      for (const rawOwner of page.data) {
+        const owner = rawOwner as NativeTerminalStatusRequest;
         validateNativeTerminalRequest(owner);
         if (owner.threadId !== threadId) throw new Error('Cross-thread terminal');
+        owners.push(owner);
       }
-      const matches = page.data.filter(owner => owner.turnId === turnId);
+      const matches = owners.filter(owner => owner.turnId === turnId);
       if (matches.length !== 1) return { available: false,
         category: matches.length ? 'ambiguous_owner' : 'not_observed' };
       const owner = matches[0];
@@ -79,7 +82,7 @@ export async function readCurrentTaskForCaller(
     })]);
     // Metadata can advance to an active turn before the bounded saved-turn
     // page does. A completed page in that state is not a current-turn owner.
-    const latestTurnStatus = thread.turns?.at(-1)?.status;
+    const latestTurnStatus = thread.turns?.[thread.turns.length - 1]?.status;
     if ((thread.status?.type === 'active' && latestTurnStatus !== 'inProgress') ||
         (thread.status?.type === 'idle' && latestTurnStatus === 'inProgress')) {
       throw new Error('Current native turn not yet observed');
