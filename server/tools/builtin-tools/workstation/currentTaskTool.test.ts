@@ -144,4 +144,31 @@ describe('same-thread bounded current task tool', () => {
     await Promise.resolve();
     expect(parse(late).terminal.available).toBe(false);
   });
+
+  test('native list or status refusal cannot erase the saved turn or disclose private errors', async () => {
+    for (const readers of [
+      { list: async () => { throw new Error('PRIVATE list refusal'); },
+        status: async () => exited },
+      { list: async () => ({ data: [terminalOwner], nextCursor: null }),
+        status: async () => { throw new Error('PRIVATE status refusal'); } },
+    ]) {
+      const result = await readCurrentTaskForCaller(owner, async () => saved, 3_000, readers);
+      expect(parse(result).available).toBe(true);
+      expect(parse(result).turn.id).toBe('current-turn');
+      expect(parse(result).terminal).toEqual({ available: false,
+        category: 'observation_unavailable' });
+      expect(JSON.stringify(result)).not.toContain('PRIVATE');
+    }
+  });
+
+  test('unverified caller cannot invoke native snapshot or terminal readers', async () => {
+    let reads = 0;
+    const result = await readCurrentTaskForCaller({ threadId, verifiedCallerThreadId: otherThread },
+      async () => { reads++; return saved; }, 3_000, {
+        list: async () => { reads++; return { data: [terminalOwner], nextCursor: null }; },
+        status: async () => { reads++; return exited; },
+      });
+    expect(parse(result)).toEqual({ available: false, category: 'caller_unavailable' });
+    expect(reads).toBe(0);
+  });
 });
