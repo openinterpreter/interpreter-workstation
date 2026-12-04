@@ -1460,6 +1460,11 @@ export function getAgentServiceTierConfig(
 
 const NATIVE_THREAD_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
+function isNativeThreadListPage(page: unknown): page is v2.ThreadListResponse {
+  if (!isRecord(page) || !Array.isArray(page.data)) return false;
+  return page.nextCursor === null || page.nextCursor === undefined || typeof page.nextCursor === 'string';
+}
+
 router.get('/threads', async (req: Request, res: Response) => {
   try {
     const archived = req.query.archived === '1' || req.query.archived === 'true';
@@ -1496,7 +1501,11 @@ router.get('/threads', async (req: Request, res: Response) => {
     const listWithinBudget = async (useStateDbOnly: boolean) => {
       const remaining = Math.floor(deadlineAt - performance.now());
       if (remaining < 1) throw new NativeCustodyPhaseError('thread_list', 'deadline');
-      return getCodexService().listThreads({ ...params, ...(useStateDbOnly ? { useStateDbOnly: true } : {}) }, remaining);
+      const page: unknown = await getCodexService()
+        .listThreads({ ...params, ...(useStateDbOnly ? { useStateDbOnly: true } : {}) }, remaining);
+      // A page without a data array is a failed read, not an empty list.
+      if (!isNativeThreadListPage(page)) throw new NativeCustodyPhaseError('thread_list', 'native_unavailable');
+      return page;
     };
     let result = await listWithinBudget(true);
     // The native StateDbOnly implementation can report a successful empty
@@ -1513,12 +1522,9 @@ router.get('/threads', async (req: Request, res: Response) => {
   } catch (error) {
     const category = error instanceof NativeCustodyPhaseError ? error.category : 'native_unavailable';
     console.warn('[Agent API] Native thread list unavailable.', category);
-    return res.status(503).json({
-      error: 'Native thread list unavailable.',
-      phase: 'thread_list',
-      category,
-      available: false,
-    });
+    // A fixed code only: callers must tell this apart from a genuine empty
+    // page, and no native error text or stack reaches them.
+    return res.status(503).json({ error: 'native_thread_list_unavailable' });
   }
 });
 
