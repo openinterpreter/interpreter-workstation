@@ -1287,10 +1287,26 @@ export function useChat(
       void options.browserSession.appServer.request(CLIENT_METHOD.threadRead,
         { threadId: options.browserSession.threadId, includeTurns: true }).then(({ thread }) => {
           if (cancelled) return;
+          if (thread.id !== options.browserSession!.threadId)
+            throw new Error('Browser project thread identity mismatch');
           const restored = mapThreadToChatMessages(thread);
+          const lastTurn = thread.turns[thread.turns.length - 1];
+          // Only the gated browser-local projection's fixed public rejection is
+          // eligible. Never restore arbitrary backend error text or a rejected
+          // assistant/tool item into the visible thread.
+          const rejected = lastTurn?.status === 'failed' &&
+            lastTurn.error?.message === 'Browser presentation rejected' &&
+            lastTurn.error.additionalDetails === 'browserPresentation:rejected' &&
+            lastTurn.items.every(item => item.type === 'userMessage');
+          const restoredError = rejected ? 'Browser presentation rejected' : null;
+          const restoredDetails = rejected ? 'browserPresentation:rejected' : null;
           stateRef.current = { ...createInitialChatState(), messages: restored,
-            threadId: options.browserSession!.threadId };
+            threadId: options.browserSession!.threadId, error: restoredError,
+            errorDetails: restoredDetails };
           setMessages(restored);
+          setError(restoredError);
+          setErrorDetails(restoredDetails);
+          setErrorEndpointBaseUrl(null);
         }).catch(error => {
           if (!cancelled) showError(error instanceof Error ? error.message : 'Browser thread history unavailable');
         }).finally(() => { if (!cancelled) setHistoryLoaded(true); });

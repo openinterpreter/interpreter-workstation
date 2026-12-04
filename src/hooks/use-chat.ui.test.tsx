@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { textContent, useChat } from './use-chat';
+import type { BrowserProjectSession } from '../browser-project/host';
 
 const telemetryMocks = vi.hoisted(() => ({
   trackMessageSent: vi.fn(),
@@ -114,6 +115,90 @@ function threadHistoryResponse(threadId: string): Response {
 function messageTexts(messages: ReturnType<typeof useChat>['messages']): string[] {
   return messages.map(textContent);
 }
+
+describe('browser-local history restoration', () => {
+  function browserSession(threadId: string, turns: unknown[], historyId = threadId): BrowserProjectSession {
+    return {
+      projectId: 'browser-project', threadId,
+      model: { id: 'browser-model', name: 'Browser model' },
+      appServer: {
+        request: vi.fn(async () => ({ thread: {
+          id: historyId, preview: 'Question', createdAt: 1, updatedAt: 2, turns,
+        } })),
+        subscribe: vi.fn(() => () => {}),
+      },
+      stream: vi.fn(), dispose: vi.fn(),
+    } as unknown as BrowserProjectSession;
+  }
+
+  const user = { type: 'userMessage', id: 'user-1',
+    content: [{ type: 'text', text: 'Question', text_elements: [] }] };
+  const rejectedTurn = { id: 'turn-rejected', status: 'failed', items: [user],
+    error: { message: 'Browser presentation rejected',
+      additionalDetails: 'browserPresentation:rejected',
+      codexErrorInfo: null, misalignment: null } };
+
+  test('restores only the fixed rejected-turn error and user item after reload', async () => {
+    const threadId = 'browser-rejected-thread';
+    const session = browserSession(threadId, [rejectedTurn]);
+    const { result, unmount } = renderHook(() => useChat('interpreter', {
+      agentId: 'browser-agent', callerToken: 'local', initialThreadId: threadId,
+      browserSession: session,
+    }));
+    await waitFor(() => {
+      expect(result.current.historyLoaded).toBe(true);
+      expect(messageTexts(result.current.messages)).toEqual(['Question']);
+      expect(result.current.error).toBe('Browser presentation rejected');
+      expect(result.current.errorDetails).toBe('browserPresentation:rejected');
+    });
+    expect(result.current.errorEndpointBaseUrl).toBeNull();
+    expect(session.appServer.request).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  test('does not restore an older rejection or arbitrary backend error text', async () => {
+    const completed = { id: 'turn-completed', status: 'completed',
+      items: [{ ...user, id: 'user-2' },
+        { type: 'agentMessage', id: 'answer-2', text: 'Verified answer', phase: 'final_answer' }] };
+    const session = browserSession('browser-next-turn', [rejectedTurn, completed]);
+    const { result, unmount } = renderHook(() => useChat('interpreter', {
+      agentId: 'browser-agent', callerToken: 'local',
+      initialThreadId: session.threadId, browserSession: session,
+    }));
+    await waitFor(() => {
+      expect(messageTexts(result.current.messages)).toEqual(['Question', 'Question', 'Verified answer']);
+      expect(result.current.error).toBeNull();
+    });
+    unmount();
+
+    const unsafe = browserSession('browser-unsafe-error', [{ ...rejectedTurn,
+      error: { ...rejectedTurn.error, message: 'UNTRUSTED MODEL CONTENT' } }]);
+    const restored = renderHook(() => useChat('interpreter', {
+      agentId: 'browser-agent', callerToken: 'local',
+      initialThreadId: unsafe.threadId, browserSession: unsafe,
+    }));
+    await waitFor(() => {
+      expect(messageTexts(restored.result.current.messages)).toEqual(['Question']);
+      expect(restored.result.current.error).toBeNull();
+    });
+    restored.unmount();
+  });
+
+  test('fails visibly rather than restoring another browser thread', async () => {
+    const session = browserSession('expected-thread', [rejectedTurn], 'other-thread');
+    const { result, unmount } = renderHook(() => useChat('interpreter', {
+      agentId: 'browser-agent', callerToken: 'local',
+      initialThreadId: session.threadId, browserSession: session,
+    }));
+    await waitFor(() => {
+      expect(result.current.error).toBe('Browser project thread identity mismatch');
+      expect(result.current.historyLoaded).toBe(true);
+    });
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.errorDetails).toBeNull();
+    unmount();
+  });
+});
 
 describe('useChat telemetry', () => {
   beforeEach(() => {

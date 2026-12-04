@@ -417,6 +417,18 @@ describe('native custody metadata', () => {
     assert.equal(queuesRead, 0);
   });
 
+  test('rejects a null native completeness attestation without reading a queue', async () => {
+    const client = createFakeClient({}).client;
+    client.threadLoadedList = async () => ({ data: [], nextCursor: null });
+    client.threadList = async () => ({ data: [], nextCursor: null, backwardsCursor: null,
+      completeStateDbList: null });
+    let queueReads = 0;
+    client.threadQueueList = async () => { queueReads++; return { data: [], nextCursor: null }; };
+    await assert.rejects(new CodexService(client).readGlobalNativeCustody(),
+      { name: 'NativeGlobalInventoryError', category: 'incomplete_list' });
+    assert.equal(queueReads, 0);
+  });
+
   test('includes empty-preview durable metadata and its queue without hydrating history', async () => {
     const id = '00000000-0000-4000-8000-000000000123';
     const client = createFakeClient({}).client;

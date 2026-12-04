@@ -1540,7 +1540,7 @@ export class CodexService {
       let cursor: string | null = null;
       do {
         const page: { data: Array<string | v2.Thread>; nextCursor: string | null;
-          completeStateDbList?: boolean } = loaded
+          completeStateDbList?: boolean | null } = loaded
           ? await read(verify ? 'verify_loaded_list' : 'loaded_list',
             () => this.client.threadLoadedList({ cursor, limit: 100 }))
           : await read(verify ? 'verify_thread_list' : 'thread_list',

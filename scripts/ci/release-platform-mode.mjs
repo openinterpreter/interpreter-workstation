@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 
 const names = ['Build macos-arm64', 'Build macos-x64', 'Build windows-x64', 'Build linux-x64'];
 
-export function decidePlatformMode(jobs, { runId, sha, attempt, requestedMode = 'all' }) {
+export function decidePlatformMode(jobs, { runId, sha, attempt, requestedMode = 'all', macOutcomes }) {
   assert.ok(Array.isArray(jobs) && jobs.length <= 100, 'Unexpected release job inventory');
   assert.ok(requestedMode === 'all' || requestedMode === 'windows-linux', 'Unknown requested release mode');
   if (requestedMode === 'windows-linux') {
@@ -31,14 +31,35 @@ export function decidePlatformMode(jobs, { runId, sha, attempt, requestedMode = 
     assert.ok(Array.isArray(job.steps), 'Unknown macOS build steps');
     const certificate = job.steps.filter((step) => step.name === 'Prepare the passwordless macOS signing certificate');
     const packageStep = job.steps.filter((step) => step.name === 'Build signed and notarized macOS package');
-    assert.equal(certificate.length, 1, 'Unknown macOS certificate preparation step');
-    assert.equal(packageStep.length, 1, 'Unknown macOS package step');
-    assert.ok(Number.isInteger(certificate[0].number) && Number.isInteger(packageStep[0].number)
-      && certificate[0].number < packageStep[0].number, 'Unexpected macOS step order');
-    assert.equal(certificate[0].conclusion, 'success', 'macOS certificate preparation failed');
-    assert.equal(packageStep[0].conclusion, 'failure', 'macOS failure is outside packaging');
-    assert.deepEqual(job.steps.filter((step) => step.conclusion === 'failure'), packageStep,
-      'Another macOS build step failed');
+    assert.ok(certificate.length <= 1 && packageStep.length <= 1, 'Duplicate macOS build steps');
+    const reportedFailures = job.steps.filter((step) => step.conclusion === 'failure');
+    if (macOutcomes) {
+      const receipt = macOutcomes[job.name];
+      assert.ok(receipt && typeof receipt === 'object', 'Missing macOS runner outcome');
+      assert.deepEqual(Object.keys(receipt).sort(), ['attempt', 'certificate', 'name', 'package', 'runId', 'sha'].sort(),
+        'Unexpected macOS runner outcome fields');
+      assert.equal(receipt.name, job.name, 'macOS runner name mismatch');
+      assert.equal(receipt.runId, Number(runId), 'macOS runner belongs to another run');
+      assert.equal(receipt.attempt, Number(attempt), 'macOS runner belongs to another attempt');
+      assert.equal(receipt.sha, sha, 'macOS runner belongs to another commit');
+      assert.equal(receipt.certificate, 'success', 'macOS runner certificate preparation failed');
+      assert.equal(receipt.package, 'failure', 'macOS runner failure is outside packaging');
+      if (certificate.length && certificate[0].conclusion != null) {
+        assert.equal(certificate[0].conclusion, receipt.certificate, 'macOS certificate projection contradicts runner');
+      }
+      if (packageStep.length && packageStep[0].conclusion != null) {
+        assert.equal(packageStep[0].conclusion, receipt.package, 'macOS package projection contradicts runner');
+      }
+      assert.ok(reportedFailures.every((step) => packageStep.includes(step)), 'Another macOS build step failed');
+    } else {
+      assert.equal(certificate.length, 1, 'Unknown macOS certificate preparation step');
+      assert.equal(packageStep.length, 1, 'Unknown macOS package step');
+      assert.ok(Number.isInteger(certificate[0].number) && Number.isInteger(packageStep[0].number)
+        && certificate[0].number < packageStep[0].number, 'Unexpected macOS step order');
+      assert.equal(certificate[0].conclusion, 'success', 'macOS certificate preparation failed');
+      assert.equal(packageStep[0].conclusion, 'failure', 'macOS failure is outside packaging');
+      assert.deepEqual(reportedFailures, packageStep, 'Another macOS build step failed');
+    }
   }
   return 'windows-linux';
 }
@@ -65,7 +86,10 @@ async function main() {
   assert.equal(response.status, 200, 'Current-run job inventory unavailable');
   const body = await response.json();
   assert.ok(body.total_count <= 100 && body.jobs?.length === body.total_count, 'Paginated job inventory is unsupported');
-  const mode = decidePlatformMode(body.jobs, { runId, sha, attempt, requestedMode });
+  const macOutcomes = requestedMode === 'all' ? Object.fromEntries(['Build macos-arm64', 'Build macos-x64'].map((name) => [
+    name, JSON.parse(readFileSync(`release-outcomes/release-outcome-${name.slice(6)}.json`, 'utf8')),
+  ])) : undefined;
+  const mode = decidePlatformMode(body.jobs, { runId, sha, attempt, requestedMode, macOutcomes });
   appendFileSync(output, `mode=${mode}\n`);
   console.log(`Verified release platform mode: ${mode}`);
 }
