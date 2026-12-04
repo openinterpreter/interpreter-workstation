@@ -31,9 +31,7 @@ describe('thread list HTTP', () => {
       try {
         const result = await request(app).get('/api/agent/threads');
         expect(result.status).toBe(503);
-        expect(result.body).toEqual({
-          error: 'Native thread list unavailable.', phase: 'thread_list', category, available: false,
-        });
+        expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
         expect(result.body.data).toBeUndefined();
       } finally { service.listThreads = original; }
     });
@@ -46,7 +44,7 @@ describe('thread list HTTP', () => {
     try {
       const result = await request(app).get('/api/agent/threads');
       expect(result.status).toBe(503);
-      expect(result.body.category).toBe('native_unavailable');
+      expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
       expect(result.text).not.toContain('PRIVATE');
     } finally { service.listThreads = original; }
   });
@@ -190,8 +188,7 @@ describe('thread list HTTP', () => {
       try {
         const result = await request(app).get('/api/agent/threads?cursor=opaque-before');
         expect(result.status).toBe(503);
-        expect(result.body).toMatchObject({ phase: 'thread_list',
-          category: failure instanceof NativeCustodyPhaseError ? 'deadline' : 'native_unavailable', available: false });
+        expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
         expect(result.text).not.toContain('PRIVATE');
         expect(calls).toHaveLength(2);
         expect(calls[1]?.cursor).toBe('opaque-before');
@@ -208,8 +205,7 @@ describe('thread list HTTP', () => {
       try {
         const result = await request(app).get('/api/agent/threads');
         expect(result.status).toBe(503);
-        expect(result.body).toMatchObject({ phase: 'thread_list',
-          category: failure instanceof NativeCustodyPhaseError ? 'deadline' : 'native_unavailable', available: false });
+        expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
         expect(result.text).not.toContain('PRIVATE');
         expect(calls).toBe(2);
       } finally { service.listThreads = original; }
@@ -224,9 +220,106 @@ describe('thread list HTTP', () => {
     try {
       const result = await request(app).get('/api/agent/threads');
       expect(result.status).toBe(503);
-      expect(result.body.category).toBe('native_unavailable');
+      expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
       expect(result.text).not.toContain('PRIVATE');
       expect(calls).toBe(1);
+    } finally { service.listThreads = original; }
+  });
+
+  test('a throwing native list is a typed 503, never a 200 empty list', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    service.listThreads = async () => { throw new Error('PRIVATE native failure'); };
+    try {
+      const result = await request(app).get('/api/agent/threads');
+      expect(result.status).toBe(503);
+      expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
+      expect(result.body.data).toBeUndefined();
+      expect(result.text).not.toContain('PRIVATE');
+    } finally { service.listThreads = original; }
+  });
+
+  test('a genuine empty list stays 200 with an empty page', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    let calls = 0;
+    service.listThreads = async () => { calls++; return { data: [], nextCursor: null }; };
+    try {
+      const result = await request(app).get('/api/agent/threads');
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual({ data: [], nextCursor: null });
+      expect(calls).toBe(2);
+    } finally { service.listThreads = original; }
+  });
+
+  test('two-page cursor paging is unchanged', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    const cursors: Array<string | null | undefined> = [];
+    service.listThreads = async (params) => {
+      cursors.push(params?.cursor);
+      return params?.cursor === 'page-2' ? page(['thread-c']) : page(['thread-a', 'thread-b'], 'page-2');
+    };
+    try {
+      const first = await request(app).get('/api/agent/threads');
+      expect(first.status).toBe(200);
+      expect(first.body).toEqual(page(['thread-a', 'thread-b'], 'page-2'));
+      const second = await request(app).get(`/api/agent/threads?cursor=${first.body.nextCursor}`);
+      expect(second.status).toBe(200);
+      expect(second.body).toEqual(page(['thread-c']));
+      expect(cursors).toEqual([undefined, 'page-2']);
+    } finally { service.listThreads = original; }
+  });
+
+  test('sub-agents of a parent still list as before', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    const parent = '0000000c-0000-4000-8000-000000000003';
+    const calls: NativeThreadListParams[] = [];
+    service.listThreads = async (params) => {
+      calls.push(params!);
+      return params?.parentThreadId === parent ? page(['0000000d-0000-4000-8000-000000000004']) : page([]);
+    };
+    try {
+      const result = await request(app).get(`/api/agent/threads?sources=subagents&parent=${parent}`);
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual(page(['0000000d-0000-4000-8000-000000000004']));
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ parentThreadId: parent, useStateDbOnly: true });
+    } finally { service.listThreads = original; }
+  });
+
+  const malformedPages: Array<[string, unknown]> = [
+    ['no data array', { nextCursor: null }],
+    ['a non-array data object', { data: {}, nextCursor: null }],
+    ['a string data field', { data: 'PRIVATE', nextCursor: null }],
+    ['a non-string cursor', { data: [], nextCursor: 7 }],
+    ['null', null],
+  ];
+  for (const [label, malformed] of malformedPages) {
+    test(`a malformed native page (${label}) is a typed 503`, async () => {
+      const service = getCodexService();
+      const original = service.listThreads;
+      service.listThreads = async () => malformed as v2.ThreadListResponse;
+      try {
+        const result = await request(app).get('/api/agent/threads');
+        expect(result.status).toBe(503);
+        expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
+        expect(result.text).not.toContain('PRIVATE');
+      } finally { service.listThreads = original; }
+    });
+  }
+
+  test('a malformed fallback scan after an empty DB page is a typed 503', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    let calls = 0;
+    service.listThreads = async () => (++calls === 1 ? page([]) : { data: {} } as unknown as v2.ThreadListResponse);
+    try {
+      const result = await request(app).get('/api/agent/threads');
+      expect(result.status).toBe(503);
+      expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
+      expect(calls).toBe(2);
     } finally { service.listThreads = original; }
   });
 });
