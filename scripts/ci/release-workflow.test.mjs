@@ -7,6 +7,7 @@ import test from 'node:test';
 import { macUnpackedDirectory } from './mac-unpacked-directory.mjs';
 
 const workflow = await readFile('.github/workflows/release.yml', 'utf8');
+const ciWorkflow = await readFile('.github/workflows/ci.yml', 'utf8');
 const signedTestWorkflow = await readFile('.github/workflows/signed-macos-test-build.yml', 'utf8');
 const electronBuilderConfig = await readFile('electron-builder.yml', 'utf8');
 const publishedVerifier = await readFile('scripts/ci/verify-published-release.mjs', 'utf8');
@@ -58,7 +59,9 @@ test('signed macOS test builds reuse the protected signing boundary without publ
 
   const certificateStep = /      - name: Prepare the passwordless macOS signing certificate\n([\s\S]*?)(?=      - name: Build signed and notarized macOS package)/;
   assert.equal(signedTestWorkflow.match(certificateStep)?.[1],
-    workflow.match(certificateStep)?.[1].replace(/^        if: matrix\.os == 'macos'\n/, ''));
+    workflow.match(certificateStep)?.[1]
+      .replace(/^        id: mac_certificate\n/, '')
+      .replace(/^        if: matrix\.os == 'macos'\n/, ''));
 });
 
 test('macOS candidate verifier selects the matching architecture without changing the production default', async () => {
@@ -186,7 +189,16 @@ test('installed clients discover a release only after GitHub publication', () =>
 });
 
 test('partial publication requires verified current-run Windows and Linux jobs, not macOS assets', () => {
+  const build = section('  build:', '  publish:');
   const publish = section('  publish:');
+  assert.match(build, /id: mac_certificate/);
+  assert.match(build, /id: mac_package/);
+  assert.match(build, /always\(\) && matrix\.os == 'macos'[\s\S]*?node scripts\/ci\/write-macos-outcome\.mjs/);
+  assert.match(build, /name: release-outcome-\$\{\{ matrix\.id \}\}/);
+  for (const platform of ['macos-arm64', 'macos-x64']) {
+    assert.match(publish, new RegExp(`name: release-outcome-${platform}`));
+  }
+  assert.ok(publish.indexOf('name: release-outcome-macos-x64') < publish.indexOf('node scripts/ci/release-platform-mode.mjs'));
   assert.match(publish, /needs: \[authorize, verify, build\]/);
   assert.match(publish, /always\(\) && needs\.authorize\.result == 'success'/);
   assert.match(publish, /needs\.verify\.result == 'success'/);
@@ -197,11 +209,17 @@ test('partial publication requires verified current-run Windows and Linux jobs, 
   }
   assert.equal((publish.match(/if: steps\.platforms\.outputs\.mode == 'all'/g) ?? []).length, 2);
   assert.match(publish, /test ! -e release\/latest-mac\.yml/);
-  assert.match(publish, /previous macOS release remains in place pending Apple notarization/);
+  assert.match(publish, /previous macOS release remains in place; the macOS build is unavailable for this release/);
+  assert.doesNotMatch(publish, /previous macOS release remains in place pending Apple notarization/);
   assert.match(publish, /--notes-file release\/RELEASE_NOTES\.md --draft=false --latest/);
   assert.match(publishedVerifier, /mode === 'all' \|\| mode === 'windows-linux'/);
   assert.match(publishedVerifier, /if \(mode === 'all'\) expectedManifestFiles\['latest-mac\.yml'\]/);
   assert.match(publishedVerifier, /Partial release unexpectedly includes macOS package/);
+});
+
+test('review CI exercises macOS outcome and release mode regressions', () => {
+  assert.match(ciWorkflow, /node --test scripts\/ci\/release-platform-mode\.test\.mjs/);
+  assert.match(ciWorkflow, /node --test scripts\/ci\/write-macos-outcome\.test\.mjs/);
 });
 
 test('a new dispatch refuses a published tag; an exact-run publish can resume only matching assets', () => {
