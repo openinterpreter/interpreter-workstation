@@ -852,18 +852,20 @@ export class OutcomeReturns {
     this.noticeUnanswered(entry, at);
   }
 
-  /** A sender whose several inputs reached one turn is sent one return for
-   * them, not one return (and one wake) per input. Of each sender's (computer
-   * and thread) inputs of the turn that are not sent yet, the last one's
-   * return is sent; it carries the count, the first and latest request IDs,
-   * and every earlier input whose own result needs follow-through (bounded,
-   * with a count of the rest). Each earlier entry keeps its own outcome, reply
-   * and result, and its own summary (kept in the durable record only: it is
-   * never sent and never listed), and is marked delivered through that
-   * return in the same
-   * write, so a restart never sends it; a pending unanswered notice of it is
-   * dropped, since the coalesced return names it. Inputs of different senders
-   * are never grouped; a return already sent is never regrouped. */
+  /** A sender whose several inputs reached one turn without a reply of
+   * their own is sent one return for those, not one return (and one wake)
+   * per input. An input with its own reply (`own_reply`, or the turn text of
+   * an entry resolved by an earlier release) is never grouped: its return is
+   * sent as before, with its reply. Of each sender's (computer and thread)
+   * other inputs of the turn (`no_separate_reply` or `unknown`) that are not
+   * sent yet, the last one's return is sent; it carries the count, the first
+   * and latest request IDs of that group, and every earlier one whose own
+   * result needs follow-through (bounded, with a count of the rest). Each
+   * earlier entry keeps its own outcome, admission, reply, result and summary,
+   * and is marked delivered through that return in the same write, so a
+   * restart never sends it; a pending unanswered notice of it is dropped,
+   * since the grouped return names it. Inputs of different senders are never
+   * grouped; a return already sent is never regrouped. */
   private coalesceSenderInputs(threadId: string, turnId: string, at: string): void {
     const ofTurn = this.entries.filter((entry): entry is OutcomeReturn => entry.kind === undefined &&
       entry.threadId === threadId && entry.turnId === turnId);
@@ -872,6 +874,8 @@ export class OutcomeReturns {
     for (const entry of ofTurn) {
       // Not sent yet: pending, or delivered only through a return still pending.
       if (!unsent.has(entry.id) && !(entry.coalescedInto && unsent.has(entry.coalescedInto))) continue;
+      // A reply of its own is always sent on its own return.
+      if (entry.reply !== 'no_separate_reply' && entry.reply !== 'unknown') continue;
       const key = JSON.stringify([entry.sender.computer, entry.sender.thread ?? null]);
       bySender.set(key, [...bySender.get(key) ?? [], entry]);
     }

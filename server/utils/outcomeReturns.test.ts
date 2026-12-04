@@ -1473,50 +1473,48 @@ describe('one return per sender per turn', () => {
   const lookup = (store: OutcomeReturns, turnId: string, request: string) =>
     store.list().find(entry => entry.id === outcomeReturnId(thread, turnId, request));
 
-  test('an earlier input needing follow-through is named in the one coalesced return and keeps its record', async () => {
+  test('an earlier substantive reply is pushed on its own return; inputs without one share one return', async () => {
     const f = await fixture();
     try {
       const store = await f.make(0);
       for (const input of ['a', 'b', 'c']) await store.watch(thread, 'turn_mixed', sender, `handoff_${input}`, `wake_${input}`);
-      // Only the first input went unanswered; the others have their own replies.
-      await store.turnEnded(thread, 'turn_mixed', 'completed', 'MARKER_C.', [userItem('wake_a'),
-        userItem('wake_b'), agentItem('MARKER_B.'), userItem('wake_c'), agentItem('MARKER_C.')]);
+      // The first input has its own reply; the later two have none.
+      await store.turnEnded(thread, 'turn_mixed', 'completed', 'MARKER_A.', [userItem('wake_a'),
+        agentItem('MARKER_A.'), userItem('wake_b'), userItem('wake_c')]);
       await store.deliverDue();
       const carrier = outcomeReturnId(thread, 'turn_mixed', 'handoff_c');
       const turns = await ofKind(f.received, 'turn');
-      expect(turns).toHaveLength(1);
-      expect(turns[0]).toMatchObject({ id: carrier, clientUserMessageId: 'handoff_c', reply: 'own_reply',
-        coalesced: { count: 3, firstClientUserMessageId: 'handoff_a', latestClientUserMessageId: 'handoff_c',
-          actionable: [{ id: outcomeReturnId(thread, 'turn_mixed', 'handoff_a'), clientUserMessageId: 'handoff_a',
+      // The substantive reply reaches the sender exactly as before.
+      expect(turns[0]).toEqual({ version: 1, kind: 'turn', id: outcomeReturnId(thread, 'turn_mixed', 'handoff_a'),
+        to: sender, from: { threadId: thread, turnId: 'turn_mixed' }, clientUserMessageId: 'handoff_a',
+        outcome: 'completed', admission: 'started', reply: 'own_reply', summary: 'MARKER_A.' });
+      // The two inputs without a reply give one wake, naming the earlier one.
+      expect(turns).toHaveLength(2);
+      expect(turns[1]).toMatchObject({ id: carrier, clientUserMessageId: 'handoff_c', reply: 'no_separate_reply',
+        coalesced: { count: 2, firstClientUserMessageId: 'handoff_b', latestClientUserMessageId: 'handoff_c',
+          actionable: [{ id: outcomeReturnId(thread, 'turn_mixed', 'handoff_b'), clientUserMessageId: 'handoff_b',
             outcome: 'completed', result: 'closed_unanswered' }], more: 0 } });
-      expect(turns[0]!.summary).toStartWith('MARKER_C.\n\n');
-      expect(turns[0]!.summary).toContain('handoff_a (closed_unanswered)');
-      expect(turns[0]!.summary).not.toContain('handoff_b');
-      // No extra wake for the earlier unanswered input.
-      expect(await ofKind(f.received, 'unanswered')).toEqual([]);
-      expect(lookup(store, 'turn_mixed', 'handoff_a')).toMatchObject({ clientUserMessageId: 'handoff_a',
-        status: 'delivered', outcome: 'completed', admission: 'started', reply: 'no_separate_reply',
-        result: 'closed_unanswered', coalescedInto: carrier });
-      expect(lookup(store, 'turn_mixed', 'handoff_b')).toMatchObject({ status: 'delivered', admission: 'steered',
-        reply: 'own_reply', result: 'delivered', coalescedInto: carrier });
-      expect(lookup(store, 'turn_mixed', 'handoff_c')).toMatchObject({ status: 'delivered', result: 'delivered' });
-      // Only the carrier was sent.
-      expect(turns.map(payload => payload.id)).toEqual([carrier]);
-      // The listing is metadata only: no reply text of any entry, coalesced or not.
+      expect(turns[1]!.summary).toContain('handoff_b (closed_unanswered)');
+      expect((await ofKind(f.received, 'unanswered')).map(payload => payload.returnId)).toEqual([carrier]);
+      expect(lookup(store, 'turn_mixed', 'handoff_a')).toMatchObject({ status: 'delivered', reply: 'own_reply',
+        result: 'delivered' });
+      expect(lookup(store, 'turn_mixed', 'handoff_a')).not.toHaveProperty('coalescedInto');
+      expect(lookup(store, 'turn_mixed', 'handoff_b')).toMatchObject({ clientUserMessageId: 'handoff_b',
+        status: 'delivered', admission: 'steered', reply: 'no_separate_reply', result: 'closed_unanswered',
+        coalescedInto: carrier });
+      // The listing is metadata only: no reply text of any entry, grouped or not.
       expect(store.list().map(entry => 'summary' in entry)).toEqual([false, false, false]);
       expect(JSON.stringify(store.list())).not.toMatch(/MARKER_|no separate reply/);
-      // The earlier inputs' own summaries stay in their durable records, across a restart.
+      // A grouped input's own summary stays in its durable record.
       await store.stop();
       const stored = JSON.parse(await readFile(path.join(f.root, 'outcome-returns-2.json'), 'utf8')) as
         { entries: Array<Record<string, unknown>> };
       expect(stored.entries.map(entry => [entry.clientUserMessageId, entry.summary ?? null])).toEqual([
-        ['handoff_a', NO_SEPARATE_REPLY_SUMMARY], ['handoff_b', 'MARKER_B.'], ['handoff_c', null]]);
-      const restarted = await f.make(null);
-      expect(JSON.stringify(restarted.list())).not.toMatch(/MARKER_/);
+        ['handoff_a', null], ['handoff_b', NO_SEPARATE_REPLY_SUMMARY], ['handoff_c', null]]);
     } finally { await f.cleanup(); }
   }, 30_000);
 
-  test('N plain completions give one return and N records, each found by its request ID', async () => {
+  test('N inputs each answered separately give N returns, as before', async () => {
     const f = await fixture();
     try {
       const store = await f.make(0);
@@ -1525,16 +1523,35 @@ describe('one return per sender per turn', () => {
       await store.turnEnded(thread, 'turn_plain', 'completed', 'Done e.',
         inputs.flatMap(input => [userItem(`wake_${input}`), agentItem(`Done ${input}.`)]));
       await store.deliverDue();
-      expect(await f.received()).toEqual([expect.objectContaining({ kind: 'turn', clientUserMessageId: 'handoff_e',
-        coalesced: { count: 5, firstClientUserMessageId: 'handoff_a', latestClientUserMessageId: 'handoff_e',
-          actionable: [], more: 0 } })]);
+      expect(await f.received()).toEqual(inputs.map((input, index) => ({ version: 1, kind: 'turn',
+        id: outcomeReturnId(thread, 'turn_plain', `handoff_${input}`), to: sender,
+        from: { threadId: thread, turnId: 'turn_plain' }, clientUserMessageId: `handoff_${input}`,
+        outcome: 'completed', admission: index ? 'steered' : 'started', reply: 'own_reply',
+        summary: `Done ${input}.` })));
       for (const input of inputs) {
         expect(lookup(store, 'turn_plain', `handoff_${input}`)).toMatchObject({
-          clientUserMessageId: `handoff_${input}`, status: 'delivered', outcome: 'completed', reply: 'own_reply',
-          result: 'delivered' });
+          clientUserMessageId: `handoff_${input}`, status: 'delivered', result: 'delivered' });
       }
     } finally { await f.cleanup(); }
   }, 30_000);
+
+  test('32 inputs without a reply of their own give exactly one wake', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const inputs = Array.from({ length: 32 }, (_, index) => `r${index}`);
+      for (const input of inputs) await store.watch(thread, 'turn_burst', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_burst', 'completed', '', inputs.map(input => userItem(`wake_${input}`)));
+      await store.deliverDue();
+      const turns = await ofKind(f.received, 'turn');
+      expect(turns.map(payload => payload.clientUserMessageId)).toEqual(['handoff_r31']);
+      expect(turns[0]).toMatchObject({ coalesced: { count: 32, firstClientUserMessageId: 'handoff_r0',
+        latestClientUserMessageId: 'handoff_r31', more: 0 } });
+      expect((turns[0]!.coalesced as { actionable: unknown[] }).actionable).toHaveLength(31);
+      expect(await ofKind(f.received, 'unanswered')).toHaveLength(1);
+      expect(store.list().filter(entry => entry.status === 'delivered')).toHaveLength(32);
+    } finally { await f.cleanup(); }
+  }, 60_000);
 
   test('N unanswered steered inputs give one return and one notice, naming the earlier ones', async () => {
     const f = await fixture();
