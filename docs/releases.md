@@ -78,9 +78,12 @@ are public. Those manifests are the final commit point for installed clients.
 
 1. Merge a version bump and all intended release changes to protected `main`.
 2. Confirm all required CI and DCO checks pass on that commit.
-3. Dispatch `Official release` from `main` with confirmation `release` and the
-   `all` platform choice (default), or explicitly choose `windows-linux` when
-   macOS signing must not run.
+3. Dispatch `Official release` from `main` with confirmation `release`,
+   `expected_sha` set to the full 40-character `main` commit preflighted in
+   step 2, and the `all` platform choice (default), or explicitly choose
+   `windows-linux` when macOS signing must not run. The first job refuses the
+   run, before any build, if `main` has moved and the run's commit differs from
+   `expected_sha`; preflight the new commit and dispatch again.
 4. Review and approve the pending `production-release` deployment.
 5. Let every platform build and signature check finish. If macOS packaging
    fails, confirm the Windows/Linux-only gate accepted both successful build

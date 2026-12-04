@@ -15,6 +15,10 @@ on:
         options:
           - all
           - windows-linux
+      expected_sha:
+        description: Full 40-character main commit this release must build; the run refuses any other commit
+        required: true
+        type: string
 
 concurrency:
   group: official-production-release
@@ -37,6 +41,23 @@ jobs:
       mode: ${{ steps.release.outputs.mode }}
       matrix: ${{ steps.release.outputs.matrix }}
     steps:
+      - name: Require the exact expected main commit
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::expected_sha must be a full 40-character lowercase hex commit (got ${#EXPECTED_SHA} characters)."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Release must run from refs/heads/main; this run is on $GITHUB_REF."
+            exit 1
+          fi
+          if [[ "$GITHUB_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::main moved since preflight: this run is at $GITHUB_SHA but expected_sha is $EXPECTED_SHA. Preflight the current main and dispatch again."
+            exit 1
+          fi
+          echo "Release bound to expected main commit $EXPECTED_SHA."
       - uses: actions/checkout@v7
         with:
           submodules: recursive
