@@ -58,7 +58,9 @@ test('signed macOS test builds reuse the protected signing boundary without publ
 
   const certificateStep = /      - name: Prepare the passwordless macOS signing certificate\n([\s\S]*?)(?=      - name: Build signed and notarized macOS package)/;
   assert.equal(signedTestWorkflow.match(certificateStep)?.[1],
-    workflow.match(certificateStep)?.[1].replace(/^        if: matrix\.os == 'macos'\n/, ''));
+    workflow.match(certificateStep)?.[1]
+      .replace(/^        id: mac_certificate\n/, '')
+      .replace(/^        if: matrix\.os == 'macos'\n/, ''));
 });
 
 test('macOS candidate verifier selects the matching architecture without changing the production default', async () => {
@@ -186,7 +188,16 @@ test('installed clients discover a release only after GitHub publication', () =>
 });
 
 test('partial publication requires verified current-run Windows and Linux jobs, not macOS assets', () => {
+  const build = section('  build:', '  publish:');
   const publish = section('  publish:');
+  assert.match(build, /id: mac_certificate/);
+  assert.match(build, /id: mac_package/);
+  assert.match(build, /always\(\) && matrix\.os == 'macos'[\s\S]*?node scripts\/ci\/write-macos-outcome\.mjs/);
+  assert.match(build, /name: release-outcome-\$\{\{ matrix\.id \}\}/);
+  for (const platform of ['macos-arm64', 'macos-x64']) {
+    assert.match(publish, new RegExp(`name: release-outcome-${platform}`));
+  }
+  assert.ok(publish.indexOf('name: release-outcome-macos-x64') < publish.indexOf('node scripts/ci/release-platform-mode.mjs'));
   assert.match(publish, /needs: \[authorize, verify, build\]/);
   assert.match(publish, /always\(\) && needs\.authorize\.result == 'success'/);
   assert.match(publish, /needs\.verify\.result == 'success'/);
