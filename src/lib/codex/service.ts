@@ -1683,11 +1683,14 @@ export class CodexService {
         ...(options.cursor ? { cursor: options.cursor } : {}) }),
     ]);
     if (!thread || thread.id !== threadId) throw new Error('Native thread identity mismatch');
+    // Only an explicit null cursor means the oldest page; an omitted cursor is
+    // not evidence that older history is complete.
     if (!page || !Array.isArray(page.data) || page.data.length > options.limit ||
-        page.data.some(turn => turn.itemsView !== 'full')) {
+        page.data.some(turn => turn.itemsView !== 'full') ||
+        (page.nextCursor !== null && typeof page.nextCursor !== 'string')) {
       throw new Error('Invalid native turn page');
     }
-    return { thread: { ...thread, turns: [...page.data].reverse() }, nextCursor: page.nextCursor ?? null };
+    return { thread: { ...thread, turns: [...page.data].reverse() }, nextCursor: page.nextCursor };
   }
 
   /** Exact durable saved-thread binding for a caller that already has access

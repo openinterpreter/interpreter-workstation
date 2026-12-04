@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import request from 'supertest';
-import { getCodexService } from '../../src/lib/codex/service';
+import { type CodexClient, CodexService, getCodexService } from '../../src/lib/codex/service';
 import type { v2 } from '../handlers/codex-generated-types/index';
 import agentRouter from './agent';
 
@@ -60,6 +60,39 @@ describe('thread history page HTTP', () => {
       const response = await request(app).get(`/api/agent/threads/${id}?limit=24`);
       expect(response.body.historyPage).toEqual({ nextCursor: null, hasMore: false });
     } finally { restore(); }
+  });
+
+  test('the native cursor decides more history; an omitted cursor is an unavailable read', async () => {
+    const nativePage = (cursor: { nextCursor?: string | null }) => {
+      const client = {
+        subscribe: () => () => {},
+        threadRead: async () => ({ thread: { ...shell, turns: [] } }),
+        threadTurnsList: async () => ({ data: [{ ...turn('turn_1', 'completed') }], backwardsCursor: null, ...cursor }),
+      } as unknown as CodexClient;
+      return stubService((threadId, options) => new CodexService(client).readThreadPage(threadId, options));
+    };
+    for (const [cursor, historyPage] of [
+      [{ nextCursor: 'opaque-older' }, { nextCursor: 'opaque-older', hasMore: true }],
+      [{ nextCursor: null }, { nextCursor: null, hasMore: false }],
+    ] as const) {
+      const { restore } = nativePage(cursor);
+      try {
+        const response = await request(app).get(`/api/agent/threads/${id}?limit=2`);
+        expect(response.status).toBe(200);
+        expect(response.body.historyPage).toEqual(historyPage);
+      } finally { restore(); }
+    }
+    for (const cursor of [{}, { nextCursor: undefined }]) {
+      const { restore } = nativePage(cursor);
+      try {
+        const hard = await request(app).get(`/api/agent/threads/${id}?limit=2`);
+        expect(hard.status).toBe(500);
+        expect(hard.body.historyPage).toBeUndefined();
+        const soft = await request(app).get(`/api/agent/threads/${id}?limit=2&bestEffort=1`);
+        expect(soft.status).toBe(200);
+        expect(soft.body).toEqual({ thread: null, available: false });
+      } finally { restore(); }
+    }
   });
 
   test('an invalid cursor is a 400 before any native read', async () => {
