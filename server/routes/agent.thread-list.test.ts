@@ -310,6 +310,61 @@ describe('thread list HTTP', () => {
     });
   }
 
+  // The native contract ends a list with an explicit `nextCursor: null`. A page
+  // whose cursor key is omitted is not evidence the list ended.
+  for (const [label, omitted] of [
+    ['an empty page', { data: [] }],
+    ['a nonempty page', { data: [{ id: 'thread-a' }] }],
+    ['an explicit undefined cursor', { data: [], nextCursor: undefined }],
+  ] as const) {
+    test(`a native page with an omitted nextCursor (${label}) is a typed 503, never "no threads"`, async () => {
+      const service = getCodexService();
+      const original = service.listThreads;
+      service.listThreads = async () => omitted as unknown as v2.ThreadListResponse;
+      try {
+        const result = await request(app).get('/api/agent/threads');
+        expect(result.status).toBe(503);
+        expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
+        expect(result.body.data).toBeUndefined();
+      } finally { service.listThreads = original; }
+    });
+  }
+
+  test('an omitted nextCursor on the fallback scan after an empty DB page is a typed 503', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    let calls = 0;
+    service.listThreads = async () => (++calls === 1 ? page([]) : { data: [] } as unknown as v2.ThreadListResponse);
+    try {
+      const result = await request(app).get('/api/agent/threads');
+      expect(result.status).toBe(503);
+      expect(result.body).toEqual({ error: 'native_thread_list_unavailable' });
+      expect(calls).toBe(2);
+    } finally { service.listThreads = original; }
+  });
+
+  test('an explicit null nextCursor with empty data is a genuine empty 200', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    service.listThreads = async () => ({ data: [], nextCursor: null });
+    try {
+      const result = await request(app).get('/api/agent/threads?sources=subagents&parent=0000000e-0000-4000-8000-000000000005');
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual({ data: [], nextCursor: null });
+    } finally { service.listThreads = original; }
+  });
+
+  test('a string nextCursor continues the list', async () => {
+    const service = getCodexService();
+    const original = service.listThreads;
+    service.listThreads = async () => page(['thread-a'], 'opaque-continue');
+    try {
+      const result = await request(app).get('/api/agent/threads');
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual(page(['thread-a'], 'opaque-continue'));
+    } finally { service.listThreads = original; }
+  });
+
   test('a malformed fallback scan after an empty DB page is a typed 503', async () => {
     const service = getCodexService();
     const original = service.listThreads;
