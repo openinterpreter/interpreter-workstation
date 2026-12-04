@@ -117,13 +117,13 @@ function messageTexts(messages: ReturnType<typeof useChat>['messages']): string[
 }
 
 describe('browser-local history restoration', () => {
-  function browserSession(threadId: string, turns: unknown[]): BrowserProjectSession {
+  function browserSession(threadId: string, turns: unknown[], historyId = threadId): BrowserProjectSession {
     return {
       projectId: 'browser-project', threadId,
       model: { id: 'browser-model', name: 'Browser model' },
       appServer: {
         request: vi.fn(async () => ({ thread: {
-          id: threadId, preview: 'Question', createdAt: 1, updatedAt: 2, turns,
+          id: historyId, preview: 'Question', createdAt: 1, updatedAt: 2, turns,
         } })),
         subscribe: vi.fn(() => () => {}),
       },
@@ -182,6 +182,21 @@ describe('browser-local history restoration', () => {
       expect(restored.result.current.error).toBeNull();
     });
     restored.unmount();
+  });
+
+  test('fails visibly rather than restoring another browser thread', async () => {
+    const session = browserSession('expected-thread', [rejectedTurn], 'other-thread');
+    const { result, unmount } = renderHook(() => useChat('interpreter', {
+      agentId: 'browser-agent', callerToken: 'local',
+      initialThreadId: session.threadId, browserSession: session,
+    }));
+    await waitFor(() => {
+      expect(result.current.error).toBe('Browser project thread identity mismatch');
+      expect(result.current.historyLoaded).toBe(true);
+    });
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.errorDetails).toBeNull();
+    unmount();
   });
 });
 
