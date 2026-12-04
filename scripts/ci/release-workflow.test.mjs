@@ -119,6 +119,43 @@ test('official release is dispatched only by the InterpreterWork App from main',
   assert.match(authorize, /inputs\.confirm == 'release'/);
 });
 
+test('release dispatch is bound to an exact expected main commit', () => {
+  const inputs = section('    inputs:', 'concurrency:');
+  const expected = inputs.match(/      expected_sha:\n((?:        .*\n)+)/)?.[1];
+  assert.ok(expected, 'expected_sha is not a dispatch input');
+  assert.match(expected, /required: true/);
+  assert.match(expected, /type: string/);
+  assert.doesNotMatch(expected, /default:/);
+
+  const authorize = section('  authorize:', '  verify:');
+  const stepsStart = authorize.indexOf('    steps:\n');
+  assert.ok(stepsStart >= 0);
+  const firstStep = authorize.slice(stepsStart).match(/    steps:\n      - ([\s\S]*?)(?=\n      - )/)?.[1];
+  assert.ok(firstStep, 'authorize has no first step');
+  assert.match(firstStep, /name: Require the exact expected main commit/);
+  assert.match(firstStep, /EXPECTED_SHA: \$\{\{ inputs\.expected_sha \}\}/);
+  assert.match(firstStep, /\^\[0-9a-f\]\{40\}\$/);
+  assert.match(firstStep, /"\$GITHUB_REF" != refs\/heads\/main/);
+  assert.match(firstStep, /"\$GITHUB_SHA" != "\$EXPECTED_SHA"/);
+  assert.match(firstStep, /exit 1/);
+  // The input is passed through env, never interpolated into the script.
+  assert.doesNotMatch(firstStep.split('run: |')[1] ?? '', /\$\{\{/);
+});
+
+test('no verify, build or publish job runs unless authorize succeeded', () => {
+  const jobNames = [...workflow.slice(workflow.indexOf('\njobs:\n')).matchAll(/^  ([a-z][a-z0-9_-]*):$/gm)].map((match) => match[1]);
+  assert.deepEqual(jobNames, ['authorize', 'verify', 'build', 'publish']);
+  const needsOf = (name, next) => section(`  ${name}:`, next && `  ${next}:`).match(/^    needs: (.+)$/m)?.[1] ?? '';
+  assert.match(needsOf('verify', 'build'), /\bauthorize\b/);
+  assert.match(needsOf('build', 'publish'), /\bauthorize\b/);
+  assert.match(needsOf('publish'), /\bauthorize\b/);
+  const build = section('  build:', '  publish:');
+  assert.doesNotMatch(build.split('    steps:')[0], /^    if: .*always\(\)/m);
+  const publish = section('  publish:');
+  const publishIf = publish.match(/^    if: >-\n((?:      .*\n)+)/m)?.[1] ?? '';
+  assert.match(publishIf, /always\(\) && needs\.authorize\.result == 'success'/);
+});
+
 test('publishing authority is not exposed at job scope', () => {
   const publish = section('  publish:');
   const envStart = publish.indexOf('    env:');
