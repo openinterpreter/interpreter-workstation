@@ -4,6 +4,9 @@ import { decidePlatformMode } from './release-platform-mode.mjs';
 
 const sha = 'a'.repeat(40);
 const context = { runId: '123', sha, attempt: '1' };
+const outcomes = () => Object.fromEntries(['Build macos-arm64', 'Build macos-x64'].map((name) => [name, {
+  name, runId: 123, attempt: 1, sha, certificate: 'success', package: 'failure',
+}]));
 const jobs = () => ['Build macos-arm64', 'Build macos-x64', 'Build windows-x64', 'Build linux-x64']
   .map((name, index) => ({ name, id: index + 1, run_id: 123, run_attempt: 1, head_sha: sha,
     status: 'completed', conclusion: 'success', steps: [
@@ -82,4 +85,33 @@ test('fallback refuses ambiguous or missing named macOS steps', () => {
   assert.throws(() => decidePlatformMode(source, context));
   source[0].steps[2].name = source[0].steps[1].name;
   assert.throws(() => decidePlatformMode(source, context));
+});
+
+test('a same-run runner outcome repairs incomplete terminal API steps without trusting their null conclusions', () => {
+  const source = jobs();
+  for (const job of source.slice(0, 2)) {
+    job.conclusion = 'failure';
+    job.steps[1].conclusion = null;
+    job.steps[2].conclusion = null;
+  }
+  assert.throws(() => decidePlatformMode(source, context));
+  assert.equal(decidePlatformMode(source, { ...context, macOutcomes: outcomes() }), 'windows-linux');
+  source[0].steps = [];
+  assert.equal(decidePlatformMode(source, { ...context, macOutcomes: outcomes() }), 'windows-linux');
+});
+
+test('runner outcomes fail closed for a wrong identity, missing outcome, or a contradictory API failure', () => {
+  const source = jobs();
+  for (const job of source.slice(0, 2)) {
+    job.conclusion = 'failure';
+    job.steps[1].conclusion = null;
+    job.steps[2].conclusion = null;
+  }
+  const bad = outcomes();
+  bad['Build macos-x64'].sha = 'b'.repeat(40);
+  assert.throws(() => decidePlatformMode(source, { ...context, macOutcomes: bad }));
+  delete bad['Build macos-x64'];
+  assert.throws(() => decidePlatformMode(source, { ...context, macOutcomes: bad }));
+  source[0].steps[0].conclusion = 'failure';
+  assert.throws(() => decidePlatformMode(source, { ...context, macOutcomes: outcomes() }));
 });
