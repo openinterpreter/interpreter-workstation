@@ -24,6 +24,24 @@ export type OutcomeReply = 'own_reply' | 'turn_reply' | 'no_separate_reply' | 'u
 export const NO_SEPARATE_REPLY_SUMMARY = 'The agent gave no separate reply to this input before the next input ' +
   'reached the same turn or the turn ended.';
 export const UNKNOWN_REPLY_SUMMARY = 'The reply to this input could not be determined from its turn.';
+/** What a resolved return means for the assigned work, from structured turn
+ * data only (outcome, error category, and whether an `agentMessage` item
+ * followed the input's user message item), never from message text:
+ * `delivered` (the input's part of a completed or interrupted turn holds an
+ * assistant message), `closed_unanswered` (the turn completed or was
+ * interrupted and its part holds none), `failed`, `usage_limited`, or
+ * `unknown` (the input or the turn could not be identified). */
+export type OutcomeResult = 'delivered' | 'closed_unanswered' | 'failed' | 'usage_limited' | 'unknown';
+const RESULTS: readonly OutcomeResult[] = ['delivered', 'closed_unanswered', 'failed', 'usage_limited', 'unknown'];
+/** `answered` is null when the input's part of the turn is not known. */
+export function outcomeResult(outcome: CreatedTurnOutcome, answered: boolean | null): OutcomeResult {
+  if (outcome === 'usageLimited') return 'usage_limited';
+  if (outcome === 'failed') return 'failed';
+  if (outcome === 'unknown' || answered === null) return 'unknown';
+  return answered ? 'delivered' : 'closed_unanswered';
+}
+const replyAnswered = (reply: OutcomeReply): boolean | null =>
+  reply === 'own_reply' || reply === 'turn_reply' ? true : reply === 'no_separate_reply' ? false : null;
 export type OutcomeReturn = {
   /** Always absent on turn outcomes, which keeps the stored format unchanged. */
   kind?: undefined;
@@ -41,6 +59,10 @@ export type OutcomeReturn = {
   /** Set with the outcome; absent on entries resolved by earlier releases. */
   admission?: InputAdmission;
   reply?: OutcomeReply;
+  /** Set with the outcome; absent on entries resolved by earlier releases. */
+  result?: OutcomeResult;
+  /** Delivery of the one unanswered notice of a `closed_unanswered` return. */
+  notice?: UnansweredNotice;
   summary?: string;
   attempts: number;
   nextAttemptAt?: string;
@@ -98,8 +120,17 @@ type GoalNoticeReturnBase = {
 export type CreatedTurnReturn = {
   kind: 'created_turn'; origin: 'create'; id: string; threadId: string; turnId: string | null;
   sender: SubmissionSender; clientUserMessageId: string; status: OutcomeReturnStatus;
-  outcome?: CreatedTurnOutcome; lastAgentMessageItemId?: string | null;
-  attempts: number; nextAttemptAt?: string; createdAt: string; updatedAt: string;
+  outcome?: CreatedTurnOutcome; lastAgentMessageItemId?: string | null; result?: OutcomeResult;
+  notice?: UnansweredNotice; attempts: number; nextAttemptAt?: string; createdAt: string; updatedAt: string;
+};
+/** Delivery state of the one notice to an assigner that the assigned turn
+ * closed (completed or interrupted) with no assistant message for the
+ * assignment. It is kept on its return, set in the same write that classifies
+ * the return, so it never needs a free slot of its own and cannot be lost to
+ * a full store. Its payload has identifiers and fixed words only; it never
+ * re-sends the assignment and never counts as a reply. */
+export type UnansweredNotice = {
+  status: Exclude<OutcomeReturnStatus, 'watching'>; attempts: number; nextAttemptAt?: string; updatedAt: string;
 };
 /** A stored Goal notice, delivered by the same command as turn outcomes. An
  * unrouted notice is kept for visibility and never delivered. */
@@ -109,9 +140,9 @@ export type GoalNoticeReturn = GoalNoticeReturnBase & (
 type StoredEntry = OutcomeReturn | GoalNoticeReturn | CreatedTurnReturn;
 /** What the visibility route exposes: never the summary text. */
 export type OutcomeReturnView = Pick<OutcomeReturn, 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
-  'outcome' | 'admission' | 'reply' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
+  'outcome' | 'admission' | 'reply' | 'result' | 'notice' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
   Pick<CreatedTurnReturn, 'kind' | 'origin' | 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
-    'outcome' | 'lastAgentMessageItemId' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
+    'outcome' | 'lastAgentMessageItemId' | 'result' | 'notice' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
   (Pick<GoalNoticeReturnBase, 'kind' | 'id' | 'threadId' | 'goal' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> &
     ({ sender: SubmissionSender; status: Exclude<OutcomeReturnStatus, 'watching'> } |
       { unrouted: GoalUnroutedReason; status: 'unrouted' }));
@@ -131,6 +162,10 @@ export type OutcomeReturnPayload = {
   version: 1; kind: 'created_turn'; origin: 'create'; id: string; to: SubmissionSender;
   from: { threadId: string; turnId?: string }; clientUserMessageId: string;
   outcome: CreatedTurnOutcome;
+} | {
+  version: 1; kind: 'unanswered'; id: string; returnId: string; to: SubmissionSender;
+  from: { threadId: string; turnId: string }; clientUserMessageId: string;
+  outcome: 'completed' | 'interrupted'; summary: string;
 } | {
   version: 1;
   kind: 'goal';
@@ -181,6 +216,18 @@ export function outcomeReturnId(threadId: string, turnId: string, clientUserMess
 export function createdTurnReturnId(threadId: string, turnId: string | null,
   clientUserMessageId: string): string {
   return createHash('sha256').update(JSON.stringify(['create', threadId, turnId, clientUserMessageId])).digest('hex');
+}
+/** Stable delivery ID of the one unanswered notice of a return. */
+export function unansweredNoticeId(returnId: string): string {
+  return createHash('sha256').update(JSON.stringify(['unanswered-v1', returnId])).digest('hex');
+}
+/** The fixed sentence of an unanswered notice: IDs and fixed words only. */
+export function unansweredNoticeSummary(notice: { returnId: string; threadId: string; turnId: string;
+  clientUserMessageId: string; outcome: 'completed' | 'interrupted' }): string {
+  return `Return ${notice.returnId}: assignee thread ${notice.threadId} turn ${notice.turnId} ` +
+    `(${notice.outcome}) closed without an answer to the assignment ${notice.clientUserMessageId}. ` +
+    'It was not re-sent and is not counted as delivered; reconcile this specific outstanding result ' +
+    'with the owner of that thread.';
 }
 /** Only the native saved item ID, never the synthetic subagent UI ID. */
 export function lastAgentMessageItemId(items: unknown): string | null {
@@ -411,6 +458,24 @@ export type OutcomeReturnsOptions = {
   readTimeoutMs?: number;
 };
 
+/** An entry owes a notice only as a closed_unanswered return of a known turn. */
+function validNotice(entry: OutcomeReturn | CreatedTurnReturn): boolean {
+  const notice = entry.notice;
+  if (notice === undefined) return true;
+  return entry.result === 'closed_unanswered' && typeof entry.turnId === 'string' &&
+    (entry.outcome === 'completed' || entry.outcome === 'interrupted') &&
+    !!notice && typeof notice === 'object' && STATUSES.includes(notice.status) &&
+    notice.status !== ('watching' as OutcomeReturnStatus) &&
+    Number.isInteger(notice.attempts) && notice.attempts >= 0 &&
+    (notice.nextAttemptAt === undefined || typeof notice.nextAttemptAt === 'string') &&
+    typeof notice.updatedAt === 'string' &&
+    Object.keys(notice).every(key => ['status', 'attempts', 'nextAttemptAt', 'updatedAt'].includes(key));
+}
+
+/** True while an entry still owes delivery of its return or its notice. */
+const owesDelivery = (entry: StoredEntry) => entry.status === 'pending' || entry.status === 'watching' ||
+  (entry.kind !== 'goal' && entry.notice?.status === 'pending');
+
 function validEntry(value: unknown): value is StoredEntry {
   if (value && typeof value === 'object' && (value as CreatedTurnReturn).kind === 'created_turn') {
     const entry = value as CreatedTurnReturn;
@@ -425,14 +490,15 @@ function validEntry(value: unknown): value is StoredEntry {
         ? entry.outcome === undefined && entry.lastAgentMessageItemId === undefined
         : entry.outcome !== undefined && entry.lastAgentMessageItemId !== undefined) &&
       (entry.outcome === undefined || [...OUTCOMES, 'usageLimited', 'unknown'].includes(entry.outcome)) &&
+      (entry.result === undefined || (entry.status !== 'watching' && RESULTS.includes(entry.result))) &&
       (entry.lastAgentMessageItemId === undefined || entry.lastAgentMessageItemId === null ||
         SUBMISSION_ID.test(entry.lastAgentMessageItemId)) &&
       Number.isInteger(entry.attempts) && entry.attempts >= 0 &&
       (entry.nextAttemptAt === undefined || typeof entry.nextAttemptAt === 'string') &&
       typeof entry.createdAt === 'string' && typeof entry.updatedAt === 'string' &&
       Object.keys(entry).every(key => ['kind', 'origin', 'id', 'threadId', 'turnId', 'sender',
-        'clientUserMessageId', 'status', 'outcome', 'lastAgentMessageItemId', 'attempts',
-        'nextAttemptAt', 'createdAt', 'updatedAt'].includes(key));
+        'clientUserMessageId', 'status', 'outcome', 'lastAgentMessageItemId', 'result', 'notice', 'attempts',
+        'nextAttemptAt', 'createdAt', 'updatedAt'].includes(key)) && validNotice(entry);
   }
   if (value && typeof value === 'object' && (value as GoalNoticeReturn).kind === 'goal') {
     const entry = value as GoalNoticeReturn;
@@ -462,6 +528,8 @@ function validEntry(value: unknown): value is StoredEntry {
       (typeof entry.inputClientId === 'string' && SUBMISSION_ID.test(entry.inputClientId))) &&
     (entry.admission === undefined || ADMISSIONS.includes(entry.admission)) &&
     (entry.reply === undefined || REPLIES.includes(entry.reply)) &&
+    (entry.result === undefined || (entry.status !== 'watching' && RESULTS.includes(entry.result))) &&
+    validNotice(entry) &&
     (entry.id === outcomeReturnId(entry.threadId, entry.turnId, entry.clientUserMessageId) ||
       entry.id === earlierOutcomeReturnId(entry.threadId, entry.turnId)) &&
     STATUSES.includes(entry.status) &&
@@ -606,10 +674,8 @@ export class OutcomeReturns {
       // Kept, not taken: another input of the same turn may be watched next.
       const ended = this.recentlyEnded.get(turnKey(threadId, turnId));
       const resolved = ended && inputOutcome(inputClientId, ended);
-      if (ended && resolved) {
-        Object.assign(entry, { status: 'pending', outcome: ended.terminalOutcome, ...resolved, nextAttemptAt: at });
-      }
       this.entries.push(entry);
+      if (ended && resolved) this.resolveInput(entry, ended, resolved, at);
       // A watch that is not on disk is not kept: a retry records it again
       // rather than finding it known and reporting it recorded.
       try { await this.save(); }
@@ -635,13 +701,8 @@ export class OutcomeReturns {
       const entry: CreatedTurnReturn = { kind: 'created_turn', origin: 'create', id, threadId, turnId,
         sender: checked, clientUserMessageId, status: 'watching', attempts: 0, createdAt: at, updatedAt: at };
       const ended = this.recentlyEnded.get(turnKey(threadId, turnId));
-      if (ended?.inputs) {
-        const matches = ended.inputs[0]?.clientId === clientUserMessageId &&
-          ended.inputs.filter(input => input.clientId === clientUserMessageId).length === 1;
-        Object.assign(entry, { status: 'pending', outcome: matches ? ended.terminalOutcome : 'unknown',
-          lastAgentMessageItemId: matches ? ended.lastAgentMessageItemId : null, nextAttemptAt: at });
-      }
       this.entries.push(entry);
+      if (ended?.inputs) this.resolveCreated(entry, ended, at);
       try { await this.save(); } catch (error) { this.entries.splice(this.entries.indexOf(entry), 1); throw error; }
       return entry.status === 'pending' ? 'known' as const : 'watching' as const;
     });
@@ -665,7 +726,7 @@ export class OutcomeReturns {
       const at = new Date(this.now()).toISOString();
       const entry: CreatedTurnReturn = { kind: 'created_turn', origin: 'create', id,
         threadId, turnId: null, sender: checked, clientUserMessageId,
-        status: 'pending', outcome: 'unknown', lastAgentMessageItemId: null,
+        status: 'pending', outcome: 'unknown', lastAgentMessageItemId: null, result: 'unknown',
         attempts: 0, nextAttemptAt: at, createdAt: at, updatedAt: at };
       this.entries.push(entry);
       try { await this.save(); } catch (error) { this.entries.splice(this.entries.indexOf(entry), 1); throw error; }
@@ -717,18 +778,13 @@ export class OutcomeReturns {
       for (const entry of watching) {
         if (entry.kind === 'created_turn') {
           if (ended.inputs === null) { waiting = true; continue; }
-          const matches = ended.inputs[0]?.clientId === entry.clientUserMessageId &&
-            ended.inputs.filter(input => input.clientId === entry.clientUserMessageId).length === 1;
-          Object.assign(entry, { status: 'pending', outcome: matches ? ended.terminalOutcome : 'unknown',
-            lastAgentMessageItemId: matches ? ended.lastAgentMessageItemId : null,
-            nextAttemptAt: at, updatedAt: at });
+          this.resolveCreated(entry, ended, at);
           changed = true;
           continue;
         }
         const resolved = inputOutcome(entry.inputClientId, ended);
         if (!resolved) { waiting = true; continue; }
-        Object.assign(entry, { status: 'pending', outcome: ended.terminalOutcome, ...resolved, nextAttemptAt: at,
-          updatedAt: at });
+        this.resolveInput(entry, ended, resolved, at);
         changed = true;
       }
       if (changed) await this.save();
@@ -737,6 +793,42 @@ export class OutcomeReturns {
     // The read reports the turn again with its items; a failed or empty read
     // is retried on the re-check interval.
     if (awaitingItems && items === undefined) await this.checkEnded(threadId, turnId);
+  }
+
+  /** Set a watched input's outcome and result; queue its unanswered notice. */
+  private resolveInput(entry: OutcomeReturn, ended: { terminalOutcome: TerminalOutcome },
+    resolved: { summary: string; admission: InputAdmission; reply: OutcomeReply }, at: string) {
+    const result = outcomeResult(ended.terminalOutcome, replyAnswered(resolved.reply));
+    Object.assign(entry, { status: 'pending', outcome: ended.terminalOutcome, ...resolved, result,
+      nextAttemptAt: at, updatedAt: at });
+    this.noticeUnanswered(entry, at);
+  }
+
+  /** Set a created first turn's outcome and result; queue its unanswered
+   * notice. The creating input is answered only by an assistant message in its
+   * own part (before the next input); a reply to a later steered input never
+   * counts for it. */
+  private resolveCreated(entry: CreatedTurnReturn,
+    ended: { terminalOutcome: TerminalOutcome; inputs: TurnInputReply[] | null; lastAgentMessageItemId: string | null },
+    at: string) {
+    const inputs = ended.inputs ?? [];
+    const matches = inputs[0]?.clientId === entry.clientUserMessageId &&
+      inputs.filter(input => input.clientId === entry.clientUserMessageId).length === 1;
+    const outcome: CreatedTurnOutcome = matches ? ended.terminalOutcome : 'unknown';
+    Object.assign(entry, { status: 'pending', outcome,
+      lastAgentMessageItemId: matches ? ended.lastAgentMessageItemId : null,
+      result: outcomeResult(outcome, matches ? inputs[0]!.reply !== '' : null),
+      nextAttemptAt: at, updatedAt: at });
+    this.noticeUnanswered(entry, at);
+  }
+
+  /** The one notice of a `closed_unanswered` return, set on the return in the
+   * same write that resolves it: it needs no free slot, so a full store can
+   * neither refuse nor lose it, and a restart neither loses nor repeats it. */
+  private noticeUnanswered(entry: OutcomeReturn | CreatedTurnReturn, at: string): void {
+    if (entry.result !== 'closed_unanswered' || entry.turnId === null || entry.notice ||
+        (entry.outcome !== 'completed' && entry.outcome !== 'interrupted')) return;
+    entry.notice = { status: 'pending', attempts: 0, nextAttemptAt: at, updatedAt: at };
   }
 
   /**
@@ -866,12 +958,15 @@ export class OutcomeReturns {
       const { id, attempts, nextAttemptAt, updatedAt } = entry;
       if (entry.kind === undefined) {
         return { id, threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender }, status: entry.status,
-          outcome: entry.outcome, admission: entry.admission, reply: entry.reply, attempts, nextAttemptAt, updatedAt };
+          outcome: entry.outcome, admission: entry.admission, reply: entry.reply,
+          ...(entry.result !== undefined && { result: entry.result }),
+          ...(entry.notice !== undefined && { notice: { ...entry.notice } }), attempts, nextAttemptAt, updatedAt };
       }
       if (entry.kind === 'created_turn') return { kind: 'created_turn', origin: 'create', id,
         threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender }, status: entry.status,
         outcome: entry.outcome, lastAgentMessageItemId: entry.lastAgentMessageItemId,
-        attempts, nextAttemptAt, updatedAt };
+        ...(entry.result !== undefined && { result: entry.result }),
+        ...(entry.notice !== undefined && { notice: { ...entry.notice } }), attempts, nextAttemptAt, updatedAt };
       const base = { kind: 'goal' as const, id, threadId: entry.threadId, goal: { ...entry.goal },
         attempts, nextAttemptAt, updatedAt };
       return entry.status === 'unrouted'
@@ -880,11 +975,11 @@ export class OutcomeReturns {
     });
   }
 
-  /** Drop the oldest delivered, failed or unrouted entry while the store is full. */
+  /** Drop the oldest delivered, failed or unrouted entry that owes no
+   * unanswered notice while the store is full. */
   private makeRoom(): boolean {
     while (this.entries.length >= OUTCOME_RETURN_LIMIT) {
-      const index = this.entries.findIndex(entry => entry.status === 'delivered' || entry.status === 'failed' ||
-        entry.status === 'unrouted');
+      const index = this.entries.findIndex(entry => !owesDelivery(entry));
       if (index < 0) {
         if (!this.refusalLogged) {
           console.error('[Outcome returns] Store is full of undelivered outcomes; new outcomes are not recorded.');
@@ -906,35 +1001,56 @@ export class OutcomeReturns {
   private async deliverPass(): Promise<void> {
     const argv = this.argv;
     if (!argv || this.stopping) return;
-    const due = this.entries.filter(entry => entry.status === 'pending' &&
-      (!entry.nextAttemptAt || Date.parse(entry.nextAttemptAt) <= this.now())).map(entry => entry.id);
-    for (const id of due) {
+    const isDue = (at?: string) => !at || Date.parse(at) <= this.now();
+    // A return is sent before its own unanswered notice.
+    const due: Array<{ id: string; notice: boolean }> = [];
+    for (const entry of this.entries) {
+      if (entry.status === 'pending' && isDue(entry.nextAttemptAt)) due.push({ id: entry.id, notice: false });
+      if (entry.kind !== 'goal' && entry.notice?.status === 'pending' && isDue(entry.notice.nextAttemptAt)) {
+        due.push({ id: entry.id, notice: true });
+      }
+    }
+    for (const { id, notice } of due) {
       if (this.stopping) return;
       const entry = this.entries.find(item => item.id === id);
-      if (!entry || entry.status !== 'pending') continue;
-      const payload: OutcomeReturnPayload = entry.kind === 'goal'
-        ? { version: 1, kind: 'goal', id: entry.id, to: { ...entry.sender }, from: { threadId: entry.threadId },
-          goal: { ...entry.goal }, summary: goalNoticeSummary(entry.threadId, entry.goal) }
-        : entry.kind === 'created_turn'
-          ? { version: 1, kind: 'created_turn', origin: 'create', id: entry.id, to: { ...entry.sender },
-            from: { threadId: entry.threadId, ...(entry.turnId !== null ? { turnId: entry.turnId } : {}) },
-            clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed' }
-        : { version: 1, kind: 'turn', id: entry.id, to: { ...entry.sender },
-          from: { threadId: entry.threadId, turnId: entry.turnId },
-          clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed',
-          // An entry resolved by an earlier release carries the turn's final text.
-          admission: entry.admission ?? 'unknown', reply: entry.reply ?? 'turn_reply',
-          summary: entry.summary ?? '' };
+      if (!entry) continue;
+      let payload: OutcomeReturnPayload;
+      if (notice) {
+        if (entry.kind === 'goal' || entry.notice?.status !== 'pending' || entry.turnId === null ||
+            (entry.outcome !== 'completed' && entry.outcome !== 'interrupted')) continue;
+        const fields = { returnId: entry.id, threadId: entry.threadId, turnId: entry.turnId,
+          clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome };
+        payload = { version: 1, kind: 'unanswered', id: unansweredNoticeId(entry.id), returnId: entry.id,
+          to: { ...entry.sender }, from: { threadId: entry.threadId, turnId: entry.turnId },
+          clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome,
+          summary: unansweredNoticeSummary(fields) };
+      } else {
+        if (entry.status !== 'pending') continue;
+        payload = entry.kind === 'goal'
+          ? { version: 1, kind: 'goal', id: entry.id, to: { ...entry.sender }, from: { threadId: entry.threadId },
+            goal: { ...entry.goal }, summary: goalNoticeSummary(entry.threadId, entry.goal) }
+          : entry.kind === 'created_turn'
+            ? { version: 1, kind: 'created_turn', origin: 'create', id: entry.id, to: { ...entry.sender },
+              from: { threadId: entry.threadId, ...(entry.turnId !== null ? { turnId: entry.turnId } : {}) },
+              clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed' }
+          : { version: 1, kind: 'turn', id: entry.id, to: { ...entry.sender },
+            from: { threadId: entry.threadId, turnId: entry.turnId },
+            clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed',
+            // An entry resolved by an earlier release carries the turn's final text.
+            admission: entry.admission ?? 'unknown', reply: entry.reply ?? 'turn_reply',
+            summary: entry.summary ?? '' };
+      }
       const delivered = await this.run(argv, payload);
       if (this.stopping && !delivered) return;
       await this.exclusive(async () => {
-        const current = this.entries.find(item => item.id === id);
-        if (!current || current.status !== 'pending') return;
+        const found = this.entries.find(item => item.id === id);
+        const current = notice ? (found && found.kind !== 'goal' ? found.notice : undefined) : found;
+        if (!found || !current || current.status !== 'pending') return;
         const now = this.now();
         current.updatedAt = new Date(now).toISOString();
         if (delivered) {
           current.status = 'delivered';
-          if (current.kind === undefined) delete current.summary;
+          if (!notice && found.kind === undefined) delete found.summary;
           delete current.nextAttemptAt;
         } else {
           current.attempts += 1;
@@ -995,7 +1111,7 @@ export class OutcomeReturns {
       if (!due.length) return;
       const at = new Date(this.now()).toISOString();
       for (const entry of due) Object.assign(entry, { status: 'pending', outcome: 'unknown',
-        lastAgentMessageItemId: null, nextAttemptAt: at, updatedAt: at });
+        lastAgentMessageItemId: null, result: 'unknown', nextAttemptAt: at, updatedAt: at });
       await this.save();
     });
   }

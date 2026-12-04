@@ -141,6 +141,13 @@ At startup, Goals of recently attributed threads are read once so a change
 that happened while the sidecar was down is still reported. See
 [Goal notices](wake-sources.md#goal-notices) for the payload and reasons.
 
+Separately from Goals, when an assigned turn completes or is interrupted
+without an assistant message for the assignment, its return is classified
+`closed_unanswered` and the assigner gets one
+[unanswered assignment notice](wake-sources.md#unanswered-assignment-notice)
+naming the return, thread and turn, so it can reconcile that specific result
+with the owner instead of assuming it was delivered or re-sending it.
+
 ## Persistence and reconnection
 
 Persist the OIX home directory and the workspace used by the thread. The OIX
