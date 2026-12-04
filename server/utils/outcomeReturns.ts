@@ -40,6 +40,17 @@ export function outcomeResult(outcome: CreatedTurnOutcome, answered: boolean | n
   if (outcome === 'unknown' || answered === null) return 'unknown';
   return answered ? 'delivered' : 'closed_unanswered';
 }
+/** Most earlier inputs a coalesced return names individually. */
+export const COALESCED_ACTIONABLE_LIMIT = 50;
+/** An earlier input of the same sender and turn whose own result needs
+ * follow-through (anything but `delivered`), named in the coalesced return. */
+export type CoalescedInput = { id: string; clientUserMessageId: string; outcome: TerminalOutcome;
+  result: OutcomeResult };
+/** Kept on the one return sent for a sender's several inputs in one turn. */
+export type CoalescedReturn = {
+  count: number; firstClientUserMessageId: string; latestClientUserMessageId: string;
+  actionable: CoalescedInput[]; more: number;
+};
 const replyAnswered = (reply: OutcomeReply): boolean | null =>
   reply === 'own_reply' || reply === 'turn_reply' ? true : reply === 'no_separate_reply' ? false : null;
 export type OutcomeReturn = {
@@ -63,6 +74,12 @@ export type OutcomeReturn = {
   result?: OutcomeResult;
   /** Delivery of the one unanswered notice of a `closed_unanswered` return. */
   notice?: UnansweredNotice;
+  /** The return of a later input of the same sender and turn that was sent
+   * in place of this one; set with status `delivered`. The entry keeps its own
+   * outcome, reply and result. */
+  coalescedInto?: string;
+  /** On the return sent for several inputs of one sender in one turn. */
+  coalesced?: CoalescedReturn;
   summary?: string;
   attempts: number;
   nextAttemptAt?: string;
@@ -140,7 +157,8 @@ export type GoalNoticeReturn = GoalNoticeReturnBase & (
 type StoredEntry = OutcomeReturn | GoalNoticeReturn | CreatedTurnReturn;
 /** What the visibility route exposes: never the summary text. */
 export type OutcomeReturnView = Pick<OutcomeReturn, 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
-  'outcome' | 'admission' | 'reply' | 'result' | 'notice' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
+  'clientUserMessageId' | 'outcome' | 'admission' | 'reply' | 'result' | 'notice' | 'coalescedInto' |
+  'coalesced' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
   Pick<CreatedTurnReturn, 'kind' | 'origin' | 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
     'outcome' | 'lastAgentMessageItemId' | 'result' | 'notice' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
   (Pick<GoalNoticeReturnBase, 'kind' | 'id' | 'threadId' | 'goal' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> &
@@ -158,6 +176,9 @@ export type OutcomeReturnPayload = {
   admission: InputAdmission;
   reply: OutcomeReply;
   summary: string;
+  /** Only when several inputs of this sender reached the turn: this return
+   * stands for all of them, and each earlier one gets no return of its own. */
+  coalesced?: CoalescedReturn;
 } | {
   version: 1; kind: 'created_turn'; origin: 'create'; id: string; to: SubmissionSender;
   from: { threadId: string; turnId?: string }; clientUserMessageId: string;
@@ -472,6 +493,26 @@ function validNotice(entry: OutcomeReturn | CreatedTurnReturn): boolean {
     Object.keys(notice).every(key => ['status', 'attempts', 'nextAttemptAt', 'updatedAt'].includes(key));
 }
 
+function validCoalesced(value: unknown): value is CoalescedReturn {
+  const c = value as CoalescedReturn;
+  return !!c && typeof c === 'object' && Number.isSafeInteger(c.count) && c.count > 1 &&
+    SUBMISSION_ID.test(c.firstClientUserMessageId) && SUBMISSION_ID.test(c.latestClientUserMessageId) &&
+    Array.isArray(c.actionable) && c.actionable.length <= COALESCED_ACTIONABLE_LIMIT &&
+    c.actionable.every(item => !!item && /^[0-9a-f]{64}$/.test(item.id) &&
+      SUBMISSION_ID.test(item.clientUserMessageId) && [...OUTCOMES, 'usageLimited'].includes(item.outcome) &&
+      RESULTS.includes(item.result) && item.result !== 'delivered') &&
+    Number.isSafeInteger(c.more) && c.more >= 0 && c.actionable.length + c.more < c.count;
+}
+
+/** The fixed sentence appended to a coalesced return's summary: IDs, counts
+ * and result words only. */
+export function coalescedSummary(c: CoalescedReturn): string {
+  const named = c.actionable.map(item => `${item.clientUserMessageId} (${item.result})`).join(', ');
+  return `This return covers ${c.count} inputs from you in this turn, first ${c.firstClientUserMessageId}, ` +
+    `latest ${c.latestClientUserMessageId}; earlier inputs needing follow-through: ` +
+    `${named || 'none'}${c.more ? ` and ${c.more} more` : ''}.`;
+}
+
 /** True while an entry still owes delivery of its return or its notice. */
 const owesDelivery = (entry: StoredEntry) => entry.status === 'pending' || entry.status === 'watching' ||
   (entry.kind !== 'goal' && entry.notice?.status === 'pending');
@@ -530,6 +571,9 @@ function validEntry(value: unknown): value is StoredEntry {
     (entry.reply === undefined || REPLIES.includes(entry.reply)) &&
     (entry.result === undefined || (entry.status !== 'watching' && RESULTS.includes(entry.result))) &&
     validNotice(entry) &&
+    (entry.coalescedInto === undefined || (typeof entry.coalescedInto === 'string' &&
+      /^[0-9a-f]{64}$/.test(entry.coalescedInto) && entry.status === 'delivered' && entry.coalesced === undefined)) &&
+    (entry.coalesced === undefined || validCoalesced(entry.coalesced)) &&
     (entry.id === outcomeReturnId(entry.threadId, entry.turnId, entry.clientUserMessageId) ||
       entry.id === earlierOutcomeReturnId(entry.threadId, entry.turnId)) &&
     STATUSES.includes(entry.status) &&
@@ -675,7 +719,10 @@ export class OutcomeReturns {
       const ended = this.recentlyEnded.get(turnKey(threadId, turnId));
       const resolved = ended && inputOutcome(inputClientId, ended);
       this.entries.push(entry);
-      if (ended && resolved) this.resolveInput(entry, ended, resolved, at);
+      if (ended && resolved) {
+        this.resolveInput(entry, ended, resolved, at);
+        this.coalesceSenderInputs(threadId, turnId, at);
+      }
       // A watch that is not on disk is not kept: a retry records it again
       // rather than finding it known and reporting it recorded.
       try { await this.save(); }
@@ -787,6 +834,7 @@ export class OutcomeReturns {
         this.resolveInput(entry, ended, resolved, at);
         changed = true;
       }
+      if (changed) this.coalesceSenderInputs(threadId, turnId, at);
       if (changed) await this.save();
       return waiting;
     });
@@ -802,6 +850,52 @@ export class OutcomeReturns {
     Object.assign(entry, { status: 'pending', outcome: ended.terminalOutcome, ...resolved, result,
       nextAttemptAt: at, updatedAt: at });
     this.noticeUnanswered(entry, at);
+  }
+
+  /** A sender whose several inputs reached one turn is sent one return for
+   * them, not one return (and one wake) per input. Of each sender's (computer
+   * and thread) inputs of the turn that are not sent yet, the last one's
+   * return is sent; it carries the count, the first and latest request IDs,
+   * and every earlier input whose own result needs follow-through (bounded,
+   * with a count of the rest). Each earlier entry keeps its own outcome, reply
+   * and result, and is marked delivered through that return in the same
+   * write, so a restart never sends it; a pending unanswered notice of it is
+   * dropped, since the coalesced return names it. Inputs of different senders
+   * are never grouped; a return already sent is never regrouped. */
+  private coalesceSenderInputs(threadId: string, turnId: string, at: string): void {
+    const ofTurn = this.entries.filter((entry): entry is OutcomeReturn => entry.kind === undefined &&
+      entry.threadId === threadId && entry.turnId === turnId);
+    const unsent = new Set(ofTurn.filter(entry => entry.status === 'pending').map(entry => entry.id));
+    const bySender = new Map<string, OutcomeReturn[]>();
+    for (const entry of ofTurn) {
+      // Not sent yet: pending, or delivered only through a return still pending.
+      if (!unsent.has(entry.id) && !(entry.coalescedInto && unsent.has(entry.coalescedInto))) continue;
+      const key = JSON.stringify([entry.sender.computer, entry.sender.thread ?? null]);
+      bySender.set(key, [...bySender.get(key) ?? [], entry]);
+    }
+    for (const inputs of bySender.values()) {
+      const carrier = inputs[inputs.length - 1]!;
+      const earlier = inputs.slice(0, -1);
+      if (!earlier.length) continue;
+      for (const entry of earlier) {
+        if (entry.coalescedInto === carrier.id) continue;
+        entry.status = 'delivered';
+        entry.coalescedInto = carrier.id;
+        delete entry.coalesced;
+        delete entry.nextAttemptAt;
+        delete entry.summary;
+        if (entry.notice?.status === 'pending') delete entry.notice;
+        entry.updatedAt = at;
+      }
+      const actionable = earlier.filter(entry => entry.result !== 'delivered')
+        .map((entry): CoalescedInput => ({ id: entry.id, clientUserMessageId: entry.clientUserMessageId,
+          outcome: entry.outcome ?? 'failed', result: entry.result ?? 'unknown' }));
+      carrier.coalesced = { count: inputs.length, firstClientUserMessageId: inputs[0]!.clientUserMessageId,
+        latestClientUserMessageId: carrier.clientUserMessageId,
+        actionable: actionable.slice(0, COALESCED_ACTIONABLE_LIMIT),
+        more: Math.max(0, actionable.length - COALESCED_ACTIONABLE_LIMIT) };
+      carrier.updatedAt = at;
+    }
   }
 
   /** Set a created first turn's outcome and result; queue its unanswered
@@ -827,6 +921,7 @@ export class OutcomeReturns {
    * neither refuse nor lose it, and a restart neither loses nor repeats it. */
   private noticeUnanswered(entry: OutcomeReturn | CreatedTurnReturn, at: string): void {
     if (entry.result !== 'closed_unanswered' || entry.turnId === null || entry.notice ||
+        (entry.kind === undefined && entry.coalescedInto) ||
         (entry.outcome !== 'completed' && entry.outcome !== 'interrupted')) return;
     entry.notice = { status: 'pending', attempts: 0, nextAttemptAt: at, updatedAt: at };
   }
@@ -957,10 +1052,13 @@ export class OutcomeReturns {
     return this.entries.map((entry): OutcomeReturnView => {
       const { id, attempts, nextAttemptAt, updatedAt } = entry;
       if (entry.kind === undefined) {
-        return { id, threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender }, status: entry.status,
-          outcome: entry.outcome, admission: entry.admission, reply: entry.reply,
+        return { id, threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender },
+          clientUserMessageId: entry.clientUserMessageId, status: entry.status, outcome: entry.outcome, admission: entry.admission, reply: entry.reply,
           ...(entry.result !== undefined && { result: entry.result }),
-          ...(entry.notice !== undefined && { notice: { ...entry.notice } }), attempts, nextAttemptAt, updatedAt };
+          ...(entry.notice !== undefined && { notice: { ...entry.notice } }),
+          ...(entry.coalescedInto !== undefined && { coalescedInto: entry.coalescedInto }),
+          ...(entry.coalesced !== undefined && { coalesced: structuredClone(entry.coalesced) }),
+          attempts, nextAttemptAt, updatedAt };
       }
       if (entry.kind === 'created_turn') return { kind: 'created_turn', origin: 'create', id,
         threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender }, status: entry.status,
@@ -1038,7 +1136,10 @@ export class OutcomeReturns {
             clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed',
             // An entry resolved by an earlier release carries the turn's final text.
             admission: entry.admission ?? 'unknown', reply: entry.reply ?? 'turn_reply',
-            summary: entry.summary ?? '' };
+            summary: entry.coalesced
+              ? [entry.summary, coalescedSummary(entry.coalesced)].filter(Boolean).join('\n\n')
+              : entry.summary ?? '',
+            ...(entry.coalesced && { coalesced: structuredClone(entry.coalesced) }) };
       }
       const delivered = await this.run(argv, payload);
       if (this.stopping && !delivered) return;

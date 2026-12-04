@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  COALESCED_ACTIONABLE_LIMIT,
   CREATED_WATCH_MAX_AGE_MS,
   GOAL_ASSIGNER_LIMIT,
   NO_SEPARATE_REPLY_SUMMARY,
@@ -1225,11 +1226,17 @@ describe('outcome of each input of a turn', () => {
       await store.deliverDue();
       const payloads = await byInput(f.received);
       // Without an item ID no entry can be matched to its input, whether its turn holds one input or several.
-      for (const id of ['handoff_single', 'handoff_first', 'handoff_second']) {
-        expect(payloads.get(id)).toMatchObject({ outcome: 'completed', admission: 'unknown', reply: 'unknown',
-          summary: UNKNOWN_REPLY_SUMMARY });
+      for (const id of ['handoff_single', 'handoff_second']) {
+        expect(payloads.get(id)).toMatchObject({ outcome: 'completed', admission: 'unknown', reply: 'unknown' });
+        expect((payloads.get(id)!.summary as string).startsWith(UNKNOWN_REPLY_SUMMARY)).toBe(true);
         expect(JSON.stringify(payloads.get(id))).not.toMatch(/MARKER_/);
       }
+      // The same sender's earlier input of that turn is named in the later return, not sent on its own.
+      expect(payloads.has('handoff_first')).toBe(false);
+      expect(payloads.get('handoff_second')).toMatchObject({ coalesced: { count: 2,
+        actionable: [{ clientUserMessageId: 'handoff_first', result: 'unknown' }] } });
+      expect(store.list()[1]).toMatchObject({ status: 'delivered', reply: 'unknown',
+        coalescedInto: outcomeReturnId(thread, 'turn_old_shared', 'handoff_second') });
       // An entry resolved earlier is delivered with the text it was given then.
       expect(payloads.get('handoff_pending')).toMatchObject({ admission: 'unknown', reply: 'turn_reply',
         summary: 'Resolved earlier.' });
@@ -1456,4 +1463,202 @@ process.stdin.on('end', () => process.exit(JSON.parse(input).kind === 'unanswere
         .toMatchObject({ notice: { status: 'pending' } });
     } finally { await f.cleanup(); }
   }, 60_000);
+});
+
+describe('one return per sender per turn', () => {
+  type Payload = Record<string, unknown>;
+  const ofKind = async (received: () => Promise<unknown[]>, kind: string) =>
+    (await received() as Payload[]).filter(payload => payload.kind === kind);
+  /** The status lookup of the outcome-returns route, by original request ID. */
+  const lookup = (store: OutcomeReturns, turnId: string, request: string) =>
+    store.list().find(entry => entry.id === outcomeReturnId(thread, turnId, request));
+
+  test('an earlier input needing follow-through is named in the one coalesced return and keeps its record', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      for (const input of ['a', 'b', 'c']) await store.watch(thread, 'turn_mixed', sender, `handoff_${input}`, `wake_${input}`);
+      // Only the first input went unanswered; the others have their own replies.
+      await store.turnEnded(thread, 'turn_mixed', 'completed', 'MARKER_C.', [userItem('wake_a'),
+        userItem('wake_b'), agentItem('MARKER_B.'), userItem('wake_c'), agentItem('MARKER_C.')]);
+      await store.deliverDue();
+      const carrier = outcomeReturnId(thread, 'turn_mixed', 'handoff_c');
+      const turns = await ofKind(f.received, 'turn');
+      expect(turns).toHaveLength(1);
+      expect(turns[0]).toMatchObject({ id: carrier, clientUserMessageId: 'handoff_c', reply: 'own_reply',
+        coalesced: { count: 3, firstClientUserMessageId: 'handoff_a', latestClientUserMessageId: 'handoff_c',
+          actionable: [{ id: outcomeReturnId(thread, 'turn_mixed', 'handoff_a'), clientUserMessageId: 'handoff_a',
+            outcome: 'completed', result: 'closed_unanswered' }], more: 0 } });
+      expect(turns[0]!.summary).toStartWith('MARKER_C.\n\n');
+      expect(turns[0]!.summary).toContain('handoff_a (closed_unanswered)');
+      expect(turns[0]!.summary).not.toContain('handoff_b');
+      // No extra wake for the earlier unanswered input.
+      expect(await ofKind(f.received, 'unanswered')).toEqual([]);
+      expect(lookup(store, 'turn_mixed', 'handoff_a')).toMatchObject({ clientUserMessageId: 'handoff_a',
+        status: 'delivered', outcome: 'completed', admission: 'started', reply: 'no_separate_reply',
+        result: 'closed_unanswered', coalescedInto: carrier });
+      expect(lookup(store, 'turn_mixed', 'handoff_b')).toMatchObject({ status: 'delivered', admission: 'steered',
+        reply: 'own_reply', result: 'delivered', coalescedInto: carrier });
+      expect(lookup(store, 'turn_mixed', 'handoff_c')).toMatchObject({ status: 'delivered', result: 'delivered' });
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('N plain completions give one return and N records, each found by its request ID', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const inputs = ['a', 'b', 'c', 'd', 'e'];
+      for (const input of inputs) await store.watch(thread, 'turn_plain', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_plain', 'completed', 'Done e.',
+        inputs.flatMap(input => [userItem(`wake_${input}`), agentItem(`Done ${input}.`)]));
+      await store.deliverDue();
+      expect(await f.received()).toEqual([expect.objectContaining({ kind: 'turn', clientUserMessageId: 'handoff_e',
+        coalesced: { count: 5, firstClientUserMessageId: 'handoff_a', latestClientUserMessageId: 'handoff_e',
+          actionable: [], more: 0 } })]);
+      for (const input of inputs) {
+        expect(lookup(store, 'turn_plain', `handoff_${input}`)).toMatchObject({
+          clientUserMessageId: `handoff_${input}`, status: 'delivered', outcome: 'completed', reply: 'own_reply',
+          result: 'delivered' });
+      }
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('N unanswered steered inputs give one return and one notice, naming the earlier ones', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const inputs = ['a', 'b', 'c', 'd'];
+      for (const input of inputs) await store.watch(thread, 'turn_quiet', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_quiet', 'completed', '', inputs.map(input => userItem(`wake_${input}`)));
+      await store.deliverDue();
+      const carrier = outcomeReturnId(thread, 'turn_quiet', 'handoff_d');
+      const all = await f.received() as Payload[];
+      expect(all.map(payload => [payload.kind, payload.clientUserMessageId]))
+        .toEqual([['turn', 'handoff_d'], ['unanswered', 'handoff_d']]);
+      expect((all[0]!.coalesced as { actionable: Payload[] }).actionable.map(item => item.clientUserMessageId))
+        .toEqual(['handoff_a', 'handoff_b', 'handoff_c']);
+      for (const input of ['a', 'b', 'c']) {
+        const entry = lookup(store, 'turn_quiet', `handoff_${input}`);
+        expect(entry).toMatchObject({ status: 'delivered', result: 'closed_unanswered', coalescedInto: carrier });
+        expect(entry).not.toHaveProperty('notice');
+      }
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('the enumeration is bounded and counts the rest', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(null);
+      const inputs = Array.from({ length: COALESCED_ACTIONABLE_LIMIT + 4 }, (_, index) => `n${index}`);
+      for (const input of inputs) await store.watch(thread, 'turn_large', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_large', 'completed', '', inputs.map(input => userItem(`wake_${input}`)));
+      const carrier = lookup(store, 'turn_large', `handoff_${inputs.at(-1)}`);
+      expect(carrier).toMatchObject({ status: 'pending', coalesced: { count: inputs.length, more: 3 } });
+      expect((carrier as { coalesced: { actionable: unknown[] } }).coalesced.actionable)
+        .toHaveLength(COALESCED_ACTIONABLE_LIMIT);
+      // The bounded record reloads.
+      await store.stop();
+      expect((await f.make(null)).list()).toHaveLength(inputs.length);
+    } finally { await f.cleanup(); }
+  }, 60_000);
+
+  test('a restart or a replayed turn end neither loses nor repeats the one return, and keeps the records', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.make(null);
+      for (const input of ['a', 'b', 'c']) await first.watch(thread, 'turn_restart', sender, `handoff_${input}`, `wake_${input}`);
+      const items = ['a', 'b', 'c'].map(input => userItem(`wake_${input}`));
+      await first.turnEnded(thread, 'turn_restart', 'completed', '', items);
+      await first.stop();
+      const carrier = outcomeReturnId(thread, 'turn_restart', 'handoff_c');
+      const stored = JSON.parse(await readFile(path.join(f.root, 'outcome-returns-2.json'), 'utf8')) as
+        { entries: Array<Record<string, unknown>> };
+      expect(stored.entries.map(entry => [entry.status, entry.coalescedInto ?? null, entry.result])).toEqual([
+        ['delivered', carrier, 'closed_unanswered'], ['delivered', carrier, 'closed_unanswered'],
+        ['pending', null, 'closed_unanswered']]);
+      const second = await f.make(0);
+      await second.turnEnded(thread, 'turn_restart', 'completed', '', items);
+      await second.deliverDue();
+      await second.turnEnded(thread, 'turn_restart', 'completed', '', items);
+      await second.watch(thread, 'turn_restart', sender, 'handoff_b', 'wake_b');
+      await second.deliverDue();
+      await second.stop();
+      const third = await f.make(0);
+      await third.deliverDue();
+      expect((await f.received()).map(payload => [(payload as Payload).kind, (payload as Payload).clientUserMessageId]))
+        .toEqual([['turn', 'handoff_c'], ['unanswered', 'handoff_c']]);
+      expect(third.list().map(entry => 'result' in entry ? entry.result : undefined))
+        .toEqual(['closed_unanswered', 'closed_unanswered', 'closed_unanswered']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a later input watched after the turn ended is carried by one unsent return', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(null);
+      await store.watch(thread, 'turn_late', sender, 'handoff_a', 'wake_a');
+      await store.watch(thread, 'turn_late', sender, 'handoff_b', 'wake_b');
+      await store.turnEnded(thread, 'turn_late', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      await store.watch(thread, 'turn_late', sender, 'handoff_c', 'wake_c');
+      const carrier = outcomeReturnId(thread, 'turn_late', 'handoff_c');
+      expect(store.list().map(entry => [entry.status, 'coalescedInto' in entry ? entry.coalescedInto : undefined]))
+        .toEqual([['delivered', carrier], ['delivered', carrier], ['pending', undefined]]);
+      expect(lookup(store, 'turn_late', 'handoff_c')).toMatchObject({ coalesced: { count: 3,
+        firstClientUserMessageId: 'handoff_a' } });
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('two senders in one turn each get one coalesced return', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_two', sender, 'handoff_a1', 'wake_a1');
+      await store.watch(thread, 'turn_two', secondSender, 'handoff_b1', 'wake_b1');
+      await store.watch(thread, 'turn_two', sender, 'handoff_a2', 'wake_a2');
+      await store.watch(thread, 'turn_two', secondSender, 'handoff_b2', 'wake_b2');
+      // The same computer from another thread is another sender.
+      const sameComputer = { computer: sender.computer, thread: 'other_thread' };
+      await store.watch(thread, 'turn_two', sameComputer, 'handoff_c1', 'wake_c1');
+      await store.turnEnded(thread, 'turn_two', 'completed', '', ['a1', 'b1', 'a2', 'b2', 'c1']
+        .map(input => userItem(`wake_${input}`)));
+      await store.deliverDue();
+      expect((await ofKind(f.received, 'turn')).map(payload => [payload.to, payload.clientUserMessageId,
+        (payload.coalesced as { count?: number } | undefined)?.count])).toEqual([
+        [sender, 'handoff_a2', 2], [secondSender, 'handoff_b2', 2], [sameComputer, 'handoff_c1', undefined]]);
+      expect((await ofKind(f.received, 'unanswered')).map(payload => payload.clientUserMessageId))
+        .toEqual(['handoff_a2', 'handoff_b2', 'handoff_c1']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a single input is unchanged', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_single', sender, 'handoff_single', 'wake_single');
+      await store.turnEnded(thread, 'turn_single', 'completed', '', [userItem('wake_single')]);
+      await store.deliverDue();
+      const returnId = outcomeReturnId(thread, 'turn_single', 'handoff_single');
+      expect(await f.received()).toEqual([
+        { version: 1, kind: 'turn', id: returnId, to: sender, from: { threadId: thread, turnId: 'turn_single' },
+          clientUserMessageId: 'handoff_single', outcome: 'completed', admission: 'started',
+          reply: 'no_separate_reply', summary: NO_SEPARATE_REPLY_SUMMARY },
+        expect.objectContaining({ kind: 'unanswered', returnId })]);
+      expect(store.list()[0]).not.toHaveProperty('coalesced');
+      expect(store.list()[0]).not.toHaveProperty('coalescedInto');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('the delivery of an outcome is still never watched', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_guard', sender, 'handoff_a', 'wake_a');
+      expect(await store.watch(thread, 'turn_guard', sender, `outcome-${outcomeReturnId(thread, 'turn_x', 'handoff_x')}`,
+        'wake_delivery')).toBe(true);
+      await store.turnEnded(thread, 'turn_guard', 'completed', '', [userItem('wake_a'), userItem('wake_delivery')]);
+      await store.deliverDue();
+      expect(store.list()).toHaveLength(1);
+      expect(await ofKind(f.received, 'turn')).toEqual([expect.not.objectContaining({ coalesced: expect.anything() })]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
 });
