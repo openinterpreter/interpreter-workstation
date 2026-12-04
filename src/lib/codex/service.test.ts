@@ -91,6 +91,17 @@ describe('bounded thread page', () => {
     assert.equal(listed && 'cursor' in listed, false);
   });
 
+  test('rejects a page whose next cursor is omitted rather than reporting the end', async () => {
+    for (const cursor of [{}, { nextCursor: undefined }, { nextCursor: 7 }]) {
+      const client = createFakeClient({
+        threadTurnsList: async () => ({ data: [{ ...createTurn('only', 'completed'), itemsView: 'full' } as v2.Turn],
+          backwardsCursor: null, ...cursor } as unknown as v2.ThreadTurnsListResponse),
+      }).client;
+      await assert.rejects(new CodexService(client).readThreadPage('thr_new', { limit: 24 }),
+        /Invalid native turn page/);
+    }
+  });
+
   test('rejects an oversized or summary page and a mismatched thread', async () => {
     const oversized = createFakeClient({
       threadTurnsList: async () => ({ data: [
