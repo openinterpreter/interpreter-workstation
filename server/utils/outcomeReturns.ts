@@ -64,7 +64,9 @@ export type OutcomeReturn = {
   /** Client ID of the input's user message item in the turn; absent on
    * entries recorded without it. */
   inputClientId?: string;
-  status: OutcomeReturnStatus;
+  /** `coalesced` only with `coalescedInto`: the entry has no delivery of its
+   * own, and its effective status is its carrier's (see `list`). */
+  status: OutcomeReturnStatus | 'coalesced';
   /** `usageLimited` only from the turn's structured error, never its text. */
   outcome?: TerminalOutcome;
   /** Set with the outcome; absent on entries resolved by earlier releases. */
@@ -74,9 +76,9 @@ export type OutcomeReturn = {
   result?: OutcomeResult;
   /** Delivery of the one unanswered notice of a `closed_unanswered` return. */
   notice?: UnansweredNotice;
-  /** The return of a later input of the same sender and turn that was sent
-   * in place of this one; set with status `delivered`. The entry keeps its own
-   * outcome, reply and result. */
+  /** The return of a later input of the same sender and turn that is sent
+   * in place of this one (its carrier); set with status `coalesced`. The entry
+   * keeps its own outcome, reply, result and summary. */
   coalescedInto?: string;
   /** On the return sent for several inputs of one sender in one turn. */
   coalesced?: CoalescedReturn;
@@ -155,10 +157,11 @@ export type GoalNoticeReturn = GoalNoticeReturnBase & (
   { sender: SubmissionSender; unrouted?: undefined; status: Exclude<OutcomeReturnStatus, 'watching'> } |
   { sender?: undefined; unrouted: GoalUnroutedReason; status: 'unrouted' });
 type StoredEntry = OutcomeReturn | GoalNoticeReturn | CreatedTurnReturn;
-/** What the visibility route exposes: never the summary text. */
-export type OutcomeReturnView = Pick<OutcomeReturn, 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
+/** What the visibility route exposes: never the summary text. A coalesced
+ * entry is listed with its carrier's status. */
+export type OutcomeReturnView = (Omit<Pick<OutcomeReturn, 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
   'clientUserMessageId' | 'outcome' | 'admission' | 'reply' | 'result' | 'notice' | 'coalescedInto' |
-  'coalesced' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
+  'coalesced' | 'attempts' | 'nextAttemptAt' | 'updatedAt'>, 'status'> & { status: OutcomeReturnStatus }) |
   Pick<CreatedTurnReturn, 'kind' | 'origin' | 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
     'outcome' | 'lastAgentMessageItemId' | 'result' | 'notice' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
   (Pick<GoalNoticeReturnBase, 'kind' | 'id' | 'threadId' | 'goal' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> &
@@ -572,11 +575,12 @@ function validEntry(value: unknown): value is StoredEntry {
     (entry.result === undefined || (entry.status !== 'watching' && RESULTS.includes(entry.result))) &&
     validNotice(entry) &&
     (entry.coalescedInto === undefined || (typeof entry.coalescedInto === 'string' &&
-      /^[0-9a-f]{64}$/.test(entry.coalescedInto) && entry.status === 'delivered' && entry.coalesced === undefined)) &&
+      /^[0-9a-f]{64}$/.test(entry.coalescedInto) && entry.coalesced === undefined)) &&
+    (entry.status === 'coalesced') === (entry.coalescedInto !== undefined) &&
     (entry.coalesced === undefined || validCoalesced(entry.coalesced)) &&
     (entry.id === outcomeReturnId(entry.threadId, entry.turnId, entry.clientUserMessageId) ||
       entry.id === earlierOutcomeReturnId(entry.threadId, entry.turnId)) &&
-    STATUSES.includes(entry.status) &&
+    (STATUSES.includes(entry.status as OutcomeReturnStatus) || entry.status === 'coalesced') &&
     (entry.outcome === undefined || [...OUTCOMES, 'usageLimited'].includes(entry.outcome)) &&
     (entry.summary === undefined || typeof entry.summary === 'string') &&
     Number.isInteger(entry.attempts) && entry.attempts >= 0 &&
@@ -862,8 +866,8 @@ export class OutcomeReturns {
    * and latest request IDs of that group, and every earlier one whose own
    * result needs follow-through (bounded, with a count of the rest). Each
    * earlier entry keeps its own outcome, admission, reply, result and summary,
-   * and is marked delivered through that return in the same write, so a
-   * restart never sends it; a pending unanswered notice of it is dropped,
+   * and is marked `coalesced` into that return in the same write, so a
+   * restart never sends it; its effective status follows that return's; a pending unanswered notice of it is dropped,
    * since the grouped return names it. Inputs of different senders are never
    * grouped; a return already sent is never regrouped. */
   private coalesceSenderInputs(threadId: string, turnId: string, at: string): void {
@@ -873,7 +877,7 @@ export class OutcomeReturns {
     const bySender = new Map<string, OutcomeReturn[]>();
     for (const entry of ofTurn) {
       // Not sent yet: pending, or delivered only through a return still pending.
-      if (!unsent.has(entry.id) && !(entry.coalescedInto && unsent.has(entry.coalescedInto))) continue;
+      if (!unsent.has(entry.id) && !(entry.status === 'coalesced' && unsent.has(entry.coalescedInto!))) continue;
       // A reply of its own is always sent on its own return.
       if (entry.reply !== 'no_separate_reply' && entry.reply !== 'unknown') continue;
       const key = JSON.stringify([entry.sender.computer, entry.sender.thread ?? null]);
@@ -885,7 +889,7 @@ export class OutcomeReturns {
       if (!earlier.length) continue;
       for (const entry of earlier) {
         if (entry.coalescedInto === carrier.id) continue;
-        entry.status = 'delivered';
+        entry.status = 'coalesced';
         entry.coalescedInto = carrier.id;
         delete entry.coalesced;
         delete entry.nextAttemptAt;
@@ -1058,7 +1062,7 @@ export class OutcomeReturns {
       const { id, attempts, nextAttemptAt, updatedAt } = entry;
       if (entry.kind === undefined) {
         return { id, threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender },
-          clientUserMessageId: entry.clientUserMessageId, status: entry.status, outcome: entry.outcome, admission: entry.admission, reply: entry.reply,
+          clientUserMessageId: entry.clientUserMessageId, status: this.effectiveStatus(entry), outcome: entry.outcome, admission: entry.admission, reply: entry.reply,
           ...(entry.result !== undefined && { result: entry.result }),
           ...(entry.notice !== undefined && { notice: { ...entry.notice } }),
           ...(entry.coalescedInto !== undefined && { coalescedInto: entry.coalescedInto }),
@@ -1078,11 +1082,30 @@ export class OutcomeReturns {
     });
   }
 
+  /** A coalesced entry has no delivery of its own: it is delivered only once
+   * its carrier is, failed once its carrier finally failed (it is never sent
+   * again), and pending until then. A carrier that is no longer stored (never
+   * dropped before its coalesced entries, which are older) gives `failed`,
+   * since no receipt can be shown. */
+  private effectiveStatus(entry: OutcomeReturn): OutcomeReturnStatus {
+    if (entry.status !== 'coalesced') return entry.status;
+    const carrier = this.entries.find(item => item.id === entry.coalescedInto);
+    if (!carrier || carrier.kind !== undefined || carrier.status === 'failed') return 'failed';
+    return carrier.status === 'delivered' ? 'delivered' : 'pending';
+  }
+
+  /** True while an entry still owes delivery of its return or its notice; a
+   * coalesced entry while its carrier does. */
+  private owesDelivery(entry: StoredEntry): boolean {
+    if (entry.kind === undefined && entry.status === 'coalesced') return this.effectiveStatus(entry) === 'pending';
+    return owesDelivery(entry);
+  }
+
   /** Drop the oldest delivered, failed or unrouted entry that owes no
    * unanswered notice while the store is full. */
   private makeRoom(): boolean {
     while (this.entries.length >= OUTCOME_RETURN_LIMIT) {
-      const index = this.entries.findIndex(entry => !owesDelivery(entry));
+      const index = this.entries.findIndex(entry => !this.owesDelivery(entry));
       if (index < 0) {
         if (!this.refusalLogged) {
           console.error('[Outcome returns] Store is full of undelivered outcomes; new outcomes are not recorded.');

@@ -8,6 +8,7 @@ import {
   CREATED_WATCH_MAX_AGE_MS,
   GOAL_ASSIGNER_LIMIT,
   NO_SEPARATE_REPLY_SUMMARY,
+  OUTCOME_MAX_ATTEMPTS,
   OUTCOME_RETURN_LIMIT,
   UNKNOWN_REPLY_SUMMARY,
   OUTCOME_SUMMARY_LIMIT,
@@ -1604,7 +1605,7 @@ describe('one return per sender per turn', () => {
       const stored = JSON.parse(await readFile(path.join(f.root, 'outcome-returns-2.json'), 'utf8')) as
         { entries: Array<Record<string, unknown>> };
       expect(stored.entries.map(entry => [entry.status, entry.coalescedInto ?? null, entry.result])).toEqual([
-        ['delivered', carrier, 'closed_unanswered'], ['delivered', carrier, 'closed_unanswered'],
+        ['coalesced', carrier, 'closed_unanswered'], ['coalesced', carrier, 'closed_unanswered'],
         ['pending', null, 'closed_unanswered']]);
       const second = await f.make(0);
       await second.turnEnded(thread, 'turn_restart', 'completed', '', items);
@@ -1632,7 +1633,7 @@ describe('one return per sender per turn', () => {
       await store.watch(thread, 'turn_late', sender, 'handoff_c', 'wake_c');
       const carrier = outcomeReturnId(thread, 'turn_late', 'handoff_c');
       expect(store.list().map(entry => [entry.status, 'coalescedInto' in entry ? entry.coalescedInto : undefined]))
-        .toEqual([['delivered', carrier], ['delivered', carrier], ['pending', undefined]]);
+        .toEqual([['pending', carrier], ['pending', carrier], ['pending', undefined]]);
       expect(lookup(store, 'turn_late', 'handoff_c')).toMatchObject({ coalesced: { count: 3,
         firstClientUserMessageId: 'handoff_a' } });
     } finally { await f.cleanup(); }
@@ -1677,6 +1678,57 @@ describe('one return per sender per turn', () => {
       expect(store.list()[0]).not.toHaveProperty('coalescedInto');
     } finally { await f.cleanup(); }
   }, 30_000);
+
+  test('a coalesced entry reads pending until its carrier is sent, then delivered, across a restart', async () => {
+    const f = await fixture();
+    try {
+      // No command yet: the turn ends and is grouped, nothing is sent.
+      const first = await f.make(null);
+      for (const input of ['a', 'b', 'c']) await first.watch(thread, 'turn_dep', sender, `handoff_${input}`, `wake_${input}`);
+      await first.turnEnded(thread, 'turn_dep', 'failed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      const carrier = outcomeReturnId(thread, 'turn_dep', 'handoff_c');
+      const statuses = (store: OutcomeReturns) => ['a', 'b', 'c'].map(input => lookup(store, 'turn_dep', `handoff_${input}`)?.status);
+      expect(statuses(first)).toEqual(['pending', 'pending', 'pending']);
+      expect(lookup(first, 'turn_dep', 'handoff_a')).toMatchObject({ coalescedInto: carrier, result: 'failed' });
+      await first.stop();
+      // Restarted between grouping and dispatch: the dependency holds and only the carrier is sent, once.
+      const second = await f.make(0);
+      expect(statuses(second)).toEqual(['pending', 'pending', 'pending']);
+      await second.deliverDue();
+      await second.deliverDue();
+      expect(statuses(second)).toEqual(['delivered', 'delivered', 'delivered']);
+      await second.stop();
+      const third = await f.make(0);
+      await third.turnEnded(thread, 'turn_dep', 'failed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      await third.deliverDue();
+      expect((await f.received()).map(payload => (payload as Payload).id)).toEqual([carrier]);
+      expect(statuses(third)).toEqual(['delivered', 'delivered', 'delivered']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a carrier that gives up makes its coalesced entries failed, never delivered or sent', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0, { command: JSON.stringify([path.join(f.root, 'missing-command')]) });
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_gives_up', sender, `handoff_${input}`, `wake_${input}`);
+      // A failed turn: the inputs have no reply and owe no unanswered notice.
+      await store.turnEnded(thread, 'turn_gives_up', 'failed', '', [userItem('wake_a'), userItem('wake_b')]);
+      const status = (input: string) => lookup(store, 'turn_gives_up', `handoff_${input}`)?.status;
+      for (let attempt = 0; attempt < OUTCOME_MAX_ATTEMPTS; attempt++) {
+        await store.deliverDue();
+        expect(status('a')).toBe(attempt + 1 < OUTCOME_MAX_ATTEMPTS ? 'pending' : 'failed');
+        f.advance(16 * 60_000);
+      }
+      expect([status('a'), status('b')]).toEqual(['failed', 'failed']);
+      expect(lookup(store, 'turn_gives_up', 'handoff_a')).toMatchObject({ attempts: 0,
+        coalescedInto: outcomeReturnId(thread, 'turn_gives_up', 'handoff_b') });
+      await store.stop();
+      const restarted = await f.make(0);
+      await restarted.deliverDue();
+      expect(await f.received()).toEqual([]);
+      expect(lookup(restarted, 'turn_gives_up', 'handoff_a')?.status).toBe('failed');
+    } finally { await f.cleanup(); }
+  }, 60_000);
 
   test('the delivery of an outcome is still never watched', async () => {
     const f = await fixture();
