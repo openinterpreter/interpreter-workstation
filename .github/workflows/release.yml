@@ -46,7 +46,7 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::expected_sha must be a full 40-character lowercase hex commit; got '$EXPECTED_SHA'."
+            echo "::error::expected_sha must be a full 40-character lowercase hex commit (got ${#EXPECTED_SHA} characters)."
             exit 1
           fi
           if [[ "$GITHUB_REF" != refs/heads/main ]]; then

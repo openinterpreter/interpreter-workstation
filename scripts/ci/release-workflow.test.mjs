@@ -138,6 +138,11 @@ test('release dispatch is bound to an exact expected main commit', () => {
   assert.match(firstStep, /"\$GITHUB_REF" != refs\/heads\/main/);
   assert.match(firstStep, /"\$GITHUB_SHA" != "\$EXPECTED_SHA"/);
   assert.match(firstStep, /exit 1/);
+  // The malformed-input branch must not echo the untrusted raw value into the log.
+  const malformed = firstStep.match(/if \[\[ ! "\$EXPECTED_SHA" =~ [^\n]*\n([\s\S]*?)\n\s*fi\n/)?.[1];
+  assert.ok(malformed, 'authorize has no malformed expected_sha branch');
+  assert.match(malformed, /::error::expected_sha must be a full 40-character lowercase hex commit/);
+  assert.doesNotMatch(malformed.replaceAll('${#EXPECTED_SHA}', ''), /EXPECTED_SHA/);
   // The input is passed through env, never interpolated into the script.
   assert.doesNotMatch(firstStep.split('run: |')[1] ?? '', /\$\{\{/);
 });
