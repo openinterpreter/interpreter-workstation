@@ -7,6 +7,7 @@ import test from 'node:test';
 import { macUnpackedDirectory } from './mac-unpacked-directory.mjs';
 
 const workflow = await readFile('.github/workflows/release.yml', 'utf8');
+const ciWorkflow = await readFile('.github/workflows/ci.yml', 'utf8');
 const signedTestWorkflow = await readFile('.github/workflows/signed-macos-test-build.yml', 'utf8');
 const electronBuilderConfig = await readFile('electron-builder.yml', 'utf8');
 const publishedVerifier = await readFile('scripts/ci/verify-published-release.mjs', 'utf8');
@@ -208,11 +209,17 @@ test('partial publication requires verified current-run Windows and Linux jobs, 
   }
   assert.equal((publish.match(/if: steps\.platforms\.outputs\.mode == 'all'/g) ?? []).length, 2);
   assert.match(publish, /test ! -e release\/latest-mac\.yml/);
-  assert.match(publish, /previous macOS release remains in place pending Apple notarization/);
+  assert.match(publish, /previous macOS release remains in place; the macOS build is unavailable for this release/);
+  assert.doesNotMatch(publish, /previous macOS release remains in place pending Apple notarization/);
   assert.match(publish, /--notes-file release\/RELEASE_NOTES\.md --draft=false --latest/);
   assert.match(publishedVerifier, /mode === 'all' \|\| mode === 'windows-linux'/);
   assert.match(publishedVerifier, /if \(mode === 'all'\) expectedManifestFiles\['latest-mac\.yml'\]/);
   assert.match(publishedVerifier, /Partial release unexpectedly includes macOS package/);
+});
+
+test('review CI exercises macOS outcome and release mode regressions', () => {
+  assert.match(ciWorkflow, /node --test scripts\/ci\/release-platform-mode\.test\.mjs/);
+  assert.match(ciWorkflow, /node --test scripts\/ci\/write-macos-outcome\.test\.mjs/);
 });
 
 test('a new dispatch refuses a published tag; an exact-run publish can resume only matching assets', () => {

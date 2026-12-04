@@ -358,7 +358,7 @@ jobs:
             printf 'Official Interpreter build from [%s@%s](%s/%s/commit/%s).\n\n' \
               "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
             if [[ "$RELEASE_PLATFORM_MODE" == windows-linux ]]; then
-              printf '**Windows and Linux only.** macOS v%s is not published or available for update; the previous macOS release remains in place pending Apple notarization.\n\n' "$RELEASE_VERSION"
+              printf '**Windows and Linux only.** macOS v%s is not published or available for update; the previous macOS release remains in place; the macOS build is unavailable for this release.\n\n' "$RELEASE_VERSION"
             fi
             cat RELEASE_NOTES.md
             cat <<'EOF'
