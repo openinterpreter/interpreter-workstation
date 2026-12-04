@@ -1500,18 +1500,19 @@ describe('one return per sender per turn', () => {
       expect(lookup(store, 'turn_mixed', 'handoff_b')).toMatchObject({ status: 'delivered', admission: 'steered',
         reply: 'own_reply', result: 'delivered', coalescedInto: carrier });
       expect(lookup(store, 'turn_mixed', 'handoff_c')).toMatchObject({ status: 'delivered', result: 'delivered' });
-      // The earlier answered input's own reply stays in its record, found by request ID, though never sent.
-      const earlier = store.list().find(entry => 'clientUserMessageId' in entry &&
-        entry.clientUserMessageId === 'handoff_b');
-      expect(earlier).toMatchObject({ summary: 'MARKER_B.', coalescedInto: carrier });
-      expect(lookup(store, 'turn_mixed', 'handoff_a')).toMatchObject({ summary: NO_SEPARATE_REPLY_SUMMARY });
-      // Only the carrier was sent; a sent return's text is not listed.
+      // Only the carrier was sent.
       expect(turns.map(payload => payload.id)).toEqual([carrier]);
-      expect(lookup(store, 'turn_mixed', 'handoff_c')).not.toHaveProperty('summary');
+      // The listing is metadata only: no reply text of any entry, coalesced or not.
+      expect(store.list().map(entry => 'summary' in entry)).toEqual([false, false, false]);
+      expect(JSON.stringify(store.list())).not.toMatch(/MARKER_|no separate reply/);
+      // The earlier inputs' own summaries stay in their durable records, across a restart.
       await store.stop();
+      const stored = JSON.parse(await readFile(path.join(f.root, 'outcome-returns-2.json'), 'utf8')) as
+        { entries: Array<Record<string, unknown>> };
+      expect(stored.entries.map(entry => [entry.clientUserMessageId, entry.summary ?? null])).toEqual([
+        ['handoff_a', NO_SEPARATE_REPLY_SUMMARY], ['handoff_b', 'MARKER_B.'], ['handoff_c', null]]);
       const restarted = await f.make(null);
-      expect(restarted.list().find(entry => entry.id === outcomeReturnId(thread, 'turn_mixed', 'handoff_b')))
-        .toMatchObject({ summary: 'MARKER_B.', reply: 'own_reply' });
+      expect(JSON.stringify(restarted.list())).not.toMatch(/MARKER_/);
     } finally { await f.cleanup(); }
   }, 30_000);
 
