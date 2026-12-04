@@ -1460,9 +1460,11 @@ export function getAgentServiceTierConfig(
 
 const NATIVE_THREAD_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
+// The native contract ends a list with an explicit `nextCursor: null`; an
+// omitted cursor is not evidence the list ended, so it is not a valid page.
 function isNativeThreadListPage(page: unknown): page is v2.ThreadListResponse {
   if (!isRecord(page) || !Array.isArray(page.data)) return false;
-  return page.nextCursor === null || page.nextCursor === undefined || typeof page.nextCursor === 'string';
+  return page.nextCursor === null || typeof page.nextCursor === 'string';
 }
 
 router.get('/threads', async (req: Request, res: Response) => {
@@ -1503,7 +1505,8 @@ router.get('/threads', async (req: Request, res: Response) => {
       if (remaining < 1) throw new NativeCustodyPhaseError('thread_list', 'deadline');
       const page: unknown = await getCodexService()
         .listThreads({ ...params, ...(useStateDbOnly ? { useStateDbOnly: true } : {}) }, remaining);
-      // A page without a data array is a failed read, not an empty list.
+      // A page without a data array or an explicit cursor is a failed read,
+      // not an empty list.
       if (!isNativeThreadListPage(page)) throw new NativeCustodyPhaseError('thread_list', 'native_unavailable');
       return page;
     };
