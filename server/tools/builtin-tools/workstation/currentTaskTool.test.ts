@@ -132,6 +132,67 @@ describe('same-thread bounded current task tool', () => {
     expect(JSON.stringify(result)).not.toContain('PRIVATE');
   });
 
+  test('a newly admitted turn during terminal status never leaves a stale current-turn receipt', async () => {
+    let reads = 0;
+    const result = await readCurrentTaskForCaller(owner, async () => {
+      reads++;
+      return reads === 1 ? saved : { ...saved, turns: [
+        ...saved.turns, { ...saved.turns[saved.turns.length - 1], id: 'successor-turn' },
+      ] };
+    }, 3_000, {
+      list: async () => ({ data: [terminalOwner], nextCursor: null }),
+      status: async () => exited,
+    });
+    expect(reads).toBe(2);
+    expect(parse(result)).toEqual({ available: false, category: 'observation_unavailable' });
+  });
+
+  test('a changed turn status or missing readback stays unavailable after a positive terminal status', async () => {
+    let reads = 0;
+    const changed = await readCurrentTaskForCaller(owner, async () => {
+      reads++;
+      return reads === 1 ? saved : { ...saved, turns: [
+        ...saved.turns.slice(0, -1),
+        { ...saved.turns[saved.turns.length - 1], status: 'completed' },
+      ] } as v2.Thread;
+    }, 3_000, {
+      list: async () => ({ data: [terminalOwner], nextCursor: null }),
+      status: async () => exited,
+    });
+    expect(parse(changed)).toEqual({ available: false, category: 'observation_unavailable' });
+    let late!: (value: v2.Thread) => void;
+    reads = 0;
+    const timeout = await readCurrentTaskForCaller(owner, async () => {
+      reads++;
+      return reads === 1 ? saved : new Promise<v2.Thread>(resolve => { late = resolve; });
+    }, 5, {
+      list: async () => ({ data: [terminalOwner], nextCursor: null }),
+      status: async () => exited,
+    });
+    expect(parse(timeout)).toEqual({ available: false, category: 'observation_unavailable' });
+    late(saved);
+    await Promise.resolve();
+    expect(parse(timeout).available).toBe(false);
+  });
+
+  test('a newer saved command in the same turn cannot retain the older terminal as current', async () => {
+    let reads = 0;
+    const result = await readCurrentTaskForCaller(owner, async () => {
+      reads++;
+      if (reads === 1) return saved;
+      return { ...saved, turns: [...saved.turns.slice(0, -1), {
+        ...saved.turns[saved.turns.length - 1], items: [
+          ...saved.turns[saved.turns.length - 1].items,
+          { type: 'commandExecution', id: 'new-command', status: 'inProgress' },
+        ],
+      }] } as v2.Thread;
+    }, 3_000, {
+      list: async () => ({ data: [terminalOwner], nextCursor: null }),
+      status: async () => exited,
+    });
+    expect(parse(result)).toEqual({ available: false, category: 'observation_unavailable' });
+  });
+
   test('production-style not-loaded items still join the exact native owner without saved command text', async () => {
     const bounded = { ...saved, turns: [
       { id: 'current-turn', status: 'inProgress', startedAt: 100, completedAt: null,
