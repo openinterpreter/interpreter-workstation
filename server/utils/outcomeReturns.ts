@@ -157,7 +157,7 @@ export type GoalNoticeReturn = GoalNoticeReturnBase & (
 type StoredEntry = OutcomeReturn | GoalNoticeReturn | CreatedTurnReturn;
 /** What the visibility route exposes: never the summary text. */
 export type OutcomeReturnView = Pick<OutcomeReturn, 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
-  'clientUserMessageId' | 'outcome' | 'admission' | 'reply' | 'result' | 'notice' | 'coalescedInto' |
+  'clientUserMessageId' | 'outcome' | 'admission' | 'reply' | 'result' | 'notice' | 'coalescedInto' | 'summary' |
   'coalesced' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
   Pick<CreatedTurnReturn, 'kind' | 'origin' | 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
     'outcome' | 'lastAgentMessageItemId' | 'result' | 'notice' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
@@ -858,7 +858,8 @@ export class OutcomeReturns {
    * return is sent; it carries the count, the first and latest request IDs,
    * and every earlier input whose own result needs follow-through (bounded,
    * with a count of the rest). Each earlier entry keeps its own outcome, reply
-   * and result, and is marked delivered through that return in the same
+   * and result, and its own summary (never sent; listed by the route), and
+   * is marked delivered through that return in the same
    * write, so a restart never sends it; a pending unanswered notice of it is
    * dropped, since the coalesced return names it. Inputs of different senders
    * are never grouped; a return already sent is never regrouped. */
@@ -883,7 +884,6 @@ export class OutcomeReturns {
         entry.coalescedInto = carrier.id;
         delete entry.coalesced;
         delete entry.nextAttemptAt;
-        delete entry.summary;
         if (entry.notice?.status === 'pending') delete entry.notice;
         entry.updatedAt = at;
       }
@@ -1057,6 +1057,8 @@ export class OutcomeReturns {
           ...(entry.result !== undefined && { result: entry.result }),
           ...(entry.notice !== undefined && { notice: { ...entry.notice } }),
           ...(entry.coalescedInto !== undefined && { coalescedInto: entry.coalescedInto }),
+          // Never sent, so the route is the only reader of a coalesced input's own reply.
+          ...(entry.coalescedInto !== undefined && entry.summary !== undefined && { summary: entry.summary }),
           ...(entry.coalesced !== undefined && { coalesced: structuredClone(entry.coalesced) }),
           attempts, nextAttemptAt, updatedAt };
       }

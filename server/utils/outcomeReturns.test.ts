@@ -1500,6 +1500,18 @@ describe('one return per sender per turn', () => {
       expect(lookup(store, 'turn_mixed', 'handoff_b')).toMatchObject({ status: 'delivered', admission: 'steered',
         reply: 'own_reply', result: 'delivered', coalescedInto: carrier });
       expect(lookup(store, 'turn_mixed', 'handoff_c')).toMatchObject({ status: 'delivered', result: 'delivered' });
+      // The earlier answered input's own reply stays in its record, found by request ID, though never sent.
+      const earlier = store.list().find(entry => 'clientUserMessageId' in entry &&
+        entry.clientUserMessageId === 'handoff_b');
+      expect(earlier).toMatchObject({ summary: 'MARKER_B.', coalescedInto: carrier });
+      expect(lookup(store, 'turn_mixed', 'handoff_a')).toMatchObject({ summary: NO_SEPARATE_REPLY_SUMMARY });
+      // Only the carrier was sent; a sent return's text is not listed.
+      expect(turns.map(payload => payload.id)).toEqual([carrier]);
+      expect(lookup(store, 'turn_mixed', 'handoff_c')).not.toHaveProperty('summary');
+      await store.stop();
+      const restarted = await f.make(null);
+      expect(restarted.list().find(entry => entry.id === outcomeReturnId(thread, 'turn_mixed', 'handoff_b')))
+        .toMatchObject({ summary: 'MARKER_B.', reply: 'own_reply' });
     } finally { await f.cleanup(); }
   }, 30_000);
 
