@@ -495,6 +495,76 @@ describe('outcome returns', () => {
     } finally { await f.cleanup(); }
   });
 
+  test('a legacy assigner record is adopted once, by the first Goal ID at its time, and survives restart', async () => {
+    const f = await fixture();
+    try {
+      const original = { computer: 'first-host', thread: 'first_thread' };
+      const later = { computer: 'second-host', thread: 'second_thread' };
+      const idA = '11111111-2222-4333-8444-555555555555';
+      const idB = '11111111-2222-4333-8444-666666666666';
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const store = await f.make(null);
+      await store.watch(thread, 'turn_a', original, 'handoff_a');
+      expect(await store.bindGoalAssigner(thread, 10, 'turn_a')).toMatchObject({ sender: original });
+      await store.watch(thread, 'turn_b', later, 'handoff_b');
+      // An admitted input may look the Goal up by ID before it is observed; that read adopts nothing.
+      expect(store.existingGoalAssigner(thread, 10, idA)).toMatchObject({ sender: original });
+      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners[0].goalId).toBeUndefined();
+      // The first ID seen at that time adopts it, even in the later sender's turn.
+      expect(await store.bindGoalAssigner(thread, 10, 'turn_b', idA)).toEqual({ threadId: thread, goalCreatedAt: 10,
+        goalId: idA, sender: original, source: 'turn' });
+      // A distinct Goal created in the same second binds on its own.
+      expect(await store.bindGoalAssigner(thread, 10, 'turn_b', idB)).toEqual({ threadId: thread, goalCreatedAt: 10,
+        goalId: idB, sender: later, source: 'turn' });
+      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toHaveLength(2);
+      await store.stop();
+      const restarted = await f.make(null);
+      expect(await restarted.bindGoalAssigner(thread, 10, null, idA)).toMatchObject({ goalId: idA, sender: original });
+      expect(await restarted.bindGoalAssigner(thread, 10, null, idB)).toMatchObject({ goalId: idB, sender: later });
+      expect(restarted.existingGoalAssigner(thread, 10, idA)).toMatchObject({ sender: original });
+      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toHaveLength(2);
+    } finally { await f.cleanup(); }
+  });
+
+  test('an unrouted ID record beside a legacy sender is repaired on load, durably and once', async () => {
+    const f = await fixture();
+    try {
+      const original = { computer: 'first-host', thread: 'first_thread' };
+      const kept = { computer: 'kept-host', thread: 'kept_thread' };
+      const idA = '11111111-2222-4333-8444-555555555555';
+      const idB = '11111111-2222-4333-8444-666666666666';
+      const other = '00000000-0000-4000-8000-000000000002';
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const store = await f.make(null);
+      await store.watch(thread, 'turn_a', original, 'handoff_a');
+      await store.stop();
+      const state = JSON.parse(await readFile(file, 'utf8'));
+      await writeFile(file, JSON.stringify({ ...state, goalAssigners: [
+        { threadId: thread, goalCreatedAt: 10, sender: original, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: 10, goalId: idA, unrouted: 'ambiguous_assigner' },
+        // Same second, observed after: never takes the legacy sender.
+        { threadId: thread, goalCreatedAt: 10, goalId: idB, unrouted: 'ambiguous_assigner' },
+        // An ID record with a sender is never overwritten.
+        { threadId: other, goalCreatedAt: 20, sender: original, source: 'sole_sender' },
+        { threadId: other, goalCreatedAt: 20, goalId: idA, sender: kept, source: 'turn' },
+      ] }));
+      const expected = [
+        { threadId: thread, goalCreatedAt: 10, goalId: idA, sender: original, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: 10, goalId: idB, unrouted: 'ambiguous_assigner' },
+        { threadId: other, goalCreatedAt: 20, sender: original, source: 'sole_sender' },
+        { threadId: other, goalCreatedAt: 20, goalId: idA, sender: kept, source: 'turn' },
+      ];
+      for (let start = 0; start < 2; start++) {
+        const loaded = await f.make(null);
+        expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toEqual(expected);
+        expect(await loaded.bindGoalAssigner(thread, 10, null, idA)).toMatchObject({ sender: original });
+        expect(await loaded.bindGoalAssigner(thread, 10, null, idB)).toMatchObject({ unrouted: 'ambiguous_assigner' });
+        expect(await loaded.bindGoalAssigner(other, 20, null, idA)).toMatchObject({ sender: kept });
+        await loaded.stop();
+      }
+    } finally { await f.cleanup(); }
+  });
+
   test('assigner records are bounded, oldest dropped first, and validated on load', async () => {
     const f = await fixture();
     try {

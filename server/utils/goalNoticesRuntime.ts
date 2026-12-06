@@ -27,14 +27,14 @@ export function startGoalNotices(): void {
       await readyOutcomeReturns();
       return outcomeReturns.bindGoalAssigner(threadId, goalCreatedAt, turnId, goalId);
     },
-    lastNotice: async threadId => { await readyOutcomeReturns(); return outcomeReturns.lastGoalNotice(threadId); },
+    lastNotice: async threadId => {
+      await readyOutcomeReturns();
+      const last = outcomeReturns.lastGoalNotice(threadId);
+      return last && (outcomeReturns.lastGoalNoticeUnrouted(threadId) ? { ...last, unrouted: true } : last);
+    },
     record: async (threadId, route, notice, options) => {
       await readyOutcomeReturns();
       await outcomeReturns.noticeGoal(threadId, route, notice, options);
-    },
-    recentSenders: async (threadId, limit) => {
-      await readyOutcomeReturns();
-      return outcomeReturns.recentThreadedSenders(threadId, limit);
     },
     // Bounded, and never reconnects the runtime; an old runtime has no revision.
     readRevision: async threadId => {
