@@ -110,7 +110,11 @@ sends that notice without reading custody. Before exhaustion, a readable
 custody clears the record; after the terminal notice the record stays, no
 further read is made, and the input remains delivered as it was. Usage-limited
 Goals are found again at startup from threads with wake sources or recent
-senders. Each poll and attempt is logged with a `[usage-resume]` prefix.
+senders. Each poll and attempt is logged with a `[usage-resume]` prefix; a
+poll counts `limited` (Goals seen `usageLimited`) apart from `other` (threads
+tracked only because a turn failed on the limit), and every thread no longer
+tracked is logged once as `dropped` with its reason (for example
+`goal=blocked`, `goal=cleared`, `goal=none`).
 
 ### Notices to the agent that assigned the work
 
@@ -123,11 +127,14 @@ Goal, when the Goal is first observed: the one sender with a thread among the
 inputs of the turn in which the Goal appeared, otherwise the thread's only
 sender with a thread. Later senders to the thread never replace it. When no
 sender named a thread, or several did, the Goal is unrouted: its notices are
-recorded and listed but not delivered. The exception is a usage limit, which
-stops every agent of the account at once: when several senders named a thread,
-the `usageLimited` notice and the following `active` notice go to each of the
-three most recent of them. A Goal on a thread that never received attributed
-work is not reported.
+recorded and listed but not delivered, whatever the status: a recent sender is
+not entitled to a thread's Goal status by having written to it. A record bound
+before Goal IDs were stored is kept for the Goal, with its sender, only when
+the Goal was created before 2026-11-18, before any release could bind an
+assigner; otherwise that Goal is unrouted. A Goal first seen more than 15
+minutes after its creation is not bound from the thread's senders (see
+[Thread wake sources](wake-sources.md#goal-notices)). A Goal on a thread that
+never received attributed work is not reported.
 
 A change must stay settled for 25 seconds, so a flapping Goal produces at most
 one notice per settled state. A model-capacity block that the automatic resume

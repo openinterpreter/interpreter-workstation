@@ -12,7 +12,9 @@ import type { SubmissionSender } from './nativeSubmissionJournal';
  *
  * Each Goal's assigner is bound once, the first time the Goal is observed, and
  * later senders to the thread never replace it. A Goal whose assigner cannot
- * be determined gets unrouted notices, recorded but never delivered.
+ * be determined gets unrouted notices, recorded and listed but never
+ * delivered: being a recent sender to a thread does not entitle an agent to
+ * that thread's Goal status, and entitlement cannot be checked from here.
  *
  * A change must stay settled for a short delay before it counts, so a Goal
  * that flips back and forth produces at most one notice per settled state. A
@@ -31,8 +33,6 @@ const RECONCILE_CONCURRENCY = 5;
 const TRACKED_THREAD_LIMIT = 1_000;
 const FAILED_TURNS_KEPT = 4;
 const STOPPED: ReadonlySet<GoalNoticeStatus> = new Set(['paused', 'blocked', 'usageLimited', 'budgetLimited']);
-/** A usage-limit stop with an ambiguous assigner goes to at most this many recent senders. */
-export const AMBIGUOUS_USAGE_NOTICE_RECIPIENTS = 3;
 
 /** The native Goal fields a notice uses. */
 export type ObservedGoal = { status: GoalNoticeStatus; createdAt: number; updatedAt: number; goalId?: string };
@@ -45,14 +45,14 @@ export type GoalNoticesDeps = {
    * null for a thread with no recorded attributed input. */
   bindAssigner(threadId: string, goalCreatedAt: number, turnId: string | null,
     goalId?: string): Promise<GoalAssigner | null>;
-  /** The last notice recorded for the thread, or null. */
-  lastNotice(threadId: string): Promise<GoalNotice | null>;
+  /** The last notice recorded for the thread, or null; `unrouted` when it was
+   * recorded without a recipient. */
+  lastNotice(threadId: string): Promise<(GoalNotice & { unrouted?: boolean }) | null>;
   /** Durably queue a notice for delivery to the assigner, or record it unrouted.
-   * `perRecipient` gives each of several recipients of one change its own entry. */
+   * `perRecipient` gives each of several recipients of one change its own entry.
+   * False when the store is full of undelivered entries and refused it. */
   record(threadId: string, route: { sender: SubmissionSender } | { unrouted: GoalUnroutedReason },
-    notice: GoalNotice, options?: { perRecipient?: boolean }): Promise<void>;
-  /** The thread's most recent distinct senders that named a thread, newest first. */
-  recentSenders?(threadId: string, limit: number): Promise<SubmissionSender[]>;
+    notice: GoalNotice, options?: { perRecipient?: boolean }): Promise<boolean | void>;
   /** The thread's current native Goal identity and revisions; may throw. */
   readRevision(threadId: string): Promise<{ createdAt: number; revision: ThreadGoalRevision } | null>;
   /** The automatic capacity resume's view of the thread. */
@@ -244,7 +244,7 @@ export class GoalNotices {
             ? capacity?.state === 'exhausted' && capacity.outcome === 'unconfirmed'
               ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
             : 'unknown' }, null, () => !this.stopped && !this.threads.has(threadId),
-          terminalCapacity)); }
+          terminalCapacity, true)); }
         catch (error) { this.deps.log(`[goal-notices] failed threadId=${threadId} error=${String(error)}`); }
       }
     };
@@ -339,7 +339,7 @@ export class GoalNotices {
 
   private async decide(threadId: string, goal: ObservedGoal, cause: { reason: GoalNoticeReason;
     from?: GoalNoticeStatus }, turnId: string | null, current: () => boolean = () => true,
-    requireIdentity = false): Promise<void> {
+    requireIdentity = false, startup = false): Promise<void> {
     if (requireIdentity && !goal.goalId) {
       const autoResume = this.deps.autoResumeState(threadId);
       const expected = autoResume?.state === 'exhausted' ? autoResume.expected : undefined;
@@ -356,32 +356,37 @@ export class GoalNotices {
     const assigner = await this.deps.bindAssigner(threadId, goal.createdAt, turnId, goal.goalId);
     if (!assigner || this.stopped || !current()) return;
     const last = await this.deps.lastNotice(threadId);
-    const due = goalNoticeDue({ ...goal, reason: cause.reason }, last);
+    // At startup only, a Goal that is blocked now and whose block was last
+    // recorded unrouted (an assigner lost before the legacy record was
+    // adopted) is told once to the assigner it now resolves to. Only for the
+    // same native Goal: the last notice and the current Goal must carry the
+    // same Goal ID, since another Goal of the same second shares the
+    // creation time. Recorded per recipient, so its ID differs from the
+    // unrouted entry's and the routed entry becomes the last notice; nothing
+    // older is replayed.
+    const renotice = startup && goal.status === 'blocked' && !!last?.unrouted && last.status === 'blocked' &&
+      last.createdAt === goal.createdAt && last.goalId !== undefined && last.goalId === goal.goalId &&
+      'sender' in assigner;
+    const due = renotice || goalNoticeDue({ ...goal, reason: cause.reason }, last);
     if (!due || this.stopped || !current()) return;
     const notice: GoalNotice = { status: goal.status, reason: cause.reason, createdAt: goal.createdAt,
       updatedAt: goal.updatedAt, ...(cause.from && cause.from !== goal.status && { previousStatus: cause.from }),
       ...await this.identity(threadId, goal) };
     if (requireIdentity && !notice.goalId) return;
     if (this.stopped || !current()) return;
-    // A usage limit stops every agent on the account at once and nothing in
-    // the thread resumes it, so its stop (and the later resume) is not left
-    // undelivered when several senders could have assigned the Goal: each of
-    // the few most recent ones is told.
-    if ('unrouted' in assigner && assigner.unrouted === 'ambiguous_assigner' && this.deps.recentSenders &&
-        (goal.status === 'usageLimited' || (goal.status === 'active' && last?.status === 'usageLimited'))) {
-      const senders = await this.deps.recentSenders(threadId, AMBIGUOUS_USAGE_NOTICE_RECIPIENTS);
-      if (this.stopped || !current()) return;
-      if (senders.length) {
-        for (const sender of senders) await this.deps.record(threadId, { sender }, notice, { perRecipient: true });
-        this.deps.log(`[goal-notices] ambiguous assigner threadId=${threadId} status=${goal.status} ` +
-          `reason=${cause.reason} recipients=${senders.length}`);
-        return;
-      }
+    const refused = () => this.deps.log(`[goal-notices] not recorded threadId=${threadId} status=${goal.status} ` +
+      `reason=${cause.reason} cause=store_full`);
+    if ('unrouted' in assigner) {
+      if (await this.deps.record(threadId, assigner, notice) === false) return refused();
+      this.deps.log(`[goal-notices] unrouted threadId=${threadId} status=${goal.status} reason=${assigner.unrouted} ` +
+        'delivery=none listed=outcome-returns');
+      return;
     }
-    await this.deps.record(threadId, assigner, notice);
-    this.deps.log('unrouted' in assigner
-      ? `[goal-notices] unrouted threadId=${threadId} status=${goal.status} reason=${assigner.unrouted}`
-      : `[goal-notices] queued threadId=${threadId} status=${goal.status} reason=${cause.reason}`);
+    if (await this.deps.record(threadId, assigner, notice, renotice ? { perRecipient: true } : undefined) === false) {
+      return refused();
+    }
+    this.deps.log(`[goal-notices] queued threadId=${threadId} status=${goal.status} reason=${cause.reason}` +
+      (renotice ? ' renotice=last-unrouted' : ''));
   }
 
   /** The native Goal identity and revisions, only when the read shows this

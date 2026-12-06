@@ -155,7 +155,8 @@ async function noticeGoalInput(admission: GoalInputAdmission, goal: NonNullable<
   revision: ThreadGoalRevision, reason: GoalNoticeReason, updatedAt = goal.updatedAt,
   stoppedStatus: StoppedStatus = 'blocked', custody?: CustodyNotice): Promise<void> {
   await readyOutcomeReturns();
-  const assigner = outcomeReturns.existingGoalAssigner(admission.threadId, goal.createdAt);
+  const assigner = outcomeReturns.existingGoalAssigner(admission.threadId, goal.createdAt,
+    revision.goalId);
   const inputId = createHash('sha256').update(JSON.stringify([
     admission.threadId, admission.sourceId, admission.eventId,
   ])).digest('hex');

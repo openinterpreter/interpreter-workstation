@@ -98,6 +98,9 @@ export type UsageLimitResumeDeps = {
 type Entry = {
   /** The Goal is usage-limited as far as last observed. */
   limited: boolean;
+  /** The Goal itself was seen `usageLimited`, not only a turn failing on the
+   * limit (that Goal may be blocked, paused or have none). Statistics only. */
+  goalLimited: boolean;
   /** When this episode was first observed; older Goals go first. */
   since: number;
   /** Resume attempts in this episode. */
@@ -139,14 +142,14 @@ export class UsageLimitResume {
     if (!threadId) return;
     if (method === 'thread/goal/updated') {
       const status = (params?.goal as { status?: unknown } | undefined)?.status;
-      if (status === 'usageLimited') this.markLimited(threadId);
+      if (status === 'usageLimited') this.markLimited(threadId, true);
       // Resumed by this module or anyone else. Keep the episode, so a turn
       // that fails on the limit again continues the backoff.
       else if (status === 'active') { const entry = this.entries.get(threadId); if (entry) entry.limited = false; }
-      else this.entries.delete(threadId);
+      else this.drop(threadId, `goal=${typeof status === 'string' ? status : 'unknown'}`);
       return;
     }
-    if (method === 'thread/goal/cleared') { this.entries.delete(threadId); return; }
+    if (method === 'thread/goal/cleared') { this.drop(threadId, 'goal=cleared'); return; }
     if (method === 'turn/completed') {
       const turn = params?.turn as { status?: unknown; error?: unknown } | undefined;
       if (turn?.status === 'completed') {
@@ -155,23 +158,35 @@ export class UsageLimitResume {
         // that Goal is due on the next tick whatever the usage read says.
         const entry = this.entries.get(threadId);
         if (entry?.limited) { entry.attempts = 0; entry.nextAttemptAt = this.deps.now(); }
-        else this.entries.delete(threadId);
+        else this.drop(threadId, 'turn=completed');
       }
       // The Goal update normally follows; a thread without a Goal is dropped
       // on the next tick's read.
-      else if (turn?.status === 'failed' && isUsageLimitError(turn.error)) this.markLimited(threadId);
+      else if (turn?.status === 'failed' && isUsageLimitError(turn.error)) this.markLimited(threadId, false);
     }
   }
 
-  private markLimited(threadId: string): void {
+  private markLimited(threadId: string, goalLimited: boolean): void {
     const entry = this.entries.get(threadId);
-    if (entry) { entry.limited = true; return; }
+    if (entry) { entry.limited = true; entry.goalLimited ||= goalLimited; return; }
     if (this.entries.size >= TRACKED_LIMIT) {
-      for (const [id, candidate] of this.entries) if (!candidate.limited) { this.entries.delete(id); break; }
+      for (const [id, candidate] of this.entries) if (!candidate.limited) { this.drop(id, 'capacity'); break; }
       if (this.entries.size >= TRACKED_LIMIT) return;
     }
     const now = this.deps.now();
-    this.entries.set(threadId, { limited: true, since: now, attempts: 0, nextAttemptAt: now + usageResumeBackoffMs(0) });
+    this.entries.set(threadId, { limited: true, goalLimited, since: now, attempts: 0,
+      nextAttemptAt: now + usageResumeBackoffMs(0) });
+  }
+
+  /** Stop tracking a thread, with one line saying why. */
+  private drop(threadId: string, reason: string): void {
+    if (this.entries.delete(threadId)) this.deps.log(`[usage-resume] dropped threadId=${threadId} ${reason}`);
+  }
+
+  /** Usage-limited Goals, and threads that only had a turn fail on the limit. */
+  private counts(limited: Array<[string, Entry]>): string {
+    const goals = limited.filter(([, entry]) => entry.goalLimited).length;
+    return `limited=${goals} other=${limited.length - goals}`;
   }
 
   /** Read once: threads whose Goal was already usage-limited at startup. */
@@ -188,7 +203,7 @@ export class UsageLimitResume {
         const threadId = threads[next++]!;
         if (this.entries.has(threadId)) continue;
         try {
-          if ((await this.deps.readRevision(threadId))?.status === 'usageLimited') { this.markLimited(threadId); found++; }
+          if ((await this.deps.readRevision(threadId))?.status === 'usageLimited') { this.markLimited(threadId, true); found++; }
         } catch { /* An unreadable Goal is not guessed; a live notification still tracks it. */ }
       }
     };
@@ -209,7 +224,7 @@ export class UsageLimitResume {
       catch { allowance = 'unknown'; }
       const now = this.deps.now();
       if (allowance === 'exhausted') {
-        this.deps.log(`[usage-resume] waiting limited=${limited.length} allowance=exhausted`);
+        this.deps.log(`[usage-resume] waiting ${this.counts(limited)} allowance=exhausted`);
         return;
       }
       const due = limited.filter(([, entry]) =>
@@ -218,7 +233,7 @@ export class UsageLimitResume {
       due.sort(([a, x], [b, y]) => Number(this.deps.pendingInputs(b) > 0) - Number(this.deps.pendingInputs(a) > 0) ||
         x.since - y.since || (a < b ? -1 : a > b ? 1 : 0));
       if (!due.length) return;
-      this.deps.log(`[usage-resume] tick limited=${limited.length} due=${due.length} allowance=${allowance} ` +
+      this.deps.log(`[usage-resume] tick ${this.counts(limited)} due=${due.length} allowance=${allowance} ` +
         `step=${this.step}`);
       for (const [threadId, entry] of due.slice(0, this.step)) {
         if (this.stopped) return;
@@ -237,11 +252,12 @@ export class UsageLimitResume {
       return;
     }
     if (this.entries.get(threadId) !== entry) return;
-    if (!revision) { this.entries.delete(threadId); return; }
+    if (!revision) { this.drop(threadId, 'goal=none'); return; }
     if (revision.status !== 'usageLimited') {
-      if (revision.status === 'active') entry.limited = false; else this.entries.delete(threadId);
+      if (revision.status === 'active') entry.limited = false; else this.drop(threadId, `goal=${revision.status}`);
       return;
     }
+    entry.goalLimited = true;
     entry.attempts += 1;
     entry.nextAttemptAt = now + usageResumeBackoffMs(entry.attempts);
     try {
