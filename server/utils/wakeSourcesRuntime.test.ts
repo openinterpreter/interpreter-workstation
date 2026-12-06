@@ -28,6 +28,17 @@ afterEach(() => {
 const GOAL_BLOCKED = { goalId: '00000000-0000-4000-8000-0000000000a1', status: 'blocked' as const,
   missionRevision: 2, lifecycleRevision: 3 };
 
+/** Loaded without a caller: the scoped policy, never the inherited environment. */
+function expectScopedWithoutCaller(configs: Array<Record<string, unknown> | null | undefined>) {
+  expect(configs).toHaveLength(1);
+  expect(configs[0]?.mcp_servers).toEqual({});
+  const policy = configs[0]?.shell_environment_policy as { inherit: string; set: Record<string, string> };
+  expect(policy.inherit).toBe('core');
+  for (const key of [INTERPRETER_CALLER_TOKEN_ENV, INTERPRETER_CLI_PATH_ENV, INTERPRETER_CLI_SERVER_CONNECTION_ENV]) {
+    expect(key in policy.set).toBe(false);
+  }
+}
+
 function nativeService(threadId: string, status: 'notLoaded' | 'idle', options: {
   loadedThreadIds?: string[];
 } = {}) {
@@ -44,6 +55,10 @@ function nativeService(threadId: string, status: 'notLoaded' | 'idle', options: 
     threadList: async () => ({ data: [{ id: threadId }], nextCursor: null }),
     resumeThread: async (id: string, _provider: unknown, _model: unknown, _cwd: unknown,
       config?: Record<string, unknown> | null) => {
+      // Like the runtime, a loaded thread refuses a new shell policy and keeps its environment.
+      if (status !== 'notLoaded' && config?.shell_environment_policy) {
+        throw new Error('loaded thread may only rotate existing shell environment values');
+      }
       resumeConfigs.push(config);
       return id;
     },
@@ -407,7 +422,9 @@ describe('native wake on a saved thread that is not loaded', () => {
     const threadId = crypto.randomUUID();
     const native = nativeService(threadId, 'idle');
     expect(await startWakeThreadTurn(threadId, 'wake', native.service)).toBe('native-turn');
-    expect(native.resumeConfigs).toEqual([{ mcp_servers: {} }]);
+    // It refused the scoped policy; no resume is repeated without one.
+    expect(native.resumeConfigs).toEqual([]);
+    expect(native.startedTurns()).toBe(1);
     expect(agentTabManager.getBindingForThread(threadId)).toBeUndefined();
   });
 
@@ -512,7 +529,7 @@ describe('Goal resume by exact revision on a saved thread that is not loaded', (
 
     expect((await native.service.resumeThreadGoalWithRevision(threadId, GOAL_BLOCKED)).continuation)
       .toBe('loaded');
-    expect(native.resumeConfigs).toEqual([{ mcp_servers: {} }]);
+    expectScopedWithoutCaller(native.resumeConfigs);
     expect(agentTabManager.getBindingForThread(threadId)?.callerToken).toBe(callerToken);
     expect(warnings).toContain(`[Unloaded thread carrier] ${JSON.stringify({ threadId,
       carrier: 'not_given', cause: 'carrier_refused' })}`);
@@ -540,7 +557,7 @@ describe('Goal resume by exact revision on a saved thread that is not loaded', (
 
         expect((await native.service.resumeThreadGoalWithRevision(threadId, GOAL_BLOCKED)).continuation)
           .toBe('loaded');
-        expect(native.resumeConfigs).toEqual([{ mcp_servers: {} }]);
+        expectScopedWithoutCaller(native.resumeConfigs);
         expect(agentTabManager.getBindingForThread(threadId)).toBeUndefined();
         expect(listNativeCallerScopesForThread(threadId, dataDir)).toHaveLength(2);
         expect(warnings).toContain(`[Unloaded thread carrier] ${JSON.stringify({ threadId,
@@ -577,7 +594,7 @@ describe('Goal resume by exact revision on a saved thread that is not loaded', (
 
           expect((await native.service.resumeThreadGoalWithRevision(threadId, GOAL_BLOCKED)).continuation)
             .toBe('loaded');
-          expect(native.resumeConfigs).toEqual([{ mcp_servers: {} }]);
+          expectScopedWithoutCaller(native.resumeConfigs);
           expect(agentTabManager.getBindingForThread(threadId)).toBeUndefined();
           expect(listNativeCallerScopesForThread(threadId, dataDir)).toHaveLength(2);
           expect(warnings).toContain(`[Unloaded thread carrier] ${JSON.stringify({ threadId,

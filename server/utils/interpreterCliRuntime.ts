@@ -1,3 +1,4 @@
+import { HOST_ONLY_SHELL_EXCLUDES } from './hostOnlyEnvironment';
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +22,8 @@ export type InterpreterCliShellEnvironmentPolicyInherit = 'core' | 'all';
 export type InterpreterCliShellEnvironmentPolicy = {
   inherit: InterpreterCliShellEnvironmentPolicyInherit;
   ignore_default_excludes?: boolean;
+  /** Runtime exclude patterns; present whenever `inherit` is `all`. */
+  exclude?: string[];
   set: Record<string, string>;
 };
 
@@ -3373,10 +3376,28 @@ export function buildInterpreterCliShellEnvironmentPolicy(
     return Boolean(value && value.trim());
   }) ? 'all' : 'core';
 
-  return {
-    inherit,
-    set,
-  };
+  // A machine-run shell inherits the whole service environment on purpose,
+  // but never the host's own operator and access credentials.
+  return inherit === 'all'
+    ? { inherit, exclude: [...HOST_ONLY_SHELL_EXCLUDES], set }
+    : { inherit, set };
+}
+
+/** The shell policy of a thread loaded without its app CLI caller: exactly
+ * the carrier policy (same inheritance, exclusions, PATH, shell init, runtime
+ * home and forwarded provider variables) without the caller token, CLI path
+ * and server connection. */
+export function buildScopedShellEnvironmentPolicy(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  workspacePath?: string,
+): InterpreterCliShellEnvironmentPolicy {
+  const carrier = buildInterpreterCliShellEnvironmentPolicy('', env, platform, workspacePath);
+  const removed = new Set([INTERPRETER_CALLER_TOKEN_ENV, INTERPRETER_CLI_PATH_ENV,
+    INTERPRETER_CLI_SERVER_CONNECTION_ENV]);
+  const set = Object.fromEntries(Object.entries(carrier.set)
+    .filter(([key]) => !removed.has(key.toUpperCase())));
+  return { ...carrier, set };
 }
 
 export function materializeInterpreterCliLauncher(
