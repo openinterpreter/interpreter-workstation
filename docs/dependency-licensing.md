@@ -86,79 +86,54 @@ Audit exception (added 2026-11-17):
   release is published. Check the registry at every release; review on
   2026-12-01 and every two weeks after that while it remains.
 
-Audit exception (added 2026-12-02):
+Audit exception (tar, revised 2026-12-06):
 
-- `GHSA-25mm-r35j-6hgm` (tar `>=7.5.22 <8.0.0`: synchronous stream
-  extraction, `x({ sync: true })` without `file` or a direct `UnpackSync`,
-  never ends after a failing entry) is listed in
-  `pnpm.auditConfig.ignoreGhsas` of the root package. The only fix is tar 8,
-  which removes Node.js streams and the `sync` option; the dependents
-  (node-gyp, app-builder-lib, onnxruntime-node's install script,
-  `@openai/agents-core`) still require tar 7 and pipe Node.js streams into
-  it, so an override to tar 8 would break native rebuilds and packaging.
-- No dependent reaches the affected path: node-gyp and app-builder-lib use
-  the async `extract`/`create` on Node.js headers, Electron downloads and the
-  packaged app; onnxruntime-node's install script is not run
-  (`ignoredBuiltDependencies`) and uses async `t`; `@openai/agents-core`
-  only encodes `Header`/`Pax`. The application source does not import tar.
-- Remove the entry when node-gyp, app-builder-lib and the other dependents
-  move to tar 8, or when a fixed 7.x release appears. Review with the
-  picomatch entry.
-
-Audit exception (added 2026-12-02, tar extraction advisories):
-
-- `GHSA-98v3-7xjr-fg83`, `GHSA-3wwj-8j6r-q339`, `GHSA-4pf9-5fpx-xmr6`,
-  `GHSA-6wwr-g865-f46r`, `GHSA-gvrf-jx37-rjv5`, `GHSA-hqgx-p3r3-2cfg`,
-  `GHSA-jmj2-9c5q-vw73` and `GHSA-mhqm-9wj8-w7r4` (tar 7 symlink
-  containment escapes and an extraction deadlock in async `tar.x`) are
-  listed in `pnpm.auditConfig.ignoreGhsas` of the root package. Like
-  `GHSA-25mm-r35j-6hgm`, they are fixed only in tar 8, which the dependents
-  cannot use yet.
-- Every dependent that extracts with tar reads only archives from a fixed
-  upstream origin whose contents the build already trusts to compile or to
-  run, so an escape during extraction gives nothing beyond what the archive
-  already has:
-  - node-gyp, run by `@electron/rebuild` and by package build scripts,
-    extracts the Node.js or Electron header tarball from nodejs.org or
-    electronjs.org/headers (no `dist-url` or `--tarball` override is set).
-    Those headers are compiled into the native modules.
-  - app-builder-lib extracts electron-builder toolsets (7-Zip, AppImage,
-    NSIS, wine and others) from the electron-builder-binaries GitHub
-    releases, checked against checksums pinned in app-builder-lib (no
-    mirror, custom binary or `electronDownload` override is configured).
-    Those tools are executed during packaging. Its `tar.create` packs only
-    our own build output.
-  - onnxruntime-node's install script is the only one that reads tar, and
-    it never runs: the package is in `ignoredBuiltDependencies`, so pnpm
-    skips it in CI and local installs, and packaging uses
-    `npmRebuild: false`.
-  - `@openai/agents-core` only encodes `Header` and `Pax` blocks; it never
-    extracts.
-- The application source does not import tar and never extracts a tar
-  archive from user-supplied or network input.
-- The same reasoning covers tar 7 advisories about parsing malicious
-  archives (PAX and GNU header handling, NUL truncation, size validation,
-  zstd detection, path-reservation exhaustion), published on 2026-12-02
-  and fixed only in tar 8: `GHSA-ph3c-p786-j4rp`, `GHSA-72fp-85cc-g945`,
-  `GHSA-7c32-79xj-j3jp`, `GHSA-ffhw-4r4q-5cwv`, `GHSA-mpg7-vg3p-wc3m`,
-  `GHSA-qv2w-fc3h-pm27`, `GHSA-rgjp-p5j7-w36x` and `GHSA-wpwg-r92p-fjjh`.
-  Every archive the dependents read comes from the trusted origins above.
-  A later tar 7 advisory of the same kind may be added on the same grounds
-  after the consumer list above is checked again; any advisory that a
-  trusted archive could not trigger alone, or any new consumer, needs its
-  own review.
-- Added 2026-12-03 under the rule above, after re-checking the consumer
-  list (lockfile unchanged since the original exception):
-  `GHSA-9hmx-4f52-v64x` (decompression buffered without backpressure;
-  zero-size entries queue without bound) and `GHSA-xm6h-2993-3ch9`
-  (quadratic memory in path reservations via deep symlink linkpaths). Both
-  are resource exhaustion on a malicious archive, fixed only in tar 8; the
-  dependents read only the trusted-origin archives listed above.
-- Remove these entries together with `GHSA-25mm-r35j-6hgm` when node-gyp,
-  app-builder-lib and the other dependents move to tar 8. Review with the
-  picomatch entry.
-- These, the picomatch entry and `GHSA-25mm-r35j-6hgm` are the only ignored
-  advisories. Every other finding at high or above still fails CI.
+- The root `pnpm.overrides` sets `"tar@<8.0.2": "8.1.3"`, so
+  app-builder-lib, `@openai/agents-core` and onnxruntime-node resolve the
+  patched tar 8. The scoped override `"node-gyp>tar": "7.5.24"` keeps
+  node-gyp, and only node-gyp, on the newest tar 7 release. tar 8 is a new
+  API without Node.js streams: node-gyp downloads the header tarball and
+  pipes it into `tar.extract({ strip, cwd, filter, onwarn })`
+  (`node-gyp/lib/install.js:234` in node-gyp 12.4.0). With tar 8 that call
+  returns a rejected promise ("extract needs input or file") instead of a
+  writable stream, so a header download on a clean cache fails. The latest
+  node-gyp release, 13.1.0, still depends on tar 7.
+- These tar 7 advisories are listed in `pnpm.auditConfig.ignoreGhsas` of
+  the root package, and each is reported only for tar 7.5.24 under
+  node-gyp: `GHSA-25mm-r35j-6hgm`, `GHSA-98v3-7xjr-fg83`,
+  `GHSA-3wwj-8j6r-q339`, `GHSA-4pf9-5fpx-xmr6`, `GHSA-6wwr-g865-f46r`,
+  `GHSA-gvrf-jx37-rjv5`, `GHSA-hqgx-p3r3-2cfg`, `GHSA-jmj2-9c5q-vw73`,
+  `GHSA-mhqm-9wj8-w7r4`, `GHSA-72fp-85cc-g945`, `GHSA-7c32-79xj-j3jp`,
+  `GHSA-ffhw-4r4q-5cwv`, `GHSA-mpg7-vg3p-wc3m`, `GHSA-qv2w-fc3h-pm27`,
+  `GHSA-rgjp-p5j7-w36x`, `GHSA-wpwg-r92p-fjjh`, `GHSA-9hmx-4f52-v64x`,
+  `GHSA-xm6h-2993-3ch9` and `GHSA-9239-v992-p74f`. They cover symlink
+  containment escapes, malicious-header parsing and resource exhaustion
+  while extracting, and are fixed only in tar 8 (`GHSA-7c32-79xj-j3jp` in
+  8.0.2). `GHSA-ph3c-p786-j4rp` is fixed in 7.5.24 and is no longer ignored.
+- The single path is node-gyp > tar 7.5.24, at build time only. node-gyp
+  runs when `@electron/rebuild` rebuilds native modules (the local
+  `postinstall`; CI sets `CI` and skips it, and packaging uses
+  `npmRebuild: false`). It extracts only the Node.js or Electron header
+  tarball, fetched over HTTPS from nodejs.org or electronjs.org/headers (no
+  `dist-url` or `--tarball` override is configured), and those headers are
+  compiled into the native modules anyway. node-gyp hashes the tarball as
+  it streams (`lib/install.js:229`) and compares the hash with
+  `SHASUMS256.txt` from the same release (`lib/install.js:272-276`). The
+  check runs after extraction and uses the same origin, so it catches
+  corruption, not a compromised origin. The Windows CI and release jobs use
+  a separately installed global node-gyp, which this override does not
+  change.
+- onnxruntime-node now resolves tar 8. Its install script (`res.pipe(tar.t(...))`
+  in `script/install.js`) does not work with tar 8, but it never runs:
+  the package is in `ignoredBuiltDependencies` and not in
+  `onlyBuiltDependencies`, so pnpm skips it. Keep it that way while tar 8 is
+  forced. app-builder-lib (`create` with `file`, `extract` with `file`) and
+  `@openai/agents-core` (`Header` and `Pax` encoding) were checked against
+  tar 8.1.3. The application source does not import tar.
+- Remove the scoped override and these ignored advisories when a node-gyp
+  release supports tar >= 8.0.2. Review with the picomatch entry.
+- These and the picomatch entry are the only ignored advisories. Every
+  other finding at high or above still fails CI.
 
 This file records engineering findings, not legal advice. Enterprise release
 owners should make and document the final distribution decision.
