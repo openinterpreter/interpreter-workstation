@@ -8,13 +8,15 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LEGACY_ASSIGNER_PROOF_BEFORE } from './utils/outcomeReturns';
 
 const WORKER_THREAD = '00000000-0000-4000-8000-0000000000a1';
 const WORKER_THREAD_2 = '00000000-0000-4000-8000-0000000000a2';
 const ORIGINAL = '00000000-0000-4000-8000-0000000000c1';
 const SECOND = '00000000-0000-4000-8000-0000000000c2';
 const UNGRANTED = '00000000-0000-4000-8000-0000000000c3';
+/** A Goal created before any release could bind an assigner. */
+const OLD_GOAL = 1_700_000_000;
+const OLD_GOAL_ID = '11111111-2222-4333-8444-0000000000b0';
 const WAKE_TOKEN = 'fixture-wake-token-0123456789abcdef';
 
 type Host = { base: string; home: string; child: Bun.Subprocess; log: string };
@@ -139,9 +141,9 @@ async function cluster(options: { duplicate?: boolean; command?: boolean } = {})
       return admitted.turnId!;
     },
     goal: async (status: string, turnId: string | null = null, withGoalId = true, workerThread = WORKER_THREAD,
-      createdAt?: number) => {
+      createdAt?: number, goalId?: string) => {
       expect((await post(worker.host, '/fixture/goal', { threadId: workerThread, status, turnId, withGoalId,
-        ...(createdAt !== undefined && { createdAt }) })).status)
+        ...(createdAt !== undefined && { createdAt }), ...(goalId && { goalId }) })).status)
         .toBe(200);
     },
     turnEnded: async (turnId: string, status: string) => {
@@ -161,6 +163,16 @@ async function cluster(options: { duplicate?: boolean; command?: boolean } = {})
     restartWorker: async (command = true) => {
       await stop(worker.host);
       worker.host = await start(workerHome, [WORKER_THREAD, WORKER_THREAD_2], workerEnv(command));
+    },
+    /** Replace the worker's assigner records while it is stopped, as an earlier release left them. */
+    seedAssigners: async (records: unknown[]) => {
+      await stop(worker.host);
+      const found = Bun.spawnSync(['find', workerHome, '-name', 'outcome-returns-2.json']).stdout.toString()
+        .trim().split('\n').filter(Boolean);
+      expect(found).toHaveLength(1);
+      const state = JSON.parse(readFileSync(found[0]!, 'utf8'));
+      writeFileSync(found[0]!, JSON.stringify({ ...state, goalAssigners: records }));
+      worker.host = await start(workerHome, [WORKER_THREAD, WORKER_THREAD_2], workerEnv(true));
     },
   };
 }
@@ -205,18 +217,33 @@ describe('Goal notices between two hosts', () => {
 
   test('(b) an assigner bound before Goal IDs is kept when the Goal is seen with its ID', async () => {
     const c = await cluster();
-    const first = await c.assign(ORIGINAL, 'assign-original-2');
-    // An earlier runtime reported the Goal without its native ID.
-    await c.goal('active', first, false);
-    // Its binding (a record without a Goal ID) is written as the Goal is observed.
-    await Bun.sleep(1_000);
-    await c.restartWorker();
+    await c.assign(ORIGINAL, 'assign-original-2');
+    // A long-lived Goal, created before Goal IDs were stored, legacy-bound to its original assigner.
+    await c.seedAssigners([{ threadId: WORKER_THREAD, goalCreatedAt: OLD_GOAL,
+      sender: { computer: 'caller-host', thread: ORIGINAL }, source: 'turn' }]);
     const second = await c.assign(SECOND, 'assign-second-2');
-    await c.goal('blocked', second);
+    await c.goal('blocked', second, true, WORKER_THREAD, OLD_GOAL);
     const inputs = await delivered(c, 1);
     expect(inputs.map(input => input.threadId)).toEqual([ORIGINAL]);
     expect((await c.goalEntries()).map(entry => [entry.status, entry.sender?.thread]))
       .toEqual([['delivered', ORIGINAL]]);
+  }, TEST_MS);
+
+  test('(g) an ID record bound later to another sender is repaired to the original assigner', async () => {
+    const c = await cluster();
+    await c.assign(ORIGINAL, 'assign-original-7');
+    const second = await c.assign(SECOND, 'assign-second-7');
+    // The live 01a1d5cf shape: the legacy record names the original assigner,
+    // the ID record was later bound to the second sender.
+    await c.seedAssigners([
+      { threadId: WORKER_THREAD, goalCreatedAt: OLD_GOAL, sender: { computer: 'caller-host', thread: ORIGINAL },
+        source: 'sole_sender' },
+      { threadId: WORKER_THREAD, goalCreatedAt: OLD_GOAL, goalId: OLD_GOAL_ID,
+        sender: { computer: 'caller-host', thread: SECOND }, source: 'sole_sender' }]);
+    await c.goal('blocked', second, true, WORKER_THREAD, OLD_GOAL, OLD_GOAL_ID);
+    const inputs = await delivered(c, 1);
+    expect(inputs.map(input => input.threadId)).toEqual([ORIGINAL]);
+    expect(c.relayed().filter(item => item.kind === 'goal').map(item => item.to.thread)).toEqual([ORIGINAL]);
   }, TEST_MS);
 
   test('(c) a notice recorded before a restart is delivered once after it', async () => {
@@ -285,8 +312,8 @@ describe('Goal notices between two hosts', () => {
   test('(f) a legacy record that cannot be shown to be this Goal\'s is not used: unrouted, listed, nothing sent', async () => {
     const c = await cluster();
     const first = await c.assign(ORIGINAL, 'assign-original-6');
-    // A Goal created after assigners existed, bound by a runtime without Goal IDs.
-    await c.goal('active', first, false, WORKER_THREAD, LEGACY_ASSIGNER_PROOF_BEFORE + 86_400);
+    // A Goal created now (after assigners existed), bound by a runtime without Goal IDs.
+    await c.goal('active', first, false);
     await Bun.sleep(1_000);
     await c.restartWorker();
     const second = await c.assign(SECOND, 'assign-second-6');

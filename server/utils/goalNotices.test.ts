@@ -26,7 +26,10 @@ import {
 const thread = '00000000-0000-4000-8000-000000000001';
 const sender: SubmissionSender = { computer: 'peer-host', thread: 'origin_thread' };
 const OBJECTIVE = 'Process every item in the confidential manifest';
-const CREATED = 1_700_000_000;
+/** Goals are seen as they are created, so a binding from senders is in time. */
+const CREATED = Math.floor(Date.now() / 1000) - 30;
+/** A Goal created before any release could bind an assigner (legacy records). */
+const OLD = 1_700_000_000;
 const GOAL_ID = '11111111-2222-4333-8444-555555555555';
 
 type Timer = { at: number; callback: () => void; cleared: boolean };
@@ -75,13 +78,13 @@ function harness(options: { sender?: SubmissionSender | null; settleMs?: number;
       return [...recorded].reverse().find(item => item.threadId === threadId)?.notice ?? null;
     },
     record: async (threadId, assigner, notice, recordOptions) => {
-      if (store) { await store.noticeGoal(threadId, assigner, notice, recordOptions); return; }
+      if (store) return store.noticeGoal(threadId, assigner, notice, recordOptions);
       recorded.push('sender' in assigner ? { threadId, sender: assigner.sender, notice }
         : { threadId, unrouted: assigner.unrouted, notice });
     },
-    readRevision: async () => {
+    readRevision: async threadId => {
       const read = options.revisionRead ? await options.revisionRead(revision) : revision;
-      return read && { createdAt: CREATED, revision: read };
+      return read && { createdAt: goals.get(threadId)?.createdAt ?? CREATED, revision: read };
     },
     autoResumeState: threadId => autoResume.get(threadId) ?? null,
     refreshAutoResumeIdentity: async threadId => { await options.refreshTerminal?.(threadId, autoResume); },
@@ -108,11 +111,11 @@ function harness(options: { sender?: SubmissionSender | null; settleMs?: number;
       await flush();
     },
     /** A native Goal update; objective text is present, as on the wire. */
-    goal: (status: string, turnId: string | null = null, threadId = thread, goalId?: string) => {
+    goal: (status: string, turnId: string | null = null, threadId = thread, goalId?: string, createdAt = CREATED) => {
       updatedAt += 1;
       send('thread/goal/updated', { threadId, turnId, ...(goalId && { goalId }),
         goal: { threadId, objective: OBJECTIVE, status, tokenBudget: null, tokensUsed: 10, timeUsedSeconds: 5,
-          createdAt: CREATED, updatedAt } });
+          createdAt, updatedAt } });
     },
     failedTurn: (turnId: string, threadId = thread) =>
       send('turn/completed', { threadId, turn: { id: turnId, status: 'failed', items: [],
@@ -659,22 +662,22 @@ describe('goal notices with the outcome-return store', () => {
       await first.watch(thread, 'turn_1', original, 'handoff_1');
       await first.stop();
       // As written by a release before Goal IDs were stored.
-      await rewriteAssigners(root, [{ threadId: thread, goalCreatedAt: CREATED, sender: original, source: 'sole_sender' }]);
+      await rewriteAssigners(root, [{ threadId: thread, goalCreatedAt: OLD, sender: original, source: 'sole_sender' }]);
       const store = new OutcomeReturns({ root, recheckMs: 0 });
       await store.initialize();
       try {
         // A second sender arrives; the Goal is now seen with its native ID.
         await store.watch(thread, 'turn_2', { computer: 'other-host', thread: 'other_thread' }, 'handoff_2');
         const h = harness({ store });
-        h.goal('active', null, thread, GOAL_ID);
-        h.goal('blocked', null, thread, GOAL_ID);
+        h.goal('active', null, thread, GOAL_ID, OLD);
+        h.goal('blocked', null, thread, GOAL_ID, OLD);
         await h.advance(GOAL_NOTICE_SETTLE_MS);
         await waitFor(() => goalEntries(store).length >= 1);
         const entries = goalEntries(store);
         expect(entries.map(entry => [entry.goal.status, entry.status, 'sender' in entry && entry.sender]))
           .toEqual([['blocked', 'pending', original]]);
         const state = JSON.parse(await readFile(path.join(root, 'outcome-returns-2.json'), 'utf8'));
-        expect(state.goalAssigners).toEqual([{ threadId: thread, goalCreatedAt: CREATED, goalId: GOAL_ID,
+        expect(state.goalAssigners).toEqual([{ threadId: thread, goalCreatedAt: OLD, goalId: GOAL_ID,
           sender: original, source: 'sole_sender' }]);
       } finally { await store.stop(); }
     } finally { await rm(root, { recursive: true, force: true }); }
@@ -690,13 +693,13 @@ describe('goal notices with the outcome-return store', () => {
       await first.watch(thread, 'turn_2', { computer: 'other-host', thread: 'other_thread' }, 'handoff_2');
       await first.stop();
       await rewriteAssigners(root, [
-        { threadId: thread, goalCreatedAt: CREATED, sender: original, source: 'sole_sender' },
-        { threadId: thread, goalCreatedAt: CREATED, goalId: GOAL_ID, unrouted: 'ambiguous_assigner' }]);
+        { threadId: thread, goalCreatedAt: OLD, sender: original, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: OLD, goalId: GOAL_ID, unrouted: 'ambiguous_assigner' }]);
       const store = new OutcomeReturns({ root, recheckMs: 0 });
       await store.initialize();
       try {
         const h = harness({ store });
-        h.goal('blocked', null, thread, GOAL_ID);
+        h.goal('blocked', null, thread, GOAL_ID, OLD);
         await h.advance(GOAL_NOTICE_SETTLE_MS);
         await waitFor(() => goalEntries(store).length >= 1);
         expect(goalEntries(store).map(entry => [entry.status, 'sender' in entry && entry.sender]))
@@ -779,18 +782,18 @@ describe('goal notices with the outcome-return store', () => {
       await before.watch(thread, 'turn_2', { computer: 'other-host', thread: 'other_thread' }, 'handoff_2');
       // The block recorded unrouted by the release that lost the assigner.
       await before.noticeGoal(thread, { unrouted: 'ambiguous_assigner' },
-        { status: 'blocked', reason: 'turn_error', createdAt: CREATED, updatedAt: CREATED + 5, goalId: GOAL_ID,
+        { status: 'blocked', reason: 'turn_error', createdAt: OLD, updatedAt: OLD + 5, goalId: GOAL_ID,
           missionRevision: 1, lifecycleRevision: 1 });
       await before.stop();
       await rewriteAssigners(root, [
-        { threadId: thread, goalCreatedAt: CREATED, sender: original, source: 'sole_sender' },
-        { threadId: thread, goalCreatedAt: CREATED, goalId: GOAL_ID, unrouted: 'ambiguous_assigner' }]);
+        { threadId: thread, goalCreatedAt: OLD, sender: original, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: OLD, goalId: GOAL_ID, unrouted: 'ambiguous_assigner' }]);
       for (let start = 0; start < 2; start++) {
         const store = new OutcomeReturns({ root, recheckMs: 0 });
         await store.initialize();
         try {
           const h = harness({ store });
-          h.goals.set(thread, { status: 'blocked', createdAt: CREATED, updatedAt: CREATED + 5, goalId: GOAL_ID });
+          h.goals.set(thread, { status: 'blocked', createdAt: OLD, updatedAt: OLD + 5, goalId: GOAL_ID });
           h.setRevision({ goalId: GOAL_ID, status: 'blocked', missionRevision: 1, lifecycleRevision: 1 });
           await h.notices.reconcile();
           // Once only: a second start finds the routed notice last.
@@ -834,6 +837,21 @@ describe('goal notices with the outcome-return store', () => {
         expect(h.logs.some(line => line.includes('renotice'))).toBe(false);
       } finally { await store.stop(); }
     } finally { await rm(root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  test('a notice the full store refuses is logged as not recorded', async () => {
+    await withStore(async store => {
+      const h = harness({ store });
+      await store.watch(thread, 'turn_1', sender, 'handoff_1');
+      h.goal('active', 'turn_1');
+      await h.flush();
+      store.noticeGoal = async () => false;
+      h.goal('blocked', 'turn_1');
+      await h.advance(GOAL_NOTICE_SETTLE_MS);
+      await waitFor(() => h.logs.length >= 1);
+      expect(h.logs).toEqual([`[goal-notices] not recorded threadId=${thread} status=blocked ` +
+        'reason=changed_during_turn cause=store_full']);
+    });
   }, 60_000);
 
   test('a purely local Goal stays silent', async () => {

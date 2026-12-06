@@ -92,11 +92,13 @@ const emit = (notification: unknown) => { for (const listener of listeners) list
 // A native Goal change, as the runtime notifies it. `goalId: false` omits the
 // native ID, as a runtime before Goal IDs did.
 app.post('/fixture/goal', (req, res) => {
-  const { threadId, status, turnId = null, withGoalId = true, createdAt = 1_700_000_000 } = req.body as {
-    threadId: string; status: string; turnId?: string | null; withGoalId?: boolean; createdAt?: number };
+  // A new Goal is created now, unless the test names its creation time and ID.
+  const { threadId, status, turnId = null, withGoalId = true, createdAt = Math.floor(Date.now() / 1000),
+    goalId } = req.body as { threadId: string; status: string; turnId?: string | null; withGoalId?: boolean;
+    createdAt?: number; goalId?: string };
   const previous = native.goals[threadId];
   const goal: Goal = { status, createdAt: previous?.createdAt ?? createdAt,
-    updatedAt: (previous?.updatedAt ?? createdAt) + 1, goalId: previous?.goalId ?? randomUUID() };
+    updatedAt: (previous?.updatedAt ?? createdAt) + 1, goalId: previous?.goalId ?? goalId ?? randomUUID() };
   native.goals[threadId] = goal;
   save();
   emit({ method: 'thread/goal/updated', params: { threadId, turnId, ...(withGoalId && { goalId: goal.goalId }),

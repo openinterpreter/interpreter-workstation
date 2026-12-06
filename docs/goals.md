@@ -129,7 +129,10 @@ sender with a thread. Later senders to the thread never replace it. When no
 sender named a thread, or several did, the Goal is unrouted: its notices are
 recorded and listed but not delivered, whatever the status: a recent sender is
 not entitled to a thread's Goal status by having written to it. A record bound
-before Goal IDs were stored is adopted by the Goal, keeping its sender (see
+before Goal IDs were stored is kept for the Goal, with its sender, only when
+the Goal was created before 2026-11-18, before any release could bind an
+assigner; otherwise that Goal is unrouted. A Goal first seen more than 15
+minutes after its creation is not bound from the thread's senders (see
 [Thread wake sources](wake-sources.md#goal-notices)). A Goal on a thread that
 never received attributed work is not reported.
 

@@ -49,9 +49,10 @@ export type GoalNoticesDeps = {
    * recorded without a recipient. */
   lastNotice(threadId: string): Promise<(GoalNotice & { unrouted?: boolean }) | null>;
   /** Durably queue a notice for delivery to the assigner, or record it unrouted.
-   * `perRecipient` gives each of several recipients of one change its own entry. */
+   * `perRecipient` gives each of several recipients of one change its own entry.
+   * False when the store is full of undelivered entries and refused it. */
   record(threadId: string, route: { sender: SubmissionSender } | { unrouted: GoalUnroutedReason },
-    notice: GoalNotice, options?: { perRecipient?: boolean }): Promise<void>;
+    notice: GoalNotice, options?: { perRecipient?: boolean }): Promise<boolean | void>;
   /** The thread's current native Goal identity and revisions; may throw. */
   readRevision(threadId: string): Promise<{ createdAt: number; revision: ThreadGoalRevision } | null>;
   /** The automatic capacity resume's view of the thread. */
@@ -373,13 +374,17 @@ export class GoalNotices {
       ...await this.identity(threadId, goal) };
     if (requireIdentity && !notice.goalId) return;
     if (this.stopped || !current()) return;
+    const refused = () => this.deps.log(`[goal-notices] not recorded threadId=${threadId} status=${goal.status} ` +
+      `reason=${cause.reason} cause=store_full`);
     if ('unrouted' in assigner) {
-      await this.deps.record(threadId, assigner, notice);
+      if (await this.deps.record(threadId, assigner, notice) === false) return refused();
       this.deps.log(`[goal-notices] unrouted threadId=${threadId} status=${goal.status} reason=${assigner.unrouted} ` +
         'delivery=none listed=outcome-returns');
       return;
     }
-    await this.deps.record(threadId, assigner, notice, renotice ? { perRecipient: true } : undefined);
+    if (await this.deps.record(threadId, assigner, notice, renotice ? { perRecipient: true } : undefined) === false) {
+      return refused();
+    }
     this.deps.log(`[goal-notices] queued threadId=${threadId} status=${goal.status} reason=${cause.reason}` +
       (renotice ? ' renotice=last-unrouted' : ''));
   }

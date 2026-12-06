@@ -34,7 +34,7 @@ export function startGoalNotices(): void {
     },
     record: async (threadId, route, notice, options) => {
       await readyOutcomeReturns();
-      await outcomeReturns.noticeGoal(threadId, route, notice, options);
+      return outcomeReturns.noticeGoal(threadId, route, notice, options);
     },
     // Bounded, and never reconnects the runtime; an old runtime has no revision.
     readRevision: async threadId => {
