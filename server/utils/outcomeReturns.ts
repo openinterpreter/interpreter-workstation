@@ -183,6 +183,19 @@ export const OUTCOME_RETURN_LIMIT = 500;
 export const OUTCOME_MAX_ATTEMPTS = 40;
 /** Goal assigner records kept; the oldest is dropped first. */
 export const GOAL_ASSIGNER_LIMIT = 500;
+/**
+ * No release could bind a Goal assigner before this time (seconds; the
+ * binding was introduced in fdbb9b11 on 2026-11-21, less three days of
+ * margin). A record without a Goal ID for a Goal created earlier was
+ * therefore bound after the Goal's creation second had ended. The runtime
+ * keeps one Goal per thread at a time, so after that second at most one
+ * Goal with that creation time can ever be current: the record's Goal is
+ * the only Goal with that creation time that any later observation, with or
+ * without an ID, can show. For a Goal created at or after this time the
+ * record may have been bound within the creation second to a Goal that was
+ * replaced in the same second, so it is never attributed to a Goal ID.
+ */
+export const LEGACY_ASSIGNER_PROOF_BEFORE = Date.parse('2026-11-18T00:00:00Z') / 1000;
 const COMMAND_TIMEOUT_MS = 120_000;
 const TICK_MS = 5_000;
 const RECONCILE_TIMEOUT_MS = 10_000;
@@ -864,6 +877,12 @@ export class OutcomeReturns {
         try { await this.save(); } catch (error) { delete legacy.goalId; throw error; }
         return structuredClone(legacy);
       }
+      // A record without an ID that cannot be shown to be this Goal's: it may
+      // be this Goal's assigner, or another same-second Goal's. Unresolved,
+      // and nothing is bound from later senders.
+      if (goalId !== undefined && this.assignersAt(threadId, goalCreatedAt).some(item => item.goalId === undefined)) {
+        return { threadId, goalCreatedAt, goalId, unrouted: 'ambiguous_assigner' };
+      }
       const inputs = this.entries.filter((entry): entry is OutcomeReturn | CreatedTurnReturn =>
         (entry.kind === undefined || entry.kind === 'created_turn') &&
         entry.threadId === threadId);
@@ -898,8 +917,10 @@ export class OutcomeReturns {
     const known = this.findGoalAssigner(threadId, goalCreatedAt, goalId) ??
       this.adoptableGoalAssigner(threadId, goalCreatedAt, goalId);
     if (known) return structuredClone(known);
-    return goalId === undefined && this.assignersAt(threadId, goalCreatedAt).length > 1
-      ? { threadId, goalCreatedAt, unrouted: 'ambiguous_assigner' } : null;
+    const atTime = this.assignersAt(threadId, goalCreatedAt);
+    if (goalId === undefined) return atTime.length > 1 ? { threadId, goalCreatedAt, unrouted: 'ambiguous_assigner' } : null;
+    return atTime.some(item => item.goalId === undefined)
+      ? { threadId, goalCreatedAt, goalId, unrouted: 'ambiguous_assigner' } : null;
   }
 
   private assignersAt(threadId: string, goalCreatedAt: number): GoalAssigner[] {
@@ -915,11 +936,11 @@ export class OutcomeReturns {
       : atTime.find(item => item.goalId === goalId);
   }
 
-  /** The legacy record (no native ID) a Goal with an ID adopts: only while it
-   * is the sole record at that creation time, so of two Goals created in the
-   * same second only the first observed with an ID adopts it. */
+  /** The legacy record (no native ID) a Goal with an ID adopts: only when
+   * it is provably that Goal's (see LEGACY_ASSIGNER_PROOF_BEFORE) and is the
+   * sole record at that creation time. */
   private adoptableGoalAssigner(threadId: string, goalCreatedAt: number, goalId?: string): GoalAssigner | undefined {
-    if (goalId === undefined) return undefined;
+    if (goalId === undefined || !(goalCreatedAt < LEGACY_ASSIGNER_PROOF_BEFORE)) return undefined;
     const atTime = this.assignersAt(threadId, goalCreatedAt);
     return atTime.length === 1 && atTime[0]!.goalId === undefined ? atTime[0] : undefined;
   }
@@ -938,6 +959,8 @@ export class OutcomeReturns {
     let changed = false;
     for (const legacy of [...this.assigners]) {
       if (legacy.goalId !== undefined || !('sender' in legacy)) continue;
+      // Only a record provably bound to the one Goal of that creation time.
+      if (!(legacy.goalCreatedAt < LEGACY_ASSIGNER_PROOF_BEFORE)) continue;
       const others = this.assignersAt(legacy.threadId, legacy.goalCreatedAt).filter(item => item !== legacy);
       const first = others[0];
       if (others.length !== 1 || !first || first.goalId === undefined || !('unrouted' in first)) continue;

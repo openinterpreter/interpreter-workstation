@@ -10,6 +10,7 @@ import {
   OUTCOME_RETURN_LIMIT,
   UNKNOWN_REPLY_SUMMARY,
   OUTCOME_SUMMARY_LIMIT,
+  LEGACY_ASSIGNER_PROOF_BEFORE,
   OutcomeReturns,
   createdTurnReturnId,
   earlierOutcomeReturnId,
@@ -591,11 +592,63 @@ describe('outcome returns', () => {
       // Nothing is bound or adopted by the unresolved lookup.
       expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toEqual(records);
       expect(await loaded.bindGoalAssigner(thread, 10, null, idB)).toMatchObject({ goalId: idB, sender: later });
-      // The legacy Goal's own ID is a third Goal here: it never adopts a record shared with another ID.
+      // A third ID at that time never adopts a record shared with another ID,
+      // and is not bound from later senders while the legacy record is there.
       const idA = '11111111-2222-4333-8444-555555555555';
-      expect(await loaded.bindGoalAssigner(thread, 10, 'turn_a', idA)).toMatchObject({ goalId: idA,
-        sender: original, source: 'turn' });
-      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toHaveLength(3);
+      expect(await loaded.bindGoalAssigner(thread, 10, 'turn_a', idA)).toEqual({ ...ambiguous, goalId: idA });
+      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toEqual(records);
+    } finally { await f.cleanup(); }
+  });
+
+  test('a legacy record of a Goal created after assigners existed is never attributed to a Goal ID', async () => {
+    const f = await fixture();
+    try {
+      // Goal A, legacy-bound to S1, and a distinct Goal B created in the same
+      // second, seen with its ID; nothing proves B is A.
+      const s1 = { computer: 'first-host', thread: 'first_thread' };
+      const later = { computer: 'second-host', thread: 'second_thread' };
+      const idB = '11111111-2222-4333-8444-666666666666';
+      const at = LEGACY_ASSIGNER_PROOF_BEFORE + 86_400;
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const store = await f.make(null);
+      await store.watch(thread, 'turn_a', s1, 'handoff_a');
+      expect(await store.bindGoalAssigner(thread, at, 'turn_a')).toMatchObject({ sender: s1 });
+      await store.watch(thread, 'turn_b', later, 'handoff_b');
+      const legacyOnly = JSON.parse(await readFile(file, 'utf8')).goalAssigners;
+      // The first observation of B does not adopt A's record, and binds nothing.
+      const unresolved = { threadId: thread, goalCreatedAt: at, goalId: idB, unrouted: 'ambiguous_assigner' };
+      expect(await store.bindGoalAssigner(thread, at, 'turn_b', idB)).toEqual(unresolved);
+      expect(store.existingGoalAssigner(thread, at, idB)).toEqual(unresolved);
+      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toEqual(legacyOnly);
+      await store.stop();
+      // A store with B's unrouted ID record beside A's: a restart does not give S1 to B.
+      const state = JSON.parse(await readFile(file, 'utf8'));
+      const pair = [...legacyOnly, unresolved];
+      await writeFile(file, JSON.stringify({ ...state, goalAssigners: pair }));
+      const restarted = await f.make(null);
+      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toEqual(pair);
+      expect(await restarted.bindGoalAssigner(thread, at, null, idB)).toEqual(unresolved);
+    } finally { await f.cleanup(); }
+  });
+
+  test('the record of a Goal created before assigners existed is its own, with or without an ID', async () => {
+    const f = await fixture();
+    try {
+      // The real migration: one long-lived Goal, bound before Goal IDs, later seen with its ID.
+      const supervisor = { computer: 'sandra-host', thread: 'sandra_thread' };
+      const id = '11111111-2222-4333-8444-555555555555';
+      const at = LEGACY_ASSIGNER_PROOF_BEFORE - 86_400 * 5;
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const store = await f.make(null);
+      await store.watch(thread, 'turn_a', supervisor, 'handoff_a');
+      await store.stop();
+      const state = JSON.parse(await readFile(file, 'utf8'));
+      await writeFile(file, JSON.stringify({ ...state, goalAssigners: [
+        { threadId: thread, goalCreatedAt: at, sender: supervisor, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: at, goalId: id, unrouted: 'ambiguous_assigner' }] }));
+      const loaded = await f.make(null);
+      expect(await loaded.bindGoalAssigner(thread, at, null, id)).toEqual({ threadId: thread, goalCreatedAt: at,
+        goalId: id, sender: supervisor, source: 'sole_sender' });
     } finally { await f.cleanup(); }
   });
 

@@ -14,6 +14,7 @@ import {
 } from './goalNotices';
 import type { SubmissionSender } from './nativeSubmissionJournal';
 import {
+  LEGACY_ASSIGNER_PROOF_BEFORE,
   OutcomeReturns,
   goalNoticeId,
   goalNoticeSummary,
@@ -735,6 +736,35 @@ describe('goal notices with the outcome-return store', () => {
         expect(goalEntries(store).map(entry => [entry.goal.status, entry.status,
           'sender' in entry ? entry.sender : undefined])).toEqual([
           ['blocked', 'unrouted', undefined], ['paused', 'pending', later]]);
+      } finally { await store.stop(); }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  test('a same-second Goal with an ID is not given another Goal\'s legacy assigner: unrouted, listed, S1 told nothing', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'goal-notices-'));
+    const s1 = { computer: 'sandra-host', thread: 'sandra_thread' };
+    const at = LEGACY_ASSIGNER_PROOF_BEFORE + 86_400;
+    try {
+      const first = new OutcomeReturns({ root, recheckMs: 0 });
+      await first.initialize();
+      await first.watch(thread, 'turn_1', s1, 'handoff_1');
+      await first.stop();
+      // Goal A legacy-bound to S1, and Goal B's unrouted ID record of the same second.
+      await rewriteAssigners(root, [
+        { threadId: thread, goalCreatedAt: at, sender: s1, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: at, goalId: GOAL_ID, unrouted: 'ambiguous_assigner' }]);
+      const store = new OutcomeReturns({ root, recheckMs: 0 });
+      await store.initialize();
+      try {
+        const h = harness({ store });
+        h.notices.handleNotification({ method: 'thread/goal/updated', params: { threadId: thread, turnId: null,
+          goalId: GOAL_ID, goal: { threadId: thread, objective: OBJECTIVE, status: 'blocked', tokenBudget: null,
+            tokensUsed: 0, timeUsedSeconds: 0, createdAt: at, updatedAt: at + 5 } } } as unknown as AppServerNotification);
+        await h.advance(GOAL_NOTICE_SETTLE_MS);
+        await waitFor(() => goalEntries(store).length >= 1);
+        expect(goalEntries(store).map(entry => [entry.goal.status, entry.status,
+          (entry as { unrouted?: string }).unrouted, 'sender' in entry]))
+          .toEqual([['blocked', 'unrouted', 'ambiguous_assigner', false]]);
       } finally { await store.stop(); }
     } finally { await rm(root, { recursive: true, force: true }); }
   }, 60_000);

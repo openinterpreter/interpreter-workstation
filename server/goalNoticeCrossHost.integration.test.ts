@@ -8,6 +8,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { LEGACY_ASSIGNER_PROOF_BEFORE } from './utils/outcomeReturns';
 
 const WORKER_THREAD = '00000000-0000-4000-8000-0000000000a1';
 const WORKER_THREAD_2 = '00000000-0000-4000-8000-0000000000a2';
@@ -137,8 +138,10 @@ async function cluster(options: { duplicate?: boolean; command?: boolean } = {})
         value => value.entries.some(entry => entry.turnId === admitted.turnId), `watch of ${id}`);
       return admitted.turnId!;
     },
-    goal: async (status: string, turnId: string | null = null, withGoalId = true, workerThread = WORKER_THREAD) => {
-      expect((await post(worker.host, '/fixture/goal', { threadId: workerThread, status, turnId, withGoalId })).status)
+    goal: async (status: string, turnId: string | null = null, withGoalId = true, workerThread = WORKER_THREAD,
+      createdAt?: number) => {
+      expect((await post(worker.host, '/fixture/goal', { threadId: workerThread, status, turnId, withGoalId,
+        ...(createdAt !== undefined && { createdAt }) })).status)
         .toBe(200);
     },
     turnEnded: async (turnId: string, status: string) => {
@@ -277,5 +280,22 @@ describe('Goal notices between two hosts', () => {
     expect(await c.goalInputs()).toEqual([]);
     expect((await c.goalEntries(WORKER_THREAD_2)).map(entry => [entry.status, entry.sender?.thread]))
       .toEqual([['pending', UNGRANTED]]);
+  }, TEST_MS);
+
+  test('(f) a legacy record that cannot be shown to be this Goal\'s is not used: unrouted, listed, nothing sent', async () => {
+    const c = await cluster();
+    const first = await c.assign(ORIGINAL, 'assign-original-6');
+    // A Goal created after assigners existed, bound by a runtime without Goal IDs.
+    await c.goal('active', first, false, WORKER_THREAD, LEGACY_ASSIGNER_PROOF_BEFORE + 86_400);
+    await Bun.sleep(1_000);
+    await c.restartWorker();
+    const second = await c.assign(SECOND, 'assign-second-6');
+    await c.goal('blocked', second);
+    const entries = await until(c.goalEntries, value => value.length >= 1, 'the blocked notice');
+    expect(entries.map(entry => [entry.goal?.status, entry.status, entry.unrouted]))
+      .toEqual([['blocked', 'unrouted', 'ambiguous_assigner']]);
+    await Bun.sleep(6_000);
+    expect(c.relayed().filter(item => item.kind === 'goal')).toEqual([]);
+    expect(await c.goalInputs()).toEqual([]);
   }, TEST_MS);
 });
