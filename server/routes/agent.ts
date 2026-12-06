@@ -48,6 +48,8 @@ import {
   coldBindAgentTaskThread,
   repairBoundAgentCallerPolicy,
   CallerPolicyRepairRefusal,
+  bindLoadedThreadCaller,
+  LoadedCallerBindRefusal,
   resumeAgentTaskThread,
   startAgentTask,
   notifyProgrammaticTaskStarted,
@@ -1623,6 +1625,40 @@ router.post('/threads/:threadId/caller-policy/repair', async (req: Request, res:
     const category = error instanceof CallerPolicyRepairRefusal ? error.category : 'native_unavailable';
     return res.status(category === 'native_unavailable' || category === 'repair_uncertain' ? 503 : 409)
       .json({ category, repaired: false });
+  }
+});
+
+// Operator-only: give a loaded thread that has no caller its app CLI at its
+// next turn. Submits no input; refused while any input or approval of the
+// host is pending or an offered input's outcome is unknown. Never relayed.
+router.post('/threads/:threadId/caller/bind-loaded', async (req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
+  if (!wakeMutationAllowed(req) ||
+      !wakeTokenValid(process.env.WORKSTATION_WAKE_TOKEN, req.header('authorization')?.replace(/^Bearer /i, ''))) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const threadId = req.params.threadId;
+  const { workspace, expectedGeneration } = (req.body ?? {}) as Record<string, unknown>;
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId) ||
+      Object.keys(req.body ?? {}).length !== 2 || typeof workspace !== 'string' ||
+      typeof expectedGeneration !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(expectedGeneration)) {
+    return res.status(400).json({ error: 'Exact thread, workspace and policy generation required.' });
+  }
+  try {
+    await readyWakeSources();
+    const appQueues = messageQueueStore.getCustodyInventory();
+    const tabs = agentTabManager.getGlobalCustodyInventory();
+    const events = wakeSources.list(threadId).events;
+    if (appQueues.count || tabs.pendingRequestIds.length || tabs.pendingStartupIds.length ||
+        tabs.createdRequestIds.length || approvalManager.getGlobalPendingRequestIds().length ||
+        events.some(event => event.status === 'pending' || event.status === 'offered')) {
+      return res.status(409).json({ category: 'active_or_pending', bound: false });
+    }
+    return res.json(await bindLoadedThreadCaller(threadId, workspace, expectedGeneration));
+  } catch (error) {
+    const category = error instanceof LoadedCallerBindRefusal ? error.category : 'native_unavailable';
+    return res.status(category === 'native_unavailable' || category === 'repair_uncertain' ? 503 : 409)
+      .json({ category, bound: false });
   }
 });
 

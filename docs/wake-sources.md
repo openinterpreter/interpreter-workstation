@@ -272,9 +272,98 @@ thread that is not loaded carries the current `interpreter-app` launcher path
 and server connection. `POST /api/agent/threads/:threadId/resume` uses the
 thread's own existing caller and refuses when none is bound; wake input, other
 input and a Goal resume by exact revision give the thread a fresh caller under
-the same scope rules as a cold bind, and log `[Unloaded thread carrier]` with
-the cause whenever a thread is loaded without one. A thread that is already
-loaded keeps its live environment until it is next loaded.
+the same scope rules as a cold bind. A thread that is already loaded keeps its
+live environment until it is next loaded.
+
+Every load carries a shell environment policy. Without one the runtime would
+give the thread's shell the whole service process environment, including the
+operator bearer and provider keys. A thread loaded without a caller (its prior
+callers' scope refuses a fresh one, or a fork of a narrower caller) gets the
+scoped policy: exactly the carrier policy without `INTERPRETER_CALLER_TOKEN`,
+`INTERPRETER_CLI_PATH` and `INTERPRETER_CLI_SERVER_CONNECTION`. The carrier
+policy inherits only the runtime's allowlist of ordinary variables (`PATH`,
+`HOME`, `LANG`, `USER`, `SHELL`, temporary directories and locale) and sets the
+launcher `PATH`, shell init, runtime home and the forwarded `FAL_KEY`. On a
+machine-run host (an `INTERPRETER_MACHINE_RUN_*` variable is set) it inherits
+the whole environment except the host-only credentials: `WORKSTATION_WAKE_TOKEN`,
+`INTERPRETER_LIVE_*`, `INTERPRETER_SUPERVISOR_*`,
+`INTERPRETER_WORKSTATION_PASSWORD`, `INTERPRETER_WORKSTATION_SESSION_SECRET`,
+`INTERPRETER_PUBLIC_THREAD_TOKEN`, `INTERPRETER_OVERLAY_DEBUG_TOKEN`,
+`CLOUDSDK_AUTH_ACCESS_TOKEN`, `*_TICKET_KEY` and `*_GUEST_PASSWORD`. If no scoped policy can be built, or the
+thread's load state cannot be read, nothing is resumed. A thread read as
+loaded is resumed with the scoped policy too, because the runtime can load it
+during that very resume: it unloads an idle thread that has no subscribers on
+its own, and a resume with any configuration tears such a thread down at once
+and loads it again with that configuration. A thread that is still loaded
+refuses the policy and keeps its live environment (`[Unloaded thread carrier]`
+with `"check":"loaded"` and `"next":"live_environment_kept"`). The resume is
+never repeated without a policy: the input goes straight to the loaded thread,
+since starting a turn never loads a thread. If the thread was unloaded or the
+runtime restarted in between, the start is refused with
+`CARRIER_CUSTODY_STATUS_UNSTABLE`, nothing is loaded or admitted, and the input
+is offered again under the unconfirmed-offer rule; its next attempt loads the
+thread scoped.
+
+Before a carrier reaches a thread, the server checks that the exact thread is
+not loaded: its status twice and the runtime's loaded list. It does not read
+the thread's turns, so a long last turn, or one interrupted when the service
+stopped, does not keep the thread from its carrier. A refusal is logged as
+`[Unloaded thread carrier] {"threadId",...,"carrier":"custody_rejected","check",
+"custodyStatus","attempt","next"}`, where `check` is `loaded`, `active_turn`,
+`pending_approval`, `status_unstable`, `read_failed` or `resume_rejected`. A
+`read_failed` or `status_unstable` check is retried up to three times within
+the resume.
+
+This changes earlier behaviour: a custody refusal now loads **nothing**, where
+it used to load the thread without a policy, with the inherited environment and
+without the app CLI. The operator sees the typed `[Unloaded thread carrier]`
+line ending in `"next":"not_resumed"`; for an input, its wake event also carries
+`failure.phase` `resume` and `failure.code` `CARRIER_CUSTODY_<CHECK>`; for a Goal
+continuation, `[Goal continuation]` reports `continuation: not_started` with
+cause `carrier_custody_<check>`. The thread stays unloaded until the next load
+attempt: the refused input itself returns to `pending` and is offered again
+after its ordinary backoff (one minute), and any later wake event, thread input
+or Goal resume loads it the same way, with its carrier, admitting each input
+exactly once. A held input stays held. Nothing retries a refused Goal
+continuation on its own: its Goal stays active and the thread stays unloaded.
+The operator need not act unless the thread should run before its next input:
+then resume the Goal again (or send the thread an input). That load takes the
+same checks and gives the thread its carrier, as for any later input. `carrier_refused` (no fresh caller for the prior
+scope) still loads the thread, with the scoped policy and without the app CLI.
+
+A loaded thread without a caller can gain its app CLI at its next turn without
+a restart, if this service loaded it with the scoped policy:
+`POST /api/agent/threads/:threadId/caller/bind-loaded` with JSON
+`{"workspace":"/absolute/original/workspace","expectedGeneration":"sha256:..."}`
+(the generation from a caller-policy read) and the `WORKSTATION_WAKE_TOKEN`
+bearer, on loopback only; relayed requests are refused. It submits no input,
+mints a caller with exactly the prior caller scope and adds only the three
+caller variables and the launcher `PATH` to the thread's policy through the
+runtime's caller-policy compare-and-swap. It is refused while a turn is active,
+an approval or any input is pending, or an offered input's outcome is unknown.
+The runtime can add those keys to a loaded thread's policy but cannot narrow
+what the thread inherits, so a thread that was loaded with the inherited
+environment (by an earlier release) is refused with `reload_required`: it gets
+the scoped policy and its carrier when it is next loaded, normally at the next
+service restart. The route, like the cold bind, reads the thread's latest turn
+in full to prove it idle, and answers `native_unavailable` for a thread whose
+latest turn has more than 200 items; such a thread gets its carrier at its next
+load instead.
+
+To verify a thread's shell without printing any value, run in that thread's
+shell and read only counts:
+
+```bash
+for name in INTERPRETER_CALLER_TOKEN INTERPRETER_CLI_PATH INTERPRETER_CLI_SERVER_CONNECTION \
+  WORKSTATION_WAKE_TOKEN INTERPRETER_LIVE_OPENAI_API_KEY INTERPRETER_SUPERVISOR_SIGNER_COMMAND; do
+  printf '%s %s\n' "$name" "$(env | grep -c "^$name=")"
+done
+env | wc -l
+```
+
+A scoped thread with its carrier reports `1` for the first three names and `0`
+for the others, and a short total; a thread loaded with the inherited
+environment reports hundreds of variables.
 
 A fresh caller carries exactly the tool scope (tool profile and allowed tools)
 of the thread's prior caller, so a restart never widens a restricted caller and
