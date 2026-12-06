@@ -1260,6 +1260,23 @@ export class CodexService {
     if (!this.client.threadSettingsUpdate) throw new Error('Thread settings update is unavailable.');
     await this.client.threadSettingsUpdate({ threadId: params.threadId, model: params.model, effort: params.effort });
   }
+  async readThreadGoalStatus(threadId: string): Promise<string | null> {
+    return (await this.client.threadGoalGet({ threadId })).goal?.status ?? null;
+  }
+  /** Status and whether the runtime's own queue holds input, without turns. */
+  async readThreadQueueState(threadId: string): Promise<{ status: string; queued: number }> {
+    const { thread } = await this.client.threadRead({ threadId, includeTurns: false });
+    if (thread.id !== threadId) throw new Error('Existing thread identity changed');
+    const page = await this.client.threadQueueList({ threadId, limit: 1 });
+    return { status: thread.status.type, queued: page.data.length + (page.nextCursor ? 1 : 0) };
+  }
+  /** Loads an unloaded saved thread with no turn and no input, through the
+   * ordinary existing-thread resume: no caller flags, so it always carries the
+   * scoped shell policy (resumeExistingInputThread) and is never unscoped. */
+  async loadThreadScoped(threadId: string, cwd: string): Promise<void> {
+    const resumedId = await this.resumeThread({ threadId, model: null, cwd });
+    if (resumedId !== threadId) throw new Error('Existing thread identity changed');
+  }
   // --- end thread model settings ---
   async listInterpreterProviders(params?: v2.InterpreterProviderListParams) {
     return this.client.interpreterProviderList(params ?? {});

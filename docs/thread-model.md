@@ -34,7 +34,7 @@ only `threadId`, `model` and `effort`. The change:
   unchanged;
 - requires a loaded thread (`load_thread` in
   `app-server/src/request_processors/turn_processor.rs` refuses an unloaded
-  one with `thread not found`);
+  one with `thread not found`); see [Threads that are not loaded](#threads-that-are-not-loaded);
 - is acknowledged once queued (`thread_settings_update_inner`,
   `turn_processor.rs`); Workstation reads the thread back before it reports
   success;
@@ -69,11 +69,17 @@ transcript.
   "expected": { "model": "gpt-5.6-luna", "reasoningEffort": "max" } }
 ```
 
+Optional: `"allowUnlisted": true` (see below) and `"loadIfUnloaded": true`
+(see [Threads that are not loaded](#threads-that-are-not-loaded)).
+
 | Result | Status | `code` |
 | --- | --- | --- |
 | Missing `model`, `reasoningEffort` or `expected` | 400 | `model_required`, `reasoning_effort_required`, `expected_required` |
 | Model below the floor | 422 | `model_below_floor` |
-| Thread ephemeral, not loaded, or archived | 409 | `thread_ephemeral`, `thread_not_loaded`, `thread_archived` |
+| Thread ephemeral or archived | 409 | `thread_ephemeral`, `thread_archived` |
+| Thread not loaded and `loadIfUnloaded` not set | 409 | `thread_not_loaded` |
+| Not loaded, and its Goal is active | 409 | `goal_active_unloaded` |
+| Not loaded, and the runtime queue holds input or the status changed | 409 | `thread_not_idle` |
 | `expected` differs from the stored values | 409 | `expected_mismatch` (body has `current`) |
 | Model not in the runtime's list | 422 | `model_not_offered` (body has `offered`) |
 | Effort not supported by the model | 422 | `reasoning_effort_not_supported` |
@@ -93,6 +99,29 @@ the target is `gpt-6.2-sol`.
 
 The compare-and-set is checked by Workstation against a fresh read; the
 runtime method has no expected-value field. Use one writer per thread.
+
+### Threads that are not loaded
+
+After a service or runtime restart a thread stays unloaded until its next
+input, and the runtime refuses `thread/settings/update` on it. The supported
+sequence while the service is running is one call with `"loadIfUnloaded": true`:
+
+1. The route checks the request, the floor, the compare-and-set and the model
+   list first; a refusal loads nothing.
+2. It refuses to load when the thread's Goal is **active** (`goal_active_unloaded`)
+   or the runtime's own queue holds input (`thread_not_idle`). Loading makes
+   the thread idle, and the runtime then starts an active Goal's continuation
+   and dispatches queued input at once, on the old model.
+3. It loads the thread through the ordinary existing-thread resume
+   (`CodexService.resumeThread` with no caller flags). That path always gives
+   the thread the scoped shell policy described in
+   [Thread wake sources](wake-sources.md) and never loads it unscoped. No input
+   is submitted and no turn is started.
+4. It re-reads the thread, requires the same model and effort, applies the
+   update and reads it back. The response carries `"loaded": true`.
+
+For an unloaded thread whose Goal is active: pause the Goal, make this call,
+then resume the Goal, so that its next turn already uses the new model.
 
 ### Models outside the runtime's list
 

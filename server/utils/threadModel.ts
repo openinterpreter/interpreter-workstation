@@ -34,6 +34,12 @@ export interface ThreadModelRuntime {
   listModels(params?: v2.ModelListParams): Promise<v2.ModelListResponse>;
   listArchivedThreads(params: v2.ThreadListParams): Promise<v2.ThreadListResponse>;
   updateThreadModelSettings(params: { threadId: string; model: string; effort: string }): Promise<void>;
+  /** The thread's Goal status, or null when it has none. */
+  readThreadGoalStatus(threadId: string): Promise<string | null>;
+  /** The runtime's own status and queued-input count for the thread. */
+  readThreadQueueState(threadId: string): Promise<{ status: string; queued: number }>;
+  /** Loads an unloaded saved thread through the scoped resume; never unscoped. */
+  loadThreadScoped(threadId: string, cwd: string): Promise<void>;
 }
 
 export type ThreadModelFailure = { status: number; body: Record<string, unknown> };
@@ -115,7 +121,7 @@ export async function setThreadModel(
   options: { readBackTimeoutMs?: number; readBackIntervalMs?: number } = {},
 ): Promise<ThreadModelOutcome> {
   const input = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-  const { model, reasoningEffort, expected, allowUnlisted } = input;
+  const { model, reasoningEffort, expected, allowUnlisted, loadIfUnloaded } = input;
   if (typeof model !== 'string' || !model.trim()) {
     return fail(400, 'model_required', 'model is required.');
   }
@@ -125,6 +131,9 @@ export async function setThreadModel(
   }
   if (allowUnlisted !== undefined && typeof allowUnlisted !== 'boolean') {
     return fail(400, 'invalid_request', 'allowUnlisted must be a boolean.');
+  }
+  if (loadIfUnloaded !== undefined && typeof loadIfUnloaded !== 'boolean') {
+    return fail(400, 'invalid_request', 'loadIfUnloaded must be a boolean.');
   }
   const expectedValues = expected as Record<string, unknown> | null | undefined;
   if (!expectedValues || typeof expectedValues !== 'object'
@@ -143,10 +152,6 @@ export async function setThreadModel(
   catch (error) { return { ok: false, failure: runtimeFailure(error) }; }
   if (thread.id !== threadId) return fail(502, 'runtime_error', 'The runtime returned another thread.');
   if (thread.ephemeral) return fail(409, 'thread_ephemeral', 'An ephemeral thread cannot be changed.');
-  if (thread.status.type === 'notLoaded') {
-    return fail(409, 'thread_not_loaded',
-      'The runtime changes settings only on a loaded thread; load it first.');
-  }
   let archived: boolean | null;
   try { archived = await isArchived(runtime, thread); }
   catch (error) { return { ok: false, failure: runtimeFailure(error) }; }
@@ -167,6 +172,13 @@ export async function setThreadModel(
       threadId, previous: current, current, appliesFrom: 'next_turn' } };
   }
 
+  if (thread.status.type === 'notLoaded') {
+    if (loadIfUnloaded !== true) {
+      return fail(409, 'thread_not_loaded',
+        'The runtime changes settings only on a loaded thread; send loadIfUnloaded: true to load it first.');
+    }
+  }
+
   let models: v2.Model[];
   try { models = await listAllModels(runtime, thread.modelProvider); }
   catch (error) { return { ok: false, failure: runtimeFailure(error) }; }
@@ -184,6 +196,39 @@ export async function setThreadModel(
   }
   const modelIdError = validateRuntimeModelId(thread.modelProvider, model);
   if (modelIdError) return fail(422, 'invalid_model_id', modelIdError);
+
+  let loaded = false;
+  if (thread.status.type === 'notLoaded') {
+    // Loading makes the thread idle: the runtime would start an active Goal's
+    // continuation and dispatch its own queued input at once, on the old model.
+    let goalStatus: string | null;
+    let queue: { status: string; queued: number };
+    try {
+      goalStatus = await runtime.readThreadGoalStatus(threadId);
+      queue = await runtime.readThreadQueueState(threadId);
+    } catch (error) { return { ok: false, failure: runtimeFailure(error) }; }
+    if (goalStatus === 'active') {
+      return fail(409, 'goal_active_unloaded',
+        'Loading would start the active Goal on the current model; pause the Goal, change the model, then resume it.');
+    }
+    if (queue.status !== 'notLoaded' || queue.queued !== 0) {
+      return fail(409, 'thread_not_idle', 'The thread changed state or has queued input; nothing was loaded.',
+        { runtimeStatus: queue.status, queued: queue.queued });
+    }
+    try { await runtime.loadThreadScoped(threadId, thread.cwd); }
+    catch (error) { return { ok: false, failure: runtimeFailure(error) }; }
+    let reloaded: v2.Thread;
+    try { reloaded = await runtime.readThreadMetadata(threadId); }
+    catch (error) { return { ok: false, failure: runtimeFailure(error) }; }
+    if (reloaded.status.type === 'notLoaded') {
+      return fail(409, 'thread_not_loaded', 'The thread did not stay loaded; no settings were changed.');
+    }
+    if (!sameValues(valuesOf(reloaded), current)) {
+      return fail(409, 'expected_mismatch', 'The thread\'s model or effort changed while loading.',
+        { current: valuesOf(reloaded), loaded: true });
+    }
+    loaded = true;
+  }
 
   try { await runtime.updateThreadModelSettings({ threadId, model, effort: reasoningEffort }); }
   catch (error) { return { ok: false, failure: runtimeFailure(error) }; }
@@ -203,7 +248,7 @@ export async function setThreadModel(
     return fail(502, 'settings_not_applied',
       'The runtime accepted the update but the thread does not report it.', { previous: current, current: after });
   }
-  console.info(`[thread-model] threadId=${threadId} from=${current.model ?? ''}/${current.reasoningEffort ?? ''} to=${after.model}/${after.reasoningEffort}`);
+  console.info(`[thread-model] threadId=${threadId} from=${current.model ?? ''}/${current.reasoningEffort ?? ''} to=${after.model}/${after.reasoningEffort}${loaded ? ' loaded=scoped' : ''}`);
   return { ok: true, changed: true, body: {
-    threadId, previous: current, current: after, appliesFrom: 'next_turn' } };
+    threadId, previous: current, current: after, appliesFrom: 'next_turn', ...(loaded ? { loaded: true } : {}) } };
 }
