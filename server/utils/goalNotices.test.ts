@@ -779,7 +779,8 @@ describe('goal notices with the outcome-return store', () => {
       await before.watch(thread, 'turn_2', { computer: 'other-host', thread: 'other_thread' }, 'handoff_2');
       // The block recorded unrouted by the release that lost the assigner.
       await before.noticeGoal(thread, { unrouted: 'ambiguous_assigner' },
-        { status: 'blocked', reason: 'turn_error', createdAt: CREATED, updatedAt: CREATED + 5 });
+        { status: 'blocked', reason: 'turn_error', createdAt: CREATED, updatedAt: CREATED + 5, goalId: GOAL_ID,
+          missionRevision: 1, lifecycleRevision: 1 });
       await before.stop();
       await rewriteAssigners(root, [
         { threadId: thread, goalCreatedAt: CREATED, sender: original, source: 'sole_sender' },
@@ -797,6 +798,41 @@ describe('goal notices with the outcome-return store', () => {
             .toEqual([['unrouted', false], ['pending', original]]);
         } finally { await store.stop(); }
       }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  test('at startup another Goal of the same second never inherits an unrouted block as a re-notice', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'goal-notices-'));
+    const s2 = { computer: 'second-host', thread: 'second_thread' };
+    const goalA = '11111111-2222-4333-8444-aaaaaaaaaaaa';
+    try {
+      const before = new OutcomeReturns({ root, recheckMs: 0 });
+      await before.initialize();
+      await before.watch(thread, 'turn_1', s2, 'handoff_1');
+      // Goal A's block, recorded unrouted; A was then replaced in the same second by B.
+      await before.noticeGoal(thread, { unrouted: 'ambiguous_assigner' },
+        { status: 'blocked', reason: 'turn_error', createdAt: CREATED, updatedAt: CREATED + 5, goalId: goalA,
+          missionRevision: 1, lifecycleRevision: 3 });
+      await before.stop();
+      // B's own assigner is resolvable.
+      await rewriteAssigners(root, [{ threadId: thread, goalCreatedAt: CREATED, goalId: GOAL_ID, sender: s2,
+        source: 'turn' }]);
+      const store = new OutcomeReturns({ root, recheckMs: 0 });
+      await store.initialize();
+      try {
+        const h = harness({ store });
+        h.goals.set(thread, { status: 'blocked', createdAt: CREATED, updatedAt: CREATED + 7, goalId: GOAL_ID });
+        h.setRevision({ goalId: GOAL_ID, status: 'blocked', missionRevision: 1, lifecycleRevision: 2 });
+        await h.notices.reconcile();
+        // B is told once of its own state through the normal path, never as a
+        // re-notice of A's history.
+        const entries = goalEntries(store);
+        expect(entries.map(entry => [entry.goal.goalId, entry.goal.updatedAt, entry.status,
+          'sender' in entry ? entry.sender : undefined])).toEqual([
+          [goalA, CREATED + 5, 'unrouted', undefined], [GOAL_ID, CREATED + 7, 'pending', s2]]);
+        expect(entries[1]!.id).toBe(goalNoticeId(thread, { ...entries[1]!.goal }));
+        expect(h.logs.some(line => line.includes('renotice'))).toBe(false);
+      } finally { await store.stop(); }
     } finally { await rm(root, { recursive: true, force: true }); }
   }, 60_000);
 

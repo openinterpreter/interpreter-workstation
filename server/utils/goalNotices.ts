@@ -357,11 +357,15 @@ export class GoalNotices {
     const last = await this.deps.lastNotice(threadId);
     // At startup only, a Goal that is blocked now and whose block was last
     // recorded unrouted (an assigner lost before the legacy record was
-    // adopted) is told once to the assigner it now resolves to. Recorded per
-    // recipient, so its ID differs from the unrouted entry's and the routed
-    // entry becomes the last notice; nothing older is replayed.
+    // adopted) is told once to the assigner it now resolves to. Only for the
+    // same native Goal: the last notice and the current Goal must carry the
+    // same Goal ID, since another Goal of the same second shares the
+    // creation time. Recorded per recipient, so its ID differs from the
+    // unrouted entry's and the routed entry becomes the last notice; nothing
+    // older is replayed.
     const renotice = startup && goal.status === 'blocked' && !!last?.unrouted && last.status === 'blocked' &&
-      last.createdAt === goal.createdAt && 'sender' in assigner;
+      last.createdAt === goal.createdAt && last.goalId !== undefined && last.goalId === goal.goalId &&
+      'sender' in assigner;
     const due = renotice || goalNoticeDue({ ...goal, reason: cause.reason }, last);
     if (!due || this.stopped || !current()) return;
     const notice: GoalNotice = { status: goal.status, reason: cause.reason, createdAt: goal.createdAt,
