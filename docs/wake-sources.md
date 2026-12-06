@@ -289,7 +289,14 @@ the whole environment except the host-only credentials: `WORKSTATION_WAKE_TOKEN`
 `INTERPRETER_LIVE_*`, `INTERPRETER_SUPERVISOR_*`,
 `INTERPRETER_WORKSTATION_PASSWORD`, `INTERPRETER_WORKSTATION_SESSION_SECRET` and
 `INTERPRETER_PUBLIC_THREAD_TOKEN`. If no scoped policy can be built, or the
-thread's load state cannot be read, nothing is resumed.
+thread's load state cannot be read, nothing is resumed. A thread read as
+loaded is resumed with the scoped policy too, because the runtime can load it
+during that very resume: it unloads an idle thread that has no subscribers on
+its own, and it reloads such a thread with the resume's configuration. A thread
+that is still loaded refuses the policy and keeps its live environment; only
+after that refusal, and within twenty seconds of it, is the resume repeated
+without a policy (`[Unloaded thread carrier]` with `"check":"loaded"` and
+`"next":"live_environment_kept"`).
 
 Before a carrier reaches a thread, the server checks that the exact thread is
 not loaded: its status twice and the runtime's loaded list. It does not read

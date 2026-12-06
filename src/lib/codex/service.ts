@@ -581,6 +581,11 @@ function configForExistingThread(config?: Record<string, JsonValue> | null): Rec
 export type CarrierCustodyCheck = 'loaded' | 'active_turn' | 'pending_approval' | 'status_unstable'
   | 'read_failed' | 'resume_rejected';
 const TRANSIENT_CARRIER_CHECKS: readonly CarrierCustodyCheck[] = ['status_unstable', 'read_failed'];
+/** The runtime's refusals of a shell policy for a thread that is (still)
+ * loaded: its live environment is kept. */
+const LOADED_POLICY_REFUSALS = ['loaded thread may only rotate existing shell environment values',
+  'cannot update shell environment policy of an active thread'];
+const LOADED_POLICY_RETRY_WINDOW_MS = 20_000;
 /** Bounded attempts of the unloaded-thread check within one resume. */
 export const CARRIER_CUSTODY_ATTEMPTS = 3;
 const CARRIER_CUSTODY_RETRY_MS = 250;
@@ -977,10 +982,46 @@ export class CodexService {
           carrier: 'not_given', check: 'read_failed', custodyStatus: null, next: 'not_resumed' }));
         throw new CarrierCustodyRejection('read_failed', null);
       }
-      if (status === 'notLoaded') {
-        config = { ...config, shell_environment_policy:
-          scopedShellPolicyFor(options.threadId, options.cwd ?? null) };
-        scopedWithoutCarrier = true;
+      // Read as loaded or not, the resume carries the scoped policy, because
+      // a thread read as loaded can still be loaded by this resume: the
+      // runtime unloads an idle thread with no subscribers on its own
+      // (app-server thread_lifecycle.rs:367-384), and it tears down and
+      // reloads such a thread with the resume's own config whenever any
+      // config override is sent (thread_processor.rs:4389-4419). A thread
+      // that stays loaded refuses the policy (thread_processor.rs:4442,
+      // 4463) and keeps its live environment: only then is the resume
+      // repeated without one.
+      config = { ...config, shell_environment_policy:
+        scopedShellPolicyFor(options.threadId, options.cwd ?? null) };
+      scopedWithoutCarrier = true;
+      if (status !== 'notLoaded') {
+        const resume = (attempt: Record<string, JsonValue> | null | undefined) => this.client.resumeThread(
+          options.threadId, options.modelProvider, options.model, options.cwd,
+          attempt, options.baseInstructions,
+          options.developerInstructions, options.additionalWritableRoots,
+        );
+        let resumedId: string;
+        const sentAt = Date.now();
+        try {
+          resumedId = await resume(config);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : '';
+          if (!LOADED_POLICY_REFUSALS.some(refusal => message.includes(refusal))) throw error;
+          // The refusal proves the thread was subscribed or active when it was
+          // sent; it cannot unload until it has been neither for the unload
+          // delay (thread_lifecycle.rs:56-63; 60 s by default, config/mod.rs:3860).
+          // Past a bounded window the input is refused instead of resumed bare.
+          if (Date.now() - sentAt > LOADED_POLICY_RETRY_WINDOW_MS) {
+            throw new CarrierCustodyRejection('status_unstable', status);
+          }
+          console.info('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
+            carrier: 'not_given', check: 'loaded', custodyStatus: status, next: 'live_environment_kept' }));
+          resumedId = await resume(configForExistingThread(options.config));
+          scopedWithoutCarrier = false;
+        }
+        if (resumedId !== options.threadId) throw new Error('Existing thread identity changed');
+        if (scopedWithoutCarrier) this.scopedWithoutCarrier.set(options.threadId, options.cwd ?? null);
+        return resumedId;
       }
     }
     const resumedId = await this.client.resumeThread(

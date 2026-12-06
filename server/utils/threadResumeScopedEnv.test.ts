@@ -213,6 +213,51 @@ describe('carrier custody at service start', () => {
   });
 });
 
+describe('a thread read as loaded', () => {
+  test('that unloads before the resume is loaded with the scoped policy, admitted once', async () => {
+    withSentinels();
+    restores.push(installUnloadedThreadCarrier());
+    captureWarnings();
+    const threadId = crypto.randomUUID();
+    const state = unloadedThread(threadId);
+    state.threads[0]!.status = 'idle';
+    const native = createFakeNative(state, { unloadBeforeResume: true });
+    expect(await startWakeThreadTurn(threadId, 'wake', new CodexService(native.client), 'wake_race'))
+      .toBe('turn-2');
+    expect(native.resumes).toHaveLength(1);
+    const resumed = native.resumes[0]!;
+    expect(resumed.hadPolicy).toBe(true);
+    expect(resumed.inherit).toBe('core');
+    expectScoped(resumed.shellNames);
+    for (const name of CALLER_NAMES) expect(resumed.setNames.includes(name)).toBe(false);
+    expect(native.starts).toEqual([{ threadId, clientUserMessageId: 'wake_race' }]);
+  });
+
+  test('that stays loaded keeps its live environment after a typed refusal, admitted once', async () => {
+    restores.push(installUnloadedThreadCarrier());
+    const infos: string[] = [];
+    const original = console.info;
+    console.info = (...args: unknown[]) => { infos.push(args.map(String).join(' ')); };
+    restores.push(() => { console.info = original; });
+    const threadId = crypto.randomUUID();
+    const state = unloadedThread(threadId);
+    state.threads[0]!.status = 'idle';
+    const native = createFakeNative(state);
+    const configs: Array<Record<string, unknown> | null | undefined> = [];
+    const client = { ...native.client, resumeThread: async (...args: unknown[]) => {
+      configs.push(args[4] as Record<string, unknown> | null | undefined);
+      return (native.client.resumeThread as (...a: unknown[]) => Promise<string>)(...args);
+    } };
+    expect(await startWakeThreadTurn(threadId, 'wake', new CodexService(client as never), 'wake_loaded'))
+      .toBe('turn-2');
+    expect(configs.map(config => !!config?.shell_environment_policy)).toEqual([true, false]);
+    expect(native.resumes).toHaveLength(0);
+    expect(native.starts).toEqual([{ threadId, clientUserMessageId: 'wake_loaded' }]);
+    expect(infos).toContain(`[Unloaded thread carrier] ${JSON.stringify({ threadId, carrier: 'not_given',
+      check: 'loaded', custodyStatus: 'loaded', next: 'live_environment_kept' })}`);
+  });
+});
+
 describe('a refused resume keeps queued input', () => {
   test('the pending input stays pending, then is admitted exactly once', async () => {
     restores.push(installUnloadedThreadCarrier());

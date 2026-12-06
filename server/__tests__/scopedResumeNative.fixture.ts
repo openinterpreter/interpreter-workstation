@@ -49,6 +49,9 @@ export function createFakeNative(state: FakeNativeState, options: {
   env?: NodeJS.ProcessEnv;
   /** Loaded-list reads that fail before one succeeds (a transient read). */
   loadedListFailures?: number;
+  /** The runtime unloads the thread after it was read as loaded and before
+   * the resume arrives (idle eviction of a thread with no subscribers). */
+  unloadBeforeResume?: boolean;
   save?: () => void;
 } = {}) {
   const resumes: ResumeRecord[] = [];
@@ -83,7 +86,10 @@ export function createFakeNative(state: FakeNativeState, options: {
       config?: Record<string, unknown> | null) => {
       const thread = find(threadId);
       const policy = config?.shell_environment_policy;
+      if (options.unloadBeforeResume && thread.status !== 'notLoaded') thread.status = 'notLoaded';
       if (thread.status !== 'notLoaded') {
+        // A loaded, subscribed thread refuses any policy whose keys differ
+        // from its live one, and keeps its live environment.
         if (policy) throw new Error('loaded thread may only rotate existing shell environment values');
         return threadId;
       }

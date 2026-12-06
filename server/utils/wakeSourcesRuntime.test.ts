@@ -55,6 +55,10 @@ function nativeService(threadId: string, status: 'notLoaded' | 'idle', options: 
     threadList: async () => ({ data: [{ id: threadId }], nextCursor: null }),
     resumeThread: async (id: string, _provider: unknown, _model: unknown, _cwd: unknown,
       config?: Record<string, unknown> | null) => {
+      // Like the runtime, a loaded thread refuses a new shell policy and keeps its environment.
+      if (status !== 'notLoaded' && config?.shell_environment_policy) {
+        throw new Error('loaded thread may only rotate existing shell environment values');
+      }
       resumeConfigs.push(config);
       return id;
     },

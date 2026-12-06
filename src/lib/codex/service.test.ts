@@ -675,6 +675,8 @@ describe('native custody metadata', () => {
 });
 
 function createFakeClient(overrides: {
+  /** A cold-bound thread may read idle while it is not in the loaded list. */
+  acceptLoadedPolicy?: boolean;
   startTurn?: (params: Parameters<CodexClient["startTurn"]>[0]) => Promise<v2.Turn>;
   steerTurn?: (params: Parameters<CodexClient["steerTurn"]>[0]) => Promise<v2.TurnSteerResponse>;
   resumeThread?: (...args: Parameters<CodexClient["resumeThread"]>) => Promise<string>;
@@ -708,6 +710,7 @@ function createFakeClient(overrides: {
     resumeThreadModel: [] as Array<string | null | undefined>,
     resumeThreadCwd: [] as Array<string | null | undefined>,
     resumeThreadConfig: [] as Array<Record<string, JsonValue> | null | undefined>,
+    refusedResumeConfigs: [] as Array<Record<string, JsonValue> | null | undefined>,
     resumeThreadBaseInstructions: [] as Array<string | null | undefined>,
     resumeThreadDeveloperInstructions: [] as Array<string | null | undefined>,
     forkThreadArgs: [] as Array<Parameters<CodexClient["forkThread"]>>,
@@ -778,6 +781,17 @@ function createFakeClient(overrides: {
       baseInstructions?: string | null,
       developerInstructions?: string | null,
     ) {
+      // Like the runtime, a loaded thread refuses a shell policy it does not
+      // already have and keeps its live environment; the refusal applies nothing.
+      if (config?.shell_environment_policy && !overrides.acceptLoadedPolicy) {
+        const status = overrides.threadRead
+          ? await overrides.threadRead({ threadId, includeTurns: false }).then(r => r.thread.status.type, () => null)
+          : 'idle';
+        if (status !== null && status !== 'notLoaded') {
+          calls.refusedResumeConfigs.push(config);
+          throw new Error('loaded thread may only rotate existing shell environment values');
+        }
+      }
       calls.resumeThread += 1;
       calls.resumeThreadModelProvider.push(modelProvider);
       calls.resumeThreadModel.push(model);
@@ -2410,7 +2424,7 @@ describe("CodexService", () => {
 
   test('cold carrier requires target queue zero, not unrelated queued work', async () => {
     const id = '00000000-0000-4000-8000-000000000123';
-    const fake = createFakeClient({});
+    const fake = createFakeClient({ acceptLoadedPolicy: true });
     fake.client.threadRead = async () => ({ thread: {
       id, cwd: '/workspace', status: { type: 'idle' }, turns: [],
     } as v2.Thread });
