@@ -534,34 +534,68 @@ describe('outcome returns', () => {
       const idA = '11111111-2222-4333-8444-555555555555';
       const idB = '11111111-2222-4333-8444-666666666666';
       const other = '00000000-0000-4000-8000-000000000002';
+      const third = '00000000-0000-4000-8000-000000000003';
       const file = path.join(f.root, 'outcome-returns-2.json');
       const store = await f.make(null);
       await store.watch(thread, 'turn_a', original, 'handoff_a');
       await store.stop();
       const state = JSON.parse(await readFile(file, 'utf8'));
-      await writeFile(file, JSON.stringify({ ...state, goalAssigners: [
-        { threadId: thread, goalCreatedAt: 10, sender: original, source: 'sole_sender' },
-        { threadId: thread, goalCreatedAt: 10, goalId: idA, unrouted: 'ambiguous_assigner' },
-        // Same second, observed after: never takes the legacy sender.
-        { threadId: thread, goalCreatedAt: 10, goalId: idB, unrouted: 'ambiguous_assigner' },
+      const unrepaired = [
+        // Two ID records at the legacy record's time: which Goal it was cannot be told.
+        { threadId: third, goalCreatedAt: 30, sender: original, source: 'sole_sender' },
+        { threadId: third, goalCreatedAt: 30, goalId: idA, unrouted: 'ambiguous_assigner' },
+        { threadId: third, goalCreatedAt: 30, goalId: idB, unrouted: 'ambiguous_assigner' },
         // An ID record with a sender is never overwritten.
         { threadId: other, goalCreatedAt: 20, sender: original, source: 'sole_sender' },
         { threadId: other, goalCreatedAt: 20, goalId: idA, sender: kept, source: 'turn' },
+      ];
+      await writeFile(file, JSON.stringify({ ...state, goalAssigners: [
+        { threadId: thread, goalCreatedAt: 10, sender: original, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: 10, goalId: idA, unrouted: 'ambiguous_assigner' },
+        ...unrepaired,
       ] }));
       const expected = [
         { threadId: thread, goalCreatedAt: 10, goalId: idA, sender: original, source: 'sole_sender' },
-        { threadId: thread, goalCreatedAt: 10, goalId: idB, unrouted: 'ambiguous_assigner' },
-        { threadId: other, goalCreatedAt: 20, sender: original, source: 'sole_sender' },
-        { threadId: other, goalCreatedAt: 20, goalId: idA, sender: kept, source: 'turn' },
+        ...unrepaired,
       ];
       for (let start = 0; start < 2; start++) {
         const loaded = await f.make(null);
         expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toEqual(expected);
         expect(await loaded.bindGoalAssigner(thread, 10, null, idA)).toMatchObject({ sender: original });
-        expect(await loaded.bindGoalAssigner(thread, 10, null, idB)).toMatchObject({ unrouted: 'ambiguous_assigner' });
+        expect(await loaded.bindGoalAssigner(third, 30, null, idA)).toMatchObject({ unrouted: 'ambiguous_assigner' });
         expect(await loaded.bindGoalAssigner(other, 20, null, idA)).toMatchObject({ sender: kept });
         await loaded.stop();
       }
+    } finally { await f.cleanup(); }
+  });
+
+  test('without a Goal ID, a time shared by several Goals is unresolved; with its ID each Goal has its own', async () => {
+    const f = await fixture();
+    try {
+      const original = { computer: 'first-host', thread: 'first_thread' };
+      const later = { computer: 'second-host', thread: 'second_thread' };
+      const idB = '11111111-2222-4333-8444-666666666666';
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const store = await f.make(null);
+      await store.watch(thread, 'turn_a', original, 'handoff_a');
+      await store.stop();
+      const state = JSON.parse(await readFile(file, 'utf8'));
+      // A legacy record, and a different Goal of the same second bound with its ID.
+      const records = [{ threadId: thread, goalCreatedAt: 10, sender: original, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: 10, goalId: idB, sender: later, source: 'turn' }];
+      await writeFile(file, JSON.stringify({ ...state, goalAssigners: records }));
+      const loaded = await f.make(null);
+      const ambiguous = { threadId: thread, goalCreatedAt: 10, unrouted: 'ambiguous_assigner' };
+      expect(await loaded.bindGoalAssigner(thread, 10, 'turn_a')).toEqual(ambiguous);
+      expect(loaded.existingGoalAssigner(thread, 10)).toEqual(ambiguous);
+      // Nothing is bound or adopted by the unresolved lookup.
+      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toEqual(records);
+      expect(await loaded.bindGoalAssigner(thread, 10, null, idB)).toMatchObject({ goalId: idB, sender: later });
+      // The legacy Goal's own ID is a third Goal here: it never adopts a record shared with another ID.
+      const idA = '11111111-2222-4333-8444-555555555555';
+      expect(await loaded.bindGoalAssigner(thread, 10, 'turn_a', idA)).toMatchObject({ goalId: idA,
+        sender: original, source: 'turn' });
+      expect(JSON.parse(await readFile(file, 'utf8')).goalAssigners).toHaveLength(3);
     } finally { await f.cleanup(); }
   });
 

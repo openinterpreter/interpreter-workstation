@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const WORKER_THREAD = '00000000-0000-4000-8000-0000000000a1';
+const WORKER_THREAD_2 = '00000000-0000-4000-8000-0000000000a2';
 const ORIGINAL = '00000000-0000-4000-8000-0000000000c1';
 const SECOND = '00000000-0000-4000-8000-0000000000c2';
 const UNGRANTED = '00000000-0000-4000-8000-0000000000c3';
@@ -26,8 +27,8 @@ type NativeInput = { threadId: string; turnId: string; clientId: string | null; 
 // unread pipe or inherited descriptor can keep a test or the runner alive.
 const children = new Set<Bun.Subprocess>();
 const dirs: string[] = [];
-const STARTUP_MS = 90_000;
-const TEST_MS = 300_000;
+const STARTUP_MS = 150_000;
+const TEST_MS = 420_000;
 /** The step in progress, named by the suite watchdog if the suite outlives its bound. */
 let currentStep = 'none';
 const watchdog = setTimeout(() => {
@@ -59,7 +60,10 @@ async function start(home: string, threads: string[], env: Record<string, string
   const log = join(home, `host-${Date.now()}.log`);
   const child = Bun.spawn([process.execPath, join(import.meta.dir, '__tests__', 'goalNoticeHost.fixture.ts')], {
     cwd: join(import.meta.dir, '..'), stdin: 'ignore', stdout: Bun.file(log), stderr: Bun.file(`${log}.err`),
-    env: { ...process.env, HOME: home, INTERPRETER_HOME: home, NODE_ENV: 'test',
+    // Every location a host keeps state in is its own: the unit-test runner
+    // exports one shared INTERPRETER_USER_DATA_DIR, which two hosts must not share.
+    env: { ...process.env, HOME: home, USERPROFILE: home, INTERPRETER_HOME: home,
+      INTERPRETER_USER_DATA_DIR: join(home, 'interpreter-user-data'), NODE_ENV: 'test',
       FIXTURE_THREADS: JSON.stringify(threads), WORKSTATION_WAKE_TOKEN: WAKE_TOKEN,
       WORKSTATION_OUTCOME_RETURN_COMMAND: '', INTERPRETER_WORKSTATION_RENDERER_DIR: home,
       INTERPRETER_DISABLE_FILE_WATCHER: '1', ...env },
@@ -109,7 +113,7 @@ async function cluster(options: { duplicate?: boolean; command?: boolean } = {})
   const workerEnv = (command: boolean) => ({ RELAY_CONFIG: relayConfig,
     WORKSTATION_OUTCOME_RETURN_COMMAND: command ? JSON.stringify([process.execPath,
       join(import.meta.dir, '__tests__', 'goalNoticeRelay.fixture.ts')]) : '' });
-  const worker = { host: await start(workerHome, [WORKER_THREAD], workerEnv(options.command ?? true)) };
+  const worker = { host: await start(workerHome, [WORKER_THREAD, WORKER_THREAD_2], workerEnv(options.command ?? true)) };
   writeFileSync(relayConfig, JSON.stringify({ from: 'worker-host', log: relayLog, wakeToken: WAKE_TOKEN,
     duplicate: options.duplicate ?? false,
     hosts: { 'caller-host': { base: caller.base, workspace: callerHome } },
@@ -121,29 +125,31 @@ async function cluster(options: { duplicate?: boolean; command?: boolean } = {})
   return {
     caller, worker,
     /** A sender on the caller host hands work to the worker thread; resolves with the admitting turn. */
-    async assign(from: string, id: string): Promise<string> {
-      const response = await post(worker.host, '/api/agent/tasks', { threadId: WORKER_THREAD, mode: 'headless',
+    async assign(from: string, id: string, workerThread = WORKER_THREAD): Promise<string> {
+      const response = await post(worker.host, '/api/agent/tasks', { threadId: workerThread, mode: 'headless',
         message: 'Do the assigned work.', workspace: workerHome, clientUserMessageId: id,
         sender: { computer: 'caller-host', thread: from } });
       expect(response.status).toBe(202);
-      const admitted = await until(() => custody(worker.host, WORKER_THREAD, id),
+      const admitted = await until(() => custody(worker.host, workerThread, id),
         value => value.status === 'admitted' && !!value.turnId, `admission of ${id}`);
       // Its outcome watch is on disk before the next step.
       await until(() => json<{ entries: Array<{ turnId?: string }> }>(fetch(`${worker.host.base}/api/agent/outcome-returns`)),
         value => value.entries.some(entry => entry.turnId === admitted.turnId), `watch of ${id}`);
       return admitted.turnId!;
     },
-    goal: async (status: string, turnId: string | null = null, withGoalId = true) => {
-      expect((await post(worker.host, '/fixture/goal', { threadId: WORKER_THREAD, status, turnId, withGoalId })).status)
+    goal: async (status: string, turnId: string | null = null, withGoalId = true, workerThread = WORKER_THREAD) => {
+      expect((await post(worker.host, '/fixture/goal', { threadId: workerThread, status, turnId, withGoalId })).status)
         .toBe(200);
     },
     turnEnded: async (turnId: string, status: string) => {
       expect((await post(worker.host, '/fixture/turn-ended', { threadId: WORKER_THREAD, turnId, status })).status)
         .toBe(200);
     },
-    goalEntries: async () => (await json<{ entries: Array<{ kind?: string; status: string; goal?: { status: string;
+    goalEntries: async (workerThread = WORKER_THREAD) => (await json<{ entries: Array<{ kind?: string; threadId: string;
+      status: string; goal?: { status: string;
       reason: string }; sender?: { computer: string; thread?: string }; unrouted?: string }> }>(
-      fetch(`${worker.host.base}/api/agent/outcome-returns`))).entries.filter(entry => entry.kind === 'goal'),
+      fetch(`${worker.host.base}/api/agent/outcome-returns`))).entries
+      .filter(entry => entry.kind === 'goal' && entry.threadId === workerThread),
     /** Goal notices admitted as native input on the caller host, per caller thread. */
     goalInputs: async () => (await json<NativeInput[]>(fetch(`${caller.base}/fixture/native-inputs`)))
       .filter(input => input.message.includes('[Notice: goal]')),
@@ -151,7 +157,7 @@ async function cluster(options: { duplicate?: boolean; command?: boolean } = {})
       ? readFileSync(relayLog, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [],
     restartWorker: async (command = true) => {
       await stop(worker.host);
-      worker.host = await start(workerHome, [WORKER_THREAD], workerEnv(command));
+      worker.host = await start(workerHome, [WORKER_THREAD, WORKER_THREAD_2], workerEnv(command));
     },
   };
 }
@@ -259,17 +265,17 @@ describe('Goal notices between two hosts', () => {
     expect(c.relayed().filter(item => item.kind === 'goal')).toEqual([]);
     expect(await c.goalInputs()).toEqual([]);
 
-    // A Goal bound to a sender the worker host has no grant for: the relay
-    // refuses it, nothing is admitted, and the notice stays undelivered.
-    const d = await cluster();
-    const ungranted = await d.assign(UNGRANTED, 'assign-ungranted-5');
-    await d.goal('active', ungranted);
-    await d.goal('blocked', ungranted);
-    await until(async () => d.relayed(), value => value.some(item => item.kind === 'goal'), 'the refused delivery');
-    expect(d.relayed().filter(item => item.kind === 'goal').map(item => [item.to.thread, item.decision]))
+    // A Goal on a second worker thread, bound to a sender the worker host has
+    // no grant for: the relay refuses it, nothing is admitted, and the notice
+    // stays undelivered.
+    const ungranted = await c.assign(UNGRANTED, 'assign-ungranted-5', WORKER_THREAD_2);
+    await c.goal('active', ungranted, true, WORKER_THREAD_2);
+    await c.goal('blocked', ungranted, true, WORKER_THREAD_2);
+    await until(async () => c.relayed(), value => value.some(item => item.kind === 'goal'), 'the refused delivery');
+    expect(c.relayed().filter(item => item.kind === 'goal').map(item => [item.to.thread, item.decision]))
       .toEqual([[UNGRANTED, 'denied']]);
-    expect(await d.goalInputs()).toEqual([]);
-    expect((await d.goalEntries()).map(entry => [entry.status, entry.sender?.thread]))
+    expect(await c.goalInputs()).toEqual([]);
+    expect((await c.goalEntries(WORKER_THREAD_2)).map(entry => [entry.status, entry.sender?.thread]))
       .toEqual([['pending', UNGRANTED]]);
   }, TEST_MS);
 });

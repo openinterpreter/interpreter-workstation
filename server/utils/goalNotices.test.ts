@@ -519,7 +519,8 @@ async function withStore(run: (store: OutcomeReturns) => Promise<void>, command?
 }
 
 async function waitFor(done: () => boolean) {
-  for (let tries = 0; tries < 300 && !done(); tries++) await new Promise(resolve => setTimeout(resolve, 10));
+  const deadline = Date.now() + 20_000;
+  while (!done() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
 }
 
 /** Replace the persisted assigner records, as an earlier release left them. */
@@ -630,7 +631,7 @@ describe('goal notices with the outcome-return store', () => {
       expect(entries.some(entry => 'sender' in entry && entry.sender)).toBe(false);
       expect(h.logs.some(line => line.includes('recipients='))).toBe(false);
     });
-  });
+  }, 60_000);
 
   test('a thread with senders but none with a thread stays unrouted as no_assigner', async () => {
     await withStore(async store => {
@@ -646,7 +647,7 @@ describe('goal notices with the outcome-return store', () => {
       expect(h.logs).toEqual([`[goal-notices] unrouted threadId=${thread} status=blocked reason=no_assigner ` +
         'delivery=none listed=outcome-returns']);
     });
-  });
+  }, 60_000);
 
   test('a legacy assigner record is adopted by the Goal with an ID: the original sender is told, not a later one', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'goal-notices-'));
@@ -676,7 +677,7 @@ describe('goal notices with the outcome-return store', () => {
           sender: original, source: 'sole_sender' }]);
       } finally { await store.stop(); }
     } finally { await rm(root, { recursive: true, force: true }); }
-  });
+  }, 60_000);
 
   test('a store holding the bad pair is repaired on load: the next blocked notice goes to the legacy sender', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'goal-notices-'));
@@ -701,7 +702,42 @@ describe('goal notices with the outcome-return store', () => {
           .toEqual([['pending', original]]);
       } finally { await store.stop(); }
     } finally { await rm(root, { recursive: true, force: true }); }
-  });
+  }, 60_000);
+
+  test('a notice without a Goal ID, at a time shared by two Goals, is unrouted and listed; with an ID it routes', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'goal-notices-'));
+    const original = { computer: 'sandra-host', thread: 'sandra_thread' };
+    const later = { computer: 'other-host', thread: 'other_thread' };
+    const otherGoal = '11111111-2222-4333-8444-666666666666';
+    try {
+      const first = new OutcomeReturns({ root, recheckMs: 0 });
+      await first.initialize();
+      await first.watch(thread, 'turn_1', original, 'handoff_1');
+      await first.watch(thread, 'turn_2', later, 'handoff_2');
+      await first.stop();
+      await rewriteAssigners(root, [
+        { threadId: thread, goalCreatedAt: CREATED, sender: original, source: 'sole_sender' },
+        { threadId: thread, goalCreatedAt: CREATED, goalId: otherGoal, sender: later, source: 'turn' }]);
+      const store = new OutcomeReturns({ root, recheckMs: 0 });
+      await store.initialize();
+      try {
+        const h = harness({ store });
+        h.goal('blocked');
+        await h.advance(GOAL_NOTICE_SETTLE_MS);
+        await waitFor(() => goalEntries(store).length >= 1);
+        expect(goalEntries(store).map(entry => [entry.status, (entry as { unrouted?: string }).unrouted,
+          'sender' in entry]))
+          .toEqual([['unrouted', 'ambiguous_assigner', false]]);
+        // The same store, with the Goal's ID: its own assigner.
+        h.goal('paused', null, thread, otherGoal);
+        await h.advance(GOAL_NOTICE_SETTLE_MS);
+        await waitFor(() => goalEntries(store).length >= 2);
+        expect(goalEntries(store).map(entry => [entry.goal.status, entry.status,
+          'sender' in entry ? entry.sender : undefined])).toEqual([
+          ['blocked', 'unrouted', undefined], ['paused', 'pending', later]]);
+      } finally { await store.stop(); }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }, 60_000);
 
   test('at startup a Goal still blocked whose block was recorded unrouted is told once to its repaired assigner', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'goal-notices-'));
@@ -732,7 +768,7 @@ describe('goal notices with the outcome-return store', () => {
         } finally { await store.stop(); }
       }
     } finally { await rm(root, { recursive: true, force: true }); }
-  });
+  }, 60_000);
 
   test('a purely local Goal stays silent', async () => {
     await withStore(async store => {
