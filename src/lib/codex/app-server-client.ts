@@ -2616,6 +2616,17 @@ export class CodexAppServerClient {
     return this.rpcRequest(CLIENT_METHOD.modelList, params);
   }
 
+  // --- thread model settings (thread/settings/update) ---
+  /** Sends exactly threadId, model and effort. Starts no turn and submits no
+   * input; the runtime applies the change from the thread's next turn. */
+  async threadSettingsUpdate(
+    params: RequestMap[typeof CLIENT_METHOD.threadSettingsUpdate]['params'],
+  ): Promise<void> {
+    const { threadId, model, effort } = params;
+    await this.rpcRequest(CLIENT_METHOD.threadSettingsUpdate, { threadId, model, effort });
+  }
+  // --- end thread model settings ---
+
   async interpreterProviderList(
     params: v2.InterpreterProviderListParams = {},
   ): Promise<v2.InterpreterProviderListResponse> {

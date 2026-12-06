@@ -24,7 +24,8 @@ type ClientMethod =
   | "agent/callerPolicy/read"
   | "agent/callerPolicy/repair"
   | "mcpServer/tool/call"
-  | "mcpServer/resource/read";
+  | "mcpServer/resource/read"
+  | "thread/settings/update";
 type ServerMethod = ServerNotification["method"];
 type ServerRequestMethod = ServerRequest["method"];
 
@@ -78,7 +79,18 @@ export const CLIENT_METHOD = {
   accountRateLimitsRead: "account/rateLimits/read",
   accountLogout: "account/logout",
   accountLoginCancel: "account/login/cancel",
+  threadSettingsUpdate: "thread/settings/update",
 } as const satisfies Record<string, ClientMethod>;
+
+/** Model subset of the runtime's experimental `thread/settings/update`
+ * (ThreadSettingsUpdateParams). The generated bindings omit experimental
+ * methods, so only the two fields Workstation sends are declared. The runtime
+ * acknowledges once the change is queued; it applies from the next turn. */
+export type ThreadSettingsModelUpdateParams = {
+  threadId: string;
+  model: string;
+  effort: string;
+};
 
 /** Exact-thread, presence-only OIX caller-policy contract v1. Never serialize
  * the repair values into observations or diagnostics. */
@@ -377,6 +389,10 @@ export type RequestMap = {
   [CLIENT_METHOD.accountLoginCancel]: {
     params: v2.CancelLoginAccountParams;
     result: v2.CancelLoginAccountResponse;
+  };
+  [CLIENT_METHOD.threadSettingsUpdate]: {
+    params: ThreadSettingsModelUpdateParams;
+    result: Record<string, never>;
   };
 };
 
