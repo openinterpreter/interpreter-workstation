@@ -217,4 +217,40 @@ describe('usage-limited Goal resume loop', () => {
     await h.resume.tick();
     expect(h.resumes.map(([id]) => id)).toEqual([thread(2)]);
   });
+
+  test('counts usage-limited Goals apart from failed turns, and logs each dropped thread with its reason', async () => {
+    const h = harness({ allowance: async () => read({ allowed: false }) });
+    const failTurn = (threadId: string) => h.resume.handleNotification({ method: 'turn/completed', params: {
+      threadId, turn: { id: 't', status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded' } } } } as never);
+    h.limit(thread(1));
+    failTurn(thread(2));
+    failTurn(thread(3));
+    await h.resume.tick();
+    expect(h.logs).toContain('[usage-resume] waiting limited=1 other=2 allowance=exhausted');
+    // The failed turn's Goal is blocked, not usage-limited; another has its Goal cleared.
+    h.resume.handleNotification({ method: 'thread/goal/updated',
+      params: { threadId: thread(2), goal: { status: 'blocked' } } } as never);
+    h.resume.handleNotification({ method: 'thread/goal/cleared', params: { threadId: thread(3) } } as never);
+    // Untracked threads log nothing.
+    h.resume.handleNotification({ method: 'thread/goal/cleared', params: { threadId: thread(4) } } as never);
+    expect(h.logs.filter(line => line.includes('dropped'))).toEqual([
+      `[usage-resume] dropped threadId=${thread(2)} goal=blocked`,
+      `[usage-resume] dropped threadId=${thread(3)} goal=cleared`]);
+    expect([...h.resume.tracked().keys()]).toEqual([thread(1)]);
+  });
+
+  test('a tick read that finds no Goal, or another status, logs the drop', async () => {
+    const h = harness({ allowance: async () => { throw Error('unavailable'); } });
+    h.resume.handleNotification({ method: 'turn/completed', params: { threadId: thread(5),
+      turn: { id: 't', status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded' } } } } as never);
+    h.limit(thread(6));
+    h.goals.set(thread(6), { ...h.goals.get(thread(6))!, status: 'paused' });
+    h.advance(5 * MINUTE);
+    await h.resume.tick();
+    expect(h.logs).toContain('[usage-resume] tick limited=1 other=1 due=2 allowance=unknown step=2');
+    expect(h.logs.filter(line => line.includes('dropped')).sort()).toEqual([
+      `[usage-resume] dropped threadId=${thread(5)} goal=none`,
+      `[usage-resume] dropped threadId=${thread(6)} goal=paused`].sort());
+    expect(h.resumes).toEqual([]);
+  });
 });

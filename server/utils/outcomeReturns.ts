@@ -602,6 +602,7 @@ export class OutcomeReturns {
       }
       this.entries = state.entries;
       this.assigners = state.goalAssigners;
+      if (this.repairGoalAssigners()) await this.save();
     } else {
       // First start on this format: carry over the earlier file's entries. That
       // file is left as it is, so the release that wrote it can still read it.
@@ -844,9 +845,19 @@ export class OutcomeReturns {
     goalId?: string): Promise<GoalAssigner | null> {
     return this.exclusive(async () => {
       if (goalId !== undefined && !GOAL_ID.test(goalId)) return null;
-      const known = this.assigners.find(item => item.threadId === threadId && item.goalCreatedAt === goalCreatedAt &&
-        item.goalId === goalId);
+      const known = this.findGoalAssigner(threadId, goalCreatedAt, goalId);
       if (known) return structuredClone(known);
+      // A record bound before Goal IDs were stored belongs to the first Goal
+      // with an ID observed at its creation time; it is adopted, sender and
+      // all, rather than rebound from whoever has written to the thread since.
+      // Once any record at that time carries an ID, a later Goal created in
+      // the same second never adopts it.
+      const legacy = this.adoptableGoalAssigner(threadId, goalCreatedAt, goalId);
+      if (legacy) {
+        legacy.goalId = goalId;
+        try { await this.save(); } catch (error) { delete legacy.goalId; throw error; }
+        return structuredClone(legacy);
+      }
       const inputs = this.entries.filter((entry): entry is OutcomeReturn | CreatedTurnReturn =>
         (entry.kind === undefined || entry.kind === 'created_turn') &&
         entry.threadId === threadId);
@@ -878,9 +889,53 @@ export class OutcomeReturns {
 
   /** A retrying input cannot establish who originally assigned a Goal. */
   existingGoalAssigner(threadId: string, goalCreatedAt: number, goalId?: string): GoalAssigner | null {
-    const known = this.assigners.find(item => item.threadId === threadId && item.goalCreatedAt === goalCreatedAt &&
-      item.goalId === goalId);
+    const known = this.findGoalAssigner(threadId, goalCreatedAt, goalId) ??
+      this.adoptableGoalAssigner(threadId, goalCreatedAt, goalId);
     return known ? structuredClone(known) : null;
+  }
+
+  /** The record of exactly this Goal. Without a native ID (an old runtime or
+   * a failed revision read) the record without one, else the only record at
+   * that creation time; never a guess between Goals of the same second. */
+  private findGoalAssigner(threadId: string, goalCreatedAt: number, goalId?: string): GoalAssigner | undefined {
+    const atTime = this.assigners.filter(item => item.threadId === threadId && item.goalCreatedAt === goalCreatedAt);
+    return atTime.find(item => item.goalId === goalId) ??
+      (goalId === undefined && atTime.length === 1 ? atTime[0] : undefined);
+  }
+
+  /** The legacy record (no native ID) a Goal with an ID adopts: only while no
+   * record at that creation time carries an ID, so of two Goals created in
+   * the same second only the first observed adopts it. */
+  private adoptableGoalAssigner(threadId: string, goalCreatedAt: number, goalId?: string): GoalAssigner | undefined {
+    if (goalId === undefined) return undefined;
+    const atTime = this.assigners.filter(item => item.threadId === threadId && item.goalCreatedAt === goalCreatedAt);
+    return atTime.some(item => item.goalId !== undefined) ? undefined : atTime.find(item => item.goalId === undefined);
+  }
+
+  /**
+   * Releases between Goal IDs being added to assigner records and legacy
+   * records being adopted bound a second, ID-keyed record for a Goal that
+   * already had one, from the thread's later senders, usually unrouted. The
+   * first ID-keyed record at that time takes the legacy record's sender when
+   * it is unrouted, and the legacy record is removed. A record with a sender
+   * is never changed. Idempotent; true when something changed.
+   */
+  private repairGoalAssigners(): boolean {
+    let changed = false;
+    for (const legacy of [...this.assigners]) {
+      if (legacy.goalId !== undefined || !('sender' in legacy)) continue;
+      const first = this.assigners.find(item => item.threadId === legacy.threadId &&
+        item.goalCreatedAt === legacy.goalCreatedAt && item.goalId !== undefined);
+      if (!first || !('unrouted' in first)) continue;
+      const repaired: GoalAssigner = { threadId: first.threadId, goalCreatedAt: first.goalCreatedAt,
+        goalId: first.goalId, sender: { ...legacy.sender }, source: legacy.source };
+      this.assigners[this.assigners.indexOf(first)] = repaired;
+      this.assigners.splice(this.assigners.indexOf(legacy), 1);
+      console.info(`[goal-notices] assigner repaired threadId=${legacy.threadId} goalId=${first.goalId} ` +
+        `source=legacy_${legacy.source}`);
+      changed = true;
+    }
+    return changed;
   }
 
   /** Threads with a recorded sender, most recently attributed first. */
@@ -896,20 +951,6 @@ export class OutcomeReturns {
     return threads;
   }
 
-  /** The thread's most recent distinct senders that named a thread, newest
-   * first, at most `limit`. Used only when a Goal's assigner is ambiguous. */
-  recentThreadedSenders(threadId: string, limit: number): SubmissionSender[] {
-    const senders = new Map<string, SubmissionSender>();
-    for (let index = this.entries.length - 1; index >= 0 && senders.size < limit; index--) {
-      const entry = this.entries[index]!;
-      if ((entry.kind !== undefined && entry.kind !== 'created_turn') || entry.threadId !== threadId ||
-          !entry.sender.thread) continue;
-      const key = JSON.stringify([entry.sender.computer, entry.sender.thread]);
-      if (!senders.has(key)) senders.set(key, { ...entry.sender });
-    }
-    return [...senders.values()];
-  }
-
   /** The last Goal notice recorded for a thread, delivered or not. */
   lastGoalNotice(threadId: string): GoalNotice | null {
     for (let index = this.entries.length - 1; index >= 0; index--) {
@@ -917,6 +958,15 @@ export class OutcomeReturns {
       if (entry.kind === 'goal' && entry.threadId === threadId) return { ...entry.goal };
     }
     return null;
+  }
+
+  /** Whether the last Goal notice recorded for a thread had no recipient. */
+  lastGoalNoticeUnrouted(threadId: string): boolean {
+    for (let index = this.entries.length - 1; index >= 0; index--) {
+      const entry = this.entries[index]!;
+      if (entry.kind === 'goal' && entry.threadId === threadId) return entry.status === 'unrouted';
+    }
+    return false;
   }
 
   /** Record a Goal notice: pending delivery to its assigner, or unrouted
