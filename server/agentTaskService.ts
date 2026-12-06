@@ -5,8 +5,10 @@ import { broadcastEvent } from './handlers/broadcast';
 import { runCodexSubagent } from './tools/builtin-tools/agents/codexSubagentRunnerBridge';
 import {
   getCodexService,
+  setScopedShellPolicyProvider,
   setUnloadedThreadCarrierProvider,
   type CodexService,
+  type ScopedShellPolicyProvider,
   type UnloadedThreadCarrier,
   type UnloadedThreadCarrierProvider,
 } from '../src/lib/codex/service';
@@ -20,6 +22,7 @@ import {
 import {
   buildInterpreterCliServerConnection,
   buildInterpreterCliShellEnvironmentPolicy,
+  buildScopedShellEnvironmentPolicy,
   INTERPRETER_CALLER_TOKEN_ENV,
   INTERPRETER_CLI_PATH_ENV,
   INTERPRETER_CLI_SERVER_CONNECTION_ENV,
@@ -473,8 +476,111 @@ export const prepareUnloadedThreadCarrier: UnloadedThreadCarrierProvider = async
   return prepareColdCallerCarrier(threadId, workspace);
 };
 
+/** The scoped policy of a thread loaded without its caller: the carrier's
+ * base environment without the caller variables. */
+export const scopedThreadShellPolicy: ScopedShellPolicyProvider = ({ cwd }) =>
+  buildScopedShellEnvironmentPolicy(process.env, process.platform, cwd ?? undefined) as unknown as JsonValue;
+
 export function installUnloadedThreadCarrier(): () => void {
-  return setUnloadedThreadCarrierProvider(prepareUnloadedThreadCarrier);
+  const restoreCarrier = setUnloadedThreadCarrierProvider(prepareUnloadedThreadCarrier);
+  const restoreScoped = setScopedShellPolicyProvider(scopedThreadShellPolicy);
+  return () => { restoreScoped(); restoreCarrier(); };
+}
+
+export class LoadedCallerBindRefusal extends Error {
+  constructor(readonly category: 'owner_changed' | 'active_or_pending' | 'stale_generation' |
+    'native_unavailable' | 'repair_uncertain' | 'reload_required') {
+    super(`Loaded caller bind ${category}.`);
+  }
+}
+
+/** Give a loaded thread that has no caller its app CLI at its next turn,
+ * without a restart and without submitting input. Only a thread this runtime
+ * loaded with the scoped policy qualifies: the runtime can add the carrier's
+ * keys to a loaded thread's policy but never narrow what it inherits, so a
+ * thread loaded with the inherited environment is refused `reload_required`
+ * (it gets its carrier when it is next loaded). The fresh caller carries
+ * exactly the prior caller scope. */
+export async function bindLoadedThreadCaller(threadId: string, workspacePath: string,
+  expectedGeneration: string) {
+  const workspace = normalizeHeadlessTaskWorkspace(workspacePath);
+  if (!workspace || workspace !== workspacePath || agentTabManager.getBindingForThread(threadId)) {
+    throw new LoadedCallerBindRefusal('owner_changed');
+  }
+  const service = getCodexService();
+  if (!service.isLoadedScopedWithoutCarrier(threadId)) throw new LoadedCallerBindRefusal('reload_required');
+  const thread = await service.readThreadShell(threadId).catch(() => {
+    throw new LoadedCallerBindRefusal('native_unavailable');
+  });
+  if (thread.id !== threadId || thread.cwd !== workspace || thread.archived || thread.ephemeral) {
+    throw new LoadedCallerBindRefusal('owner_changed');
+  }
+  if (thread.status !== 'idle') {
+    throw new LoadedCallerBindRefusal(thread.status === 'notLoaded' ? 'reload_required' : 'active_or_pending');
+  }
+  const observed = await service.readThreadCallerPolicy(threadId).catch(() => {
+    throw new LoadedCallerBindRefusal('native_unavailable');
+  });
+  if (observed.availability !== 'available' || observed.ownerIdentity !== threadId ||
+      !observed.policyGeneration || !observed.keyPresence) {
+    throw new LoadedCallerBindRefusal(observed.unavailableReason === 'thread_active' ||
+      observed.unavailableReason === 'pending_incompatible_work' ? 'active_or_pending'
+      : observed.unavailableReason === 'thread_not_loaded' ? 'reload_required' : 'native_unavailable');
+  }
+  if (observed.policyGeneration !== expectedGeneration) throw new LoadedCallerBindRefusal('stale_generation');
+  // A scoped policy has no caller key; any present caller key is an owner
+  // this server did not record, and is never replaced here.
+  if (observed.keyPresence.interpreterCallerToken || observed.keyPresence.interpreterCliPath ||
+      observed.keyPresence.interpreterCliServerConnection || !observed.keyPresence.path) {
+    throw new LoadedCallerBindRefusal('owner_changed');
+  }
+  const custody = await service.readNativeCustody(threadId).catch(() => {
+    throw new LoadedCallerBindRefusal('native_unavailable');
+  });
+  if (custody.status !== 'idle' || custody.queuedSubmissionCount !== 0) {
+    throw new LoadedCallerBindRefusal('active_or_pending');
+  }
+  let carrier: ReturnType<typeof prepareColdCallerCarrier>;
+  try { carrier = prepareColdCallerCarrier(threadId, workspace); }
+  catch { throw new LoadedCallerBindRefusal('owner_changed'); }
+  const set = (carrier.shellPolicy as { set: Record<string, string> }).set;
+  const pathKey = Object.keys(set).find(key => key.toUpperCase() === 'PATH');
+  const values = {
+    interpreterCliPath: set[INTERPRETER_CLI_PATH_ENV],
+    interpreterCliServerConnection: set[INTERPRETER_CLI_SERVER_CONNECTION_ENV],
+    interpreterCallerToken: set[INTERPRETER_CALLER_TOKEN_ENV],
+    path: pathKey ? set[pathKey] : undefined,
+  };
+  if (Object.values(values).some(value => !value)) {
+    carrier.rollback();
+    throw new LoadedCallerBindRefusal('native_unavailable');
+  }
+  let repaired: Awaited<ReturnType<CodexService['repairThreadCallerPolicy']>>;
+  try {
+    repaired = await service.repairThreadCallerPolicy(threadId, observed.policyGeneration, values);
+  } catch {
+    // A timed-out CAS may still commit: keep the caller registered so a
+    // committed token stays served, and report the outcome as uncertain.
+    throw new LoadedCallerBindRefusal('repair_uncertain');
+  }
+  if (!repaired.repaired) {
+    carrier.rollback();
+    throw new LoadedCallerBindRefusal(repaired.unavailableReason === 'stale_generation' ? 'stale_generation'
+      : repaired.unavailableReason === 'thread_active' || repaired.unavailableReason === 'pending_incompatible_work'
+        ? 'active_or_pending' : 'native_unavailable');
+  }
+  const readback = await service.readThreadCallerPolicy(threadId).catch(() => {
+    throw new LoadedCallerBindRefusal('repair_uncertain');
+  });
+  if (readback.availability !== 'available' || !readback.keyPresence ||
+      Object.values(readback.keyPresence).some(present => !present) ||
+      readback.policyGeneration !== repaired.policyGeneration) {
+    throw new LoadedCallerBindRefusal('repair_uncertain');
+  }
+  carrier.commit();
+  service.markCallerInstalled(threadId);
+  return { threadId, bound: true, keyPresence: readback.keyPresence,
+    policyGeneration: readback.policyGeneration };
 }
 
 /** Operator-only cold rebind: no input, model change, token export or loaded-shell mutation. */
