@@ -119,7 +119,8 @@ describe('a thread resumed without its caller', () => {
 
   test('the scoped base is exactly the carrier policy without the three caller variables', () => {
     for (const machine of [false, true]) {
-      const env = { ...process.env, ...SENTINELS, FAL_KEY: 'sentinel',
+      const env = { ...process.env, ...SENTINELS, FAL_KEY: 'sentinel', INTERPRETER_OVERLAY_DEBUG_TOKEN: 'sentinel',
+        CLOUDSDK_AUTH_ACCESS_TOKEN: 'sentinel', HOST_TICKET_KEY: 'sentinel', HOST_GUEST_PASSWORD: 'sentinel',
         ...(machine ? { INTERPRETER_MACHINE_RUN_ID: 'run-1' } : {}) };
       // Both sides resolve the bundled tools and linked runtime from the same
       // host, exactly as the server builds them.
@@ -135,7 +136,10 @@ describe('a thread resumed without its caller', () => {
         const names = shellNamesFor(policy, env);
         // Host-only names never reach a shell, even one that inherits everything.
         for (const name of ['WORKSTATION_WAKE_TOKEN', 'INTERPRETER_LIVE_OPENAI_API_KEY',
-          'INTERPRETER_SUPERVISOR_SIGNER_COMMAND']) expect(names.includes(name)).toBe(false);
+          'INTERPRETER_SUPERVISOR_SIGNER_COMMAND', 'INTERPRETER_OVERLAY_DEBUG_TOKEN',
+          'CLOUDSDK_AUTH_ACCESS_TOKEN', 'HOST_TICKET_KEY', 'HOST_GUEST_PASSWORD']) {
+          expect(names.includes(name)).toBe(false);
+        }
         expect(names.includes('TEST_HOST_ONLY_SECRET')).toBe(machine);
       }
       if (machine) expect(carrier.exclude).toEqual([...HOST_ONLY_SHELL_EXCLUDES]);
@@ -250,11 +254,79 @@ describe('a thread read as loaded', () => {
     } };
     expect(await startWakeThreadTurn(threadId, 'wake', new CodexService(client as never), 'wake_loaded'))
       .toBe('turn-2');
-    expect(configs.map(config => !!config?.shell_environment_policy)).toEqual([true, false]);
+    // Refused once, never repeated without a policy: the loaded thread takes the input directly.
+    expect(configs.map(config => !!config?.shell_environment_policy)).toEqual([true]);
     expect(native.resumes).toHaveLength(0);
     expect(native.starts).toEqual([{ threadId, clientUserMessageId: 'wake_loaded' }]);
     expect(infos).toContain(`[Unloaded thread carrier] ${JSON.stringify({ threadId, carrier: 'not_given',
       check: 'loaded', custodyStatus: 'loaded', next: 'live_environment_kept' })}`);
+  });
+});
+
+describe('a loaded thread that changes after refusing the policy', () => {
+  test('active with no subscriber, idle before the next call: never loaded without the policy', async () => {
+    withSentinels();
+    restores.push(installUnloadedThreadCarrier());
+    captureWarnings();
+    const threadId = crypto.randomUUID();
+    const state = unloadedThread(threadId);
+    state.threads[0]!.status = 'active';
+    state.threads[0]!.subscribed = false;
+    // The refused resume found the turn running; it ends before the next call.
+    const native = createFakeNative(state, { afterResume: (thread, attempt) => {
+      if (attempt === 1) thread.status = 'idle';
+    } });
+    const service = new CodexService(native.client);
+    expect(await service.startExistingThreadTurn(threadId, 'input', '/workspace/worker', { mcp_servers: {} },
+      'input_a')).toBe('turn-2');
+    // No load at all, and certainly none without the scoped policy.
+    expect(native.resumes.filter(resume => !resume.hadPolicy)).toEqual([]);
+    for (const resume of native.resumes) expectScoped(resume.shellNames);
+    expect(native.starts).toEqual([{ threadId, clientUserMessageId: 'input_a' }]);
+  });
+
+  test('runtime restarted before the next call: refused with a typed reason, never loaded unscoped', async () => {
+    withSentinels();
+    restores.push(installUnloadedThreadCarrier());
+    captureWarnings();
+    const threadId = crypto.randomUUID();
+    const state = unloadedThread(threadId);
+    state.threads[0]!.status = 'idle';
+    // The runtime child is respawned after refusing the policy: nothing is loaded.
+    const native = createFakeNative(state, { afterResume: (thread, attempt) => {
+      if (attempt === 1) thread.status = 'notLoaded';
+    } });
+    const service = new CodexService(native.client);
+    await expect(service.startExistingThreadTurn(threadId, 'input', '/workspace/worker', { mcp_servers: {} },
+      'input_b')).rejects.toMatchObject({ code: 'CARRIER_CUSTODY_STATUS_UNSTABLE' });
+    expect(native.resumes.filter(resume => !resume.hadPolicy)).toEqual([]);
+    expect(native.starts).toEqual([]);
+    // The next attempt of the same input loads the thread with its carrier, once.
+    expect(await service.startExistingThreadTurn(threadId, 'input', '/workspace/worker', { mcp_servers: {} },
+      'input_b')).toBe('turn-2');
+    expect(native.resumes).toHaveLength(1);
+    for (const name of CALLER_NAMES) expect(native.resumes[0]!.setNames.includes(name)).toBe(true);
+    expectScoped(native.resumes[0]!.shellNames);
+    expect(native.starts).toEqual([{ threadId, clientUserMessageId: 'input_b' }]);
+    const binding = agentTabManager.getBindingForThread(threadId);
+    if (binding) boundTokens.push(binding.callerToken);
+  });
+
+  test('idle with no subscriber is loaded again with the scoped policy, admitted once', async () => {
+    withSentinels();
+    restores.push(installUnloadedThreadCarrier());
+    captureWarnings();
+    const threadId = crypto.randomUUID();
+    const state = unloadedThread(threadId);
+    state.threads[0]!.status = 'idle';
+    state.threads[0]!.subscribed = false;
+    const native = createFakeNative(state);
+    expect(await new CodexService(native.client).startExistingThreadTurn(threadId, 'input', '/workspace/worker',
+      { mcp_servers: {} }, 'input_c')).toBe('turn-2');
+    expect(native.resumes).toHaveLength(1);
+    expect(native.resumes[0]!.hadPolicy).toBe(true);
+    expectScoped(native.resumes[0]!.shellNames);
+    expect(native.starts).toEqual([{ threadId, clientUserMessageId: 'input_c' }]);
   });
 });
 

@@ -8,7 +8,9 @@ import type { CodexClient } from '../../src/lib/codex/service';
 type Turn = { id: string; status: 'inProgress' | 'completed' | 'interrupted' | 'failed';
   itemsView: 'full'; startedAt: number; completedAt: number | null; error: null; durationMs: null;
   items: Array<Record<string, unknown>> };
-export type FakeThread = { id: string; cwd: string; status: 'notLoaded' | 'idle' | 'active'; turns: Turn[] };
+export type FakeThread = { id: string; cwd: string; status: 'notLoaded' | 'idle' | 'active'; turns: Turn[];
+  /** Whether any client connection is subscribed to the loaded thread (default true). */
+  subscribed?: boolean };
 export type FakeNativeState = { threads: FakeThread[] };
 export type ResumeRecord = { threadId: string; hadPolicy: boolean; inherit: string | null;
   shellNames: string[]; setNames: string[] };
@@ -52,10 +54,15 @@ export function createFakeNative(state: FakeNativeState, options: {
   /** The runtime unloads the thread after it was read as loaded and before
    * the resume arrives (idle eviction of a thread with no subscribers). */
   unloadBeforeResume?: boolean;
+  /** Runs after each resume call returns or is refused, before the next call:
+   * a thread going idle, losing its subscriber, or the runtime restarting. */
+  afterResume?: (thread: FakeThread, attempt: number) => void;
   save?: () => void;
 } = {}) {
   const resumes: ResumeRecord[] = [];
   const starts: Array<{ threadId: string; clientUserMessageId?: string }> = [];
+  const refusedStarts: string[] = [];
+  let resumeAttempts = 0;
   let loadedListFailures = options.loadedListFailures ?? 0;
   const find = (threadId: string) => {
     const thread = state.threads.find(item => item.id === threadId);
@@ -85,24 +92,45 @@ export function createFakeNative(state: FakeNativeState, options: {
     resumeThread: async (threadId: string, _provider: unknown, _model: unknown, _cwd: unknown,
       config?: Record<string, unknown> | null) => {
       const thread = find(threadId);
-      const policy = config?.shell_environment_policy;
-      if (options.unloadBeforeResume && thread.status !== 'notLoaded') thread.status = 'notLoaded';
-      if (thread.status !== 'notLoaded') {
-        // A loaded, subscribed thread refuses any policy whose keys differ
-        // from its live one, and keeps its live environment.
-        if (policy) throw new Error('loaded thread may only rotate existing shell environment values');
+      const attempt = ++resumeAttempts;
+      try {
+        const policy = config?.shell_environment_policy;
+        if (options.unloadBeforeResume && thread.status !== 'notLoaded') thread.status = 'notLoaded';
+        // thread_processor.rs:4404-4419: a config override on an idle loaded
+        // thread with no subscribers tears it down and loads it again with
+        // this resume's config, exactly like a thread that was not loaded.
+        if (thread.status === 'idle' && thread.subscribed === false && config && Object.keys(config).length) {
+          thread.status = 'notLoaded';
+        }
+        if (thread.status !== 'notLoaded') {
+          // thread_processor.rs:4442 and 4463: a still-loaded thread refuses a
+          // policy and keeps its live environment.
+          if (policy && thread.status === 'active') {
+            throw new Error('cannot update shell environment policy of an active thread');
+          }
+          if (policy) throw new Error('loaded thread may only rotate existing shell environment values');
+          return threadId;
+        }
+        thread.status = 'idle';
+        thread.subscribed = true;
+        const set = (policy as { set?: Record<string, string> } | undefined)?.set ?? {};
+        resumes.push({ threadId, hadPolicy: !!policy,
+          inherit: (policy as { inherit?: string } | undefined)?.inherit ?? null,
+          shellNames: shellNamesFor(policy, options.env ?? process.env), setNames: Object.keys(set).sort() });
+        options.save?.();
         return threadId;
+      } finally {
+        options.afterResume?.(thread, attempt);
       }
-      thread.status = 'idle';
-      const set = (policy as { set?: Record<string, string> } | undefined)?.set ?? {};
-      resumes.push({ threadId, hadPolicy: !!policy,
-        inherit: (policy as { inherit?: string } | undefined)?.inherit ?? null,
-        shellNames: shellNamesFor(policy, options.env ?? process.env), setNames: Object.keys(set).sort() });
-      options.save?.();
-      return threadId;
     },
     startTurn: async (params: { threadId: string; message: string; clientUserMessageId?: string }) => {
       const thread = find(params.threadId);
+      // turn_processor.rs:373-386: turn/start uses only a loaded thread; it
+      // never loads one.
+      if (thread.status === 'notLoaded') {
+        refusedStarts.push(params.threadId);
+        throw new Error(`thread not found: ${params.threadId}`);
+      }
       starts.push({ threadId: params.threadId, clientUserMessageId: params.clientUserMessageId });
       const now = Math.floor(Date.now() / 1000);
       const turn: Turn = { id: `turn-${thread.turns.length + 1}`, status: 'completed', itemsView: 'full',
@@ -115,5 +143,5 @@ export function createFakeNative(state: FakeNativeState, options: {
       return { id: turn.id, status: 'inProgress', items: [], error: null };
     },
   } as unknown as CodexClient;
-  return { client, resumes, starts };
+  return { client, resumes, starts, refusedStarts, resumeAttempts: () => resumeAttempts };
 }

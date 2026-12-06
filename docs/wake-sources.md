@@ -287,16 +287,22 @@ launcher `PATH`, shell init, runtime home and the forwarded `FAL_KEY`. On a
 machine-run host (an `INTERPRETER_MACHINE_RUN_*` variable is set) it inherits
 the whole environment except the host-only credentials: `WORKSTATION_WAKE_TOKEN`,
 `INTERPRETER_LIVE_*`, `INTERPRETER_SUPERVISOR_*`,
-`INTERPRETER_WORKSTATION_PASSWORD`, `INTERPRETER_WORKSTATION_SESSION_SECRET` and
-`INTERPRETER_PUBLIC_THREAD_TOKEN`. If no scoped policy can be built, or the
+`INTERPRETER_WORKSTATION_PASSWORD`, `INTERPRETER_WORKSTATION_SESSION_SECRET`,
+`INTERPRETER_PUBLIC_THREAD_TOKEN`, `INTERPRETER_OVERLAY_DEBUG_TOKEN`,
+`CLOUDSDK_AUTH_ACCESS_TOKEN`, `*_TICKET_KEY` and `*_GUEST_PASSWORD`. If no scoped policy can be built, or the
 thread's load state cannot be read, nothing is resumed. A thread read as
 loaded is resumed with the scoped policy too, because the runtime can load it
 during that very resume: it unloads an idle thread that has no subscribers on
-its own, and it reloads such a thread with the resume's configuration. A thread
-that is still loaded refuses the policy and keeps its live environment; only
-after that refusal, and within twenty seconds of it, is the resume repeated
-without a policy (`[Unloaded thread carrier]` with `"check":"loaded"` and
-`"next":"live_environment_kept"`).
+its own, and a resume with any configuration tears such a thread down at once
+and loads it again with that configuration. A thread that is still loaded
+refuses the policy and keeps its live environment (`[Unloaded thread carrier]`
+with `"check":"loaded"` and `"next":"live_environment_kept"`). The resume is
+never repeated without a policy: the input goes straight to the loaded thread,
+since starting a turn never loads a thread. If the thread was unloaded or the
+runtime restarted in between, the start is refused with
+`CARRIER_CUSTODY_STATUS_UNSTABLE`, nothing is loaded or admitted, and the input
+is offered again under the unconfirmed-offer rule; its next attempt loads the
+thread scoped.
 
 Before a carrier reaches a thread, the server checks that the exact thread is
 not loaded: its status twice and the runtime's loaded list. It does not read
@@ -319,7 +325,10 @@ attempt: the refused input itself returns to `pending` and is offered again
 after its ordinary backoff (one minute), and any later wake event, thread input
 or Goal resume loads it the same way, with its carrier, admitting each input
 exactly once. A held input stays held. Nothing retries a refused Goal
-continuation on its own; an input or a Goal resume does. `carrier_refused` (no fresh caller for the prior
+continuation on its own: its Goal stays active and the thread stays unloaded.
+The operator need not act unless the thread should run before its next input:
+then resume the Goal again (or send the thread an input). That load takes the
+same checks and gives the thread its carrier, as for any later input. `carrier_refused` (no fresh caller for the prior
 scope) still loads the thread, with the scoped policy and without the app CLI.
 
 A loaded thread without a caller can gain its app CLI at its next turn without
@@ -336,7 +345,10 @@ The runtime can add those keys to a loaded thread's policy but cannot narrow
 what the thread inherits, so a thread that was loaded with the inherited
 environment (by an earlier release) is refused with `reload_required`: it gets
 the scoped policy and its carrier when it is next loaded, normally at the next
-service restart.
+service restart. The route, like the cold bind, reads the thread's latest turn
+in full to prove it idle, and answers `native_unavailable` for a thread whose
+latest turn has more than 200 items; such a thread gets its carrier at its next
+load instead.
 
 To verify a thread's shell without printing any value, run in that thread's
 shell and read only counts:

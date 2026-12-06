@@ -675,8 +675,6 @@ describe('native custody metadata', () => {
 });
 
 function createFakeClient(overrides: {
-  /** A cold-bound thread may read idle while it is not in the loaded list. */
-  acceptLoadedPolicy?: boolean;
   startTurn?: (params: Parameters<CodexClient["startTurn"]>[0]) => Promise<v2.Turn>;
   steerTurn?: (params: Parameters<CodexClient["steerTurn"]>[0]) => Promise<v2.TurnSteerResponse>;
   resumeThread?: (...args: Parameters<CodexClient["resumeThread"]>) => Promise<string>;
@@ -710,7 +708,6 @@ function createFakeClient(overrides: {
     resumeThreadModel: [] as Array<string | null | undefined>,
     resumeThreadCwd: [] as Array<string | null | undefined>,
     resumeThreadConfig: [] as Array<Record<string, JsonValue> | null | undefined>,
-    refusedResumeConfigs: [] as Array<Record<string, JsonValue> | null | undefined>,
     resumeThreadBaseInstructions: [] as Array<string | null | undefined>,
     resumeThreadDeveloperInstructions: [] as Array<string | null | undefined>,
     forkThreadArgs: [] as Array<Parameters<CodexClient["forkThread"]>>,
@@ -781,17 +778,6 @@ function createFakeClient(overrides: {
       baseInstructions?: string | null,
       developerInstructions?: string | null,
     ) {
-      // Like the runtime, a loaded thread refuses a shell policy it does not
-      // already have and keeps its live environment; the refusal applies nothing.
-      if (config?.shell_environment_policy && !overrides.acceptLoadedPolicy) {
-        const status = overrides.threadRead
-          ? await overrides.threadRead({ threadId, includeTurns: false }).then(r => r.thread.status.type, () => null)
-          : 'idle';
-        if (status !== null && status !== 'notLoaded') {
-          calls.refusedResumeConfigs.push(config);
-          throw new Error('loaded thread may only rotate existing shell environment values');
-        }
-      }
       calls.resumeThread += 1;
       calls.resumeThreadModelProvider.push(modelProvider);
       calls.resumeThreadModel.push(model);
@@ -2139,7 +2125,8 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurn, 1);
     assert.equal(fake.calls.resumeThreadModel[0], null);
     assert.equal(fake.calls.resumeThreadModelProvider[0], null);
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], { mcp_servers: {} });
+    // Never the caller's policy; the scoped one, in case this resume loads the thread.
+    assert.deepEqual(fake.calls.resumeThreadConfig[0], { mcp_servers: {}, shell_environment_policy: { inherit: 'core', set: {} } });
     await assert.rejects(service.startExistingThreadTurn("thr_existing", "duplicate"), /already responding/);
     assert.equal(fake.calls.startTurn, 1);
   });
@@ -2318,7 +2305,7 @@ describe("CodexService", () => {
     }
     assert.equal(prepared, 0);
     assert.deepEqual(fake.calls.resumeThreadConfig[0]?.shell_environment_policy, policy);
-    assert.equal(fake.calls.resumeThreadConfig[1]?.shell_environment_policy, undefined);
+    assert.deepEqual(fake.calls.resumeThreadConfig[1]?.shell_environment_policy, { inherit: 'core', set: {} });
   });
 
   test('resume without input applies the existing caller policy only while the thread is not loaded', async () => {
@@ -2351,10 +2338,10 @@ describe("CodexService", () => {
       // unloaded thread gets the scoped policy instead.
       assert.equal(await resume(), id);
       assert.deepEqual(fake.calls.resumeThreadConfig[1]?.shell_environment_policy, { inherit: 'core', set: {} });
-      // A loaded thread keeps its live shell environment.
+      // A loaded thread is never sent the caller's policy, only the scoped one.
       status = 'idle';
       assert.equal(await resume(true), id);
-      assert.equal(fake.calls.resumeThreadConfig[2]?.shell_environment_policy, undefined);
+      assert.deepEqual(fake.calls.resumeThreadConfig[2]?.shell_environment_policy, { inherit: 'core', set: {} });
       // A rejected policy-bearing resume is refused, never retried unscoped.
       status = 'notLoaded';
       rejectPolicy = true;
@@ -2417,14 +2404,15 @@ describe("CodexService", () => {
       mcp_servers: {},
       shell_environment_policy: { set: { INTERPRETER_CALLER_TOKEN: 'agtok_unrelated' } },
     }, 'wake_stable'), 'turn_1');
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], { mcp_servers: {} });
+    // The loaded thread refuses the scoped policy; the resume is not repeated bare.
+    assert.deepEqual(fake.calls.resumeThreadConfig, [{ mcp_servers: {}, shell_environment_policy: { inherit: 'core', set: {} } }]);
     assert.equal(fake.calls.startTurn, 1);
     assert.equal(nativeClientId, 'wake_stable');
   });
 
   test('cold carrier requires target queue zero, not unrelated queued work', async () => {
     const id = '00000000-0000-4000-8000-000000000123';
-    const fake = createFakeClient({ acceptLoadedPolicy: true });
+    const fake = createFakeClient({});
     fake.client.threadRead = async () => ({ thread: {
       id, cwd: '/workspace', status: { type: 'idle' }, turns: [],
     } as v2.Thread });
@@ -2492,7 +2480,9 @@ describe("CodexService", () => {
     const ids: Array<string | undefined> = [];
     const fake = createFakeClient({
       async resumeThread(id, _provider, _model, _cwd, config) {
-        if (config?.shell_environment_policy) throw new Error('loaded shell policy changed');
+        if (config?.shell_environment_policy) {
+          throw new Error('loaded thread may only rotate existing shell environment values');
+        }
         return id;
       },
       async startTurn(params) {
@@ -2518,7 +2508,8 @@ describe("CodexService", () => {
       clientUserMessageId: 'peer_stable' }), 'turn_2');
     assert.deepEqual(ids, ['ui_stable', 'wake_stable']);
     assert.equal(fake.calls.steerTurn[0]?.clientUserMessageId, 'peer_stable');
-    assert.deepEqual(fake.calls.resumeThreadConfig, [{ mcp_servers: {} }, { mcp_servers: {} }]);
+    assert.deepEqual(fake.calls.resumeThreadConfig, [{ mcp_servers: {}, shell_environment_policy: { inherit: 'core', set: {} } },
+      { mcp_servers: {}, shell_environment_policy: { inherit: 'core', set: {} } }]);
     assert.equal(fake.calls.startThread, 0);
   });
 
@@ -2705,6 +2696,7 @@ describe("CodexService", () => {
           env_key: "CUSTOM_API_KEY",
         },
       },
+      shell_environment_policy: { inherit: "core", set: {} },
     });
   });
 
@@ -2805,7 +2797,7 @@ describe("CodexService", () => {
     await waitFor(() => fake.calls.startTurn === 1);
     assert.equal(fake.calls.resumeThreadModelProvider[0], "custom");
     assert.equal(fake.calls.resumeThread, 1);
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], { model_reasoning_effort: 'high' });
+    assert.deepEqual(fake.calls.resumeThreadConfig[0], { model_reasoning_effort: 'high', shell_environment_policy: { inherit: 'core', set: {} } });
     assert.equal(fake.calls.startThread, 0);
 
     fake.emit({
@@ -2951,7 +2943,7 @@ describe("CodexService", () => {
     });
 
     await waitFor(() => fake.calls.startTurn === 1);
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], {});
+    assert.deepEqual(fake.calls.resumeThreadConfig[0], { shell_environment_policy: { inherit: 'core', set: {} } });
 
     fake.emit({
       method: SERVER_METHOD.turnCompleted,
@@ -3000,6 +2992,7 @@ describe("CodexService", () => {
           http_headers: { Authorization: "Bearer sk-test" },
         },
       },
+      shell_environment_policy: { inherit: "core", set: {} },
     });
     assert.equal(fake.calls.configValueWrite.length, 0);
 

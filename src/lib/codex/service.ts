@@ -585,7 +585,6 @@ const TRANSIENT_CARRIER_CHECKS: readonly CarrierCustodyCheck[] = ['status_unstab
  * loaded: its live environment is kept. */
 const LOADED_POLICY_REFUSALS = ['loaded thread may only rotate existing shell environment values',
   'cannot update shell environment policy of an active thread'];
-const LOADED_POLICY_RETRY_WINDOW_MS = 20_000;
 /** Bounded attempts of the unloaded-thread check within one resume. */
 export const CARRIER_CUSTODY_ATTEMPTS = 3;
 const CARRIER_CUSTODY_RETRY_MS = 250;
@@ -818,6 +817,9 @@ export class CodexService {
   /** Threads this runtime loaded with the scoped policy and no caller. Only
    * these may later gain a caller in place (see `bindLoadedThreadCaller`). */
   private readonly scopedWithoutCarrier = new Map<string, string | null>();
+  /** Threads whose resume was skipped because the runtime reported them
+   * loaded; their next turn/start must find them still loaded. */
+  private readonly loadedWithoutResume = new Set<string>();
   private readonly provisionedProviders = new Set<string>();
   private reservedLocalOverridesCleared = false;
   private reservedLocalOverrideCleanup: Promise<void> | null = null;
@@ -925,7 +927,21 @@ export class CodexService {
           input.existingThread.callerBoundShellPolicy === true);
           input.existingThread.onPhase?.('start');
         }
-        const turn = await this.client.startTurn(input.params);
+        let turn: Awaited<ReturnType<CodexClient['startTurn']>>;
+        const skippedResume = this.loadedWithoutResume.delete(threadId);
+        try {
+          turn = await this.client.startTurn(input.params);
+        } catch (error) {
+          // The thread was unloaded or the runtime restarted after it refused
+          // the policy: nothing was admitted or loaded; the input is offered
+          // again and its next resume loads the thread scoped.
+          if (skippedResume && /thread not found/i.test(error instanceof Error ? error.message : '')) {
+            console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId, carrier: 'not_given',
+              check: 'status_unstable', custodyStatus: 'notLoaded', next: 'not_resumed' }));
+            throw new CarrierCustodyRejection('status_unstable', 'notLoaded');
+          }
+          throw error;
+        }
         this.activeTurns.set(threadId, turn.id);
         return { turnId: turn.id, status: turn.status };
       } catch (error) {
@@ -982,45 +998,41 @@ export class CodexService {
           carrier: 'not_given', check: 'read_failed', custodyStatus: null, next: 'not_resumed' }));
         throw new CarrierCustodyRejection('read_failed', null);
       }
-      // Read as loaded or not, the resume carries the scoped policy, because
-      // a thread read as loaded can still be loaded by this resume: the
-      // runtime unloads an idle thread with no subscribers on its own
-      // (app-server thread_lifecycle.rs:367-384), and it tears down and
-      // reloads such a thread with the resume's own config whenever any
-      // config override is sent (thread_processor.rs:4389-4419). A thread
-      // that stays loaded refuses the policy (thread_processor.rs:4442,
-      // 4463) and keeps its live environment: only then is the resume
-      // repeated without one.
+      // Read as loaded or not, the resume carries the scoped policy, because a
+      // thread read as loaded can still be loaded by this very resume
+      // (runtime rust-v0.0.70, app-server): an idle thread with no
+      // subscribers is unloaded on its own (thread_lifecycle.rs:367-384), and
+      // any config override tears such a thread down and loads it again with
+      // the resume's config, with no delay (thread_processor.rs:4404-4419). A
+      // thread that is still loaded refuses the policy and keeps its live
+      // environment (thread_processor.rs:4442, 4463). The resume is then NOT
+      // repeated without a policy: between the two calls the thread may go
+      // idle without subscribers or the runtime may restart, and the repeat
+      // would load it unscoped. A loaded thread needs no resume for input:
+      // turn/start acts only on a loaded thread and never loads one
+      // (turn_processor.rs:373-386, 521-532), so a thread gone by then fails
+      // the start with a typed reason and the input stays with its producer.
       config = { ...config, shell_environment_policy:
         scopedShellPolicyFor(options.threadId, options.cwd ?? null) };
       scopedWithoutCarrier = true;
       if (status !== 'notLoaded') {
-        const resume = (attempt: Record<string, JsonValue> | null | undefined) => this.client.resumeThread(
-          options.threadId, options.modelProvider, options.model, options.cwd,
-          attempt, options.baseInstructions,
-          options.developerInstructions, options.additionalWritableRoots,
-        );
         let resumedId: string;
-        const sentAt = Date.now();
         try {
-          resumedId = await resume(config);
+          resumedId = await this.client.resumeThread(
+            options.threadId, options.modelProvider, options.model, options.cwd,
+            config, options.baseInstructions,
+            options.developerInstructions, options.additionalWritableRoots,
+          );
         } catch (error) {
           const message = error instanceof Error ? error.message : '';
           if (!LOADED_POLICY_REFUSALS.some(refusal => message.includes(refusal))) throw error;
-          // The refusal proves the thread was subscribed or active when it was
-          // sent; it cannot unload until it has been neither for the unload
-          // delay (thread_lifecycle.rs:56-63; 60 s by default, config/mod.rs:3860).
-          // Past a bounded window the input is refused instead of resumed bare.
-          if (Date.now() - sentAt > LOADED_POLICY_RETRY_WINDOW_MS) {
-            throw new CarrierCustodyRejection('status_unstable', status);
-          }
           console.info('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
             carrier: 'not_given', check: 'loaded', custodyStatus: status, next: 'live_environment_kept' }));
-          resumedId = await resume(configForExistingThread(options.config));
-          scopedWithoutCarrier = false;
+          this.loadedWithoutResume.add(options.threadId);
+          return options.threadId;
         }
         if (resumedId !== options.threadId) throw new Error('Existing thread identity changed');
-        if (scopedWithoutCarrier) this.scopedWithoutCarrier.set(options.threadId, options.cwd ?? null);
+        this.scopedWithoutCarrier.set(options.threadId, options.cwd ?? null);
         return resumedId;
       }
     }

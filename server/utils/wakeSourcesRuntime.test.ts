@@ -422,7 +422,9 @@ describe('native wake on a saved thread that is not loaded', () => {
     const threadId = crypto.randomUUID();
     const native = nativeService(threadId, 'idle');
     expect(await startWakeThreadTurn(threadId, 'wake', native.service)).toBe('native-turn');
-    expect(native.resumeConfigs).toEqual([{ mcp_servers: {} }]);
+    // It refused the scoped policy; no resume is repeated without one.
+    expect(native.resumeConfigs).toEqual([]);
+    expect(native.startedTurns()).toBe(1);
     expect(agentTabManager.getBindingForThread(threadId)).toBeUndefined();
   });
 
