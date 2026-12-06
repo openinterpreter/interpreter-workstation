@@ -1,0 +1,113 @@
+// A faked native runtime boundary for scoped-resume tests. It models only what
+// the app observes: thread status, turn pages, the native queue, the loaded
+// list and the shell environment a resumed thread's commands would receive,
+// computed from the policy the way the runtime does. It reports variable
+// NAMES only; tests assert on names and booleans, never on values.
+import type { CodexClient } from '../../src/lib/codex/service';
+
+type Turn = { id: string; status: 'inProgress' | 'completed' | 'interrupted' | 'failed';
+  itemsView: 'full'; startedAt: number; completedAt: number | null; error: null; durationMs: null;
+  items: Array<Record<string, unknown>> };
+export type FakeThread = { id: string; cwd: string; status: 'notLoaded' | 'idle' | 'active'; turns: Turn[] };
+export type FakeNativeState = { threads: FakeThread[] };
+export type ResumeRecord = { threadId: string; hadPolicy: boolean; inherit: string | null;
+  shellNames: string[]; setNames: string[] };
+
+// The runtime's own core allowlist (Unix).
+const CORE = ['PATH', 'SHELL', 'TMPDIR', 'TEMP', 'TMP', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LOGNAME', 'USER'];
+const glob = (pattern: string) => new RegExp(`^${pattern.split('*')
+  .map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i');
+
+/** Names a shell would receive under `policy`, from `env` (runtime populate_env). */
+export function shellNamesFor(policy: unknown, env: NodeJS.ProcessEnv): string[] {
+  const p = (policy && typeof policy === 'object' ? policy : {}) as { inherit?: string;
+    ignore_default_excludes?: boolean; exclude?: string[]; set?: Record<string, string> };
+  const inherit = p.inherit ?? 'all';
+  let names = Object.keys(env).filter(name => env[name] !== undefined);
+  if (inherit === 'none') names = [];
+  if (inherit === 'core') names = names.filter(name => CORE.some(core => core.toLowerCase() === name.toLowerCase()));
+  if (p.ignore_default_excludes === false) names = names.filter(name => !/KEY|SECRET|TOKEN/i.test(name));
+  for (const pattern of p.exclude ?? []) names = names.filter(name => !glob(pattern).test(name));
+  return [...new Set([...names, ...Object.keys(p.set ?? {})])].sort();
+}
+
+/** A long turn the runtime was stopped in the middle of: hundreds of items. */
+export function interruptedLongTurn(id: string, startedAt: number): Turn {
+  const items: Array<Record<string, unknown>> = [{ type: 'userMessage', id: `${id}-user`,
+    content: [{ type: 'text', text: 'long running work' }] }];
+  for (let i = 0; i < 260; i++) {
+    items.push(i % 4 === 0
+      ? { type: 'commandExecution', id: `${id}-cmd-${i}`, processId: null, status: 'completed', exitCode: 0,
+        aggregatedOutput: '' }
+      : { type: 'agentMessage', id: `${id}-msg-${i}`, text: '' });
+  }
+  return { id, status: 'interrupted', itemsView: 'full', startedAt, completedAt: null, error: null,
+    durationMs: null, items };
+}
+
+export function createFakeNative(state: FakeNativeState, options: {
+  env?: NodeJS.ProcessEnv;
+  /** Loaded-list reads that fail before one succeeds (a transient read). */
+  loadedListFailures?: number;
+  save?: () => void;
+} = {}) {
+  const resumes: ResumeRecord[] = [];
+  const starts: Array<{ threadId: string; clientUserMessageId?: string }> = [];
+  let loadedListFailures = options.loadedListFailures ?? 0;
+  const find = (threadId: string) => {
+    const thread = state.threads.find(item => item.id === threadId);
+    if (!thread) throw Object.assign(new Error(`thread not found: ${threadId}`), { code: -32600 });
+    return thread;
+  };
+  const shell = (thread: FakeThread) => ({ id: thread.id, cwd: thread.cwd, path: null, ephemeral: false,
+    parentThreadId: null, status: thread.status === 'active' ? { type: 'active', activeFlags: [] }
+      : { type: thread.status }, turns: [] });
+  const client = {
+    subscribe: () => () => {},
+    onDisconnect: () => () => {},
+    onAuthInvalidated: () => () => {},
+    threadRead: async ({ threadId }: { threadId: string }) => ({ thread: shell(find(threadId)) }),
+    threadTurnsList: async ({ threadId, limit, cursor }: { threadId: string; limit: number; cursor?: string }) => {
+      const newestFirst = [...find(threadId).turns].reverse();
+      const start = cursor ? Number(cursor) : 0;
+      const data = newestFirst.slice(start, start + limit);
+      return { data, nextCursor: start + limit < newestFirst.length ? String(start + limit) : null };
+    },
+    threadQueueList: async () => ({ data: [], nextCursor: null }),
+    threadLoadedList: async () => {
+      if (loadedListFailures > 0) { loadedListFailures--; throw new Error('native loaded list unavailable'); }
+      return { data: state.threads.filter(thread => thread.status !== 'notLoaded').map(thread => thread.id),
+        nextCursor: null };
+    },
+    resumeThread: async (threadId: string, _provider: unknown, _model: unknown, _cwd: unknown,
+      config?: Record<string, unknown> | null) => {
+      const thread = find(threadId);
+      const policy = config?.shell_environment_policy;
+      if (thread.status !== 'notLoaded') {
+        if (policy) throw new Error('loaded thread may only rotate existing shell environment values');
+        return threadId;
+      }
+      thread.status = 'idle';
+      const set = (policy as { set?: Record<string, string> } | undefined)?.set ?? {};
+      resumes.push({ threadId, hadPolicy: !!policy,
+        inherit: (policy as { inherit?: string } | undefined)?.inherit ?? null,
+        shellNames: shellNamesFor(policy, options.env ?? process.env), setNames: Object.keys(set).sort() });
+      options.save?.();
+      return threadId;
+    },
+    startTurn: async (params: { threadId: string; message: string; clientUserMessageId?: string }) => {
+      const thread = find(params.threadId);
+      starts.push({ threadId: params.threadId, clientUserMessageId: params.clientUserMessageId });
+      const now = Math.floor(Date.now() / 1000);
+      const turn: Turn = { id: `turn-${thread.turns.length + 1}`, status: 'completed', itemsView: 'full',
+        startedAt: now, completedAt: now, error: null, durationMs: null,
+        items: [{ type: 'userMessage', id: `user-${thread.turns.length + 1}`,
+          ...(params.clientUserMessageId ? { clientId: params.clientUserMessageId } : {}),
+          content: [{ type: 'text', text: params.message }] }] };
+      thread.turns.push(turn);
+      options.save?.();
+      return { id: turn.id, status: 'inProgress', items: [], error: null };
+    },
+  } as unknown as CodexClient;
+  return { client, resumes, starts };
+}

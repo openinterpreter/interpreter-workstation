@@ -1,6 +1,7 @@
 import { match } from "ts-pattern";
 import { createHash } from 'node:crypto';
 import { nativeTerminalOwnerObserved } from '../../../server/utils/nativeTurnOwnership';
+import { HOST_ONLY_SHELL_EXCLUDES } from '../../../server/utils/hostOnlyEnvironment';
 import { nativeCommandSessionSnapshot, nativeTurnReceipt } from './native-turn-receipt';
 import { boundNativeTerminalStatus, validateNativeTerminalRequest, type NativeTerminalStatusRequest,
   type NativeTerminalStatusResponse } from './native-terminal-status';
@@ -335,6 +336,10 @@ type ExistingThreadResumeOptions = {
   coldShellPolicy?: boolean;
   /** Keep the shell policy when the exact thread is verified not loaded. */
   unloadedShellPolicy?: boolean;
+  /** The caller just read the thread's load state. Not loaded: it gets the
+   * scoped policy (a thread loaded since then refuses it). Loaded: it keeps
+   * its live shell. */
+  observedStatus?: 'notLoaded' | 'loaded';
 };
 
 type ForkThreadOptions = ResumeThreadOptions & {
@@ -564,10 +569,84 @@ function withElectronRunAsNodeConfig(
  * on resume can add keys and is rejected before a native turn is admitted.
  * Rotate the existing caller through the dedicated native wake path instead;
  * ordinary continuations keep the persisted caller/shell policy unchanged.
+ * A thread that is not loaded never resumes with this config alone: without
+ * a policy the runtime would give its shell the whole service environment.
  */
 function configForExistingThread(config?: Record<string, JsonValue> | null): Record<string, JsonValue> {
   const { shell_environment_policy: _retainedShellPolicy, ...rest } = config ?? {};
   return rest;
+}
+
+/** Which check refused an unloaded thread's carrier resume. Content-free. */
+export type CarrierCustodyCheck = 'loaded' | 'active_turn' | 'pending_approval' | 'status_unstable'
+  | 'read_failed' | 'resume_rejected';
+const TRANSIENT_CARRIER_CHECKS: readonly CarrierCustodyCheck[] = ['status_unstable', 'read_failed'];
+/** Bounded attempts of the unloaded-thread check within one resume. */
+export const CARRIER_CUSTODY_ATTEMPTS = 3;
+const CARRIER_CUSTODY_RETRY_MS = 250;
+
+/** A carrier resume was refused. Nothing was resumed: the caller's input is
+ * not admitted and is offered again later under its own rules. `code` is
+ * recorded with that input's failure. */
+export class CarrierCustodyRejection extends Error {
+  readonly code: string;
+  constructor(readonly check: CarrierCustodyCheck, readonly custodyStatus: string | null) {
+    super('Unloaded thread carrier custody rejected; nothing was resumed.');
+    this.name = 'CarrierCustodyRejection';
+    this.code = `CARRIER_CUSTODY_${check.toUpperCase()}`;
+  }
+}
+
+/** No scoped shell policy could be built: the thread is not resumed. */
+export class ScopedShellPolicyUnavailableError extends Error {
+  readonly code = 'SCOPED_SHELL_POLICY_UNAVAILABLE';
+  constructor() {
+    super('Scoped shell environment policy unavailable; nothing was resumed.');
+    this.name = 'ScopedShellPolicyUnavailableError';
+  }
+}
+
+/** The runtime's own allowlist of ordinary variables (PATH, HOME, LANG and
+ * similar), with nothing set. Used when no richer scoped base is registered. */
+const MINIMAL_SCOPED_SHELL_POLICY: Record<string, JsonValue> = { inherit: 'core', set: {} };
+const CALLER_SHELL_KEYS = ['INTERPRETER_CALLER_TOKEN', 'INTERPRETER_CLI_PATH',
+  'INTERPRETER_CLI_SERVER_CONNECTION'];
+
+/** Builds the scoped shell policy of a thread loaded without a carrier: the
+ * carrier's base environment without its caller variables. */
+export type ScopedShellPolicyProvider = (request: { threadId: string; cwd: string | null }) => JsonValue;
+let scopedShellPolicyProvider: ScopedShellPolicyProvider | null = null;
+
+export function setScopedShellPolicyProvider(provider: ScopedShellPolicyProvider | null): () => void {
+  const previous = scopedShellPolicyProvider;
+  scopedShellPolicyProvider = provider;
+  return () => { scopedShellPolicyProvider = previous; };
+}
+
+/** The scoped policy, or a refusal. Only the runtime allowlist, or full
+ * inheritance with the host-only credentials excluded, and no caller variable
+ * is accepted, so a faulty provider cannot widen it. */
+function scopedShellPolicyFor(threadId: string, cwd: string | null): Record<string, JsonValue> {
+  let policy: JsonValue;
+  try {
+    policy = scopedShellPolicyProvider ? scopedShellPolicyProvider({ threadId, cwd }) : MINIMAL_SCOPED_SHELL_POLICY;
+  } catch {
+    throw new ScopedShellPolicyUnavailableError();
+  }
+  // `inherit: all` (a machine-run host) is accepted only with every host-only
+  // credential excluded, exactly as the carrier policy of that host.
+  const exclude = isJsonObject(policy) ? policy.exclude : undefined;
+  const hostOnlyExcluded = Array.isArray(exclude) &&
+    HOST_ONLY_SHELL_EXCLUDES.every(pattern => exclude.includes(pattern));
+  if (!isJsonObject(policy) || !isJsonObject(policy.set) ||
+      !(policy.inherit === 'core' || (policy.inherit === 'all' && hostOnlyExcluded)) ||
+      (exclude !== undefined && !hostOnlyExcluded) ||
+      Object.keys(policy).some(key => key !== 'inherit' && key !== 'set' && key !== 'exclude') ||
+      Object.keys(policy.set).some(key => CALLER_SHELL_KEYS.includes(key.toUpperCase())) ||
+      Object.values(policy.set).some(value => typeof value !== 'string')) {
+    throw new ScopedShellPolicyUnavailableError();
+  }
+  return policy;
 }
 
 /** A fresh app CLI shell carrier for a saved thread that is not loaded. The
@@ -731,6 +810,9 @@ function savedRolloutNameMatches(sessionPath: string, threadId: string): boolean
 
 export class CodexService {
   private readonly activeTurns = new Map<string, string | null>();
+  /** Threads this runtime loaded with the scoped policy and no caller. Only
+   * these may later gain a caller in place (see `bindLoadedThreadCaller`). */
+  private readonly scopedWithoutCarrier = new Map<string, string | null>();
   private readonly provisionedProviders = new Set<string>();
   private reservedLocalOverridesCleared = false;
   private reservedLocalOverrideCleanup: Promise<void> | null = null;
@@ -854,41 +936,17 @@ export class CodexService {
   /** Shared existing-thread preparation for UI, peer, timer and external
    * inputs. Producers choose their own auth and durable custody; none may
    * replace a loaded thread's shell scope or silently change its identity.
+   * Every resume carries a shell policy unless the thread is observed loaded:
+   * a thread loaded without one would inherit the whole service environment.
    */
   private async resumeExistingInputThread(options: ExistingThreadResumeOptions): Promise<string> {
     if (options.coldShellPolicy) {
       // Cold binding needs only this thread's loaded identity. A full global
       // inventory also reads every other queue twice; unrelated useful work
       // must not become a prerequisite for this exact-thread transition.
-      const targetLoaded = async () => {
-        let cursor: string | null = null;
-        const seen = new Set<string>();
-        let count = 0;
-        do {
-          const page = await nativeCustodyPhase('loaded_list',
-            () => this.client.threadLoadedList({ cursor, limit: 100 }),
-            NATIVE_CUSTODY_PHASE_DEADLINE_MS);
-          if (!Array.isArray(page.data) || page.data.length > 100 ||
-              page.data.some(id => typeof id !== 'string' ||
-                !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) ||
-              !('nextCursor' in page) ||
-              (page.nextCursor !== null && typeof page.nextCursor !== 'string')) {
-            throw new Error('Native loaded-thread inspection unavailable');
-          }
-          count += page.data.length;
-          if (count > 500) throw new Error('Native loaded-thread inspection unavailable');
-          if (page.data.includes(options.threadId)) return true;
-          cursor = page.nextCursor;
-          if (cursor && (seen.has(cursor) || seen.size >= 5)) {
-            throw new Error('Native loaded-thread inspection unavailable');
-          }
-          if (cursor) seen.add(cursor);
-        } while (cursor);
-        return false;
-      };
-      const loadedBefore = await targetLoaded();
+      const loadedBefore = await this.threadIsListedLoaded(options.threadId);
       const custody = await this.readNativeCustody(options.threadId);
-      const loadedAfter = await targetLoaded();
+      const loadedAfter = await this.threadIsListedLoaded(options.threadId);
       if (!['idle', 'notLoaded'].includes(custody.status) || custody.queuedSubmissionCount !== 0 ||
           loadedBefore || loadedAfter ||
           !options.config?.shell_environment_policy) {
@@ -898,26 +956,127 @@ export class CodexService {
     if (options.unloadedShellPolicy) {
       // Only a thread with no live shell environment may receive new shell
       // keys. Its own queued input does not matter: it is what resumes it.
-      const custody = await this.readNativeCustody(options.threadId);
-      if (custody.status !== 'notLoaded' || !options.config?.shell_environment_policy) {
+      if (!options.config?.shell_environment_policy) {
         throw new Error('Thread is loaded; its shell environment is kept');
+      }
+      await this.assertUnloadedForShellPolicy(options.threadId);
+    }
+    let config = options.coldShellPolicy || options.unloadedShellPolicy
+      ? options.config : configForExistingThread(options.config);
+    let scopedWithoutCarrier = false;
+    if (!options.coldShellPolicy && !options.unloadedShellPolicy) {
+      // A loaded thread keeps its live shell. Any other thread, or one whose
+      // state cannot be read, is given the scoped policy or not resumed.
+      let status: string = options.observedStatus ?? 'unknown';
+      if (!options.observedStatus) try {
+        const { thread } = await this.client.threadRead({ threadId: options.threadId, includeTurns: false });
+        if (thread.id !== options.threadId) throw new Error('Existing thread identity changed');
+        status = thread.status.type;
+      } catch {
+        console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
+          carrier: 'not_given', check: 'read_failed', custodyStatus: null, next: 'not_resumed' }));
+        throw new CarrierCustodyRejection('read_failed', null);
+      }
+      if (status === 'notLoaded') {
+        config = { ...config, shell_environment_policy:
+          scopedShellPolicyFor(options.threadId, options.cwd ?? null) };
+        scopedWithoutCarrier = true;
       }
     }
     const resumedId = await this.client.resumeThread(
       options.threadId, options.modelProvider, options.model, options.cwd,
-      options.coldShellPolicy || options.unloadedShellPolicy
-        ? options.config : configForExistingThread(options.config), options.baseInstructions,
+      config, options.baseInstructions,
       options.developerInstructions, options.additionalWritableRoots,
     );
     if (resumedId !== options.threadId) throw new Error('Existing thread identity changed');
+    if (scopedWithoutCarrier) this.scopedWithoutCarrier.set(options.threadId, options.cwd ?? null);
+    else if (options.coldShellPolicy || options.unloadedShellPolicy) this.scopedWithoutCarrier.delete(options.threadId);
     return resumedId;
+  }
+
+  /** Whether the runtime lists `threadId` as loaded. Bounded; an incomplete
+   * or malformed listing throws rather than reporting it absent. */
+  private async threadIsListedLoaded(threadId: string): Promise<boolean> {
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    let count = 0;
+    do {
+      const page = await nativeCustodyPhase('loaded_list',
+        () => this.client.threadLoadedList({ cursor, limit: 100 }),
+        NATIVE_CUSTODY_PHASE_DEADLINE_MS);
+      if (!Array.isArray(page.data) || page.data.length > 100 ||
+          page.data.some(id => typeof id !== 'string' ||
+            !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) ||
+          !('nextCursor' in page) ||
+          (page.nextCursor !== null && typeof page.nextCursor !== 'string')) {
+        throw new Error('Native loaded-thread inspection unavailable');
+      }
+      count += page.data.length;
+      if (count > 500) throw new Error('Native loaded-thread inspection unavailable');
+      if (page.data.includes(threadId)) return true;
+      cursor = page.nextCursor;
+      if (cursor && (seen.has(cursor) || seen.size >= 5)) {
+        throw new Error('Native loaded-thread inspection unavailable');
+      }
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return false;
+  }
+
+  /** One observation that the exact thread has no live shell: its status is
+   * notLoaded before and after the loaded list, which must not name it. Only
+   * the thread's status is read, never its turns: the last turn of a saved
+   * thread does not decide whether a shell exists, and a long or interrupted
+   * last turn must not keep the thread from its carrier. */
+  private async observeUnloadedCustody(threadId: string):
+    Promise<{ check: CarrierCustodyCheck; status: string | null } | null> {
+    const classify = (status: v2.ThreadStatus): CarrierCustodyCheck | null =>
+      status.type === 'notLoaded' ? null
+        : status.type === 'active'
+          ? (status.activeFlags.includes('waitingOnApproval') ? 'pending_approval' : 'active_turn')
+          : 'loaded';
+    const readStatus = async () => {
+      const { thread } = await nativeCustodyPhase('thread_read',
+        () => this.client.threadRead({ threadId, includeTurns: false }), NATIVE_CUSTODY_PHASE_DEADLINE_MS);
+      if (thread.id !== threadId) throw new Error('Native thread identity changed');
+      return thread.status;
+    };
+    let before: v2.ThreadStatus;
+    try { before = await readStatus(); } catch { return { check: 'read_failed', status: null }; }
+    const first = classify(before);
+    if (first) return { check: first, status: before.type };
+    let listed: boolean;
+    try { listed = await this.threadIsListedLoaded(threadId); }
+    catch { return { check: 'read_failed', status: before.type }; }
+    if (listed) return { check: 'status_unstable', status: before.type };
+    let after: v2.ThreadStatus;
+    try { after = await readStatus(); } catch { return { check: 'read_failed', status: before.type }; }
+    if (classify(after)) return { check: 'status_unstable', status: after.type };
+    return null;
+  }
+
+  /** The typed, bounded check before new shell keys reach a thread. Each
+   * refusal is logged with the custody status and the check that failed;
+   * transient read failures are retried within this resume, never past it. */
+  private async assertUnloadedForShellPolicy(threadId: string): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      const refusal = await this.observeUnloadedCustody(threadId);
+      if (!refusal) return;
+      const retry = TRANSIENT_CARRIER_CHECKS.includes(refusal.check) && attempt < CARRIER_CUSTODY_ATTEMPTS;
+      console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId, carrier: 'custody_rejected',
+        check: refusal.check, custodyStatus: refusal.status, attempt, next: retry ? 'retry' : 'not_resumed' }));
+      if (!retry) throw new CarrierCustodyRejection(refusal.check, refusal.status);
+      await new Promise(resolve => setTimeout(resolve, CARRIER_CUSTODY_RETRY_MS * attempt));
+    }
   }
 
   /** Resume an existing thread before admitting input to it. A loaded thread
    * keeps its original shell scope. A saved thread that is not loaded has no
    * live shell environment, so it is resumed with a fresh app CLI carrier:
    * the producer's own bound policy, or one from the registered provider.
-   * When the load state cannot be read, the ordinary resume is used.
+   * When no carrier can be given for the thread's scope, it resumes with the
+   * scoped policy and no app CLI. A refused custody check resumes nothing:
+   * the input stays with its producer and is offered again later.
    */
   private async resumeExistingThreadForInput(
     options: ExistingThreadResumeOptions,
@@ -925,32 +1084,35 @@ export class CodexService {
     unloaded?: { cwd: string },
   ): Promise<string> {
     const observed = unloaded ?? await this.observeUnloadedThread(options.threadId);
+    if (observed === 'loaded') return this.resumeExistingInputThread({ ...options, observedStatus: 'loaded' });
     if (!observed) return this.resumeExistingInputThread(options);
-    // A carrier is an improvement, never a condition for the turn: when one
-    // cannot be given, the thread resumes exactly as it did before. The
-    // runtime's sub-agent refusal is final; a second resume would be refused again.
-    // Such a thread then runs without the app CLI until it is next loaded, so
-    // each fallback is logged with its cause (never the error text).
-    const withoutCarrier = (cause: string) => {
+    // A runtime sub-agent refusal is final; a second resume would be refused
+    // again. Each outcome is logged with its cause (never the error text).
+    const rejected = (error: unknown): never => {
+      if (isSubagentDirectInputRefusal(error) || error instanceof CarrierCustodyRejection) throw error;
       console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
-        carrier: 'not_given', cause }));
-      return this.resumeExistingInputThread(options);
+        carrier: 'custody_rejected', check: 'resume_rejected', custodyStatus: 'notLoaded', attempt: 1,
+        next: 'not_resumed' }));
+      throw new CarrierCustodyRejection('resume_rejected', 'notLoaded');
     };
     if (callerBoundShellPolicy && options.config?.shell_environment_policy) {
       try {
         return await this.resumeExistingInputThread({ ...options, unloadedShellPolicy: true });
       } catch (error) {
-        if (isSubagentDirectInputRefusal(error)) throw error;
-        return withoutCarrier('caller_policy_rejected');
+        return rejected(error);
       }
     }
     const provider = unloadedThreadCarrierProvider;
-    if (!provider) return this.resumeExistingInputThread(options);
+    if (!provider) return this.resumeExistingInputThread({ ...options, observedStatus: 'notLoaded' });
     let carrier: UnloadedThreadCarrier;
     try {
       carrier = await provider({ service: this, threadId: options.threadId, cwd: observed.cwd });
     } catch {
-      return withoutCarrier('carrier_refused');
+      // The thread's prior caller scope does not allow a fresh caller. It
+      // resumes with the scoped policy, without the app CLI.
+      console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
+        carrier: 'not_given', cause: 'carrier_refused' }));
+      return this.resumeExistingInputThread({ ...options, observedStatus: 'notLoaded' });
     }
     let resumedId: string;
     try {
@@ -959,17 +1121,17 @@ export class CodexService {
         unloadedShellPolicy: true });
     } catch (error) {
       carrier.rollback();
-      if (isSubagentDirectInputRefusal(error)) throw error;
-      return withoutCarrier('carrier_resume_rejected');
+      return rejected(error);
     }
     carrier.commit();
     return resumedId;
   }
 
-  private async observeUnloadedThread(threadId: string): Promise<{ cwd: string } | null> {
+  private async observeUnloadedThread(threadId: string): Promise<{ cwd: string } | 'loaded' | null> {
     try {
       const { thread } = await this.client.threadRead({ threadId, includeTurns: false });
-      return thread.id === threadId && thread.status.type === 'notLoaded' ? { cwd: thread.cwd } : null;
+      if (thread.id !== threadId) return null;
+      return thread.status.type === 'notLoaded' ? { cwd: thread.cwd } : 'loaded';
     } catch {
       return null;
     }
@@ -1179,6 +1341,11 @@ export class CodexService {
       };
     }
 
+    // The fork is a newly loaded thread: without a caller policy it is given
+    // the scoped one, never the inherited service environment.
+    if (!isJsonObject(runConfig.shell_environment_policy)) {
+      runConfig.shell_environment_policy = scopedShellPolicyFor(options.threadId, options.cwd ?? null);
+    }
     return this.client.forkThread(
       options.threadId,
       options.lastTurnId,
@@ -1954,6 +2121,17 @@ export class CodexService {
     return result.goal;
   }
 
+  /** Whether this runtime loaded the thread with the scoped policy and no
+   * caller, so its environment is an allowlist that may gain carrier keys. */
+  isLoadedScopedWithoutCarrier(threadId: string): boolean {
+    return this.scopedWithoutCarrier.has(threadId);
+  }
+
+  /** The thread's caller was installed in place; it is no longer callerless. */
+  markCallerInstalled(threadId: string): void {
+    this.scopedWithoutCarrier.delete(threadId);
+  }
+
   /** Presence-only owner read. A timeout never proves that the native request
    * stopped or that a later repair may reuse its generation. */
   async readThreadCallerPolicy(threadId: string, maxWaitMs = 3_000): Promise<CallerPolicyReadResponse> {
@@ -2182,6 +2360,8 @@ export class CodexService {
       await this.resumeExistingThreadForInput({ threadId, cwd: thread.cwd,
         config: { mcp_servers: {} } }, false, { cwd: thread.cwd });
     } catch (error) {
+      if (error instanceof CarrierCustodyRejection) return notStarted(`carrier_custody_${error.check}`);
+      if (error instanceof ScopedShellPolicyUnavailableError) return notStarted('scoped_policy_unavailable');
       return notStarted('thread_resume_failed',
         error && typeof error === 'object' && 'code' in error && Number.isSafeInteger(error.code)
           ? error.code as number : null);
