@@ -121,8 +121,10 @@ describe('a thread resumed without its caller', () => {
     for (const machine of [false, true]) {
       const env = { ...process.env, ...SENTINELS, FAL_KEY: 'sentinel',
         ...(machine ? { INTERPRETER_MACHINE_RUN_ID: 'run-1' } : {}) };
+      // Both sides resolve the bundled tools and linked runtime from the same
+      // host, exactly as the server builds them.
       const carrier = buildInterpreterCliShellEnvironmentPolicy('agtok_fixture', env, 'linux', undefined,
-        'http:http://127.0.0.1:1', null, null);
+        'http:http://127.0.0.1:1');
       const scoped = buildScopedShellEnvironmentPolicy(env, 'linux');
       expect(scoped.inherit).toBe(carrier.inherit);
       expect(scoped.exclude).toEqual(carrier.exclude);
