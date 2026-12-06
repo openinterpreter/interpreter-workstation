@@ -3,7 +3,7 @@
 import type { v2 } from '../handlers/codex-generated-types/index';
 import { validateRuntimeModelId } from './runtimeModelValidation';
 
-/** The fleet's target model. A daily model-currency check reports it beside
+/** The recommended target model. A daily model-currency check reports it beside
  * each thread's current model and the floor-satisfying models on offer. */
 export const THREAD_MODEL_TARGET = 'gpt-6.2-sol';
 
