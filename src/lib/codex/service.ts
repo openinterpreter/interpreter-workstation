@@ -522,6 +522,8 @@ export type CodexClient = {
   threadGoalRevisionGet?(params: v2.ThreadGoalGetParams): Promise<v2.ThreadGoalGetResponse>;
   threadGoalRevisionSet?(params: v2.ThreadGoalSetParams): Promise<v2.ThreadGoalSetResponse>;
   agentCallerPolicyRead?(params: { threadId: string }): Promise<CallerPolicyReadResponse>;
+  /** Experimental thread/settings/update, model and effort only. */
+  threadSettingsUpdate?(params: { threadId: string; model: string; effort: string }): Promise<void>;
   agentCallerPolicyRepair?(params: { threadId: string; expectedPolicyGeneration: string;
     expectedOwnerIdentity: string; values: CallerPolicyRepairValues }): Promise<CallerPolicyReadResponse & { repaired: boolean }>;
   threadGoalDocumentGet?(params: { threadId: string }): Promise<ThreadGoalDocumentGetResponse>;
@@ -1029,6 +1031,21 @@ export class CodexService {
   async listModels(params?: v2.ModelListParams) {
     return this.client.modelList(params ?? {});
   }
+  // --- thread model settings (see docs/thread-model.md) ---
+  /** The thread's stored metadata without any turn history. */
+  async readThreadMetadata(threadId: string): Promise<v2.Thread> {
+    return (await this.client.threadRead({ threadId, includeTurns: false })).thread;
+  }
+  async listArchivedThreads(params: v2.ThreadListParams): Promise<v2.ThreadListResponse> {
+    return this.client.threadList({ ...params, archived: true });
+  }
+  /** Changes the model and effort from the thread's next turn. Starts no turn,
+   * submits no input and leaves the active turn, queue and Goal untouched. */
+  async updateThreadModelSettings(params: { threadId: string; model: string; effort: string }): Promise<void> {
+    if (!this.client.threadSettingsUpdate) throw new Error('Thread settings update is unavailable.');
+    await this.client.threadSettingsUpdate({ threadId: params.threadId, model: params.model, effort: params.effort });
+  }
+  // --- end thread model settings ---
   async listInterpreterProviders(params?: v2.InterpreterProviderListParams) {
     return this.client.interpreterProviderList(params ?? {});
   }

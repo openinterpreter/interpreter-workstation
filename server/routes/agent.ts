@@ -61,6 +61,7 @@ import {
   type ProgrammaticTaskDefaultProfileConfig,
 } from '../programmaticTaskRuntimeConfig';
 import { validateRuntimeModelId } from '../utils/runtimeModelValidation';
+import { readThreadModel, setThreadModel } from '../utils/threadModel';
 import type {
   BackgroundTerminalStopRequestBody,
   SteerRequestBody,
@@ -2751,5 +2752,31 @@ router.delete('/subagent-tools/:agentId', (_req, res) => {
   clearAllSubagentToolCalls();
   res.json({ success: true });
 });
+
+// --- thread model settings (docs/thread-model.md) ---
+// Operator-only, with the cold-bind guard: the wake bearer, loopback, never
+// relayed. Changes apply from the next turn; no input or turn is submitted.
+function threadModelAllowed(req: Request): boolean {
+  return wakeMutationAllowed(req) &&
+    wakeTokenValid(process.env.WORKSTATION_WAKE_TOKEN, req.header('authorization')?.replace(/^Bearer /i, ''));
+}
+const THREAD_MODEL_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+router.get('/threads/:threadId/model', async (req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
+  if (!threadModelAllowed(req)) return res.status(401).json({ error: 'Authentication required.' });
+  if (!THREAD_MODEL_ID.test(req.params.threadId)) return res.status(400).json({ error: 'Invalid thread ID.' });
+  const outcome = await readThreadModel(getCodexService(), req.params.threadId);
+  return outcome.ok ? res.json(outcome.body) : res.status(outcome.failure.status).json(outcome.failure.body);
+});
+
+router.post('/threads/:threadId/model', async (req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
+  if (!threadModelAllowed(req)) return res.status(401).json({ error: 'Authentication required.' });
+  if (!THREAD_MODEL_ID.test(req.params.threadId)) return res.status(400).json({ error: 'Invalid thread ID.' });
+  const outcome = await setThreadModel(getCodexService(), req.params.threadId, req.body);
+  return outcome.ok ? res.json(outcome.body) : res.status(outcome.failure.status).json(outcome.failure.body);
+});
+// --- end thread model settings ---
 
 export default router;
