@@ -299,12 +299,20 @@ stopped, does not keep the thread from its carrier. A refusal is logged as
 "custodyStatus","attempt","next"}`, where `check` is `loaded`, `active_turn`,
 `pending_approval`, `status_unstable`, `read_failed` or `resume_rejected`. A
 `read_failed` or `status_unstable` check is retried up to three times within
-the resume. A refusal that remains resumes nothing and is not silently replaced
-by an unscoped load: an input returns to `pending` with
-`failure.code` `CARRIER_CUSTODY_<CHECK>` and is offered again after its
-ordinary backoff, exactly once; a held input stays held; a Goal continuation
-logs `[Goal continuation]` with cause `carrier_custody_<check>` and runs when
-the thread is next loaded. `carrier_refused` (no fresh caller for the prior
+the resume.
+
+This changes earlier behaviour: a custody refusal now loads **nothing**, where
+it used to load the thread without a policy, with the inherited environment and
+without the app CLI. The operator sees the typed `[Unloaded thread carrier]`
+line ending in `"next":"not_resumed"`; for an input, its wake event also carries
+`failure.phase` `resume` and `failure.code` `CARRIER_CUSTODY_<CHECK>`; for a Goal
+continuation, `[Goal continuation]` reports `continuation: not_started` with
+cause `carrier_custody_<check>`. The thread stays unloaded until the next load
+attempt: the refused input itself returns to `pending` and is offered again
+after its ordinary backoff (one minute), and any later wake event, thread input
+or Goal resume loads it the same way, with its carrier, admitting each input
+exactly once. A held input stays held. Nothing retries a refused Goal
+continuation on its own; an input or a Goal resume does. `carrier_refused` (no fresh caller for the prior
 scope) still loads the thread, with the scoped policy and without the app CLI.
 
 A loaded thread without a caller can gain its app CLI at its next turn without

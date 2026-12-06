@@ -258,6 +258,48 @@ describe('a refused resume keeps queued input', () => {
   });
 });
 
+describe('a thread refused at startup', () => {
+  test('is loaded with its carrier by the next ordinary input, admitted exactly once', async () => {
+    restores.push(installUnloadedThreadCarrier());
+    const warnings = captureWarnings();
+    const root = await mkdtemp(path.join(os.tmpdir(), 'scoped-resume-later-input-'));
+    const threadId = crypto.randomUUID();
+    const now = Date.now();
+    // Every custody read fails at startup: the Goal continuation loads nothing.
+    const native = createFakeNative(unloadedThread(threadId), { loadedListFailures: 3 });
+    const service = new CodexService(native.client);
+    expect(await service.ensureGoalContinuation(threadId)).toBe('not_started');
+    expect(native.resumes).toHaveLength(0);
+    expect(warnings).toContain(`[Goal continuation] ${JSON.stringify({ threadId, continuation: 'not_started',
+      cause: 'carrier_custody_read_failed', nativeCode: null })}`);
+    // A later thread input takes the ordinary admission path.
+    const input: WakeEvent = { threadId, sourceId: THREAD_INPUT_SOURCE, eventId: 'later_input',
+      message: 'later work', status: 'pending', createdAt: new Date(now).toISOString() };
+    await writeFile(path.join(root, 'wake-sources.json'), JSON.stringify({ sources: [], events: [input] }));
+    const wake = new WakeSources({
+      inspect: (id, since) => inspectThread(id, since, service),
+      custody: async () => { throw new Error('not needed'); },
+      steer: async () => { throw new Error('unexpected steer'); },
+      start: (id, message, clientId) => startWakeThreadTurn(id, message, service, clientId),
+    }, root, 30_000, { intervalMs: 0, followUpMs: 0, retryMs: 0 });
+    try {
+      await wake.initialize();
+      await wake.tick(now + 1_000);
+      await wake.tick(now + 2_000);
+      await wake.tick(now + 3_000);
+      expect(wake.find(threadId, THREAD_INPUT_SOURCE, 'later_input')).toMatchObject({ status: 'admitted',
+        turnId: 'turn-2' });
+      expect(native.resumes).toHaveLength(1);
+      for (const name of CALLER_NAMES) expect(native.resumes[0]!.setNames.includes(name)).toBe(true);
+      expect(native.starts).toEqual([{ threadId,
+        clientUserMessageId: wakeClientId({ threadId, sourceId: THREAD_INPUT_SOURCE, eventId: 'later_input' }) }]);
+      const binding = agentTabManager.getBindingForThread(threadId);
+      expect(binding?.workspacePath).toBe('/workspace/worker');
+      if (binding) boundTokens.push(binding.callerToken);
+    } finally { await wake.stop(); await rm(root, { recursive: true, force: true }); }
+  }, 60_000);
+});
+
 describe('operator bind of a loaded thread without a caller', () => {
   const app = express();
   app.use(express.json());
