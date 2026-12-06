@@ -80,6 +80,8 @@ export async function readCurrentTaskForCaller(
     const thread = await Promise.race([read(threadId), new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('observation deadline')), maxWaitMs);
     })]);
+    if (timer) clearTimeout(timer);
+    timer = undefined;
     // Metadata can advance to an active turn before the bounded saved-turn
     // page does. A completed page in that state is not a current-turn owner.
     const latestTurnStatus = thread.turns?.[thread.turns.length - 1]?.status;
@@ -91,6 +93,21 @@ export async function readCurrentTaskForCaller(
     const terminal = terminalReaders && projection.turn ?
       await observeCurrentTerminal(threadId, projection.turn.id, terminalReaders, maxWaitMs) :
       { available: false, category: 'native_terminal_unavailable' };
+    if (terminal.available) {
+      // List/status are separate native reads. A successor turn can start
+      // between the saved snapshot and the owner status response; the old
+      // terminal must not then be presented as this thread's current task.
+      const checked = await Promise.race([read(threadId), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('readback deadline')), maxWaitMs);
+      })]);
+      const latest = projectSupervisorTurn(checked, threadId);
+      if (checked.status?.type !== thread.status?.type ||
+          latest.turn?.id !== projection.turn?.id ||
+          latest.turn?.status !== projection.turn?.status ||
+          JSON.stringify(latest.command) !== JSON.stringify(projection.command)) {
+        throw new Error('Current turn changed during terminal observation');
+      }
+    }
     return { content: [{ type: 'text', text: JSON.stringify({ available: true,
       ...projection, terminal }) }] };
   } catch {
