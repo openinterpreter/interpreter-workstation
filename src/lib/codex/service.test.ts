@@ -106,7 +106,9 @@ describe('bounded thread page', () => {
     }).client;
     await assert.rejects(new CodexService(summary).readThreadPage('thr_new', { limit: 1 }),
       /Invalid native turn page/);
-    await assert.rejects(new CodexService(createFakeClient().client).readThreadPage('thr_other', { limit: 1 }),
+    const base = createFakeClient().client;
+    const mismatched = createFakeClient({ threadRead: params => base.threadRead({ ...params, threadId: 'thr_new' }) });
+    await assert.rejects(new CodexService(mismatched.client).readThreadPage('thr_other', { limit: 1 }),
       /identity mismatch/);
   });
 });
@@ -893,7 +895,8 @@ function createFakeClient(overrides: {
       }
       return {
         thread: {
-          id: 'thr_new',
+          // The thread that was asked for: a resume reads its load state.
+          id: params.threadId,
           preview: '',
           modelProvider: 'openai',
           createdAt: 0,
@@ -2122,7 +2125,8 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurn, 1);
     assert.equal(fake.calls.resumeThreadModel[0], null);
     assert.equal(fake.calls.resumeThreadModelProvider[0], null);
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], { mcp_servers: {} });
+    // Never the caller's policy; the scoped one, in case this resume loads the thread.
+    assert.deepEqual(fake.calls.resumeThreadConfig[0], { mcp_servers: {}, shell_environment_policy: { inherit: 'core', set: {} } });
     await assert.rejects(service.startExistingThreadTurn("thr_existing", "duplicate"), /already responding/);
     assert.equal(fake.calls.startTurn, 1);
   });
@@ -2143,12 +2147,14 @@ describe("CodexService", () => {
     }));
     const service = new CodexService(fake.client);
     try {
+      // Refused, never replaced by an unscoped resume.
       await assert.rejects(service.startExistingThreadTurn(id, 'wake input', '/workspace', { mcp_servers: {} }),
-        /native resume rejected/);
+        { code: 'CARRIER_CUSTODY_RESUME_REJECTED' });
     } finally {
       restore();
     }
     assert.deepEqual(carrierEvents, ['rollback']);
+    assert.equal(fake.calls.resumeThread, 1);
     assert.equal(fake.calls.startTurn, 0);
   });
 
@@ -2211,6 +2217,7 @@ describe("CodexService", () => {
     const id = '00000000-0000-4000-8000-000000000132';
     const parent = '00000000-0000-4000-8000-000000000133';
     let readable = true;
+    let unreadableAfterStart = false;
     const loaded = createFakeClient({
       async threadRead() {
         if (!readable) throw new Error('thread read unavailable');
@@ -2218,6 +2225,8 @@ describe("CodexService", () => {
           parentThreadId: parent, turns: [] } as unknown as v2.Thread };
       },
       async startTurn() {
+        // Unreadable only after admission: an unreadable load state refuses the resume.
+        if (unreadableAfterStart) readable = false;
         throw new JSONRPCErrorException('direct app-server input is not allowed for multi-agent v2 sub-agents',
           JSONRPCErrorCode.InvalidRequest);
       },
@@ -2228,7 +2237,7 @@ describe("CodexService", () => {
         error instanceof SubagentDirectInputError && error.code === 'subagent_direct_input_unsupported' &&
         error.threadId === id && error.parentThreadId === parent);
     assert.equal(loaded.calls.resumeThread, 1);
-    readable = false;
+    unreadableAfterStart = true;
     await assert.rejects(service.startExistingThreadTurn(id, 'wake input', '/workspace', { mcp_servers: {} }),
       (error: unknown) => error instanceof SubagentDirectInputError && error.parentThreadId === null);
     assert.equal(isSubagentDirectInputRefusal(new Error('multi-agent v2 something else')), false);
@@ -2236,7 +2245,7 @@ describe("CodexService", () => {
       new Error('cannot resume an unloaded multi-agent v2 sub-agent through its parent')), false);
   });
 
-  test('an ordinary unloaded thread keeps its carrier and retry resume, and its failure is not relabelled', async () => {
+  test('an ordinary unloaded thread whose carrier resume fails is refused with a typed reason, never resumed unscoped', async () => {
     const id = '00000000-0000-4000-8000-000000000131';
     const fake = createFakeClient({
       async threadRead() { return { thread: { id, cwd: '/workspace', status: { type: 'notLoaded' },
@@ -2253,12 +2262,12 @@ describe("CodexService", () => {
     try {
       await assert.rejects(service.startExistingThreadTurn(id, 'wake input', '/workspace', { mcp_servers: {} }),
         (error: unknown) => !(error instanceof SubagentDirectInputError) &&
-          error instanceof Error && error.message === 'native resume rejected');
+          (error as { code?: string }).code === 'CARRIER_CUSTODY_RESUME_REJECTED');
     } finally {
       restore();
     }
     assert.deepEqual(carrierEvents, ['rollback']);
-    assert.equal(fake.calls.resumeThread, 2);
+    assert.equal(fake.calls.resumeThread, 1);
     // Only the load-state read and the carrier resume's custody check; nothing
     // is read for the refusal mapping unless the runtime refuses.
     assert.equal(fake.calls.threadReadParams.length, 3);
@@ -2296,7 +2305,7 @@ describe("CodexService", () => {
     }
     assert.equal(prepared, 0);
     assert.deepEqual(fake.calls.resumeThreadConfig[0]?.shell_environment_policy, policy);
-    assert.equal(fake.calls.resumeThreadConfig[1]?.shell_environment_policy, undefined);
+    assert.deepEqual(fake.calls.resumeThreadConfig[1]?.shell_environment_policy, { inherit: 'core', set: {} });
   });
 
   test('resume without input applies the existing caller policy only while the thread is not loaded', async () => {
@@ -2325,24 +2334,24 @@ describe("CodexService", () => {
     try {
       assert.equal(await resume(true), id);
       assert.deepEqual(fake.calls.resumeThreadConfig[0]?.shell_environment_policy, policy);
-      // Without the caller-bound marker the ordinary resume keeps stripping it.
+      // Without the caller-bound marker the caller's policy is not used; the
+      // unloaded thread gets the scoped policy instead.
       assert.equal(await resume(), id);
-      assert.equal(fake.calls.resumeThreadConfig[1]?.shell_environment_policy, undefined);
-      // A loaded thread keeps its live shell environment.
+      assert.deepEqual(fake.calls.resumeThreadConfig[1]?.shell_environment_policy, { inherit: 'core', set: {} });
+      // A loaded thread is never sent the caller's policy, only the scoped one.
       status = 'idle';
       assert.equal(await resume(true), id);
-      assert.equal(fake.calls.resumeThreadConfig[2]?.shell_environment_policy, undefined);
-      // A rejected policy-bearing resume falls back to the ordinary resume.
+      assert.deepEqual(fake.calls.resumeThreadConfig[2]?.shell_environment_policy, { inherit: 'core', set: {} });
+      // A rejected policy-bearing resume is refused, never retried unscoped.
       status = 'notLoaded';
       rejectPolicy = true;
-      assert.equal(await resume(true), id);
+      await assert.rejects(resume(true), { code: 'CARRIER_CUSTODY_RESUME_REJECTED' });
       assert.deepEqual(fake.calls.resumeThreadConfig[3]?.shell_environment_policy, policy);
-      assert.equal(fake.calls.resumeThreadConfig[4]?.shell_environment_policy, undefined);
     } finally {
       restore();
     }
     assert.equal(prepared, 0);
-    assert.equal(fake.calls.resumeThread, 5);
+    assert.equal(fake.calls.resumeThread, 4);
     assert.equal(fake.calls.startTurn, 0);
   });
 
@@ -2355,11 +2364,11 @@ describe("CodexService", () => {
     const service = new CodexService(fake.client);
     await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
       config: { shell_environment_policy: { set: { INTERPRETER_CALLER_TOKEN: 'agtok_prior' } } },
-      requireUnloadedShellPolicy: true }), /Thread is loaded/);
+      requireUnloadedShellPolicy: true }), { code: 'CARRIER_CUSTODY_LOADED' });
     assert.equal(fake.calls.resumeThread, 0);
   });
 
-  test('unloaded existing-thread input without a registered carrier keeps the ordinary resume', async () => {
+  test('unloaded existing-thread input without a registered carrier resumes with the scoped policy', async () => {
     const id = '00000000-0000-4000-8000-000000000126';
     const fake = createFakeClient({
       async threadRead() { return { thread: { id, cwd: '/workspace', status: { type: 'notLoaded' },
@@ -2372,7 +2381,8 @@ describe("CodexService", () => {
     } finally {
       restore();
     }
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], { mcp_servers: {} });
+    assert.deepEqual(fake.calls.resumeThreadConfig[0], { mcp_servers: {},
+      shell_environment_policy: { inherit: 'core', set: {} } });
   });
 
   test("loaded native wake preserves its original shell keys and stable client ID", async () => {
@@ -2394,7 +2404,8 @@ describe("CodexService", () => {
       mcp_servers: {},
       shell_environment_policy: { set: { INTERPRETER_CALLER_TOKEN: 'agtok_unrelated' } },
     }, 'wake_stable'), 'turn_1');
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], { mcp_servers: {} });
+    // The loaded thread refuses the scoped policy; the resume is not repeated bare.
+    assert.deepEqual(fake.calls.resumeThreadConfig, [{ mcp_servers: {}, shell_environment_policy: { inherit: 'core', set: {} } }]);
     assert.equal(fake.calls.startTurn, 1);
     assert.equal(nativeClientId, 'wake_stable');
   });
@@ -2469,7 +2480,9 @@ describe("CodexService", () => {
     const ids: Array<string | undefined> = [];
     const fake = createFakeClient({
       async resumeThread(id, _provider, _model, _cwd, config) {
-        if (config?.shell_environment_policy) throw new Error('loaded shell policy changed');
+        if (config?.shell_environment_policy) {
+          throw new Error('loaded thread may only rotate existing shell environment values');
+        }
         return id;
       },
       async startTurn(params) {
@@ -2495,7 +2508,8 @@ describe("CodexService", () => {
       clientUserMessageId: 'peer_stable' }), 'turn_2');
     assert.deepEqual(ids, ['ui_stable', 'wake_stable']);
     assert.equal(fake.calls.steerTurn[0]?.clientUserMessageId, 'peer_stable');
-    assert.deepEqual(fake.calls.resumeThreadConfig, [{ mcp_servers: {} }, { mcp_servers: {} }]);
+    assert.deepEqual(fake.calls.resumeThreadConfig, [{ mcp_servers: {}, shell_environment_policy: { inherit: 'core', set: {} } },
+      { mcp_servers: {}, shell_environment_policy: { inherit: 'core', set: {} } }]);
     assert.equal(fake.calls.startThread, 0);
   });
 
@@ -2682,6 +2696,7 @@ describe("CodexService", () => {
           env_key: "CUSTOM_API_KEY",
         },
       },
+      shell_environment_policy: { inherit: "core", set: {} },
     });
   });
 
@@ -2726,6 +2741,7 @@ describe("CodexService", () => {
           },
         },
         shell_environment_policy: {
+          inherit: "core",
           set: {
             ELECTRON_RUN_AS_NODE: "1",
           },
@@ -2781,7 +2797,7 @@ describe("CodexService", () => {
     await waitFor(() => fake.calls.startTurn === 1);
     assert.equal(fake.calls.resumeThreadModelProvider[0], "custom");
     assert.equal(fake.calls.resumeThread, 1);
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], { model_reasoning_effort: 'high' });
+    assert.deepEqual(fake.calls.resumeThreadConfig[0], { model_reasoning_effort: 'high', shell_environment_policy: { inherit: 'core', set: {} } });
     assert.equal(fake.calls.startThread, 0);
 
     fake.emit({
@@ -2927,7 +2943,7 @@ describe("CodexService", () => {
     });
 
     await waitFor(() => fake.calls.startTurn === 1);
-    assert.deepEqual(fake.calls.resumeThreadConfig[0], {});
+    assert.deepEqual(fake.calls.resumeThreadConfig[0], { shell_environment_policy: { inherit: 'core', set: {} } });
 
     fake.emit({
       method: SERVER_METHOD.turnCompleted,
@@ -2976,6 +2992,7 @@ describe("CodexService", () => {
           http_headers: { Authorization: "Bearer sk-test" },
         },
       },
+      shell_environment_policy: { inherit: "core", set: {} },
     });
     assert.equal(fake.calls.configValueWrite.length, 0);
 
