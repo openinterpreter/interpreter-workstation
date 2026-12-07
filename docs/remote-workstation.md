@@ -424,13 +424,15 @@ publish an entire home or workspace.
 On Linux, start from a recursive checkout of Workstation with Node 22, pnpm 9,
 Bun, Caddy, OpenSSL and jq installed. From the repository root, install the
 locked dependencies, download the pinned OIX runtime, and create the private
-state and publication directories.
+state, agent workspace, and publication directories. Keep the OIX home and
+private state outside the agent's workspace and publication root.
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm run download:oix -- --current-platform
 sudo install -d -m 0700 -o "$USER" /srv/workstation/state
 sudo install -d -m 0700 -o "$USER" /srv/workstation/oix-home
+sudo install -d -m 0700 -o "$USER" /srv/workstation/workspace
 sudo install -d -m 0755 -o "$USER" /srv/workstation/published
 sudo install -d -m 0755 -o "$USER" /srv/workstation/viewer
 install -m 0644 examples/publication-viewer/index.html /srv/workstation/viewer/index.html
@@ -439,7 +441,7 @@ printf 'Published files only\n' > /srv/workstation/published/README.txt
 
 To create a sample thread on an empty host, follow [Run a private browser
 Workstation](#run-a-private-browser-workstation) with `--host 127.0.0.1`,
-`--home /srv/workstation/oix-home` and `--workspace /srv/workstation`. Open
+`--home /srv/workstation/oix-home` and `--workspace /srv/workstation/workspace`. Open
 the private shell locally at `http://127.0.0.1:5177/?surface=workstation&access=read-write&auth=password`
 or use a private management tunnel. Sign in to the shell, configure an OIX
 profile using your own provider account, and complete one short conversation
@@ -486,7 +488,7 @@ export INTERPRETER_PUBLIC_WORKSPACE_NAME='Published files'
 unset INTERPRETER_PUBLIC_THREAD_ID
 pnpm headless -- \
   --home /srv/workstation/oix-home \
-  --workspace /srv/workstation \
+  --workspace /srv/workstation/workspace \
   --host 127.0.0.1 \
   --port 5177
 ```
