@@ -24,8 +24,9 @@ export function spawnInterpreterAppServerForTest(
   args: string[],
   env: NodeJS.ProcessEnv,
   extraEnv: NodeJS.ProcessEnv = {},
+  binaryPath = INTERPRETER_APP_SERVER_TEST_BINARY,
 ): ChildProcessWithoutNullStreams {
-  return spawn(INTERPRETER_APP_SERVER_TEST_BINARY, args, {
+  return spawn(binaryPath, args, {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...env, ...extraEnv },
   });
