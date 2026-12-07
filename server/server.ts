@@ -118,7 +118,7 @@ import {
   startWorkspaceInitialization,
 } from './workspaceInitialization';
 import { existsSync, statSync, realpathSync, readFileSync } from "node:fs";
-import { canWritePathInWorkspace } from "./utils/workspacePathValidation";
+import { resolveWritablePathInWorkspace, writeFileNoFollow, WorkspaceWriteRefusedError } from "./utils/workspacePathValidation";
 import { defaultEmptyBody, jsonErrorHandler, useExpress4QueryParser, wildcardTail, type WildcardParams } from "./utils/expressRouting";
 import { isAbsoluteFilesystemPath, isTrustedAbsoluteFileReadRequest } from "./utils/fileApiAccess";
 import { shouldServeBuiltRendererRequest } from "./utils/builtRendererRouting";
@@ -902,7 +902,10 @@ app.put('/api/files/{*path}', async (req: express.Request<WildcardParams>, res: 
       ? pathNormalize(decodedPath)
       : pathJoin(currentWorkspace, decodedPath);
 
-    if (!canWritePathInWorkspace(fullPath, currentWorkspace)) {
+    // The real target, with every symlink on the way followed explicitly
+    // (dangling ones included); null when it is not inside the workspace.
+    const writeTarget = resolveWritablePathInWorkspace(fullPath, currentWorkspace);
+    if (!writeTarget) {
       return res.status(403).json({ error: "Access denied: path outside workspace" });
     }
 
@@ -911,29 +914,30 @@ app.put('/api/files/{*path}', async (req: express.Request<WildcardParams>, res: 
       return res.status(400).json({ error: "content or binary field required" });
     }
 
-    const { writeFileSync, mkdirSync } = await import('node:fs');
-    const { dirname } = await import('node:path');
-
-    // Ensure parent directory exists
-    mkdirSync(dirname(fullPath), { recursive: true });
-
+    let data: string | Buffer;
     if (binary) {
       // Handle binary data (base64 encoded)
       if (typeof binary !== 'string') {
         return res.status(400).json({ error: "binary field must be a base64 string" });
       }
-      const buffer = Buffer.from(binary, 'base64');
-      writeFileSync(fullPath, buffer);
+      data = Buffer.from(binary, 'base64');
     } else {
       // Handle text data
       if (typeof content !== 'string') {
         return res.status(400).json({ error: "content field must be a string" });
       }
-      writeFileSync(fullPath, content, 'utf-8');
+      data = content;
     }
+
+    // Creates missing parents below the validated real parent and opens the
+    // final component without following a symlink swapped in after the check.
+    await writeFileNoFollow(writeTarget, data, { workspace: currentWorkspace });
 
     res.json({ success: true });
   } catch (error: any) {
+    if (error instanceof WorkspaceWriteRefusedError) {
+      return res.status(403).json({ error: "Access denied: path outside workspace" });
+    }
     res.status(500).json({ error: error?.message || "Failed to write file" });
   }
 });

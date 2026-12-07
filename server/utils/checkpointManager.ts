@@ -21,6 +21,7 @@ import { emitEvent } from './ipcBridge';
 import { IPC_CHANNELS } from '../../electron/ipc/registry';
 import { approvalManager } from '../approvalManager';
 import { getCurrentWorkspace } from './workspace';
+import { resolveWritablePathInWorkspace, writeFileNoFollow } from './workspacePathValidation';
 import { getInterpreterAppDataDir } from '../configStore';
 
 function getWorkstationDir(): string {
@@ -72,42 +73,13 @@ async function validatePathWithinWorkspace(filePath: string, workspaceOverride?:
   }
 
   try {
-    // Get the parent directory of the file
-    const parentDir = path.dirname(filePath);
-
-    // Try to resolve the realpath of the parent directory
-    // (the file itself may not exist yet for new files)
-    let realParentPath: string;
-    try {
-      realParentPath = await fs.realpath(parentDir);
-    } catch {
-      // Parent doesn't exist - use the path as-is
-      realParentPath = parentDir;
-    }
-
-    // If the file exists, check its realpath directly
-    let realFilePath: string;
-    try {
-      realFilePath = await fs.realpath(filePath);
-    } catch {
-      // File doesn't exist yet - construct from real parent path
-      realFilePath = path.join(realParentPath, path.basename(filePath));
-    }
-
-    // Get the realpath of the workspace
-    let realWorkspace: string;
-    try {
-      realWorkspace = await fs.realpath(workspace);
-    } catch {
-      realWorkspace = workspace;
-    }
-
-    // Check if the real path is within the workspace
-    if (!realFilePath.startsWith(realWorkspace + path.sep) && realFilePath !== realWorkspace) {
-      console.error(`[CheckpointManager] Security: Path escapes workspace via symlink: ${filePath} -> ${realFilePath}`);
+    // Follows every symlink the way a write would (dangling links included)
+    // and returns the real target only when it is inside the workspace.
+    const realFilePath = resolveWritablePathInWorkspace(filePath, workspace);
+    if (!realFilePath) {
+      console.error(`[CheckpointManager] Security: Path escapes workspace via symlink: ${filePath}`);
       return null;
     }
-
     return realFilePath;
   } catch (error: any) {
     console.error(`[CheckpointManager] Error validating path: ${error.message}`);
@@ -863,7 +835,16 @@ class CheckpointManager {
         const sourcePath = path.join(sourceDir, entry.fileId);
 
         try {
-          await fs.copyFile(sourcePath, originalPath);
+          const workspace = options?.workspace ?? getCurrentWorkspace();
+          if (workspace) {
+            // Write the validated real path without following a symlink
+            // swapped into its final component.
+            await writeFileNoFollow(validatedPath, await fs.readFile(sourcePath), { workspace });
+          } else {
+            // No workspace boundary to check, but still never write through a
+            // symlink at the final component.
+            await writeFileNoFollow(originalPath, await fs.readFile(sourcePath), { workspace: null });
+          }
           restored.push(originalPath);
           console.log(`[CheckpointManager] Restored: ${sourcePath} -> ${originalPath}`);
 
