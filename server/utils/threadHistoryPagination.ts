@@ -15,7 +15,9 @@ export function parseThreadHistoryLimit(value: unknown): number | null {
 }
 
 /** A history cursor is opaque. Only its size and printable characters are
- * checked here; the runtime decides whether it names a page. */
+ * checked here; the runtime decides whether it names a page. The same check
+ * guards the `before` input and the native `nextCursor` a page returns, so a
+ * cursor the history route emits is always accepted back as `before`. */
 export function isThreadHistoryCursor(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 1024
     && !/[\x00-\x1f\x7f]/.test(value);
