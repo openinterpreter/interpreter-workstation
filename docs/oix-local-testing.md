@@ -26,6 +26,44 @@ pnpm run test:interpreter:smoke
 The smoke test exercises the same `interpreter app-server` entrypoint the
 Electron app launches.
 
+### Runtime provenance and `--verify`
+
+`RUNTIME_PIN` in `scripts/download-oix.mjs` is the single source of truth for
+the bundled runtime: the release tag and the sha256 of each target's
+`open-interpreter-package-<target>.tar.gz`. The downloader refuses an archive
+whose digest differs from the committed pin, whatever the release's own
+`codex-package_SHA256SUMS` says (that manifest must agree as well). A pin bump
+changes that block only, with the digests copied from the new release's
+published manifest.
+
+After a verified extraction into fresh staging under `resources/oix/.tmp/`,
+the downloader writes `resources/oix/<platform>/oix-provenance.json` (version,
+platform, target, archive name, verified archive sha256, and the sha256 of
+every installed file) and then swaps the staged directory in. A platform
+directory counts as current only when its own record matches the pin and every
+file on disk hashes to the recorded digest. Anything else (no record, an older
+version, a tampered or missing file, extra files) is discarded and fetched
+again; it is never patched in place. `resources/oix/VERSION` is a derived
+summary written after a successful run and removed after a failed one; nothing
+trusts it.
+
+Read back what is installed, without network, against the committed pin:
+
+```bash
+pnpm run download:oix -- --verify                     # every platform present
+pnpm run download:oix -- --verify --current-platform  # this host only
+```
+
+It prints each platform's version, archive digest and `bin/` digests and exits
+non-zero on any mismatch or when no platform directory is present. The record
+describes the downloaded bytes: binaries re-signed during macOS packaging no
+longer match it, and a host whose runtime was replaced in place reports stale
+(running the downloader there restores the pinned bytes).
+
+`--allow-unpinned` with an explicit version tag downloads a release that has no
+committed digests, for local experiments only; its record is marked
+`"pinned": false` and `--verify` reports it as not current.
+
 ## 2. Build a local OIX checkout without modifying it
 
 Point `OIX_CHECKOUT` at an Open Interpreter checkout. The commands below only
@@ -88,7 +126,8 @@ unset INTERPRETER_OIX_PATH
 
 After the OIX change is published:
 
-1. Update `PINNED_VERSION` in `scripts/download-oix.mjs`.
+1. Update `RUNTIME_PIN` in `scripts/download-oix.mjs`: the version and all six
+   archive digests, copied from the release's `codex-package_SHA256SUMS`.
 2. Regenerate the app-server schemas with the downloaded unified runtime.
 3. Run the packaging, contract, integration, and Electron smoke tests.
 4. Commit the generated protocol changes and the release pin together.

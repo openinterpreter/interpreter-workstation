@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { PINNED_VERSION } from './download-oix.mjs';
+import { getPlatformKey, inspectPlatform } from './download-oix.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
@@ -46,9 +46,12 @@ function generateFromBinary(binaryPath) {
 }
 
 const binaryPath = resolveCurrentPlatformBinary();
-const versionFile = path.join(ROOT, 'resources', 'oix', 'VERSION');
-const isPinnedRuntime = fs.existsSync(versionFile)
-  && fs.readFileSync(versionFile, 'utf8').trim() === PINNED_VERSION;
+// The platform directory's own provenance record decides; resources/oix/VERSION
+// is only a derived summary.
+const isPinnedRuntime = inspectPlatform({
+  oixDir: path.join(ROOT, 'resources', 'oix'),
+  platform: getPlatformKey(),
+}).status === 'current';
 const fingerprint = () => createHash('sha256').update(fs.readFileSync(binaryPath)).digest('hex');
 if (isPinnedRuntime && hasGeneratedTypes() && fs.existsSync(binaryPath) && fs.existsSync(FINGERPRINT_FILE)
   && fs.readFileSync(FINGERPRINT_FILE, 'utf8').trim() === fingerprint()) {

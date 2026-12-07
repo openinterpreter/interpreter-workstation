@@ -3,8 +3,17 @@
  * Downloads the public OIX runtime package from GitHub releases.
  *
  * Usage:
- *   node scripts/download-oix.mjs [version] [--current-platform]
- *   node scripts/download-oix.mjs [version] --platform darwin-x64
+ *   node scripts/download-oix.mjs [--current-platform]
+ *   node scripts/download-oix.mjs --platform darwin-x64
+ *   node scripts/download-oix.mjs --verify [--current-platform | --platform <key>]
+ *   node scripts/download-oix.mjs <version> --allow-unpinned [--platform <key>]
+ *
+ * Each resources/oix/<platform>/ directory carries its own provenance record
+ * (oix-provenance.json), written only after the archive matched the committed
+ * digest in RUNTIME_PIN and was extracted into fresh staging. A platform
+ * directory is current only when its own record matches the pin and every file
+ * on disk hashes to the recorded digest. resources/oix/VERSION is a derived
+ * summary and is never trusted.
  */
 
 import { execFileSync } from 'child_process';
@@ -18,7 +27,30 @@ const ROOT = path.join(__dirname, '..');
 export const OIX_DIR_NAME = 'oix';
 const OIX_DIR = path.join(ROOT, 'resources', OIX_DIR_NAME);
 export const OIX_REPO = 'openinterpreter/openinterpreter';
-export const PINNED_VERSION = 'rust-v0.0.70';
+
+/**
+ * The single source of truth for the bundled runtime: the release tag and the
+ * sha256 of each target's open-interpreter-package-<target>.tar.gz. A pin bump
+ * changes this block only. The digests for rust-v0.0.70 were copied from that
+ * release's published codex-package_SHA256SUMS asset (manifest sha256
+ * bd36803fdd1c42b02b0dae3b5b91522ccca14d9aee056386b45aecbf2fe2a13e).
+ */
+export const RUNTIME_PIN = Object.freeze({
+  version: 'rust-v0.0.70',
+  archiveSha256: Object.freeze({
+    'darwin-arm64': 'e1ceb6f579753a4c1371140fe4d0e1d37895c153042a6230f196a58cc44b8d34',
+    'darwin-x64': 'fb1ae982b8bb1d821a7be2c4569388bd15bfdf785394b072e049a08036ea53d0',
+    'linux-arm64': '42fc27ee3a8b43dc857627199a692e97a330957c9442834276d534ea8fbeb2ee',
+    'linux-x64': '4bd5a6d01c8ac819e1d71ed74d14da95c673afa194ccbdaa5ac659fd63f45ee3',
+    'win32-arm64': '665e5ee08eb618d7c443403d2b4f3448c8739d2668159609b030acdf9fc0232a',
+    'win32-x64': '7b9c5d75f74f743b824822c695545ba6bad99ccf0daf128bf057209dbafb36ac',
+  }),
+});
+export const PINNED_VERSION = RUNTIME_PIN.version;
+export const PROVENANCE_FILE = 'oix-provenance.json';
+export const PROVENANCE_SCHEMA = 1;
+const PACKAGE_ENTRIES = ['bin', 'codex-package.json', 'codex-path', 'codex-resources'];
+const IGNORED_FILE_NAMES = new Set([PROVENANCE_FILE, '.DS_Store']);
 
 const PLATFORMS = {
   'darwin-arm64': {
@@ -84,11 +116,13 @@ export function isCliEntryPoint(importMetaUrl, argvPath = process.argv[1]) {
 
 export function parseArgs(args) {
   const currentPlatformOnly = args.includes('--current-platform');
+  const verify = args.includes('--verify');
+  const allowUnpinned = args.includes('--allow-unpinned');
   const platformIndex = args.indexOf('--platform');
   const requestedPlatform = platformIndex !== -1 ? args[platformIndex + 1] : undefined;
   const version = args.find((arg, index) => !arg.startsWith('--') && args[index - 1] !== '--platform') || PINNED_VERSION;
 
-  return { version, currentPlatformOnly, requestedPlatform };
+  return { version, currentPlatformOnly, requestedPlatform, verify, allowUnpinned };
 }
 
 export function getPlatformsToDownload({
@@ -113,33 +147,6 @@ export function getPlatformsToDownload({
   return [...PLATFORM_KEYS];
 }
 
-function expectedCliVersion(versionTag) {
-  return versionTag.replace(/^rust-v/, '').replace(/^v/, '');
-}
-
-function parseCliVersion(output) {
-  const match = String(output).match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
-  return match ? match[1] : null;
-}
-
-function canVerifyBinaryVersionForPlatform(platform) {
-  const hostPlatform = process.platform === 'win32' ? 'win32' : process.platform;
-  const hostKey = `${hostPlatform}-${process.arch}`;
-  return hostKey === platform;
-}
-
-function readExistingBinaryVersion(binaryPath) {
-  try {
-    const output = execFileSync(binaryPath, ['--version'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return parseCliVersion(output);
-  } catch {
-    return null;
-  }
-}
-
 function hasGhWithAuth() {
   try {
     execFileSync('gh', ['auth', 'status'], { stdio: 'pipe' });
@@ -149,7 +156,8 @@ function hasGhWithAuth() {
   }
 }
 
-function downloadAsset(version, asset, destinationDir) {
+/** Default network fetch: one release asset into destinationDir/<asset>. */
+export function downloadReleaseAsset(version, asset, destinationDir) {
   if (hasGhWithAuth()) {
     execFileSync('gh', ['release', 'download', version, '--repo', OIX_REPO, '--pattern', asset, '--dir', destinationDir], {
       stdio: 'pipe',
@@ -162,117 +170,350 @@ function downloadAsset(version, asset, destinationDir) {
   execFileSync('curl', ['-L', '--fail', '-o', destinationPath, downloadUrl], { stdio: 'pipe' });
 }
 
-function fileSha256(filePath) {
+export function fileSha256(filePath) {
   return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
-function verifyArchiveDigest(assetPath, checksumPath) {
-  const assetName = path.basename(assetPath);
+function manifestDigest(checksumPath, assetName) {
   const checksumLine = fs.readFileSync(checksumPath, 'utf8')
     .split(/\r?\n/)
     .find((line) => line.trim().endsWith(` ${assetName}`));
   if (!checksumLine) {
     throw new Error(`No checksum found for ${assetName} in ${path.basename(checksumPath)}`);
   }
-  const expected = checksumLine.trim().split(/\s+/)[0];
-  const actual = fileSha256(assetPath);
-  if (actual !== expected) {
-    throw new Error(`Checksum mismatch for ${path.basename(assetPath)}: expected ${expected}, got ${actual}`);
+  return checksumLine.trim().split(/\s+/)[0];
+}
+
+/**
+ * The committed archive digest for (version, platform), or null when the
+ * version is not the pinned one. A pinned version without a digest for the
+ * platform is an error: the pin is incomplete.
+ */
+export function pinnedArchiveSha256(version, platform, pin = RUNTIME_PIN) {
+  if (version !== pin.version) {
+    return null;
+  }
+  const digest = pin.archiveSha256?.[platform];
+  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) {
+    throw new Error(`No committed archive sha256 for ${platform} at ${version}`);
+  }
+  return digest;
+}
+
+/**
+ * Digest every file below dir as a sorted { 'relative/posix/path': sha256 }
+ * map. Symlinks are recorded by target, never followed. The provenance record
+ * itself is excluded.
+ */
+export function hashTree(dir) {
+  const files = {};
+  const walk = (current, prefix) => {
+    const entries = fs.readdirSync(current, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const fullPath = path.join(current, entry.name);
+      if (!prefix && IGNORED_FILE_NAMES.has(entry.name)) continue;
+      if (entry.name === '.DS_Store') continue;
+      if (entry.isSymbolicLink()) {
+        files[relativePath] = `symlink:${fs.readlinkSync(fullPath)}`;
+      } else if (entry.isDirectory()) {
+        walk(fullPath, relativePath);
+      } else if (entry.isFile()) {
+        files[relativePath] = fileSha256(fullPath);
+      } else {
+        files[relativePath] = 'unsupported-file-type';
+      }
+    }
+  };
+  walk(dir, '');
+  return files;
+}
+
+function readProvenance(platformDir) {
+  const recordPath = path.join(platformDir, PROVENANCE_FILE);
+  if (!fs.existsSync(recordPath)) {
+    return { error: 'no provenance record' };
+  }
+  try {
+    const record = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      return { error: 'unreadable provenance record' };
+    }
+    return { record };
+  } catch {
+    return { error: 'unreadable provenance record' };
   }
 }
 
-async function getLatestVersion() {
-  return PINNED_VERSION;
+function sameFileMap(left, right) {
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key, index) => key === rightKeys[index] && left[key] === right[key]);
 }
 
-async function downloadAndExtract(version, platform) {
-  const archiveConfig = getArchiveConfig(platform);
-  if (!archiveConfig) {
+/**
+ * Decide from the platform directory alone whether it holds the runtime for
+ * `version`. Returns { status: 'current' | 'missing' | 'stale', reason, record }.
+ */
+export function inspectPlatform({ oixDir, platform, version = PINNED_VERSION, pin = RUNTIME_PIN }) {
+  const config = getArchiveConfig(platform);
+  if (!config) {
     throw new Error(`No OIX runtime available for platform: ${platform}`);
   }
-
-  const platformDir = path.join(OIX_DIR, platform);
-  const primaryBinaryPath = path.join(platformDir, archiveConfig.interpreterPath);
-  const shouldVerifyBinaryVersion = canVerifyBinaryVersionForPlatform(platform);
-  const existingBinaryVersion = shouldVerifyBinaryVersion && fs.existsSync(primaryBinaryPath)
-    ? readExistingBinaryVersion(primaryBinaryPath)
-    : null;
-  const expectedVersion = expectedCliVersion(version);
-  const hasVersionMismatch = shouldVerifyBinaryVersion
-    && existingBinaryVersion !== null
-    && existingBinaryVersion !== expectedVersion;
-
-  if (
-    fs.existsSync(primaryBinaryPath)
-    && fs.existsSync(path.join(platformDir, 'codex-package.json'))
-    && !hasVersionMismatch
-  ) {
-    console.log(`ok ${platform}: already exists`);
-    return;
+  const platformDir = path.join(oixDir, platform);
+  if (!fs.existsSync(platformDir)) {
+    return { status: 'missing', reason: 'platform directory missing' };
   }
-
-  if (hasVersionMismatch) {
-    console.log(
-      `refresh ${platform}: stale OIX version ${existingBinaryVersion} -> ${expectedVersion}`,
-    );
-    fs.rmSync(platformDir, { recursive: true, force: true });
+  const { record, error } = readProvenance(platformDir);
+  if (error) {
+    return { status: 'stale', reason: error };
   }
+  const stale = (reason) => ({ status: 'stale', reason, record });
+  if (record.schema !== PROVENANCE_SCHEMA) return stale(`provenance schema ${record.schema}`);
+  if (record.version !== version) return stale(`recorded version ${record.version}, want ${version}`);
+  if (record.platform !== platform) return stale(`recorded platform ${record.platform}`);
+  if (record.target !== config.target) return stale(`recorded target ${record.target}`);
+  if (record.archive !== config.asset) return stale(`recorded archive ${record.archive}`);
+  const expectedArchive = pinnedArchiveSha256(version, platform, pin);
+  if (expectedArchive !== null && record.archiveSha256 !== expectedArchive) {
+    return stale(`recorded archive sha256 ${record.archiveSha256} is not the committed ${expectedArchive}`);
+  }
+  if (expectedArchive === null && record.pinned !== false) {
+    return stale('record claims a pin that is not committed');
+  }
+  if (!record.files || typeof record.files !== 'object') return stale('record has no file digests');
+  if (!record.files[config.interpreterPath] || !record.files['codex-package.json']) {
+    return stale('record lacks the interpreter or package metadata');
+  }
+  let onDisk;
+  try {
+    onDisk = hashTree(platformDir);
+  } catch {
+    return stale('platform directory unreadable');
+  }
+  if (!sameFileMap(onDisk, record.files)) {
+    const changed = [...new Set([...Object.keys(onDisk), ...Object.keys(record.files)])]
+      .filter((key) => onDisk[key] !== record.files[key])
+      .sort();
+    return stale(`files differ from record: ${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', ...' : ''}`);
+  }
+  return { status: 'current', reason: 'record and files match', record };
+}
 
-  const asset = archiveConfig.asset;
-  const checksumAsset = archiveConfig.checksumAsset;
-  console.log(`download ${platform}: ${asset}...`);
-  fs.mkdirSync(platformDir, { recursive: true });
+function writeFileAtomic(filePath, contents) {
+  const tmpPath = `${filePath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, contents);
+  fs.renameSync(tmpPath, filePath);
+}
 
-  const tmpDir = path.join(OIX_DIR, '.tmp', platform);
-  fs.mkdirSync(tmpDir, { recursive: true });
+/**
+ * Fetch, verify and extract one platform into fresh staging, write its
+ * provenance record, then swap the staged directory in. Never patches an
+ * existing directory.
+ */
+export function installPlatform({
+  oixDir,
+  platform,
+  version = PINNED_VERSION,
+  pin = RUNTIME_PIN,
+  fetchAsset = downloadReleaseAsset,
+}) {
+  const config = getArchiveConfig(platform);
+  if (!config) {
+    throw new Error(`No OIX runtime available for platform: ${platform}`);
+  }
+  const expectedArchive = pinnedArchiveSha256(version, platform, pin);
+  const platformDir = path.join(oixDir, platform);
+  const stagingRoot = path.join(oixDir, '.tmp', platform);
+  const downloadDir = path.join(stagingRoot, 'download');
+  const extractDir = path.join(stagingRoot, 'extract');
+  const installDir = path.join(stagingRoot, 'install');
+  const previousDir = path.join(stagingRoot, 'previous');
+
+  fs.rmSync(stagingRoot, { recursive: true, force: true });
+  fs.mkdirSync(downloadDir, { recursive: true });
+  fs.mkdirSync(extractDir, { recursive: true });
+  fs.mkdirSync(installDir, { recursive: true });
 
   try {
-    downloadAsset(version, asset, tmpDir);
-    downloadAsset(version, checksumAsset, tmpDir);
-
-    const assetPath = path.join(tmpDir, asset);
-    verifyArchiveDigest(assetPath, path.join(tmpDir, checksumAsset));
-    execFileSync('tar', ['-xzf', assetPath, '-C', tmpDir], { stdio: 'pipe' });
-
-    for (const entry of ['bin', 'codex-package.json', 'codex-path', 'codex-resources']) {
-      const extractedPath = path.join(tmpDir, entry);
-      if (!fs.existsSync(extractedPath)) {
-        throw new Error(`OIX package entry not found after extraction: ${extractedPath}`);
-      }
-      fs.cpSync(extractedPath, path.join(platformDir, entry), {
-        recursive: true,
-        force: true,
-      });
+    fetchAsset(version, config.asset, downloadDir);
+    fetchAsset(version, config.checksumAsset, downloadDir);
+    const assetPath = path.join(downloadDir, config.asset);
+    const actual = fileSha256(assetPath);
+    if (expectedArchive !== null && actual !== expectedArchive) {
+      throw new Error(
+        `Archive ${config.asset} sha256 ${actual} does not match the committed pin ${expectedArchive} for ${version}`,
+      );
+    }
+    const listed = manifestDigest(path.join(downloadDir, config.checksumAsset), config.asset);
+    if (actual !== listed) {
+      throw new Error(`Checksum mismatch for ${config.asset}: expected ${listed}, got ${actual}`);
     }
 
-    if (!fs.existsSync(primaryBinaryPath)) {
-      throw new Error(`OIX interpreter not found after extraction: ${primaryBinaryPath}`);
+    execFileSync('tar', ['-xzf', assetPath, '-C', extractDir], { stdio: 'pipe' });
+    for (const entry of PACKAGE_ENTRIES) {
+      const extractedPath = path.join(extractDir, entry);
+      if (!fs.existsSync(extractedPath)) {
+        throw new Error(`OIX package entry not found after extraction: ${entry}`);
+      }
+      fs.renameSync(extractedPath, path.join(installDir, entry));
+    }
+    if (!fs.existsSync(path.join(installDir, config.interpreterPath))) {
+      throw new Error(`OIX interpreter not found after extraction: ${config.interpreterPath}`);
     }
     if (!platform.startsWith('win32')) {
       for (const relativePath of [
-        archiveConfig.interpreterPath,
+        config.interpreterPath,
         'bin/i',
         'bin/codex-code-mode-host',
         'codex-path/rg',
         'codex-resources/zsh/bin/zsh',
+        'codex-resources/bwrap',
       ]) {
-        const executablePath = path.join(platformDir, relativePath);
+        const executablePath = path.join(installDir, relativePath);
         if (fs.existsSync(executablePath)) {
           fs.chmodSync(executablePath, 0o755);
         }
       }
     }
 
-    console.log(`ok ${platform}: done`);
+    const record = {
+      schema: PROVENANCE_SCHEMA,
+      version,
+      platform,
+      target: config.target,
+      archive: config.asset,
+      archiveSha256: actual,
+      pinned: expectedArchive !== null,
+      files: hashTree(installDir),
+    };
+    writeFileAtomic(path.join(installDir, PROVENANCE_FILE), `${JSON.stringify(record, null, 2)}\n`);
+
+    if (fs.existsSync(platformDir)) {
+      fs.renameSync(platformDir, previousDir);
+    }
+    fs.renameSync(installDir, platformDir);
+    return record;
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
 }
 
+/**
+ * Bring each requested platform directory to `version`. Current directories
+ * are left alone (no fetch); anything else is discarded and re-fetched. The
+ * global VERSION file is rewritten from the result, and removed on failure.
+ */
+export function syncRuntime({
+  oixDir,
+  version = PINNED_VERSION,
+  platforms,
+  pin = RUNTIME_PIN,
+  fetchAsset = downloadReleaseAsset,
+  allowUnpinned = false,
+  log = console.log,
+}) {
+  if (version !== pin.version && !allowUnpinned) {
+    throw new Error(
+      `No committed archive digests for ${version} (pinned: ${pin.version}). Pass --allow-unpinned for a local experiment.`,
+    );
+  }
+  const versionFilePath = path.join(oixDir, 'VERSION');
+  fs.mkdirSync(oixDir, { recursive: true });
+  const fetched = [];
+  const current = [];
+  try {
+    for (const platform of platforms) {
+      const before = inspectPlatform({ oixDir, platform, version, pin });
+      if (before.status === 'current') {
+        log(`ok ${platform}: current (${version})`);
+        current.push(platform);
+        continue;
+      }
+      if (before.status === 'stale') {
+        log(`refresh ${platform}: ${before.reason}`);
+        fs.rmSync(path.join(oixDir, platform), { recursive: true, force: true });
+      }
+      const config = getArchiveConfig(platform);
+      log(`download ${platform}: ${config.asset}...`);
+      installPlatform({ oixDir, platform, version, pin, fetchAsset });
+      const after = inspectPlatform({ oixDir, platform, version, pin });
+      if (after.status !== 'current') {
+        fs.rmSync(path.join(oixDir, platform), { recursive: true, force: true });
+        throw new Error(`OIX ${platform} did not verify after install: ${after.reason}`);
+      }
+      log(`ok ${platform}: done`);
+      fetched.push(platform);
+    }
+  } catch (error) {
+    fs.rmSync(versionFilePath, { force: true });
+    throw error;
+  }
+  writeFileAtomic(versionFilePath, version);
+  return { fetched, current };
+}
+
+/**
+ * Read-only check for hosts and CI: inspect each platform directory against
+ * the committed pin. No network. Returns { ok, reports }.
+ */
+export function verifyRuntime({ oixDir, platforms, pin = RUNTIME_PIN }) {
+  const selected = platforms
+    ?? PLATFORM_KEYS.filter((platform) => fs.existsSync(path.join(oixDir, platform)));
+  const reports = selected.map((platform) => ({
+    platform,
+    ...inspectPlatform({ oixDir, platform, version: pin.version, pin }),
+  }));
+  return { ok: reports.length > 0 && reports.every((report) => report.status === 'current'), reports };
+}
+
+export function formatVerifyReport({ ok, reports }) {
+  const lines = [];
+  if (reports.length === 0) {
+    lines.push('no OIX platform directory present');
+  }
+  for (const report of reports) {
+    const record = report.record;
+    lines.push(`${report.platform} ${report.status}: ${report.reason}`);
+    if (record) {
+      lines.push(`  version ${record.version} target ${record.target}`);
+      lines.push(`  archive ${record.archive} sha256 ${record.archiveSha256}`);
+      for (const [file, digest] of Object.entries(record.files ?? {})) {
+        if (file.startsWith('bin/')) {
+          lines.push(`  ${file} sha256 ${digest}`);
+        }
+      }
+    }
+  }
+  lines.push(ok ? 'verify ok' : 'verify FAILED');
+  return lines.join('\n');
+}
+
 async function main() {
-  const { version: requestedVersion, currentPlatformOnly, requestedPlatform } = parseArgs(process.argv.slice(2));
-  const version = requestedVersion || await getLatestVersion();
-  const versionFilePath = path.join(OIX_DIR, 'VERSION');
+  const {
+    version,
+    currentPlatformOnly,
+    requestedPlatform,
+    verify,
+    allowUnpinned,
+  } = parseArgs(process.argv.slice(2));
+
+  if (verify) {
+    let platforms;
+    try {
+      platforms = currentPlatformOnly || requestedPlatform
+        ? getPlatformsToDownload({ currentPlatformOnly, requestedPlatform })
+        : undefined;
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
+    const result = verifyRuntime({ oixDir: OIX_DIR, platforms });
+    console.log(formatVerifyReport(result));
+    process.exit(result.ok ? 0 : 1);
+  }
 
   let platformKeysToDownload;
 
@@ -292,32 +533,12 @@ async function main() {
     console.log(`Downloading OIX ${version} for all platforms...\n`);
   }
 
-  const existingVersion = fs.existsSync(versionFilePath)
-    ? fs.readFileSync(versionFilePath, 'utf-8').trim()
-    : null;
-  if (existingVersion && existingVersion !== version) {
-    console.log(`Detected OIX version change (${existingVersion} -> ${version}), refreshing binaries...`);
-    for (const platform of platformKeysToDownload) {
-      fs.rmSync(path.join(OIX_DIR, platform), { recursive: true, force: true });
-    }
+  try {
+    syncRuntime({ oixDir: OIX_DIR, version, platforms: platformKeysToDownload, allowUnpinned });
+  } catch (err) {
+    console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
   }
-
-  const tmpDir = path.join(OIX_DIR, '.tmp');
-  if (fs.existsSync(tmpDir)) {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-
-  for (const platform of platformKeysToDownload) {
-    try {
-      await downloadAndExtract(version, platform);
-    } catch (err) {
-      console.error(`error ${platform}: ${err.message}`);
-      process.exit(1);
-    }
-  }
-
-  fs.mkdirSync(OIX_DIR, { recursive: true });
-  fs.writeFileSync(versionFilePath, version);
 
   // NOTE(victor): the codex app-server protocol types are platform-independent,
   // so we generate them from whichever interpreter binary exists on the current host.
@@ -336,7 +557,7 @@ async function main() {
 
   const platformCount = platformKeysToDownload.length;
   const platformLabel = platformCount === 1 ? 'platform' : 'platforms';
-  console.log(`\nok ${platformCount} ${platformLabel} downloaded to resources/oix/`);
+  console.log(`\nok ${platformCount} ${platformLabel} current in resources/oix/`);
 }
 
 if (isCliEntryPoint(import.meta.url)) {
