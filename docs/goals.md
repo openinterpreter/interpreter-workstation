@@ -233,15 +233,21 @@ or edit, reconcile by a separate fresh read rather than submitting it again.
 
 For actual native background terminal observation on a supported OIX runtime,
 `interpreter_native_terminal_list` returns bounded, paginated owner identifiers
-for the calling thread. Pass one exact `turnId`, `itemId`, `nativeProcessId`, and
-`terminalGeneration` to `interpreter_native_terminal_status` (optional
-`maxWaitMs` from 0 to 1000). It returns `running`, `exited`, or `unknown`,
+for commands that have not exited in the calling thread. While a command is
+listed, keep its exact `turnId`, `itemId`, `nativeProcessId`, and
+`terminalGeneration` together. Pass them to `interpreter_native_terminal_status`
+(optional `maxWaitMs` from 0 to 1000). It returns `running`, `exited`, or `unknown`,
 output byte count/digest/cap and exit code, **never output text**. The command
 and OS PID are not exposed. The selected OIX runtime must support the native
 `thread/backgroundTerminals/list` and `/status` methods (0.0.59 or newer);
 older runtimes and disconnected or mismatched owners fail closed. `unknown`
-does not establish that a process has exited. Saved `commandSessionSnapshot`
-and the last conversation message remain separate historical observations.
+does not establish that a process has exited. After exit, the list no longer
+shows that tuple, but an exact status read can still return the exit receipt
+while the runtime retains it. A missing list entry does not mean the receipt
+is gone. Do not assume the runtime retains receipts indefinitely or across
+restart, and do not run a command again just to recover its receipt. Saved
+`commandSessionSnapshot` and the last conversation message remain separate
+historical observations.
 
 ## Programmatic task receipts
 
