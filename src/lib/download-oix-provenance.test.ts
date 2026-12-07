@@ -554,6 +554,56 @@ describe("download-oix per-target provenance (injected fetch)", () => {
     );
   });
 
+  test("three runs around one stale lock: at most one proceeds", () => {
+    if (process.platform === "win32") return;
+    const oixDir = path.join(tempDir("oix"), "oix");
+    fs.mkdirSync(oixDir, { recursive: true });
+    const lockPath = path.join(oixDir, downloadOix.LOCK_FILE);
+    const dead = spawnSync("true");
+    const stale = JSON.stringify({ pid: dead.pid, host: os.hostname(), started: "earlier" });
+    fs.writeFileSync(lockPath, stale);
+    // A takes over the stale lock. B, acting on its stale read, moves A's
+    // fresh lock aside; before B can put it back, C creates a new lock.
+    const releaseA = downloadOix.acquireOixLock(oixDir);
+    let releaseC: ReturnType<typeof downloadOix.acquireOixLock> | undefined;
+    const tookOver = downloadOix.takeOverStaleLock(lockPath, stale, {
+      afterMoveAside: () => { releaseC = downloadOix.acquireOixLock(oixDir); },
+    });
+    assert.equal(tookOver, false);
+    assert.ok(releaseC);
+    assert.throws(() => downloadOix.acquireOixLock(oixDir), /Another download-oix run holds/);
+    const proceeds = [releaseA, releaseC].filter((release) => {
+      try {
+        release.assertHeld();
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    assert.equal(proceeds.length, 1);
+    assert.equal(proceeds[0], releaseC);
+    // A's moved lock is kept, not deleted.
+    assert.equal(fs.readdirSync(oixDir).filter((name) => name.includes(".stale-")).length, 1);
+    releaseA();
+    releaseC.assertHeld();
+    releaseC();
+    assert.equal(fs.existsSync(lockPath), false);
+  });
+
+  test("weak file IDs (inode 0) are never served from the hash cache", () => {
+    const dir = tempDir("weak");
+    const first = path.join(dir, "a");
+    const second = path.join(dir, "b");
+    fs.writeFileSync(first, "AAAAA");
+    fs.writeFileSync(second, "BBBBB");
+    const stat = () => ({ dev: 1n, ino: 0n, size: 5n, mtimeNs: 1n, ctimeNs: 1n });
+    const a = downloadOix.fileSha256(first, { stat });
+    const b = downloadOix.fileSha256(second, { stat });
+    assert.equal(a, sha256(first));
+    assert.equal(b, sha256(second));
+    assert.notEqual(a, b);
+  });
+
   test("two runs taking over the same stale lock: only one proceeds", () => {
     if (process.platform === "win32") return;
     const oixDir = path.join(tempDir("oix"), "oix");

@@ -189,9 +189,13 @@ export function fileSha256Uncached(filePath) {
  * mtime, ctime) so a run hashes each unchanged file once, also across the
  * rename that swaps a staged directory into place.
  */
-export function fileSha256(filePath) {
+export function fileSha256(filePath, { stat: statFile = fs.statSync } = {}) {
   const resolved = path.resolve(filePath);
-  const stat = fs.statSync(resolved, { bigint: true });
+  const stat = statFile(resolved, { bigint: true });
+  // Weak file IDs (inode 0 on FAT/exFAT, some SMB/FUSE mounts) are never cached.
+  if (typeof stat.ino !== 'bigint' || stat.ino <= 0n) {
+    return fileSha256Uncached(resolved);
+  }
   const key = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('\0');
   const cached = hashMemo.get(key);
   if (cached) return cached;
@@ -490,7 +494,7 @@ function processIsAlive(pid) {
  * caller then fails or retries its exclusive create, so only one run whose
  * own create succeeded proceeds.
  */
-export function takeOverStaleLock(lockPath, observed) {
+export function takeOverStaleLock(lockPath, observed, { afterMoveAside = () => {} } = {}) {
   const aside = `${lockPath}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
   try {
     renameWithRetry(lockPath, aside);
@@ -498,6 +502,7 @@ export function takeOverStaleLock(lockPath, observed) {
     if (error?.code === 'ENOENT') return true;
     throw error;
   }
+  afterMoveAside();
   let moved = null;
   try {
     moved = fs.readFileSync(aside, 'utf8');
@@ -510,26 +515,42 @@ export function takeOverStaleLock(lockPath, observed) {
   }
   try {
     fs.linkSync(aside, lockPath);
+    fs.rmSync(aside, { force: true });
   } catch {
-    // Someone created a new lock meanwhile; theirs stands.
+    // Another run created a lock meanwhile. The moved lock is left where it
+    // is, never deleted; its owner finds it no longer holds the lock at its
+    // next assertHeld() and stops without changing anything.
   }
-  fs.rmSync(aside, { force: true });
   return false;
 }
 
 export function acquireOixLock(oixDir) {
   const lockPath = path.join(oixDir, LOCK_FILE);
-  const body = JSON.stringify({ pid: process.pid, host: os.hostname(), started: new Date().toISOString() });
+  const body = JSON.stringify({
+    pid: process.pid, host: os.hostname(), started: new Date().toISOString(), run: randomBytes(8).toString('hex'),
+  });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       fs.writeFileSync(lockPath, body, { flag: 'wx' });
-      return () => {
+      const release = () => {
         try {
           if (fs.readFileSync(lockPath, 'utf8') === body) fs.rmSync(lockPath, { force: true });
         } catch {
           // already gone
         }
       };
+      release.assertHeld = () => {
+        let current = null;
+        try {
+          current = fs.readFileSync(lockPath, 'utf8');
+        } catch {
+          current = null;
+        }
+        if (current !== body) {
+          throw new Error(`Lost ${lockPath} to another download-oix run; stopping without changes.`);
+        }
+      };
+      return release;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
       let holder = null;
@@ -612,6 +633,7 @@ export function installPlatform({
   pin = RUNTIME_PIN,
   fetchAsset = downloadReleaseAsset,
   rename = fs.renameSync,
+  assertHeld = () => {},
 }) {
   const config = getArchiveConfig(platform);
   if (!config) {
@@ -690,6 +712,7 @@ export function installPlatform({
       throw new Error(`OIX ${platform} did not verify in staging: ${staged.reason}`);
     }
 
+    assertHeld();
     const hadPrevious = fs.existsSync(platformDir);
     if (hadPrevious) {
       move(platformDir, previousDir);
@@ -776,7 +799,8 @@ export function syncRuntime({
       }
       const config = getArchiveConfig(platform);
       log(`download ${platform}: ${config.asset}...`);
-      installPlatform({ oixDir, platform, version, pin, fetchAsset, rename });
+      release.assertHeld();
+      installPlatform({ oixDir, platform, version, pin, fetchAsset, rename, assertHeld: release.assertHeld });
       removePreviousIfCurrent({ oixDir, platform, version, pin });
       log(`ok ${platform}: done`);
       fetched.push(platform);
