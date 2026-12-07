@@ -267,6 +267,62 @@ describe("download-oix per-target provenance (injected fetch)", () => {
     }
   });
 
+  test("Windows: modes are never checked for win32 targets or on a Windows host", () => {
+    const releases = tempDir("rel");
+    const W = "win32-x64";
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [W, A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    const { fetchAsset } = fakeFetch(releases);
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [W, A], pin, fetchAsset, log: quiet });
+
+    const win = downloadOix.inspectPlatform({ oixDir, platform: W, version: NEW_VERSION, pin });
+    assert.equal(win.status, "current", win.reason);
+    assert.deepEqual(win.record.executables, [
+      "bin/codex-code-mode-host.exe", "bin/i.exe", "bin/interpreter.exe", "codex-path/rg.exe",
+    ]);
+    // Windows stat reports 0o666 for every file: a win32 target must still verify.
+    for (const file of win.record.executables) fs.chmodSync(path.join(oixDir, W, file), 0o666);
+    assert.equal(downloadOix.inspectPlatform({ oixDir, platform: W, version: NEW_VERSION, pin }).status, "current");
+
+    // A POSIX target inspected on a Windows host skips the mode check too.
+    for (const file of downloadOix.inspectPlatform({ oixDir, platform: A, version: NEW_VERSION, pin }).record.executables) {
+      fs.chmodSync(path.join(oixDir, A, file), 0o666);
+    }
+    const linuxRecord = JSON.parse(fs.readFileSync(path.join(oixDir, A, downloadOix.PROVENANCE_FILE), "utf8"));
+    assert.equal(downloadOix.checkExecutableModes(path.join(oixDir, A), A, linuxRecord.executables, "win32"), null);
+    if (process.platform !== "win32") {
+      assert.match(
+        String(downloadOix.checkExecutableModes(path.join(oixDir, A), A, linuxRecord.executables, "linux")),
+        /is not executable/,
+      );
+    }
+  });
+
+  test("Windows: renames retry transient EPERM/EBUSY, POSIX hosts do not", () => {
+    const transient = (code: string, failures: number) => {
+      let calls = 0;
+      return {
+        rename: () => {
+          calls += 1;
+          if (calls <= failures) throw Object.assign(new Error(code), { code });
+        },
+        calls: () => calls,
+      };
+    };
+    const busy = transient("EBUSY", 2);
+    downloadOix.renameWithRetry("a", "b", { hostPlatform: "win32", rename: busy.rename });
+    assert.equal(busy.calls(), 3);
+    const perm = transient("EPERM", 1);
+    assert.throws(() => downloadOix.renameWithRetry("a", "b", { hostPlatform: "linux", rename: perm.rename }), /EPERM/);
+    assert.equal(perm.calls(), 1);
+    const stuck = transient("EBUSY", 99);
+    assert.throws(() => downloadOix.renameWithRetry("a", "b", { hostPlatform: "win32", rename: stuck.rename, attempts: 3 }), /EBUSY/);
+    assert.equal(stuck.calls(), 3);
+    const missing = transient("ENOENT", 1);
+    assert.throws(() => downloadOix.renameWithRetry("a", "b", { hostPlatform: "win32", rename: missing.rename }), /ENOENT/);
+    assert.equal(missing.calls(), 1);
+  });
+
   test("the typecheck depth hashes executables; full depth also catches other files", () => {
     const releases = tempDir("rel");
     const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));

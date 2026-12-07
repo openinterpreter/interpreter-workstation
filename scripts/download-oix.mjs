@@ -265,8 +265,12 @@ function listExecutables(installDir, platform, files) {
     .sort();
 }
 
-function checkExecutableModes(platformDir, platform, executables) {
-  if (platform.startsWith('win32') || process.platform === 'win32') {
+/**
+ * POSIX only: Windows reports no meaningful execute bits (files read as
+ * 0o666), so neither a win32 target nor a Windows host checks modes.
+ */
+export function checkExecutableModes(platformDir, platform, executables, hostPlatform = process.platform) {
+  if (platform.startsWith('win32') || hostPlatform === 'win32') {
     return null;
   }
   for (const file of executables) {
@@ -410,10 +414,30 @@ function refuseHostManaged(oixDir, action) {
   }
 }
 
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+/**
+ * renameSync that retries briefly on Windows, where antivirus or the indexer
+ * can hold a just-written file and make a rename fail with EPERM/EBUSY.
+ */
+export function renameWithRetry(from, to, { hostPlatform = process.platform, rename = fs.renameSync, attempts = 10 } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      rename(from, to);
+      return;
+    } catch (error) {
+      if (hostPlatform !== 'win32' || attempt >= attempts || !TRANSIENT_RENAME_CODES.has(error?.code)) {
+        throw error;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * attempt);
+    }
+  }
+}
+
 function writeFileAtomic(filePath, contents) {
   const tmpPath = `${filePath}.tmp-${process.pid}`;
   fs.writeFileSync(tmpPath, contents);
-  fs.renameSync(tmpPath, filePath);
+  renameWithRetry(tmpPath, filePath);
 }
 
 export const LOCK_FILE = '.download-oix.lock';
@@ -515,7 +539,7 @@ export function installPlatform({
       if (!fs.existsSync(extractedPath)) {
         throw new Error(`OIX package entry not found after extraction: ${entry}`);
       }
-      fs.renameSync(extractedPath, path.join(installDir, entry));
+      renameWithRetry(extractedPath, path.join(installDir, entry));
     }
     if (!fs.existsSync(path.join(installDir, config.interpreterPath))) {
       throw new Error(`OIX interpreter not found after extraction: ${config.interpreterPath}`);
@@ -556,13 +580,13 @@ export function installPlatform({
 
     const hadPrevious = fs.existsSync(platformDir);
     if (hadPrevious) {
-      fs.renameSync(platformDir, previousDir);
+      renameWithRetry(platformDir, previousDir);
     }
     try {
-      fs.renameSync(installDir, platformDir);
+      renameWithRetry(installDir, platformDir);
     } catch (error) {
       if (hadPrevious) {
-        fs.renameSync(previousDir, platformDir);
+        renameWithRetry(previousDir, platformDir);
       }
       throw error;
     }
