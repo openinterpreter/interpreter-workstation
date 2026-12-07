@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import express from 'express';
+import { useExpress4QueryParser } from '../../../utils/expressRouting';
 import { NylasCredentials, NylasTokenResponse } from './types';
 import { saveNylasCredentials, deleteNylasCredentials } from './credentials';
 
@@ -63,7 +64,7 @@ export async function startNylasOAuth(): Promise<{
 
   for (const candidatePort of CALLBACK_PORTS) {
     try {
-      const app = express();
+      const app = useExpress4QueryParser(express());
 
       // Attempt to start server on this port
       httpServer = await new Promise<any>((resolve, reject) => {

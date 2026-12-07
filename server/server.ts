@@ -119,7 +119,7 @@ import {
 } from './workspaceInitialization';
 import { existsSync, statSync, realpathSync, readFileSync } from "node:fs";
 import { canWritePathInWorkspace } from "./utils/workspacePathValidation";
-import { defaultEmptyBody, jsonErrorHandler, wildcardTail, type WildcardParams } from "./utils/expressRouting";
+import { defaultEmptyBody, jsonErrorHandler, useExpress4QueryParser, wildcardTail, type WildcardParams } from "./utils/expressRouting";
 import { isAbsoluteFilesystemPath, isTrustedAbsoluteFileReadRequest } from "./utils/fileApiAccess";
 import { shouldServeBuiltRendererRequest } from "./utils/builtRendererRouting";
 import {
@@ -135,7 +135,7 @@ import {
 } from './deviceConnections/deviceAttribution';
 
 const FILE_WATCHER_DISABLED_FOR_RUNTIME = process.env.INTERPRETER_DISABLE_FILE_WATCHER === '1';
-const app = express();
+const app = useExpress4QueryParser(express());
 
 // Browser and Electron requests share one HTTP surface. Remote hosting narrows
 // CORS to configured origins and enables credentialed sessions.

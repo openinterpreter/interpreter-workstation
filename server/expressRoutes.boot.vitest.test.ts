@@ -8,7 +8,7 @@
 // behaviour they had under Express 4: which paths match, the decoded tail the
 // handler sees, and every path refusal.
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -85,6 +85,11 @@ beforeAll(async () => {
   writeFileSync(path.join(assetRoot, 'root.bin'), ASSET);
   writeFileSync(path.join(assetRoot, '.hidden'), 'dotfile');
   writeFileSync(path.join(sandbox, '.cache', 'secret.bin'), 'outside-asset-root');
+  mkdirSync(path.join(assetRoot, 'a', '.git'), { recursive: true });
+  writeFileSync(path.join(assetRoot, 'a', '.git', 'x.bin'), 'dotfile');
+  mkdirSync(path.join(sandbox, 'outside-dir'));
+  symlinkSync(path.join(sandbox, 'outside.txt'), path.join(workspace, 'link-to-outside.txt'));
+  symlinkSync(path.join(sandbox, 'outside-dir'), path.join(workspace, 'linked-dir'));
 
   process.env.HOME = home;
   process.env.USERPROFILE = home;
@@ -123,6 +128,8 @@ describe('locked Express route registration', () => {
     expect(app).toBeDefined();
     const stack = (app as unknown as { router: { stack: unknown[] } }).router.stack;
     expect(stack.length).toBeGreaterThan(20);
+    // Express 4 query parsing (qs): `a[]=x` is an array, `a[b]=c` an object.
+    expect(app.get('query parser')).toBe('extended');
   });
 });
 
@@ -193,6 +200,8 @@ describe('/api/agent/voice/moonshine-assets/{*path}', () => {
     ['/a%00b.bin', 'null byte'],
     ['/%E0%A4', 'malformed escape'],
     ['/.hidden', 'dot-file basename'],
+    ['/a/.git/x.bin', 'dot-directory below the asset root'],
+    ['/a/%2Egit/x.bin', 'encoded dot-directory below the asset root'],
   ];
   for (const [tail, label] of refused) {
     test(`refuses ${label}`, async () => {
@@ -229,7 +238,19 @@ describe('/api/files/{*path}', () => {
   });
 
   test('writes are refused outside the workspace', async () => {
-    const res = await raw('PUT', '/api/files/..%2Foutside.txt', { content: 'x' });
-    expect(res.status).toBe(403);
+    const cases: Array<[string, string]> = [
+      ['/api/files/..%2Foutside.txt', path.join(sandbox, 'outside.txt')],
+      ['/api/files/%252e%252e%252foutside.txt', path.join(sandbox, 'outside.txt')],
+      ['/api/files/dir/%252e%252e%252f%252e%252e%252foutside-new.txt', path.join(sandbox, 'outside-new.txt')],
+      ['/api/files/link-to-outside.txt', path.join(sandbox, 'outside.txt')],
+      ['/api/files/linked-dir/new.txt', path.join(sandbox, 'outside-dir', 'new.txt')],
+    ];
+    for (const [target, outsideFile] of cases) {
+      const res = await raw('PUT', target, { content: 'overwritten' });
+      expect(res.status).toBe(403);
+      if (existsSync(outsideFile)) expect(readFileSync(outsideFile, 'utf8')).toBe('outside-secret');
+    }
+    expect(existsSync(path.join(sandbox, 'outside-new.txt'))).toBe(false);
+    expect(existsSync(path.join(sandbox, 'outside-dir', 'new.txt'))).toBe(false);
   });
 });

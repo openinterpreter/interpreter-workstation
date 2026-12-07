@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { matchesPublicThreadToken } from '../utils/publicThreadSnapshot';
-import { sendResolvedFile } from '../utils/expressRouting';
+import { sendFileUnderRoot } from '../utils/expressRouting';
 import {
   listPublicWorkspace,
   MAX_PUBLIC_FILE_BYTES,
@@ -69,7 +69,7 @@ router.get('/file', async (req: Request, res: Response) => {
     const basename = path.basename(resolved.absolutePath);
     res.setHeader('Content-Disposition', `inline; filename="artifact"; filename*=UTF-8''${encodeURIComponent(basename)}`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    return sendResolvedFile(res, resolved.absolutePath);
+    return sendFileUnderRoot(res, resolved.root, resolved.absolutePath);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Public file is unavailable.';
     const status = message === 'Invalid workspace path.' ? 400 : 404;

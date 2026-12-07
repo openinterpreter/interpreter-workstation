@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
-import { defaultEmptyBody, jsonErrorHandler, sendResolvedFile, wildcardTail } from './expressRouting';
+import { defaultEmptyBody, hasDotSegment, jsonErrorHandler, sendFileUnderRoot, useExpress4QueryParser, wildcardTail } from './expressRouting';
 
 const sandbox = mkdtempSync(path.join(tmpdir(), 'express-routing-'));
 afterAll(() => rmSync(sandbox, { recursive: true, force: true }));
@@ -41,30 +41,36 @@ describe('defaultEmptyBody', () => {
   });
 });
 
-describe('sendResolvedFile', () => {
+describe('hasDotSegment', () => {
+  test('flags dot-files and dot-directories at any depth', () => {
+    for (const value of ['.env', '.git/config', 'a/.ssh/id', 'a\\.x\\y', '..', './a']) expect(hasDotSegment(value)).toBe(true);
+    for (const value of ['a/b.txt', 'a.b/c', 'x..y']) expect(hasDotSegment(value)).toBe(false);
+  });
+});
+
+describe('sendFileUnderRoot', () => {
   const dotRoot = path.join(sandbox, '.dot-dir', 'assets');
-  mkdirSync(dotRoot, { recursive: true });
+  mkdirSync(path.join(dotRoot, '.inner'), { recursive: true });
   writeFileSync(path.join(dotRoot, 'a b%20#.bin'), 'served');
   writeFileSync(path.join(dotRoot, '.secret'), 'dotfile');
+  writeFileSync(path.join(dotRoot, '.inner', 'x.bin'), 'inner');
+  writeFileSync(path.join(sandbox, 'outside.bin'), 'outside');
   const app = express();
-  app.get('/file', (req, res) => sendResolvedFile(res, String(req.query.p), (error) => {
+  app.get('/file', (req, res) => sendFileUnderRoot(res, dotRoot, String(req.query.p), (error) => {
     if (error && !res.headersSent) res.status(599).json({ status: (error as { status?: number }).status });
   }));
 
-  test('serves a file below a dot-directory, as Express 4 did', async () => {
+  test('serves a file when the root itself is below a dot-directory', async () => {
     const res = await request(app).get('/file').query({ p: path.join(dotRoot, 'a b%20#.bin') });
     expect(res.status).toBe(200);
     expect(Buffer.from(res.body).toString()).toBe('served');
   });
 
-  test('still refuses a dot-file basename', async () => {
-    const res = await request(app).get('/file').query({ p: path.join(dotRoot, '.secret') });
-    expect(res.body.status).toBe(404);
-  });
-
-  test('a non-normalised path keeps send refusing it', async () => {
-    const res = await request(app).get('/file').query({ p: `${dotRoot}/../assets/a b%20#.bin` });
-    expect(res.status).not.toBe(200);
+  test('denies dot-segments below the root and anything outside it', async () => {
+    for (const p of [path.join(dotRoot, '.secret'), path.join(dotRoot, '.inner', 'x.bin')]) {
+      expect((await request(app).get('/file').query({ p })).body.status).toBe(403);
+    }
+    expect((await request(app).get('/file').query({ p: path.join(sandbox, 'outside.bin') })).body.status).toBe(403);
   });
 });
 
@@ -88,5 +94,16 @@ describe('jsonErrorHandler', () => {
     const teapot = await request(app).get('/teapot');
     expect(teapot.status).toBe(418);
     expect(teapot.body).toEqual({ error: "I'm a Teapot" });
+  });
+});
+
+describe('useExpress4QueryParser', () => {
+  const app = useExpress4QueryParser(express());
+  app.get('/q', (req, res) => res.json(req.query));
+
+  test('arrays and nested keys parse as under Express 4 (qs)', async () => {
+    expect((await request(app).get('/q?a[]=1&a[]=2')).body).toEqual({ a: ['1', '2'] });
+    expect((await request(app).get('/q?a[b]=c')).body).toEqual({ a: { b: 'c' } });
+    expect((await request(app).get('/q?a=1&a=2&b=x+y')).body).toEqual({ a: ['1', '2'], b: 'x y' });
   });
 });

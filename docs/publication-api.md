@@ -86,6 +86,10 @@ GET /workspace      ->     GET /workspace       ->     GET /api/public-workspace
 GET /file           ->     GET /file            ->     GET /api/public-workspace/file
 ```
 
+The workspace listing and file reads cover the published root only. Dot-files
+and anything below a dot-directory are never listed or served; such a path
+answers like a missing file (404).
+
 Keep the sidecar on loopback or a private service network. Do not put its bearer
 token in browser code, URLs, storage, or HTML. The relay may use any public base
 path; clients receive that base path as their `endpoint`.

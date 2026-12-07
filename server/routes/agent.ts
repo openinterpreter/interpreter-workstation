@@ -152,7 +152,7 @@ import {
   normalizeHeadlessTaskWorkspace,
 } from '../utils/headlessTaskWorkspace';
 import type { v2 } from '../handlers/codex-generated-types/index';
-import { sendResolvedFile, wildcardTail, type WildcardParams } from '../utils/expressRouting';
+import { hasDotSegment, sendFileUnderRoot, wildcardTail, type WildcardParams } from '../utils/expressRouting';
 import {
   isThreadHistoryCursor,
   parseThreadHistoryLimit,
@@ -2294,6 +2294,10 @@ router.get('/voice/moonshine-assets/{*path}', async (req: Request<WildcardParams
   if (resolvedAssetPath !== resolvedRoot && !resolvedAssetPath.startsWith(rootPrefix)) {
     return res.status(400).json({ error: 'Invalid Moonshine asset path.' });
   }
+  // Nothing below a dot-segment inside the asset root is served.
+  if (hasDotSegment(path.relative(resolvedRoot, resolvedAssetPath))) {
+    return res.status(404).json({ error: 'Moonshine asset not found.' });
+  }
 
   try {
     const assetStat = await stat(resolvedAssetPath);
@@ -2305,7 +2309,7 @@ router.get('/voice/moonshine-assets/{*path}', async (req: Request<WildcardParams
   }
 
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-  return sendResolvedFile(res, resolvedAssetPath, (error) => {
+  return sendFileUnderRoot(res, resolvedRoot, resolvedAssetPath, (error) => {
     if (error && !res.headersSent) {
       res.status(500).json({ error: 'Failed to serve Moonshine asset.' });
     }

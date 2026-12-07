@@ -3,7 +3,19 @@
 // body-parser 2 / send 1 change; see the PR that introduced them.
 import { STATUS_CODES } from 'node:http';
 import path from 'node:path';
-import type { ErrorRequestHandler, RequestHandler, Response } from 'express';
+import type { Application, ErrorRequestHandler, RequestHandler, Response } from 'express';
+
+/**
+ * Express 5 parses query strings with node:querystring ("simple") by
+ * default; Express 4 used qs ("extended"), which turns `a[]=1` into an array
+ * and `a[b]=c` into an object. Route validation relies on those shapes (a
+ * `before[]=x` cursor must be refused as "not one string", not ignored), so
+ * every app keeps the Express 4 parser.
+ */
+export function useExpress4QueryParser<T extends Application>(app: T): T {
+  app.set('query parser', 'extended');
+  return app;
+}
 
 /**
  * Tail of a `{*name}` wildcard route as one string.
@@ -32,28 +44,35 @@ export const defaultEmptyBody: RequestHandler = (req, _res, next) => {
   next();
 };
 
+/** True when any segment of a relative path is a dot-file or dot-directory. */
+export function hasDotSegment(relativePath: string): boolean {
+  return relativePath.split(/[\\/]/).some((segment) => segment.startsWith('.'));
+}
+
 /**
- * `res.sendFile` for an absolute, already resolved path with Express 4's
- * dot-file rule. send 1 (Express 5) refuses a path when any directory on it
- * starts with a dot (for example an asset root below `~/.cache`); send 0
- * (Express 4) refused only a dot-file basename. Serving the basename from its
- * directory as `root` applies the dot-file rule to the basename only, as
- * before. A path that is not absolute and normalised is passed through
- * unchanged, so send's own refusal applies to it.
+ * `res.sendFile` for a file below a resolved root directory. The file is sent
+ * by its path relative to `root` with `dotfiles: 'deny'`: the root itself may
+ * live below a dot-directory (an asset root under `~/.cache`, which send 1
+ * would otherwise refuse for an absolute path), while any dot-segment below
+ * the root is refused. Callers check `hasDotSegment` first so that they can
+ * answer with their own not-found response; the send option is a backstop.
  */
-export function sendResolvedFile(
+export function sendFileUnderRoot(
   res: Response,
+  root: string,
   filePath: string,
   callback?: (error?: Error) => void,
 ): void {
-  if (!path.isAbsolute(filePath) || path.resolve(filePath) !== filePath) {
-    if (callback) res.sendFile(filePath, callback);
-    else res.sendFile(filePath);
+  const relative = path.relative(root, filePath);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    const error = Object.assign(new Error('File is outside its root.'), { status: 403, expose: false });
+    if (callback) callback(error);
+    else throw error;
     return;
   }
-  const options = { root: path.dirname(filePath) };
-  if (callback) res.sendFile(path.basename(filePath), options, callback);
-  else res.sendFile(path.basename(filePath), options);
+  const options = { root, dotfiles: 'deny' as const };
+  if (callback) res.sendFile(relative, options, callback);
+  else res.sendFile(relative, options);
 }
 
 /**

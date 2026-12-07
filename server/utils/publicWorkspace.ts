@@ -1,5 +1,6 @@
 import { readdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { hasDotSegment } from './expressRouting';
 import type {
   PublicWorkspaceEntry,
   PublicWorkspaceListing,
@@ -47,8 +48,12 @@ export async function resolvePublicWorkspaceEntry(
   const candidate = path.resolve(resolvedRoot, ...relativePath.split('/').filter(Boolean));
   if (!isWithinRoot(resolvedRoot, candidate)) throw new Error('Invalid workspace path.');
 
+  // Dot-files and anything below a dot-directory are never listed or served,
+  // whether named directly or reached through a symlink inside the root.
+  if (hasDotSegment(relativePath)) throw new Error('Workspace entry not found.');
   const resolvedCandidate = await realpath(candidate);
   if (!isWithinRoot(resolvedRoot, resolvedCandidate)) throw new Error('Workspace symlinks cannot leave the public root.');
+  if (hasDotSegment(path.relative(resolvedRoot, resolvedCandidate))) throw new Error('Workspace entry not found.');
 
   return { root: resolvedRoot, absolutePath: resolvedCandidate, relativePath };
 }
@@ -64,6 +69,7 @@ export async function listPublicWorkspace(
 
   const children = await readdir(resolved.absolutePath, { withFileTypes: true });
   const entries = await Promise.all(children.slice(0, MAX_DIRECTORY_ENTRIES).map(async (child) => {
+    if (child.name.startsWith('.')) return null;
     if (child.isSymbolicLink() || (!child.isDirectory() && !child.isFile())) return null;
     const childPath = path.join(resolved.absolutePath, child.name);
     const metadata = await stat(childPath);

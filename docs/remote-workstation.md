@@ -631,6 +631,9 @@ service token values differ; `503` means the thread/configuration is not ready.
 Do not work around those errors by exposing the private sidecar. The server
 rejects traversal and symlink escapes, omits special files, caps response
 sizes, allowlists preview MIME types, and exposes no mutation routes here.
+Dot-files and anything below a dot-directory (for example `.env` or
+`.git/config`) are never listed or served, also when reached through a symlink
+inside the root; the publication root itself may live below a dot-directory.
 
 ## Read-only shell behavior
 
