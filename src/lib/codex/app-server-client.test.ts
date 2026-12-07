@@ -1463,6 +1463,67 @@ describe("CodexAppServerClient", () => {
     assert.equal(env.PATH, undefined);
   });
 
+  test("spawns the runtime without the host-only service credentials", () => {
+    // The runtime's shell snapshot runs a login shell with the runtime's own
+    // process environment, unfiltered by the thread's shell policy, so a
+    // host-only value given to the runtime reaches every thread shell.
+    const sentinel = "fake-host-only-value";
+    const hostOnly = {
+      WORKSTATION_WAKE_TOKEN: sentinel,
+      INTERPRETER_LIVE_OPENAI_API_KEY: sentinel,
+      INTERPRETER_SUPERVISOR_SIGNER_COMMAND: sentinel,
+      INTERPRETER_SUPERVISOR_VERIFY_URL: sentinel,
+      INTERPRETER_WORKSTATION_PASSWORD: sentinel,
+      INTERPRETER_WORKSTATION_SESSION_SECRET: sentinel,
+      INTERPRETER_PUBLIC_THREAD_TOKEN: sentinel,
+      INTERPRETER_OVERLAY_DEBUG_TOKEN: sentinel,
+      CLOUDSDK_AUTH_ACCESS_TOKEN: sentinel,
+      BLUE_TICKET_KEY: sentinel,
+      WINDOWS_GUEST_PASSWORD: sentinel,
+    };
+    const kept = {
+      PATH: "/usr/bin:/bin",
+      LANG: "C.UTF-8",
+      FAL_KEY: "fake-fal",
+      OPENAI_API_KEY: "fake-openai",
+      ANTHROPIC_API_KEY: "fake-anthropic",
+      INTERPRETER_MACHINE_RUN_ID: "run-1",
+      INTERPRETER_CALLER_TOKEN_NAME: "kept",
+    };
+    for (const platform of ["linux", "win32"] as const) {
+      const env = buildCodexSpawnEnv({
+        baseEnv: { ...hostOnly, ...kept },
+        codeHome: "/srv/agent/.openinterpreter",
+        codexBinary: "/opt/oix/bin/interpreter",
+        platform,
+        pathExists: () => false,
+      });
+
+      assert.deepEqual(
+        Object.keys(hostOnly).filter((name) => name in env),
+        [],
+        platform,
+      );
+      assert.equal(env.CODEX_HOME, "/srv/agent/.openinterpreter");
+      assert.equal(env.INTERPRETER_HOME, "/srv/agent/.openinterpreter");
+      assert.equal(env.OPEN_INTERPRETER_HOME, "/srv/agent/.openinterpreter");
+      assert.ok(env.HOME);
+      for (const [name, value] of Object.entries(kept)) {
+        if (name === "PATH") continue;
+        assert.equal(env[name], value, `${platform} ${name}`);
+      }
+    }
+    const linux = buildCodexSpawnEnv({
+      baseEnv: { ...hostOnly, ...kept },
+      codeHome: "/srv/agent/.openinterpreter",
+      codexBinary: "/opt/oix/bin/interpreter",
+      platform: "linux",
+      pathExists: () => false,
+    });
+    assert.equal(linux.PATH, "/usr/bin:/bin");
+    assert.equal(linux.HOME, "/srv/agent/.openinterpreter/home");
+  });
+
   test("lists MCP auth status through interpreter CLI JSON output", async () => {
     const transport = new FakeTransport();
     transport.setNextCliResult({

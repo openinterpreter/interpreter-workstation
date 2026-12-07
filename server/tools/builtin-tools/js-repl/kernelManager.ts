@@ -19,6 +19,24 @@ import {
   usesElectronRunAsNode,
 } from '../../../utils/bundledRuntimePaths';
 import { getSandboxDir } from '../../../utils/sandboxManager';
+import { withoutHostOnlyEnvironment } from '../../../utils/hostOnlyEnvironment';
+
+/** The js_repl kernel runs model-written code, so it gets the server
+ * environment without the host-only service credentials. */
+export function jsReplKernelEnvironment(
+  base: NodeJS.ProcessEnv,
+  options: { tmpDir: string; runtimeDir: string; threadKey: string; electronRunAsNode: boolean },
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...withoutHostOnlyEnvironment(base),
+    INTERPRETER_JS_TMP_DIR: options.tmpDir,
+    INTERPRETER_JS_REPL_NODE_MODULE_DIRS: options.runtimeDir,
+    INTERPRETER_THREAD_ID: options.threadKey,
+    HOME: base.HOME ?? os.homedir(),
+  };
+  if (options.electronRunAsNode) env.ELECTRON_RUN_AS_NODE = '1';
+  return env;
+}
 
 export const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
 export const MAX_EXEC_TIMEOUT_MS = 10 * 60_000;
@@ -142,16 +160,12 @@ class JsReplKernel {
     const nodeBinary = resolveElectronRunAsNodeBinary();
     this.tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'interpreter-js-repl-'));
 
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      INTERPRETER_JS_TMP_DIR: this.tmpDir,
-      INTERPRETER_JS_REPL_NODE_MODULE_DIRS: runtimeDir,
-      INTERPRETER_THREAD_ID: this.key,
-      HOME: process.env.HOME ?? os.homedir(),
-    };
-    if (usesElectronRunAsNode(nodeBinary)) {
-      env.ELECTRON_RUN_AS_NODE = '1';
-    }
+    const env = jsReplKernelEnvironment(process.env, {
+      tmpDir: this.tmpDir,
+      runtimeDir,
+      threadKey: this.key,
+      electronRunAsNode: usesElectronRunAsNode(nodeBinary),
+    });
 
     const child = spawn(nodeBinary, ['--experimental-vm-modules', kernelPath], {
       cwd: this.cwd,

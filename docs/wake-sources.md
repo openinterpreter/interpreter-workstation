@@ -371,6 +371,27 @@ A scoped thread with its carrier reports `1` for the first three names and `0`
 for the others, and a short total; a thread loaded with the inherited
 environment reports hundreds of variables.
 
+The runtime child itself (and the `js_repl` kernel, which runs model-written
+code) is spawned without the host-only names above; only the Workstation server
+process reads them. Before this, a thread loaded with its carrier could still
+report `1` for `WORKSTATION_WAKE_TOKEN`, `INTERPRETER_LIVE_OPENAI_API_KEY` and
+`INTERPRETER_SUPERVISOR_SIGNER_COMMAND`: at each thread load the runtime writes
+a shell snapshot (`shell_snapshots/<thread>.<time>.sh` under the runtime home)
+by running the login shell with the runtime's own process environment, which
+the thread's shell policy does not filter, and it sources that snapshot before
+every command. The change takes effect when the service restarts and spawns a
+new runtime; each thread then gets a clean snapshot at its next load. To check
+the runtime without printing a value, as the service user or root:
+
+```bash
+pid=<runtime pid>  # the `interpreter app-server ... --listen stdio://` child of the service
+for name in WORKSTATION_WAKE_TOKEN INTERPRETER_LIVE_OPENAI_API_KEY INTERPRETER_SUPERVISOR_SIGNER_COMMAND; do
+  printf '%s %s\n' "$name" "$(tr '\0' '\n' < "/proc/$pid/environ" | grep -c "^$name=")"
+done
+```
+
+Each name reports `0`; the shell check above then reports `0` for them too.
+
 A fresh caller carries exactly the tool scope (tool profile and allowed tools)
 of the thread's prior caller, so a restart never widens a restricted caller and
 never leaves it without the app CLI. The prior scope is the live binding when
