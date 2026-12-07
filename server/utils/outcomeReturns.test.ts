@@ -1966,6 +1966,71 @@ describe('one return per sender per turn', () => {
     } finally { await f.cleanup(); }
   }, 60_000);
 
+  test('a late watch whose write fails leaves the earlier entries on their persisted carrier', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const save = (store as any).save.bind(store);
+      let failing = false;
+      (store as any).save = async () => { if (failing) throw new Error('disk full'); return save(); };
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_fail', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_fail', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      const carrier = outcomeReturnId(thread, 'turn_fail', 'handoff_b');
+      const before = structuredClone((store as any).entries);
+      expect(lookup(store, 'turn_fail', 'handoff_a')).toMatchObject({ status: 'pending', coalescedInto: carrier });
+      failing = true;
+      await expect(store.watch(thread, 'turn_fail', sender, 'handoff_c', 'wake_c')).rejects.toThrow('disk full');
+      // Every earlier entry, the carrier's notice included, is as it was on disk.
+      expect((store as any).entries).toEqual(before);
+      failing = false;
+      await store.stop();
+      const restarted = await f.make(0);
+      expect(lookup(restarted, 'turn_fail', 'handoff_a')).toMatchObject({ status: 'pending', coalescedInto: carrier });
+      await restarted.deliverDue();
+      expect((await ofKind(f.received, 'turn')).map(payload => [payload.clientUserMessageId,
+        (payload.coalesced as { count?: number } | undefined)?.count])).toEqual([['handoff_b', 2]]);
+      expect(['a', 'b'].map(input => lookup(restarted, 'turn_fail', `handoff_${input}`)?.status))
+        .toEqual(['delivered', 'delivered']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a late watch while a return is being sent never regroups it, so it is sent once', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const sent: Payload[] = [];
+      let release!: (ok: boolean) => void;
+      let started!: () => void;
+      const sending = new Promise<void>(resolve => { started = resolve; });
+      // The first send is held until released; later sends succeed at once.
+      (store as any).run = (_argv: string[], payload: Payload) => {
+        sent.push(payload);
+        if (sent.length > 1) return Promise.resolve(true);
+        started();
+        return new Promise<boolean>(resolve => { release = resolve; });
+      };
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_flight', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_flight', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      const pass = store.deliverDue();
+      await sending;
+      expect(sent.map(payload => payload.clientUserMessageId)).toEqual(['handoff_b']);
+      // The late input arrives while the carrier is in flight.
+      await store.watch(thread, 'turn_flight', sender, 'handoff_c', 'wake_c');
+      release(true);
+      await pass;
+      await store.deliverDue();
+      const turns = sent.filter(payload => payload.kind === 'turn');
+      expect(turns.map(payload => [payload.clientUserMessageId,
+        (payload.coalesced as { count?: number } | undefined)?.count])).toEqual([['handoff_b', 2], ['handoff_c', undefined]]);
+      // The earlier requests are named by exactly one return.
+      expect(turns.filter(payload => payload.clientUserMessageId === 'handoff_b' ||
+        (payload.coalesced as { firstClientUserMessageId?: string } | undefined)?.firstClientUserMessageId === 'handoff_a'))
+        .toHaveLength(1);
+      expect(['a', 'b', 'c'].map(input => lookup(store, 'turn_flight', `handoff_${input}`)?.status))
+        .toEqual(['delivered', 'delivered', 'delivered']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
   test('the delivery of an outcome is still never watched', async () => {
     const f = await fixture();
     try {

@@ -629,6 +629,8 @@ export class OutcomeReturns {
   /** The one outstanding end check per watched turn. */
   private readonly checks = new Map<string, Promise<void>>();
   private delivering?: Promise<void>;
+  /** Returns being sent right now: never regrouped into a later carrier. */
+  private readonly sending = new Set<string>();
   private child?: ChildProcess;
   private stopping = false;
   private refusalLogged = false;
@@ -746,6 +748,9 @@ export class OutcomeReturns {
       // Kept, not taken: another input of the same turn may be watched next.
       const ended = this.recentlyEnded.get(turnKey(threadId, turnId));
       const resolved = ended && inputOutcome(inputClientId, ended);
+      // Grouping may change earlier entries of the turn; a failed write undoes
+      // those changes too, so none points at a carrier that is not kept.
+      const restore = ended && resolved ? this.snapshotTurn(threadId, turnId) : undefined;
       this.entries.push(entry);
       if (ended && resolved) {
         this.resolveInput(entry, ended, resolved, at);
@@ -754,7 +759,7 @@ export class OutcomeReturns {
       // A watch that is not on disk is not kept: a retry records it again
       // rather than finding it known and reporting it recorded.
       try { await this.save(); }
-      catch (error) { this.entries.splice(this.entries.indexOf(entry), 1); throw error; }
+      catch (error) { this.entries.splice(this.entries.indexOf(entry), 1); restore?.(); throw error; }
       return resolved ? 'known' as const : 'watching' as const;
     });
     if (result === 'full') return false;
@@ -897,7 +902,9 @@ export class OutcomeReturns {
   private coalesceSenderInputs(threadId: string, turnId: string, at: string): void {
     const ofTurn = this.entries.filter((entry): entry is OutcomeReturn => entry.kind === undefined &&
       entry.threadId === threadId && entry.turnId === turnId);
-    const unsent = new Set(ofTurn.filter(entry => entry.status === 'pending').map(entry => entry.id));
+    // A return being sent counts as sent: a later input gets its own return.
+    const unsent = new Set(ofTurn.filter(entry => entry.status === 'pending' && !this.sending.has(entry.id))
+      .map(entry => entry.id));
     const bySender = new Map<string, OutcomeReturn[]>();
     for (const entry of ofTurn) {
       // Not sent yet: pending, or delivered only through a return still pending.
@@ -929,6 +936,18 @@ export class OutcomeReturns {
         more: Math.max(0, actionable.length - COALESCED_ACTIONABLE_LIMIT) };
       carrier.updatedAt = at;
     }
+  }
+
+  /** Copies of the turn's input entries, put back by the returned function. */
+  private snapshotTurn(threadId: string, turnId: string): () => void {
+    const saved = this.entries.filter(entry => entry.kind === undefined && entry.threadId === threadId &&
+      entry.turnId === turnId).map(entry => [entry, structuredClone(entry)] as const);
+    return () => {
+      for (const [entry, copy] of saved) {
+        for (const key of Object.keys(entry)) delete (entry as Record<string, unknown>)[key];
+        Object.assign(entry, copy);
+      }
+    };
   }
 
   /** Set a created first turn's outcome and result; queue its unanswered
@@ -1310,29 +1329,33 @@ export class OutcomeReturns {
               : entry.summary ?? '',
             ...(entry.coalesced && { coalesced: structuredClone(entry.coalesced) }) };
       }
-      const delivered = await this.run(argv, payload);
-      if (this.stopping && !delivered) return;
-      await this.exclusive(async () => {
-        const found = this.entries.find(item => item.id === id);
-        const current = notice ? (found && found.kind !== 'goal' ? found.notice : undefined) : found;
-        if (!found || !current || current.status !== 'pending') return;
-        const now = this.now();
-        current.updatedAt = new Date(now).toISOString();
-        if (delivered) {
-          current.status = 'delivered';
-          if (!notice && found.kind === undefined) delete found.summary;
-          delete current.nextAttemptAt;
-        } else {
-          current.attempts += 1;
-          if (current.attempts >= OUTCOME_MAX_ATTEMPTS) {
-            current.status = 'failed';
+      // Claimed in the same synchronous step that found it pending.
+      if (!notice) this.sending.add(id);
+      try {
+        const delivered = await this.run(argv, payload);
+        if (this.stopping && !delivered) return;
+        await this.exclusive(async () => {
+          const found = this.entries.find(item => item.id === id);
+          const current = notice ? (found && found.kind !== 'goal' ? found.notice : undefined) : found;
+          if (!found || !current || current.status !== 'pending') return;
+          const now = this.now();
+          current.updatedAt = new Date(now).toISOString();
+          if (delivered) {
+            current.status = 'delivered';
+            if (!notice && found.kind === undefined) delete found.summary;
             delete current.nextAttemptAt;
           } else {
-            current.nextAttemptAt = new Date(now + outcomeRetryDelayMs(current.attempts)).toISOString();
+            current.attempts += 1;
+            if (current.attempts >= OUTCOME_MAX_ATTEMPTS) {
+              current.status = 'failed';
+              delete current.nextAttemptAt;
+            } else {
+              current.nextAttemptAt = new Date(now + outcomeRetryDelayMs(current.attempts)).toISOString();
+            }
           }
-        }
-        await this.save();
-      });
+          await this.save();
+        });
+      } finally { if (!notice) this.sending.delete(id); }
     }
   }
 
