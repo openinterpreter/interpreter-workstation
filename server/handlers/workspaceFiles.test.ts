@@ -12,8 +12,10 @@ import {
   readWorkspaceTextFile,
   renameWorkspaceFile,
   resolveReadableWorkspacePath,
+  trashWorkspaceFile,
   writeWorkspaceTextFile,
 } from './workspaceFiles';
+import { lstat } from 'node:fs/promises';
 
 const temporaryDirectories: string[] = [];
 
@@ -112,6 +114,57 @@ describe('browser workspace file handlers', () => {
       for (const name of ['note.md', 'bookmark.url', 'copy.md']) {
         expect(existsSync(join(outside, name))).toBe(false);
       }
+    });
+  });
+
+  describe('symlinks are interpreted against their real directory', () => {
+    async function layouts() {
+      const { root, workspace, outside } = await fixture();
+      await mkdir(join(workspace, 'p', 'q'), { recursive: true });
+      await mkdir(join(workspace, 'a', 'b'), { recursive: true });
+      await mkdir(join(root, 'out'));
+      await symlink(workspace, join(workspace, 'p', 'q', 'r'));
+      await symlink('../out', join(workspace, 'L2'));
+      await symlink(join(workspace, 'a', 'b'), join(workspace, 'docs'));
+      await symlink('../shared.md', join(workspace, 'a', 'b', 'note.md'));
+      await writeFile(join(workspace, 'secret.md'), 'secret', 'utf8');
+      return { root, workspace, outside };
+    }
+
+    test('move, rename, write, create and duplicate never reach <root>/out through p/q/r/L2', async () => {
+      const { root } = await layouts();
+      await expect(moveWorkspaceFile('secret.md', 'p/q/r/L2/moved.md')).rejects.toThrow('outside');
+      await expect(writeWorkspaceTextFile('p/q/r/L2/written.md', 'x')).rejects.toThrow('outside');
+      expect(() => resolveReadableWorkspacePath('p/q/r/L2')).toThrow();
+      await expect(createWorkspaceFile('note', 'p/q/r/L2')).rejects.toThrow();
+      await writeFile(join(root, 'out', 'x.md'), 'out', 'utf8');
+      await expect(duplicateWorkspaceFile('p/q/r/L2/x.md')).rejects.toThrow();
+      expect((await import('node:fs')).readdirSync(join(root, 'out'))).toEqual(['x.md']);
+    });
+
+    test('writing docs/note.md updates ws/a/shared.md', async () => {
+      const { workspace } = await layouts();
+      await writeWorkspaceTextFile('docs/note.md', 'shared-content');
+      expect(await readFile(join(workspace, 'a', 'shared.md'), 'utf8')).toBe('shared-content');
+      expect(existsSync(join(workspace, 'shared.md'))).toBe(false);
+    });
+
+    test('move and rename operate on the validated real destination', async () => {
+      const { workspace } = await layouts();
+      await moveWorkspaceFile('secret.md', 'docs/moved.md');
+      expect(await readFile(join(workspace, 'a', 'b', 'moved.md'), 'utf8')).toBe('secret');
+      const renamed = await renameWorkspaceFile('docs/moved.md', 'note.md');
+      expect(renamed.success).toBe(true);
+      expect(await readFile(join(workspace, 'a', 'shared.md'), 'utf8')).toBe('secret');
+    });
+
+    test('trashing a symlink removes the link, never its target', async () => {
+      const { workspace } = await fixture();
+      await symlink(join(workspace, 'inside.md'), join(workspace, 'lnk.md'));
+      const result = await trashWorkspaceFile('lnk.md');
+      expect(result.success).toBe(true);
+      await expect(lstat(join(workspace, 'lnk.md'))).rejects.toThrow();
+      expect(await readFile(join(workspace, 'inside.md'), 'utf8')).toBe('inside');
     });
   });
 });

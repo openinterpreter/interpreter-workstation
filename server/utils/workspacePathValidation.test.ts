@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   canWritePathInWorkspace,
+  resolveEntryInWorkspace,
   resolveWritablePathInWorkspace,
   writeFileNoFollow,
   WorkspaceWriteRefusedError,
@@ -182,5 +183,67 @@ describe('writeFileNoFollow', () => {
     writeFileNoFollow(nested, workspace, 'one');
     writeFileNoFollow(nested, workspace, 'two');
     expect(readFileSync(join(workspace, 'a', 'b', 'new.txt'), 'utf8')).toBe('two');
+  });
+});
+
+describe('relative symlink targets resolve against the link\'s real directory', () => {
+  function layout() {
+    const root = mkdtempSync(join(tmpdir(), 'ws-real-dir-'));
+    tempDirs.push(root);
+    const workspace = join(root, 'ws');
+    mkdirSync(join(workspace, 'p', 'q'), { recursive: true });
+    mkdirSync(join(workspace, 'a', 'b'), { recursive: true });
+    mkdirSync(join(root, 'out'));
+    // ws/p/q/r -> ws ; ws/L2 -> ../out (outside)
+    symlinkSync(workspace, join(workspace, 'p', 'q', 'r'));
+    symlinkSync('../out', join(workspace, 'L2'));
+    // ws/docs -> ws/a/b ; ws/a/b/note.md -> ../shared.md (= ws/a/shared.md)
+    symlinkSync(join(workspace, 'a', 'b'), join(workspace, 'docs'));
+    symlinkSync('../shared.md', join(workspace, 'a', 'b', 'note.md'));
+    return { root, workspace };
+  }
+
+  it('refuses p/q/r/L2/moved.md, which the kernel resolves to <root>/out', () => {
+    const { workspace } = layout();
+    expect(resolveWritablePathInWorkspace(join(workspace, 'p', 'q', 'r', 'L2', 'moved.md'), workspace)).toBeNull();
+  });
+
+  it('resolves docs/note.md to ws/a/shared.md, not ws/shared.md', () => {
+    const { workspace } = layout();
+    expect(resolveWritablePathInWorkspace(join(workspace, 'docs', 'note.md'), workspace))
+      .toBe(join(realpathSync(workspace), 'a', 'shared.md'));
+    writeFileNoFollow(resolveWritablePathInWorkspace(join(workspace, 'docs', 'note.md'), workspace)!, workspace, 'shared');
+    expect(readFileSync(join(workspace, 'a', 'shared.md'), 'utf8')).toBe('shared');
+    expect(existsSync(join(workspace, 'shared.md'))).toBe(false);
+  });
+
+  it('addresses a link entry itself through its real parent', () => {
+    const { workspace } = layout();
+    expect(resolveEntryInWorkspace(join(workspace, 'docs', 'note.md'), workspace))
+      .toBe(join(realpathSync(workspace), 'a', 'b', 'note.md'));
+    expect(resolveEntryInWorkspace(join(workspace, 'p', 'q', 'r', 'L2', 'x'), workspace)).toBeNull();
+  });
+});
+
+describe('writeFileNoFollow ordering', () => {
+  it('creates no directory outside the workspace when the target is refused', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ws-mkdir-order-'));
+    tempDirs.push(root);
+    const workspace = join(root, 'ws');
+    mkdirSync(workspace);
+    expect(() => writeFileNoFollow(join(root, 'outside', 'deep', 'f.txt'), workspace, 'x')).toThrow(WorkspaceWriteRefusedError);
+    expect(existsSync(join(root, 'outside'))).toBe(false);
+  });
+
+  it('refuses when a missing parent level turns out to be a symlink', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ws-mkdir-link-'));
+    tempDirs.push(root);
+    const workspace = join(root, 'ws');
+    mkdirSync(workspace);
+    mkdirSync(join(root, 'out'));
+    const target = resolveWritablePathInWorkspace(join(workspace, 'new', 'f.txt'), workspace)!;
+    symlinkSync(join(root, 'out'), join(workspace, 'new'));
+    expect(() => writeFileNoFollow(target, workspace, 'x')).toThrow(WorkspaceWriteRefusedError);
+    expect(existsSync(join(root, 'out', 'f.txt'))).toBe(false);
   });
 });

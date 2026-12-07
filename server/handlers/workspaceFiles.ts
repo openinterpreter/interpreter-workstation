@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import {
-  canWritePathInWorkspace,
+  resolveEntryInWorkspace,
   resolveWritablePathInWorkspace,
   writeFileNoFollow,
   WorkspaceWriteRefusedError,
@@ -58,13 +58,28 @@ export function resolveReadableWorkspacePath(inputPath: string): string {
   }
 }
 
+/**
+ * The real path a mutation of `inputPath` lands on (every symlink followed the
+ * way the kernel follows it), validated to be inside the workspace. Callers
+ * operate on this path, never on the path as typed.
+ */
 export function resolveWritableWorkspacePath(inputPath: string): string {
   const workspace = workspaceRoot();
-  const candidate = candidatePath(inputPath, workspace);
-  if (!canWritePathInWorkspace(candidate, workspace)) {
+  const target = resolveWritablePathInWorkspace(candidatePath(inputPath, workspace), workspace);
+  if (!target) {
     throw new WorkspaceFileAccessError('File access is outside the configured workspace.');
   }
-  return candidate;
+  return target;
+}
+
+/** The directory entry itself (a symlink is not followed), inside the workspace. */
+function resolveWorkspaceEntry(inputPath: string): string {
+  const workspace = workspaceRoot();
+  const entry = resolveEntryInWorkspace(candidatePath(inputPath, workspace), workspace);
+  if (!entry) {
+    throw new WorkspaceFileAccessError('File is unavailable in the configured workspace.');
+  }
+  return entry;
 }
 
 function validateLeafName(name: string): void {
@@ -79,8 +94,7 @@ export async function readWorkspaceTextFile(inputPath: string) {
 
 export async function writeWorkspaceTextFile(inputPath: string, content: string) {
   const workspace = workspaceRoot();
-  const target = resolveWritablePathInWorkspace(candidatePath(inputPath, workspace), workspace);
-  if (!target) throw new WorkspaceFileAccessError('File access is outside the configured workspace.');
+  const target = resolveWritableWorkspacePath(inputPath);
   try {
     // Writes the real target (an inside alias writes its inside file) and
     // never follows a symlink swapped into the final component after the check.
@@ -136,12 +150,18 @@ export async function moveWorkspaceFile(sourcePath: string, destinationPath: str
 export async function renameWorkspaceFile(inputPath: string, newName: string) {
   validateLeafName(newName);
   const sourcePath = resolveReadableWorkspacePath(inputPath);
-  resolveWritableWorkspacePath(path.join(path.dirname(sourcePath), newName));
-  return renameFile(sourcePath, newName);
+  const destination = resolveWritableWorkspacePath(path.join(path.dirname(sourcePath), newName));
+  if (destination === path.join(path.dirname(sourcePath), newName)) {
+    return renameFile(sourcePath, newName);
+  }
+  // The new name is a symlink: rename onto the validated real target.
+  const moved = await moveFile(sourcePath, destination);
+  return moved.success ? { ...moved, newPath: destination } : moved;
 }
 
 export async function trashWorkspaceFile(inputPath: string) {
-  return trashFile(resolveReadableWorkspacePath(inputPath));
+  // Trashing a symlink removes the link, never its target.
+  return trashFile(resolveWorkspaceEntry(inputPath));
 }
 
 export async function duplicateWorkspaceFile(inputPath: string) {
