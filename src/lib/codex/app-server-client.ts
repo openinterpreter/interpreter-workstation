@@ -68,6 +68,7 @@ import type {
   ToolServerStatus,
 } from "../../../server/tools/toolTypes";
 import { resolveInterpreterHome } from "../../../shared/interpreterHome";
+import { withoutHostOnlyEnvironment } from "../../../server/utils/hostOnlyEnvironment";
 
 async function getConfigApprovalPolicy(): Promise<string> {
   try {
@@ -1101,8 +1102,12 @@ export function buildCodexSpawnEnv({
 }: BuildCodexSpawnEnvArgs): NodeJS.ProcessEnv {
   const platformPath = platform === "win32" ? path.win32 : path.posix;
   const isolatedHome = platformPath.join(codeHome, "home");
+  // Host-only service credentials stay in this server process. The runtime's
+  // shell snapshot runs a login shell with the runtime's own environment, which
+  // the thread's shell policy does not filter, so whatever the runtime inherits
+  // reaches every thread shell.
   const nextEnv: NodeJS.ProcessEnv = {
-    ...baseEnv,
+    ...withoutHostOnlyEnvironment(baseEnv),
     CODEX_HOME: codeHome,
     INTERPRETER_HOME: codeHome,
     OPEN_INTERPRETER_HOME: codeHome,
