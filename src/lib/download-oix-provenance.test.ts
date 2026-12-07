@@ -248,6 +248,104 @@ describe("download-oix per-target provenance (injected fetch)", () => {
     assertPreviousKeptUnlabelled(oixDir, A, pin);
   });
 
+  test("promotion and restore both fail: previous bytes kept under the previous name, run fails naming it", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    writeStalePlatform(oixDir, A);
+    const { fetchAsset } = fakeFetch(releases);
+    const platformDir = path.join(oixDir, A);
+    let movedAside = false;
+    const rename = (from: string, to: string) => {
+      if (to === platformDir) {
+        throw Object.assign(new Error(`EIO: rename onto ${to}`), { code: "EIO" });
+      }
+      if (from === platformDir) movedAside = true;
+      fs.renameSync(from, to);
+    };
+
+    let message = "";
+    try {
+      downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, rename, log: quiet });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    assert.ok(movedAside, "the swap was reached");
+    const copies = downloadOix.previousCopies(oixDir, A);
+    assert.equal(copies.length, 1);
+    assert.ok(message.includes(copies[0]), message);
+    assert.match(message, /could not be restored/);
+    assert.match(fs.readFileSync(path.join(copies[0], "bin", "interpreter"), "utf8"), /0\.0\.69/);
+    assert.equal(fs.existsSync(platformDir), false);
+    assert.equal(fs.existsSync(path.join(oixDir, "VERSION")), false);
+    const verified = downloadOix.verifyRuntime({ oixDir, pin });
+    assert.equal(verified.ok, false);
+    assert.match(downloadOix.formatVerifyReport(verified), /leftover previous copy from an interrupted swap/);
+
+    // The next run restores the previous copy first, then replaces it safely.
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+    assert.match(readBinary(oixDir, A), /0\.0\.70/);
+    assert.deepEqual(downloadOix.previousCopies(oixDir, A), []);
+  });
+
+  test("crash after moving the previous directory aside: next run restores it before anything else", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    writeStalePlatform(oixDir, A);
+    const previous = path.join(oixDir, `${A}.previous-1700000000000-4242`);
+    fs.renameSync(path.join(oixDir, A), previous);
+    fs.mkdirSync(path.join(oixDir, ".tmp", `${A}.4242-dead`, "install", "bin"), { recursive: true });
+    const seenAtFetch: string[] = [];
+    const fetchAsset = (version: string, asset: string, destinationDir: string) => {
+      seenAtFetch.push(fs.existsSync(path.join(oixDir, A, "bin", "interpreter")) ? readBinary(oixDir, A) : "absent");
+      fs.copyFileSync(path.join(releases, version, asset), path.join(destinationDir, asset));
+    };
+
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+
+    assert.match(seenAtFetch[0], /0\.0\.69/, "previous bytes were restored before the fetch");
+    assert.match(readBinary(oixDir, A), /0\.0\.70/);
+    assert.deepEqual(downloadOix.previousCopies(oixDir, A), []);
+    assert.equal(fs.existsSync(path.join(oixDir, ".tmp")), false);
+  });
+
+  test("leftover previous copies are removed once the target verifies; the newest is kept until then", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const { fetchAsset } = fakeFetch(releases);
+
+    // Target present and verified, one leftover: cleaned without a fetch.
+    const oixDir = path.join(tempDir("oix"), "oix");
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+    writeStalePlatform(path.join(oixDir, "x"), A);
+    fs.renameSync(path.join(oixDir, "x", A), path.join(oixDir, `${A}.previous-1700000000000-1`));
+    const { calls, fetchAsset: countingFetch } = fakeFetch(releases);
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset: countingFetch, log: quiet });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(downloadOix.previousCopies(oixDir, A), []);
+
+    // Target absent, two leftovers: newest restored and kept with the older one
+    // while the fetch fails; both removed after a verified install.
+    const oixDir2 = path.join(tempDir("oix"), "oix");
+    for (const [stamp, label] of [["1700000000000", "older"], ["1700000009999", "newer"]]) {
+      const dir = path.join(oixDir2, `${A}.previous-${stamp}-1`);
+      fs.mkdirSync(path.join(dir, "bin"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "bin", "interpreter"), label);
+    }
+    const failing = () => { throw new Error("HTTP 502"); };
+    assert.throws(
+      () => downloadOix.syncRuntime({ oixDir: oixDir2, version: NEW_VERSION, platforms: [A], pin, fetchAsset: failing, log: quiet }),
+      /HTTP 502/,
+    );
+    assert.equal(readBinary(oixDir2, A), "newer");
+    assert.deepEqual(downloadOix.previousCopies(oixDir2, A).map((dir) => path.basename(dir)), [`${A}.previous-1700000000000-1`]);
+    downloadOix.syncRuntime({ oixDir: oixDir2, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+    assert.match(readBinary(oixDir2, A), /0\.0\.70/);
+    assert.deepEqual(downloadOix.previousCopies(oixDir2, A), []);
+  });
+
   test("a binary that lost its executable bit is not current", () => {
     if (process.platform === "win32") return;
     const releases = tempDir("rel");

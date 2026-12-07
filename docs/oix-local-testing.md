@@ -40,12 +40,19 @@ The downloader fetches and extracts into fresh per-run staging under
 `resources/oix/.tmp/`, writes `oix-provenance.json` there (version, platform,
 target, archive name, verified archive sha256, the list of executables, and
 the sha256 of every installed file), checks the staged tree against it, and
-only then swaps it in: the previous `resources/oix/<platform>/` is moved aside,
-the staged directory renamed into place, and the previous one removed
-(renames retry briefly on Windows when a file is transiently held). A
-failed download or digest check leaves the previous directory exactly as it
-was (and still not current); a failed swap restores it. A platform directory
-counts as current only when its own record matches the pin, every file hashes
+only then swaps it in: the previous `resources/oix/<platform>/` is renamed to
+`<platform>.previous-<time>-<pid>` beside it (outside staging, never touched by
+staging cleanup), the staged directory is renamed into place and verified, and
+only then is the previous copy removed. Renames retry briefly on Windows when
+a file is transiently held. A failed download or digest check leaves the
+previous directory exactly as it was (and still not current); a failed
+promotion restores it; if the restore also fails, the previous copy stays
+under its `.previous-` name and the run fails naming that path. The next run,
+under the lock and before any cleanup, restores the newest previous copy when
+the target is absent, and removes previous copies only once the target
+verifies as current. `--verify` reports any leftover previous copy and fails.
+
+A platform directory counts as current only when its own record matches the pin, every file hashes
 to the recorded digest, and every recorded executable is still executable.
 Anything else (no record, an older version, a tampered, missing or extra file,
 a lost executable bit) is replaced, never patched in place.

@@ -185,13 +185,14 @@ export function fileSha256Uncached(filePath) {
 }
 
 /**
- * sha256 of a file, memoised within this process on (path, device, inode,
- * size, mtime, ctime) so a run hashes each unchanged file once.
+ * sha256 of a file, memoised within this process on (device, inode, size,
+ * mtime, ctime) so a run hashes each unchanged file once, also across the
+ * rename that swaps a staged directory into place.
  */
 export function fileSha256(filePath) {
   const resolved = path.resolve(filePath);
   const stat = fs.statSync(resolved, { bigint: true });
-  const key = [resolved, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('\0');
+  const key = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('\0');
   const cached = hashMemo.get(key);
   if (cached) return cached;
   const digest = fileSha256Uncached(resolved);
@@ -551,12 +552,58 @@ export function acquireOixLock(oixDir) {
   throw new Error(`Could not take ${lockPath}`);
 }
 
+const PREVIOUS_MARK = '.previous-';
+
+/** Previous copies of a platform directory left by an interrupted swap, newest first. */
+export function previousCopies(oixDir, platform) {
+  let names;
+  try {
+    names = fs.readdirSync(oixDir);
+  } catch {
+    return [];
+  }
+  const stamp = (name) => Number(name.slice(`${platform}${PREVIOUS_MARK}`.length).split('-')[0]) || 0;
+  return names
+    .filter((name) => name.startsWith(`${platform}${PREVIOUS_MARK}`))
+    .sort((a, b) => stamp(b) - stamp(a) || (a < b ? 1 : -1))
+    .map((name) => path.join(oixDir, name));
+}
+
+/**
+ * Run under the lock before any cleanup. Targets are only ever placed by an
+ * atomic rename, so a present target is whole. If the target is absent and a
+ * previous copy exists, the newest copy is restored first. Previous copies
+ * are removed only once the target verifies as current.
+ */
+export function reconcilePrevious({ oixDir, platform, version = PINNED_VERSION, pin = RUNTIME_PIN, log = console.log }) {
+  const copies = previousCopies(oixDir, platform);
+  if (copies.length === 0) return;
+  const platformDir = path.join(oixDir, platform);
+  if (!fs.existsSync(platformDir)) {
+    log(`restore ${platform}: previous directory from an interrupted swap (${copies[0]})`);
+    renameWithRetry(copies[0], platformDir);
+  }
+  removePreviousIfCurrent({ oixDir, platform, version, pin });
+}
+
+function removePreviousIfCurrent({ oixDir, platform, version, pin }) {
+  const copies = previousCopies(oixDir, platform);
+  if (copies.length === 0) return;
+  if (inspectPlatform({ oixDir, platform, version, pin, depth: 'full' }).status !== 'current') return;
+  for (const copy of copies) {
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+}
+
 /**
  * Fetch, verify and extract one platform into fresh per-run staging, write
  * and check its provenance record there, then swap it in: the previous
- * directory is moved aside, the staged one renamed into place, and the
- * previous one removed. Any failure before the swap leaves the previous
- * directory exactly as it was; a failed swap restores it.
+ * directory is renamed to `<platform>.previous-<time>-<pid>` beside the target
+ * (outside staging, never touched by staging cleanup), the staged one renamed
+ * into place and verified, and only then the previous copy removed. Any
+ * failure before the swap leaves the previous directory exactly as it was; a
+ * failed promotion restores it; if the restore fails too, the previous copy
+ * is left in place and the error names it.
  */
 export function installPlatform({
   oixDir,
@@ -564,18 +611,20 @@ export function installPlatform({
   version = PINNED_VERSION,
   pin = RUNTIME_PIN,
   fetchAsset = downloadReleaseAsset,
+  rename = fs.renameSync,
 }) {
   const config = getArchiveConfig(platform);
   if (!config) {
     throw new Error(`No OIX runtime available for platform: ${platform}`);
   }
+  const move = (from, to) => renameWithRetry(from, to, { rename });
   const expectedArchive = pinnedArchiveSha256(version, platform, pin);
   const platformDir = path.join(oixDir, platform);
   const stagingRoot = path.join(oixDir, '.tmp', `${platform}.${process.pid}-${randomBytes(4).toString('hex')}`);
   const downloadDir = path.join(stagingRoot, 'download');
   const extractDir = path.join(stagingRoot, 'extract');
   const installDir = path.join(stagingRoot, 'install');
-  const previousDir = path.join(stagingRoot, 'previous');
+  const previousDir = path.join(oixDir, `${platform}${PREVIOUS_MARK}${Date.now()}-${process.pid}`);
 
   fs.mkdirSync(downloadDir, { recursive: true });
   fs.mkdirSync(extractDir, { recursive: true });
@@ -643,15 +692,31 @@ export function installPlatform({
 
     const hadPrevious = fs.existsSync(platformDir);
     if (hadPrevious) {
-      renameWithRetry(platformDir, previousDir);
+      move(platformDir, previousDir);
     }
-    try {
-      renameWithRetry(installDir, platformDir);
-    } catch (error) {
-      if (hadPrevious) {
-        renameWithRetry(previousDir, platformDir);
+    const restorePrevious = (cause) => {
+      if (!hadPrevious) return cause;
+      try {
+        move(previousDir, platformDir);
+        return cause;
+      } catch {
+        return new Error(
+          `OIX ${platform} swap failed (${cause.message}) and the previous directory could not be restored; it is kept at ${previousDir}`,
+        );
       }
-      throw error;
+    };
+    try {
+      move(installDir, platformDir);
+    } catch (error) {
+      throw restorePrevious(error);
+    }
+    const placed = inspectPlatformDir({ platformDir, platform, version, pin, depth: 'full' });
+    if (placed.status !== 'current') {
+      move(platformDir, path.join(stagingRoot, 'rejected'));
+      throw restorePrevious(new Error(`OIX ${platform} did not verify after the swap: ${placed.reason}`));
+    }
+    if (hadPrevious) {
+      fs.rmSync(previousDir, { recursive: true, force: true });
     }
     return record;
   } finally {
@@ -674,6 +739,7 @@ export function syncRuntime({
   allowUnpinned = false,
   env = process.env,
   log = console.log,
+  rename = fs.renameSync,
 }) {
   if (version !== pin.version) {
     if (!allowUnpinned) {
@@ -692,6 +758,10 @@ export function syncRuntime({
   const fetched = [];
   const current = [];
   try {
+    // Restore any previous copy left by an interrupted swap before cleanup.
+    for (const platform of platforms) {
+      reconcilePrevious({ oixDir, platform, version, pin, log });
+    }
     // Under the lock nothing else is staging: anything in .tmp is a leftover.
     fs.rmSync(path.join(oixDir, '.tmp'), { recursive: true, force: true });
     for (const platform of platforms) {
@@ -706,7 +776,8 @@ export function syncRuntime({
       }
       const config = getArchiveConfig(platform);
       log(`download ${platform}: ${config.asset}...`);
-      installPlatform({ oixDir, platform, version, pin, fetchAsset });
+      installPlatform({ oixDir, platform, version, pin, fetchAsset, rename });
+      removePreviousIfCurrent({ oixDir, platform, version, pin });
       log(`ok ${platform}: done`);
       fetched.push(platform);
     }
@@ -748,16 +819,21 @@ export function verifyRuntime({ oixDir, platforms, pin = RUNTIME_PIN }) {
     platform,
     ...inspectPlatform({ oixDir, platform, version: pin.version, pin, depth: 'full' }),
   }));
+  const leftovers = (platforms ?? PLATFORM_KEYS).flatMap((platform) => previousCopies(oixDir, platform));
   return {
-    ok: reports.length > 0 && reports.every((report) => report.status === 'current'),
+    ok: reports.length > 0 && leftovers.length === 0 && reports.every((report) => report.status === 'current'),
     comparable: true,
     note: null,
     reports,
+    leftovers,
   };
 }
 
-export function formatVerifyReport({ ok, note, reports }) {
+export function formatVerifyReport({ ok, note, reports, leftovers = [] }) {
   const lines = [];
+  for (const leftover of leftovers) {
+    lines.push(`leftover previous copy from an interrupted swap: ${leftover}`);
+  }
   if (note) {
     lines.push(note);
   } else if (reports.length === 0) {
