@@ -10,8 +10,8 @@
     "./transcript": "./src/publicTranscript.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.6.1",
-    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
     "@noble/hashes": "1.8.0",
     "@wllama/wllama": "3.13.0"
   },
