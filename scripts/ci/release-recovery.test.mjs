@@ -8,6 +8,7 @@ import test from 'node:test';
 import { draftPlan, findDraft, findRelease, observeCreatedDraft, publishedPlan } from './reconcile-release-draft.mjs';
 import { listAllPages, objectState } from './reconcile-immutable-uploads.mjs';
 import { snapshotId, verifyRestored } from './reconcile-release-metadata.mjs';
+import { PINNED_VERSION as OIX_PINNED_VERSION } from '../download-oix.mjs';
 
 const digest = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const script = path.resolve('scripts/ci/reconcile-immutable-uploads.mjs');
@@ -91,8 +92,11 @@ if(a[0]==='api'){
     GITHUB_REPOSITORY: 'openinterpreter/interpreter-workstation', GITHUB_SHA: 'a'.repeat(40),
     GITHUB_RUN_ID: '42', RELEASE_VERSION: '0.2.219', GITHUB_REF: 'refs/heads/main', GITHUB_OUTPUT: output };
   const invoke = () => spawnSync(process.execPath, [reconcileMetadataScript, f.directory], { env, encoding: 'utf8' });
-  assert.equal(invoke().status, 0);
+  const first = invoke();
+  assert.equal(first.status, 0, first.stderr);
   assert.match(await readFile(output, 'utf8'), /created=true/);
+  const written = JSON.parse(await readFile(path.join(f.directory, 'RELEASE-MANIFEST.json'), 'utf8'));
+  assert.equal(written.runtime.oixRelease, OIX_PINNED_VERSION);
   for (const name of ['SBOM.spdx.json', 'RELEASE-MANIFEST.json', 'SHA256SUMS']) {
     await copyFile(path.join(f.directory, name), path.join(snapshot, name));
   }

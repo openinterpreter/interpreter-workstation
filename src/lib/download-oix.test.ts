@@ -85,12 +85,22 @@ describe("download-oix helpers", () => {
       version: PINNED_VERSION,
       currentPlatformOnly: true,
       requestedPlatform: undefined,
+      verify: false,
+      allowUnpinned: false,
+      oixDir: undefined,
+      breakLock: false,
     });
     assert.deepEqual(parseArgs(["rust-v0.0.33", "--platform", "linux-x64"]), {
       version: "rust-v0.0.33",
       currentPlatformOnly: false,
       requestedPlatform: "linux-x64",
+      verify: false,
+      allowUnpinned: false,
+      oixDir: undefined,
+      breakLock: false,
     });
+    assert.equal(parseArgs(["--verify", "--current-platform"]).verify, true);
+    assert.equal(parseArgs(["--current-platform", "--break-lock"]).breakLock, true);
   });
 
   test("uses resources/oix as output root and node platform arch keys", () => {

@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PINNED_VERSION as OIX_PINNED_VERSION } from '../download-oix.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const releaseDirectory = path.resolve(process.argv[2] ?? 'release');
@@ -50,9 +51,8 @@ function submodules() {
   });
 }
 
-const oixSource = readFileSync(path.join(root, 'scripts/download-oix.mjs'), 'utf8');
-const oixMatch = oixSource.match(/PINNED_VERSION\s*=\s*['"]([^'"]+)['"]/);
-if (!oixMatch) throw new Error('Cannot determine the pinned OIX release');
+// The runtime pin's single source of truth is RUNTIME_PIN in download-oix.mjs.
+if (!/^rust-v\d+\.\d+\.\d+$/.test(OIX_PINNED_VERSION)) throw new Error('Cannot determine the pinned OIX release');
 
 const artifacts = releaseFiles().map((name) => {
   const filePath = path.join(releaseDirectory, name);
@@ -84,7 +84,7 @@ const manifest = {
       : '',
   },
   runtime: {
-    oixRelease: oixMatch[1],
+    oixRelease: OIX_PINNED_VERSION,
     submodules: submodules(),
   },
   artifacts,
