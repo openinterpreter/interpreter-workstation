@@ -40,6 +40,17 @@ export function outcomeResult(outcome: CreatedTurnOutcome, answered: boolean | n
   if (outcome === 'unknown' || answered === null) return 'unknown';
   return answered ? 'delivered' : 'closed_unanswered';
 }
+/** Most earlier inputs a coalesced return names individually. */
+export const COALESCED_ACTIONABLE_LIMIT = 50;
+/** An earlier input of the same sender and turn whose own result needs
+ * follow-through (anything but `delivered`), named in the coalesced return. */
+export type CoalescedInput = { id: string; clientUserMessageId: string; outcome: TerminalOutcome;
+  result: OutcomeResult };
+/** Kept on the one return sent for a sender's several inputs in one turn. */
+export type CoalescedReturn = {
+  count: number; firstClientUserMessageId: string; latestClientUserMessageId: string;
+  actionable: CoalescedInput[]; more: number;
+};
 const replyAnswered = (reply: OutcomeReply): boolean | null =>
   reply === 'own_reply' || reply === 'turn_reply' ? true : reply === 'no_separate_reply' ? false : null;
 export type OutcomeReturn = {
@@ -53,7 +64,9 @@ export type OutcomeReturn = {
   /** Client ID of the input's user message item in the turn; absent on
    * entries recorded without it. */
   inputClientId?: string;
-  status: OutcomeReturnStatus;
+  /** `coalesced` only with `coalescedInto`: the entry has no delivery of its
+   * own, and its effective status is its carrier's (see `list`). */
+  status: OutcomeReturnStatus | 'coalesced';
   /** `usageLimited` only from the turn's structured error, never its text. */
   outcome?: TerminalOutcome;
   /** Set with the outcome; absent on entries resolved by earlier releases. */
@@ -63,7 +76,16 @@ export type OutcomeReturn = {
   result?: OutcomeResult;
   /** Delivery of the one unanswered notice of a `closed_unanswered` return. */
   notice?: UnansweredNotice;
+  /** The return of a later input of the same sender and turn that is sent
+   * in place of this one (its carrier); set with status `coalesced`. The entry
+   * keeps its own outcome, reply, result and summary. */
+  coalescedInto?: string;
+  /** On the return sent for several inputs of one sender in one turn. */
+  coalesced?: CoalescedReturn;
   summary?: string;
+  /** Written before the first send of this return; from then on it is never
+   * grouped into a later carrier (see `sendStarted`). */
+  sendStartedAt?: string;
   attempts: number;
   nextAttemptAt?: string;
   createdAt: string;
@@ -138,9 +160,11 @@ export type GoalNoticeReturn = GoalNoticeReturnBase & (
   { sender: SubmissionSender; unrouted?: undefined; status: Exclude<OutcomeReturnStatus, 'watching'> } |
   { sender?: undefined; unrouted: GoalUnroutedReason; status: 'unrouted' });
 type StoredEntry = OutcomeReturn | GoalNoticeReturn | CreatedTurnReturn;
-/** What the visibility route exposes: never the summary text. */
-export type OutcomeReturnView = Pick<OutcomeReturn, 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
-  'outcome' | 'admission' | 'reply' | 'result' | 'notice' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
+/** What the visibility route exposes: never the summary text. A coalesced
+ * entry is listed with its carrier's status. */
+export type OutcomeReturnView = (Omit<Pick<OutcomeReturn, 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
+  'clientUserMessageId' | 'outcome' | 'admission' | 'reply' | 'result' | 'notice' | 'coalescedInto' |
+  'coalesced' | 'attempts' | 'nextAttemptAt' | 'updatedAt'>, 'status'> & { status: OutcomeReturnStatus }) |
   Pick<CreatedTurnReturn, 'kind' | 'origin' | 'id' | 'threadId' | 'turnId' | 'sender' | 'status' |
     'outcome' | 'lastAgentMessageItemId' | 'result' | 'notice' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> |
   (Pick<GoalNoticeReturnBase, 'kind' | 'id' | 'threadId' | 'goal' | 'attempts' | 'nextAttemptAt' | 'updatedAt'> &
@@ -158,6 +182,9 @@ export type OutcomeReturnPayload = {
   admission: InputAdmission;
   reply: OutcomeReply;
   summary: string;
+  /** Only when several inputs of this sender reached the turn: this return
+   * stands for all of them, and each earlier one gets no return of its own. */
+  coalesced?: CoalescedReturn;
 } | {
   version: 1; kind: 'created_turn'; origin: 'create'; id: string; to: SubmissionSender;
   from: { threadId: string; turnId?: string }; clientUserMessageId: string;
@@ -495,6 +522,101 @@ function validNotice(entry: OutcomeReturn | CreatedTurnReturn): boolean {
     Object.keys(notice).every(key => ['status', 'attempts', 'nextAttemptAt', 'updatedAt'].includes(key));
 }
 
+function validCoalesced(value: unknown): value is CoalescedReturn {
+  const c = value as CoalescedReturn;
+  return !!c && typeof c === 'object' && Number.isSafeInteger(c.count) && c.count > 1 &&
+    SUBMISSION_ID.test(c.firstClientUserMessageId) && SUBMISSION_ID.test(c.latestClientUserMessageId) &&
+    Array.isArray(c.actionable) && c.actionable.length <= COALESCED_ACTIONABLE_LIMIT &&
+    c.actionable.every(item => !!item && /^[0-9a-f]{64}$/.test(item.id) &&
+      SUBMISSION_ID.test(item.clientUserMessageId) && [...OUTCOMES, 'usageLimited'].includes(item.outcome) &&
+      RESULTS.includes(item.result) && item.result !== 'delivered') &&
+    Number.isSafeInteger(c.more) && c.more >= 0 && c.actionable.length + c.more < c.count;
+}
+
+/** The fixed sentence that opens a coalesced return's summary: IDs, counts
+ * and result words only. It names every listed input needing follow-through,
+ * since the receiver shows the sender only the text. `more` is 0 for every
+ * group formed now (an input that does not fit is not grouped); it is kept
+ * for carriers stored by earlier builds. */
+export function coalescedSummary(c: CoalescedReturn): string {
+  const named = c.actionable.map(item => `${item.clientUserMessageId} (${item.result})`).join(', ');
+  return `This return covers ${c.count} inputs from you in this turn, first ${c.firstClientUserMessageId}, ` +
+    `latest ${c.latestClientUserMessageId}; ` + (named
+    ? `earlier inputs needing follow-through: ${named}${c.more ? ` and ${c.more} more` : ''}.`
+    : c.more ? `${c.more} earlier inputs need follow-through.` : 'no earlier input needs follow-through.');
+}
+
+/** The receiving Blue command rejects a return document longer than this
+ * (string length of the whole JSON document read from standard input):
+ * Blue src/peer-client.ts:391 and src/agent-control.ts:1577 at fe494f92. */
+export const OUTCOME_RECEIVER_DOCUMENT_LIMIT = 16_384;
+/** Blue delivers a turn return as `${head}\n\n${summary.trim()}` cut to this
+ * many characters (src/peer-client.ts:441 at fe494f92). */
+export const OUTCOME_RECEIVER_MESSAGE_LIMIT = 4000;
+/** Longest head Blue puts before the summary (src/peer-client.ts:439-440,
+ * thread and request IDs at most 160 characters), plus the blank line. */
+export const OUTCOME_RECEIVER_HEAD_MAX = '[Outcome return: usageLimited] thread '.length + 160 +
+  ' finished the turn started by your message '.length + 160 + '.'.length + 2;
+/** Most characters of a serialized turn return. The 4384 below the receiver
+ * cap cover a receiver that measures bytes of multi-byte text split across
+ * stdin chunks, and a later field, without a change on both sides at once. */
+export const OUTCOME_DOCUMENT_BUDGET = 12_000;
+/** Most characters of a turn return's summary, so that the receiver's head
+ * and the summary stay within its message cut (4000 - 404 = 3596). */
+export const OUTCOME_TURN_TEXT_BUDGET = 3500;
+/** Most characters of a coalesced return's opening sentence; the other 1000
+ * of the text budget are kept for the free-form summary after it. */
+export const OUTCOME_COALESCED_SENTENCE_BUDGET = 2500;
+
+type TurnPayload = Extract<OutcomeReturnPayload, { kind: 'turn' }>;
+const cutText = (text: string, length: number) => {
+  if (text.length <= length) return text;
+  const cut = text.slice(0, Math.max(0, length));
+  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
+};
+
+/** A turn return within both receiver limits. A coalesced return's sentence
+ * comes first and is never cut; the free-form summary is cut to the text
+ * budget, and shortened further while the document is over budget. Only a
+ * carrier stored by an earlier build can still be over: its listed items then
+ * move to `more`. Null when even that is over budget. */
+export function fitTurnPayload(base: Omit<TurnPayload, 'summary' | 'coalesced'>, free: string,
+  coalesced?: CoalescedReturn): TurnPayload | null {
+  const c = coalesced && structuredClone(coalesced);
+  let sentence = c ? coalescedSummary(c) : '';
+  let text = cutText(free, OUTCOME_TURN_TEXT_BUDGET - (sentence ? sentence.length + 2 : 0));
+  const build = (): TurnPayload => ({ ...base, summary: [sentence, text].filter(Boolean).join('\n\n'),
+    ...(c && { coalesced: c }) });
+  let payload = build();
+  while (JSON.stringify(payload).length > OUTCOME_DOCUMENT_BUDGET && text) {
+    text = cutText(text, Math.floor(text.length / 2));
+    payload = build();
+  }
+  while ((JSON.stringify(payload).length > OUTCOME_DOCUMENT_BUDGET ||
+      payload.summary.length > OUTCOME_TURN_TEXT_BUDGET) && c?.actionable.length) {
+    c.actionable.pop();
+    c.more += 1;
+    sentence = coalescedSummary(c);
+    payload = build();
+  }
+  return JSON.stringify(payload).length > OUTCOME_DOCUMENT_BUDGET ||
+    payload.summary.length > OUTCOME_TURN_TEXT_BUDGET ? null : payload;
+}
+
+/** The fields of a turn return other than its summary and grouping. */
+function turnPayloadBase(entry: OutcomeReturn): Omit<TurnPayload, 'summary' | 'coalesced'> {
+  return { version: 1, kind: 'turn', id: entry.id, to: { ...entry.sender },
+    from: { threadId: entry.threadId, turnId: entry.turnId },
+    clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed',
+    // An entry resolved by an earlier release carries the turn's final text.
+    admission: entry.admission ?? 'unknown', reply: entry.reply ?? 'turn_reply' };
+}
+
+/** A return whose first send has started keeps its ID and is never regrouped:
+ * the receiver may already hold it. Entries of earlier releases mark that by
+ * a failed attempt only. */
+const sendStarted = (entry: OutcomeReturn) => entry.sendStartedAt !== undefined || entry.attempts > 0;
+
 /** True while an entry still owes delivery of its return or its notice. */
 const owesDelivery = (entry: StoredEntry) => entry.status === 'pending' || entry.status === 'watching' ||
   (entry.kind !== 'goal' && entry.notice?.status === 'pending');
@@ -553,11 +675,16 @@ function validEntry(value: unknown): value is StoredEntry {
     (entry.reply === undefined || REPLIES.includes(entry.reply)) &&
     (entry.result === undefined || (entry.status !== 'watching' && RESULTS.includes(entry.result))) &&
     validNotice(entry) &&
+    (entry.coalescedInto === undefined || (typeof entry.coalescedInto === 'string' &&
+      /^[0-9a-f]{64}$/.test(entry.coalescedInto) && entry.coalesced === undefined)) &&
+    (entry.status === 'coalesced') === (entry.coalescedInto !== undefined) &&
+    (entry.coalesced === undefined || validCoalesced(entry.coalesced)) &&
     (entry.id === outcomeReturnId(entry.threadId, entry.turnId, entry.clientUserMessageId) ||
       entry.id === earlierOutcomeReturnId(entry.threadId, entry.turnId)) &&
-    STATUSES.includes(entry.status) &&
+    (STATUSES.includes(entry.status as OutcomeReturnStatus) || entry.status === 'coalesced') &&
     (entry.outcome === undefined || [...OUTCOMES, 'usageLimited'].includes(entry.outcome)) &&
     (entry.summary === undefined || typeof entry.summary === 'string') &&
+    (entry.sendStartedAt === undefined || (typeof entry.sendStartedAt === 'string' && entry.status !== 'coalesced')) &&
     Number.isInteger(entry.attempts) && entry.attempts >= 0 &&
     (entry.nextAttemptAt === undefined || typeof entry.nextAttemptAt === 'string') &&
     typeof entry.createdAt === 'string' && typeof entry.updatedAt === 'string';
@@ -698,12 +825,18 @@ export class OutcomeReturns {
       // Kept, not taken: another input of the same turn may be watched next.
       const ended = this.recentlyEnded.get(turnKey(threadId, turnId));
       const resolved = ended && inputOutcome(inputClientId, ended);
+      // Grouping may change earlier entries of the turn; a failed write undoes
+      // those changes too, so none points at a carrier that is not kept.
+      const restore = ended && resolved ? this.snapshotTurn(threadId, turnId) : undefined;
       this.entries.push(entry);
-      if (ended && resolved) this.resolveInput(entry, ended, resolved, at);
+      if (ended && resolved) {
+        this.resolveInput(entry, ended, resolved, at);
+        this.coalesceSenderInputs(threadId, turnId, at);
+      }
       // A watch that is not on disk is not kept: a retry records it again
       // rather than finding it known and reporting it recorded.
       try { await this.save(); }
-      catch (error) { this.entries.splice(this.entries.indexOf(entry), 1); throw error; }
+      catch (error) { this.entries.splice(this.entries.indexOf(entry), 1); restore?.(); throw error; }
       return resolved ? 'known' as const : 'watching' as const;
     });
     if (result === 'full') return false;
@@ -811,6 +944,7 @@ export class OutcomeReturns {
         this.resolveInput(entry, ended, resolved, at);
         changed = true;
       }
+      if (changed) this.coalesceSenderInputs(threadId, turnId, at);
       if (changed) await this.save();
       return waiting;
     });
@@ -826,6 +960,109 @@ export class OutcomeReturns {
     Object.assign(entry, { status: 'pending', outcome: ended.terminalOutcome, ...resolved, result,
       nextAttemptAt: at, updatedAt: at });
     this.noticeUnanswered(entry, at);
+  }
+
+  /** A sender whose several inputs reached one turn without a reply of
+   * their own is sent one return for those, not one return (and one wake)
+   * per input. An input with its own reply (`own_reply`, or the turn text of
+   * an entry resolved by an earlier release) is never grouped: its return is
+   * sent as before, with its reply. Of each sender's (computer and thread)
+   * other inputs of the turn (`no_separate_reply` or `unknown`) that are not
+   * sent yet, the last one's return is sent; it carries the count, the first
+   * and latest request IDs of that group, and every earlier one whose own
+   * result needs follow-through (bounded, with a count of the rest). Each
+   * earlier entry keeps its own outcome, admission, reply, result and summary,
+   * and is marked `coalesced` into that return in the same write, so a
+   * restart never sends it; its effective status follows that return's; a pending unanswered notice of it is dropped,
+   * since the grouped return names it. Inputs of different senders are never
+   * grouped; a return already sent is never regrouped. */
+  private coalesceSenderInputs(threadId: string, turnId: string, at: string): void {
+    const ofTurn = this.entries.filter((entry): entry is OutcomeReturn => entry.kind === undefined &&
+      entry.threadId === threadId && entry.turnId === turnId);
+    // A return whose send has started counts as sent: a later input gets its own.
+    const unsent = new Set(ofTurn.filter(entry => entry.status === 'pending' && !sendStarted(entry))
+      .map(entry => entry.id));
+    const bySender = new Map<string, OutcomeReturn[]>();
+    for (const entry of ofTurn) {
+      // Not sent yet: pending, or delivered only through a return still pending.
+      if (!unsent.has(entry.id) && !(entry.status === 'coalesced' && unsent.has(entry.coalescedInto!))) continue;
+      // A reply of its own is always sent on its own return.
+      if (entry.reply !== 'no_separate_reply' && entry.reply !== 'unknown') continue;
+      const key = JSON.stringify([entry.sender.computer, entry.sender.thread ?? null]);
+      bySender.set(key, [...bySender.get(key) ?? [], entry]);
+    }
+    for (const inputs of bySender.values()) {
+      const carrier = inputs[inputs.length - 1]!;
+      const candidates = inputs.slice(0, -1);
+      // The receiver shows the sender only the text, so every grouped input
+      // needing follow-through is named in the sentence. Inputs are added in
+      // order while the sentence stays within its budget; the first one always
+      // fits. The rest are not grouped and keep their own return and notice.
+      // The sentence is sized with the largest count and the first candidate,
+      // which bound the final ones.
+      const earlier: OutcomeReturn[] = [];
+      const actionable: CoalescedInput[] = [];
+      let full = false;
+      for (const entry of candidates) {
+        if (entry.result === 'delivered') { earlier.push(entry); continue; }
+        if (full) continue;
+        const item: CoalescedInput = { id: entry.id, clientUserMessageId: entry.clientUserMessageId,
+          outcome: entry.outcome ?? 'failed', result: entry.result ?? 'unknown' };
+        const trial = coalescedSummary({ count: inputs.length, firstClientUserMessageId: inputs[0]!.clientUserMessageId,
+          latestClientUserMessageId: carrier.clientUserMessageId, actionable: [...actionable, item], more: 0 });
+        if (trial.length > OUTCOME_COALESCED_SENTENCE_BUDGET || actionable.length >= COALESCED_ACTIONABLE_LIMIT) {
+          full = true;
+          continue;
+        }
+        earlier.push(entry);
+        actionable.push(item);
+      }
+      const grouped = new Set(earlier.map(entry => entry.id));
+      const coalesced: CoalescedReturn | undefined = earlier.length ? { count: earlier.length + 1,
+        firstClientUserMessageId: earlier[0]!.clientUserMessageId,
+        latestClientUserMessageId: carrier.clientUserMessageId, actionable, more: 0 } : undefined;
+      // A group whose return would not fit the document budget even without
+      // free-form text (impossible with IDs of at most 160 characters) is not
+      // formed, so its inputs are sent ungrouped.
+      const fitted = coalesced && fitTurnPayload(turnPayloadBase(carrier), '', coalesced);
+      const keep = fitted?.coalesced?.actionable.length === actionable.length ? fitted.coalesced : undefined;
+      for (const entry of candidates) {
+        if (keep && grouped.has(entry.id)) {
+          if (entry.coalescedInto === carrier.id) continue;
+          entry.status = 'coalesced';
+          entry.coalescedInto = carrier.id;
+          delete entry.coalesced;
+          delete entry.nextAttemptAt;
+          if (entry.notice?.status === 'pending') delete entry.notice;
+          entry.updatedAt = at;
+          continue;
+        }
+        // Not grouped (any more): its own return and notice, as without grouping.
+        if (entry.status === 'coalesced') {
+          entry.status = 'pending';
+          delete entry.coalescedInto;
+          entry.nextAttemptAt = at;
+          entry.updatedAt = at;
+          this.noticeUnanswered(entry, at);
+        }
+        if (entry.coalesced) { delete entry.coalesced; entry.updatedAt = at; }
+      }
+      if (keep) carrier.coalesced = keep;
+      else delete carrier.coalesced;
+      carrier.updatedAt = at;
+    }
+  }
+
+  /** Copies of the turn's input entries, put back by the returned function. */
+  private snapshotTurn(threadId: string, turnId: string): () => void {
+    const saved = this.entries.filter(entry => entry.kind === undefined && entry.threadId === threadId &&
+      entry.turnId === turnId).map(entry => [entry, structuredClone(entry)] as const);
+    return () => {
+      for (const [entry, copy] of saved) {
+        for (const key of Object.keys(entry)) delete (entry as Record<string, unknown>)[key];
+        Object.assign(entry, copy);
+      }
+    };
   }
 
   /** Set a created first turn's outcome and result; queue its unanswered
@@ -851,6 +1088,7 @@ export class OutcomeReturns {
    * neither refuse nor lose it, and a restart neither loses nor repeats it. */
   private noticeUnanswered(entry: OutcomeReturn | CreatedTurnReturn, at: string): void {
     if (entry.result !== 'closed_unanswered' || entry.turnId === null || entry.notice ||
+        (entry.kind === undefined && entry.coalescedInto) ||
         (entry.outcome !== 'completed' && entry.outcome !== 'interrupted')) return;
     entry.notice = { status: 'pending', attempts: 0, nextAttemptAt: at, updatedAt: at };
   }
@@ -1098,10 +1336,13 @@ export class OutcomeReturns {
     return this.entries.map((entry): OutcomeReturnView => {
       const { id, attempts, nextAttemptAt, updatedAt } = entry;
       if (entry.kind === undefined) {
-        return { id, threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender }, status: entry.status,
-          outcome: entry.outcome, admission: entry.admission, reply: entry.reply,
+        return { id, threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender },
+          clientUserMessageId: entry.clientUserMessageId, status: this.effectiveStatus(entry), outcome: entry.outcome, admission: entry.admission, reply: entry.reply,
           ...(entry.result !== undefined && { result: entry.result }),
-          ...(entry.notice !== undefined && { notice: { ...entry.notice } }), attempts, nextAttemptAt, updatedAt };
+          ...(entry.notice !== undefined && { notice: { ...entry.notice } }),
+          ...(entry.coalescedInto !== undefined && { coalescedInto: entry.coalescedInto }),
+          ...(entry.coalesced !== undefined && { coalesced: structuredClone(entry.coalesced) }),
+          attempts, nextAttemptAt, updatedAt };
       }
       if (entry.kind === 'created_turn') return { kind: 'created_turn', origin: 'create', id,
         threadId: entry.threadId, turnId: entry.turnId, sender: { ...entry.sender }, status: entry.status,
@@ -1116,11 +1357,30 @@ export class OutcomeReturns {
     });
   }
 
+  /** A coalesced entry has no delivery of its own: it is delivered only once
+   * its carrier is, failed once its carrier finally failed (it is never sent
+   * again), and pending until then. A carrier that is no longer stored (never
+   * dropped before its coalesced entries, which are older) gives `failed`,
+   * since no receipt can be shown. */
+  private effectiveStatus(entry: OutcomeReturn): OutcomeReturnStatus {
+    if (entry.status !== 'coalesced') return entry.status;
+    const carrier = this.entries.find(item => item.id === entry.coalescedInto);
+    if (!carrier || carrier.kind !== undefined || carrier.status === 'failed') return 'failed';
+    return carrier.status === 'delivered' ? 'delivered' : 'pending';
+  }
+
+  /** True while an entry still owes delivery of its return or its notice; a
+   * coalesced entry while its carrier does. */
+  private owesDelivery(entry: StoredEntry): boolean {
+    if (entry.kind === undefined && entry.status === 'coalesced') return this.effectiveStatus(entry) === 'pending';
+    return owesDelivery(entry);
+  }
+
   /** Drop the oldest delivered, failed or unrouted entry that owes no
    * unanswered notice while the store is full. */
   private makeRoom(): boolean {
     while (this.entries.length >= OUTCOME_RETURN_LIMIT) {
-      const index = this.entries.findIndex(entry => !owesDelivery(entry));
+      const index = this.entries.findIndex(entry => !this.owesDelivery(entry));
       if (index < 0) {
         if (!this.refusalLogged) {
           console.error('[Outcome returns] Store is full of undelivered outcomes; new outcomes are not recorded.');
@@ -1165,21 +1425,44 @@ export class OutcomeReturns {
           to: { ...entry.sender }, from: { threadId: entry.threadId, turnId: entry.turnId },
           clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome,
           summary: unansweredNoticeSummary(fields) };
+      } else if (entry.kind === undefined) {
+        // Before its first send a return is marked on disk, in the same step
+        // that finds it pending, so no later input regroups it into another
+        // carrier, even after a timeout, a failed send or a restart. If that
+        // write fails, nothing is sent.
+        const turn = await this.exclusive(async () => {
+          const found = this.entries.find(item => item.id === id);
+          if (!found || found.kind !== undefined || found.status !== 'pending') return null;
+          if (!sendStarted(found)) {
+            found.sendStartedAt = new Date(this.now()).toISOString();
+            try { await this.save(); } catch (error) {
+              delete found.sendStartedAt;
+              console.error('[Outcome returns] Could not record a send before it started; not sent.',
+                error instanceof Error ? error.message : error);
+              return null;
+            }
+          }
+          const fitted = fitTurnPayload(turnPayloadBase(found), found.summary ?? '', found.coalesced);
+          if (!fitted) {
+            // Never sent, never retried: no later attempt could make it fit.
+            console.error('[Outcome returns] A return cannot fit the receiver limits; it is marked failed unsent.');
+            found.status = 'failed';
+            delete found.nextAttemptAt;
+            found.updatedAt = new Date(this.now()).toISOString();
+            await this.save();
+          }
+          return fitted;
+        });
+        if (!turn) continue;
+        payload = turn;
       } else {
         if (entry.status !== 'pending') continue;
         payload = entry.kind === 'goal'
           ? { version: 1, kind: 'goal', id: entry.id, to: { ...entry.sender }, from: { threadId: entry.threadId },
             goal: { ...entry.goal }, summary: goalNoticeSummary(entry.threadId, entry.goal) }
-          : entry.kind === 'created_turn'
-            ? { version: 1, kind: 'created_turn', origin: 'create', id: entry.id, to: { ...entry.sender },
-              from: { threadId: entry.threadId, ...(entry.turnId !== null ? { turnId: entry.turnId } : {}) },
-              clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed' }
-          : { version: 1, kind: 'turn', id: entry.id, to: { ...entry.sender },
-            from: { threadId: entry.threadId, turnId: entry.turnId },
-            clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed',
-            // An entry resolved by an earlier release carries the turn's final text.
-            admission: entry.admission ?? 'unknown', reply: entry.reply ?? 'turn_reply',
-            summary: entry.summary ?? '' };
+          : { version: 1, kind: 'created_turn', origin: 'create', id: entry.id, to: { ...entry.sender },
+            from: { threadId: entry.threadId, ...(entry.turnId !== null ? { turnId: entry.turnId } : {}) },
+            clientUserMessageId: entry.clientUserMessageId, outcome: entry.outcome ?? 'failed' };
       }
       const delivered = await this.run(argv, payload);
       if (this.stopping && !delivered) return;

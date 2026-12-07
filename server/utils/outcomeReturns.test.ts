@@ -4,10 +4,12 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  COALESCED_ACTIONABLE_LIMIT,
   CREATED_WATCH_MAX_AGE_MS,
   GOAL_ASSIGNER_BIND_WINDOW_S,
   GOAL_ASSIGNER_LIMIT,
   NO_SEPARATE_REPLY_SUMMARY,
+  OUTCOME_MAX_ATTEMPTS,
   OUTCOME_RETURN_LIMIT,
   UNKNOWN_REPLY_SUMMARY,
   OUTCOME_SUMMARY_LIMIT,
@@ -24,6 +26,8 @@ import {
   unansweredNoticeSummary,
   type OutcomeReturnsOptions,
 } from './outcomeReturns';
+// Read through the namespace so that a missing export fails only its own test.
+import * as returnsModule from './outcomeReturns';
 
 /** The fixture clock's start, in seconds: Goals created then are seen in time to be bound. */
 const T0 = Date.parse('2026-11-16T00:00:00.000Z') / 1000;
@@ -1461,11 +1465,18 @@ describe('outcome of each input of a turn', () => {
       await store.deliverDue();
       const payloads = await byInput(f.received);
       // Without an item ID no entry can be matched to its input, whether its turn holds one input or several.
-      for (const id of ['handoff_single', 'handoff_first', 'handoff_second']) {
-        expect(payloads.get(id)).toMatchObject({ outcome: 'completed', admission: 'unknown', reply: 'unknown',
-          summary: UNKNOWN_REPLY_SUMMARY });
+      for (const id of ['handoff_single', 'handoff_second']) {
+        expect(payloads.get(id)).toMatchObject({ outcome: 'completed', admission: 'unknown', reply: 'unknown' });
+        // A grouped return opens with its fixed sentence, then the input's own summary.
+        expect((payloads.get(id)!.summary as string).endsWith(UNKNOWN_REPLY_SUMMARY)).toBe(true);
         expect(JSON.stringify(payloads.get(id))).not.toMatch(/MARKER_/);
       }
+      // The same sender's earlier input of that turn is named in the later return, not sent on its own.
+      expect(payloads.has('handoff_first')).toBe(false);
+      expect(payloads.get('handoff_second')).toMatchObject({ coalesced: { count: 2,
+        actionable: [{ clientUserMessageId: 'handoff_first', result: 'unknown' }] } });
+      expect(store.list()[1]).toMatchObject({ status: 'delivered', reply: 'unknown',
+        coalescedInto: outcomeReturnId(thread, 'turn_old_shared', 'handoff_second') });
       // An entry resolved earlier is delivered with the text it was given then.
       expect(payloads.get('handoff_pending')).toMatchObject({ admission: 'unknown', reply: 'turn_reply',
         summary: 'Resolved earlier.' });
@@ -1692,4 +1703,637 @@ process.stdin.on('end', () => process.exit(JSON.parse(input).kind === 'unanswere
         .toMatchObject({ notice: { status: 'pending' } });
     } finally { await f.cleanup(); }
   }, 60_000);
+});
+
+describe('one return per sender per turn', () => {
+  type Payload = Record<string, unknown>;
+  const ofKind = async (received: () => Promise<unknown[]>, kind: string) =>
+    (await received() as Payload[]).filter(payload => payload.kind === kind);
+  /** The status lookup of the outcome-returns route, by original request ID. */
+  const lookup = (store: OutcomeReturns, turnId: string, request: string) =>
+    store.list().find(entry => entry.id === outcomeReturnId(thread, turnId, request));
+
+  test('an earlier substantive reply is pushed on its own return; inputs without one share one return', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      for (const input of ['a', 'b', 'c']) await store.watch(thread, 'turn_mixed', sender, `handoff_${input}`, `wake_${input}`);
+      // The first input has its own reply; the later two have none.
+      await store.turnEnded(thread, 'turn_mixed', 'completed', 'MARKER_A.', [userItem('wake_a'),
+        agentItem('MARKER_A.'), userItem('wake_b'), userItem('wake_c')]);
+      await store.deliverDue();
+      const carrier = outcomeReturnId(thread, 'turn_mixed', 'handoff_c');
+      const turns = await ofKind(f.received, 'turn');
+      // The substantive reply reaches the sender exactly as before.
+      expect(turns[0]).toEqual({ version: 1, kind: 'turn', id: outcomeReturnId(thread, 'turn_mixed', 'handoff_a'),
+        to: sender, from: { threadId: thread, turnId: 'turn_mixed' }, clientUserMessageId: 'handoff_a',
+        outcome: 'completed', admission: 'started', reply: 'own_reply', summary: 'MARKER_A.' });
+      // The two inputs without a reply give one wake, naming the earlier one.
+      expect(turns).toHaveLength(2);
+      expect(turns[1]).toMatchObject({ id: carrier, clientUserMessageId: 'handoff_c', reply: 'no_separate_reply',
+        coalesced: { count: 2, firstClientUserMessageId: 'handoff_b', latestClientUserMessageId: 'handoff_c',
+          actionable: [{ id: outcomeReturnId(thread, 'turn_mixed', 'handoff_b'), clientUserMessageId: 'handoff_b',
+            outcome: 'completed', result: 'closed_unanswered' }], more: 0 } });
+      expect(turns[1]!.summary).toBe('This return covers 2 inputs from you in this turn, first handoff_b, ' +
+        `latest handoff_c; earlier inputs needing follow-through: handoff_b (closed_unanswered).\n\n` +
+        NO_SEPARATE_REPLY_SUMMARY);
+      expect((await ofKind(f.received, 'unanswered')).map(payload => payload.returnId)).toEqual([carrier]);
+      expect(lookup(store, 'turn_mixed', 'handoff_a')).toMatchObject({ status: 'delivered', reply: 'own_reply',
+        result: 'delivered' });
+      expect(lookup(store, 'turn_mixed', 'handoff_a')).not.toHaveProperty('coalescedInto');
+      expect(lookup(store, 'turn_mixed', 'handoff_b')).toMatchObject({ clientUserMessageId: 'handoff_b',
+        status: 'delivered', admission: 'steered', reply: 'no_separate_reply', result: 'closed_unanswered',
+        coalescedInto: carrier });
+      // The listing is metadata only: no reply text of any entry, grouped or not.
+      expect(store.list().map(entry => 'summary' in entry)).toEqual([false, false, false]);
+      expect(JSON.stringify(store.list())).not.toMatch(/MARKER_|no separate reply/);
+      // A grouped input's own summary stays in its durable record.
+      await store.stop();
+      const stored = JSON.parse(await readFile(path.join(f.root, 'outcome-returns-2.json'), 'utf8')) as
+        { entries: Array<Record<string, unknown>> };
+      expect(stored.entries.map(entry => [entry.clientUserMessageId, entry.summary ?? null])).toEqual([
+        ['handoff_a', null], ['handoff_b', NO_SEPARATE_REPLY_SUMMARY], ['handoff_c', null]]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('N inputs each answered separately give N returns, as before', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const inputs = ['a', 'b', 'c', 'd', 'e'];
+      for (const input of inputs) await store.watch(thread, 'turn_plain', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_plain', 'completed', 'Done e.',
+        inputs.flatMap(input => [userItem(`wake_${input}`), agentItem(`Done ${input}.`)]));
+      await store.deliverDue();
+      expect(await f.received()).toEqual(inputs.map((input, index) => ({ version: 1, kind: 'turn',
+        id: outcomeReturnId(thread, 'turn_plain', `handoff_${input}`), to: sender,
+        from: { threadId: thread, turnId: 'turn_plain' }, clientUserMessageId: `handoff_${input}`,
+        outcome: 'completed', admission: index ? 'steered' : 'started', reply: 'own_reply',
+        summary: `Done ${input}.` })));
+      for (const input of inputs) {
+        expect(lookup(store, 'turn_plain', `handoff_${input}`)).toMatchObject({
+          clientUserMessageId: `handoff_${input}`, status: 'delivered', result: 'delivered' });
+      }
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('32 inputs without a reply of their own give exactly one wake', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const inputs = Array.from({ length: 32 }, (_, index) => `r${index}`);
+      for (const input of inputs) await store.watch(thread, 'turn_burst', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_burst', 'completed', '', inputs.map(input => userItem(`wake_${input}`)));
+      await store.deliverDue();
+      const turns = await ofKind(f.received, 'turn');
+      expect(turns.map(payload => payload.clientUserMessageId)).toEqual(['handoff_r31']);
+      expect(turns[0]).toMatchObject({ coalesced: { count: 32, firstClientUserMessageId: 'handoff_r0',
+        latestClientUserMessageId: 'handoff_r31', more: 0 } });
+      expect((turns[0]!.coalesced as { actionable: unknown[] }).actionable).toHaveLength(31);
+      expect(await ofKind(f.received, 'unanswered')).toHaveLength(1);
+      expect(store.list().filter(entry => entry.status === 'delivered')).toHaveLength(32);
+    } finally { await f.cleanup(); }
+  }, 60_000);
+
+  test('N unanswered steered inputs give one return and one notice, naming the earlier ones', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const inputs = ['a', 'b', 'c', 'd'];
+      for (const input of inputs) await store.watch(thread, 'turn_quiet', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_quiet', 'completed', '', inputs.map(input => userItem(`wake_${input}`)));
+      await store.deliverDue();
+      const carrier = outcomeReturnId(thread, 'turn_quiet', 'handoff_d');
+      const all = await f.received() as Payload[];
+      expect(all.map(payload => [payload.kind, payload.clientUserMessageId]))
+        .toEqual([['turn', 'handoff_d'], ['unanswered', 'handoff_d']]);
+      expect((all[0]!.coalesced as { actionable: Payload[] }).actionable.map(item => item.clientUserMessageId))
+        .toEqual(['handoff_a', 'handoff_b', 'handoff_c']);
+      for (const input of ['a', 'b', 'c']) {
+        const entry = lookup(store, 'turn_quiet', `handoff_${input}`);
+        expect(entry).toMatchObject({ status: 'delivered', result: 'closed_unanswered', coalescedInto: carrier });
+        expect(entry).not.toHaveProperty('notice');
+      }
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('the enumeration is bounded and counts the rest', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(null);
+      const inputs = Array.from({ length: COALESCED_ACTIONABLE_LIMIT + 4 }, (_, index) => `n${index}`);
+      for (const input of inputs) await store.watch(thread, 'turn_large', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_large', 'completed', '', inputs.map(input => userItem(`wake_${input}`)));
+      const carrier = lookup(store, 'turn_large', `handoff_${inputs.at(-1)}`);
+      // Fifty are named and grouped; the other three keep their own return and notice.
+      expect(carrier).toMatchObject({ status: 'pending', coalesced: { count: COALESCED_ACTIONABLE_LIMIT + 1, more: 0 } });
+      expect((carrier as { coalesced: { actionable: unknown[] } }).coalesced.actionable)
+        .toHaveLength(COALESCED_ACTIONABLE_LIMIT);
+      for (const input of inputs.slice(COALESCED_ACTIONABLE_LIMIT, -1)) {
+        const entry = lookup(store, 'turn_large', `handoff_${input}`);
+        expect(entry).toMatchObject({ status: 'pending', notice: { status: 'pending' } });
+        expect(entry).not.toHaveProperty('coalescedInto');
+      }
+      // The bounded record reloads.
+      await store.stop();
+      expect((await f.make(null)).list()).toHaveLength(inputs.length);
+    } finally { await f.cleanup(); }
+  }, 60_000);
+
+  test('a restart or a replayed turn end neither loses nor repeats the one return, and keeps the records', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.make(null);
+      for (const input of ['a', 'b', 'c']) await first.watch(thread, 'turn_restart', sender, `handoff_${input}`, `wake_${input}`);
+      const items = ['a', 'b', 'c'].map(input => userItem(`wake_${input}`));
+      await first.turnEnded(thread, 'turn_restart', 'completed', '', items);
+      await first.stop();
+      const carrier = outcomeReturnId(thread, 'turn_restart', 'handoff_c');
+      const stored = JSON.parse(await readFile(path.join(f.root, 'outcome-returns-2.json'), 'utf8')) as
+        { entries: Array<Record<string, unknown>> };
+      expect(stored.entries.map(entry => [entry.status, entry.coalescedInto ?? null, entry.result])).toEqual([
+        ['coalesced', carrier, 'closed_unanswered'], ['coalesced', carrier, 'closed_unanswered'],
+        ['pending', null, 'closed_unanswered']]);
+      const second = await f.make(0);
+      await second.turnEnded(thread, 'turn_restart', 'completed', '', items);
+      await second.deliverDue();
+      await second.turnEnded(thread, 'turn_restart', 'completed', '', items);
+      await second.watch(thread, 'turn_restart', sender, 'handoff_b', 'wake_b');
+      await second.deliverDue();
+      await second.stop();
+      const third = await f.make(0);
+      await third.deliverDue();
+      expect((await f.received()).map(payload => [(payload as Payload).kind, (payload as Payload).clientUserMessageId]))
+        .toEqual([['turn', 'handoff_c'], ['unanswered', 'handoff_c']]);
+      expect(third.list().map(entry => 'result' in entry ? entry.result : undefined))
+        .toEqual(['closed_unanswered', 'closed_unanswered', 'closed_unanswered']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a later input watched after the turn ended is carried by one unsent return', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(null);
+      await store.watch(thread, 'turn_late', sender, 'handoff_a', 'wake_a');
+      await store.watch(thread, 'turn_late', sender, 'handoff_b', 'wake_b');
+      await store.turnEnded(thread, 'turn_late', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      await store.watch(thread, 'turn_late', sender, 'handoff_c', 'wake_c');
+      const carrier = outcomeReturnId(thread, 'turn_late', 'handoff_c');
+      expect(store.list().map(entry => [entry.status, 'coalescedInto' in entry ? entry.coalescedInto : undefined]))
+        .toEqual([['pending', carrier], ['pending', carrier], ['pending', undefined]]);
+      expect(lookup(store, 'turn_late', 'handoff_c')).toMatchObject({ coalesced: { count: 3,
+        firstClientUserMessageId: 'handoff_a' } });
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('two senders in one turn each get one coalesced return', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_two', sender, 'handoff_a1', 'wake_a1');
+      await store.watch(thread, 'turn_two', secondSender, 'handoff_b1', 'wake_b1');
+      await store.watch(thread, 'turn_two', sender, 'handoff_a2', 'wake_a2');
+      await store.watch(thread, 'turn_two', secondSender, 'handoff_b2', 'wake_b2');
+      // The same computer from another thread is another sender.
+      const sameComputer = { computer: sender.computer, thread: 'other_thread' };
+      await store.watch(thread, 'turn_two', sameComputer, 'handoff_c1', 'wake_c1');
+      await store.turnEnded(thread, 'turn_two', 'completed', '', ['a1', 'b1', 'a2', 'b2', 'c1']
+        .map(input => userItem(`wake_${input}`)));
+      await store.deliverDue();
+      expect((await ofKind(f.received, 'turn')).map(payload => [payload.to, payload.clientUserMessageId,
+        (payload.coalesced as { count?: number } | undefined)?.count])).toEqual([
+        [sender, 'handoff_a2', 2], [secondSender, 'handoff_b2', 2], [sameComputer, 'handoff_c1', undefined]]);
+      expect((await ofKind(f.received, 'unanswered')).map(payload => payload.clientUserMessageId))
+        .toEqual(['handoff_a2', 'handoff_b2', 'handoff_c1']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a single input is unchanged', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_single', sender, 'handoff_single', 'wake_single');
+      await store.turnEnded(thread, 'turn_single', 'completed', '', [userItem('wake_single')]);
+      await store.deliverDue();
+      const returnId = outcomeReturnId(thread, 'turn_single', 'handoff_single');
+      expect(await f.received()).toEqual([
+        { version: 1, kind: 'turn', id: returnId, to: sender, from: { threadId: thread, turnId: 'turn_single' },
+          clientUserMessageId: 'handoff_single', outcome: 'completed', admission: 'started',
+          reply: 'no_separate_reply', summary: NO_SEPARATE_REPLY_SUMMARY },
+        expect.objectContaining({ kind: 'unanswered', returnId })]);
+      expect(store.list()[0]).not.toHaveProperty('coalesced');
+      expect(store.list()[0]).not.toHaveProperty('coalescedInto');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a coalesced entry reads pending until its carrier is sent, then delivered, across a restart', async () => {
+    const f = await fixture();
+    try {
+      // No command yet: the turn ends and is grouped, nothing is sent.
+      const first = await f.make(null);
+      for (const input of ['a', 'b', 'c']) await first.watch(thread, 'turn_dep', sender, `handoff_${input}`, `wake_${input}`);
+      await first.turnEnded(thread, 'turn_dep', 'failed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      const carrier = outcomeReturnId(thread, 'turn_dep', 'handoff_c');
+      const statuses = (store: OutcomeReturns) => ['a', 'b', 'c'].map(input => lookup(store, 'turn_dep', `handoff_${input}`)?.status);
+      expect(statuses(first)).toEqual(['pending', 'pending', 'pending']);
+      expect(lookup(first, 'turn_dep', 'handoff_a')).toMatchObject({ coalescedInto: carrier, result: 'failed' });
+      await first.stop();
+      // Restarted between grouping and dispatch: the dependency holds and only the carrier is sent, once.
+      const second = await f.make(0);
+      expect(statuses(second)).toEqual(['pending', 'pending', 'pending']);
+      await second.deliverDue();
+      await second.deliverDue();
+      expect(statuses(second)).toEqual(['delivered', 'delivered', 'delivered']);
+      await second.stop();
+      const third = await f.make(0);
+      await third.turnEnded(thread, 'turn_dep', 'failed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      await third.deliverDue();
+      expect((await f.received()).map(payload => (payload as Payload).id)).toEqual([carrier]);
+      expect(statuses(third)).toEqual(['delivered', 'delivered', 'delivered']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a carrier that gives up makes its coalesced entries failed, never delivered or sent', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0, { command: JSON.stringify([path.join(f.root, 'missing-command')]) });
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_gives_up', sender, `handoff_${input}`, `wake_${input}`);
+      // A failed turn: the inputs have no reply and owe no unanswered notice.
+      await store.turnEnded(thread, 'turn_gives_up', 'failed', '', [userItem('wake_a'), userItem('wake_b')]);
+      const status = (input: string) => lookup(store, 'turn_gives_up', `handoff_${input}`)?.status;
+      for (let attempt = 0; attempt < OUTCOME_MAX_ATTEMPTS; attempt++) {
+        await store.deliverDue();
+        expect(status('a')).toBe(attempt + 1 < OUTCOME_MAX_ATTEMPTS ? 'pending' : 'failed');
+        f.advance(16 * 60_000);
+      }
+      expect([status('a'), status('b')]).toEqual(['failed', 'failed']);
+      expect(lookup(store, 'turn_gives_up', 'handoff_a')).toMatchObject({ attempts: 0,
+        coalescedInto: outcomeReturnId(thread, 'turn_gives_up', 'handoff_b') });
+      await store.stop();
+      const restarted = await f.make(0);
+      await restarted.deliverDue();
+      expect(await f.received()).toEqual([]);
+      expect(lookup(restarted, 'turn_gives_up', 'handoff_a')?.status).toBe('failed');
+    } finally { await f.cleanup(); }
+  }, 60_000);
+
+  test('a late watch whose write fails leaves the earlier entries on their persisted carrier', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const save = (store as any).save.bind(store);
+      let failing = false;
+      (store as any).save = async () => { if (failing) throw new Error('disk full'); return save(); };
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_fail', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_fail', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      const carrier = outcomeReturnId(thread, 'turn_fail', 'handoff_b');
+      const before = structuredClone((store as any).entries);
+      expect(lookup(store, 'turn_fail', 'handoff_a')).toMatchObject({ status: 'pending', coalescedInto: carrier });
+      failing = true;
+      await expect(store.watch(thread, 'turn_fail', sender, 'handoff_c', 'wake_c')).rejects.toThrow('disk full');
+      // Every earlier entry, the carrier's notice included, is as it was on disk.
+      expect((store as any).entries).toEqual(before);
+      failing = false;
+      await store.stop();
+      const restarted = await f.make(0);
+      expect(lookup(restarted, 'turn_fail', 'handoff_a')).toMatchObject({ status: 'pending', coalescedInto: carrier });
+      await restarted.deliverDue();
+      expect((await ofKind(f.received, 'turn')).map(payload => [payload.clientUserMessageId,
+        (payload.coalesced as { count?: number } | undefined)?.count])).toEqual([['handoff_b', 2]]);
+      expect(['a', 'b'].map(input => lookup(restarted, 'turn_fail', `handoff_${input}`)?.status))
+        .toEqual(['delivered', 'delivered']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a late watch while a return is being sent never regroups it, so it is sent once', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const sent: Payload[] = [];
+      let release!: (ok: boolean) => void;
+      let started!: () => void;
+      const sending = new Promise<void>(resolve => { started = resolve; });
+      // The first send is held until released; later sends succeed at once.
+      (store as any).run = (_argv: string[], payload: Payload) => {
+        sent.push(payload);
+        if (sent.length > 1) return Promise.resolve(true);
+        started();
+        return new Promise<boolean>(resolve => { release = resolve; });
+      };
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_flight', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_flight', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      const pass = store.deliverDue();
+      await sending;
+      expect(sent.map(payload => payload.clientUserMessageId)).toEqual(['handoff_b']);
+      // The late input arrives while the carrier is in flight.
+      await store.watch(thread, 'turn_flight', sender, 'handoff_c', 'wake_c');
+      release(true);
+      await pass;
+      await store.deliverDue();
+      const turns = sent.filter(payload => payload.kind === 'turn');
+      expect(turns.map(payload => [payload.clientUserMessageId,
+        (payload.coalesced as { count?: number } | undefined)?.count])).toEqual([['handoff_b', 2], ['handoff_c', undefined]]);
+      // The earlier requests are named by exactly one return.
+      expect(turns.filter(payload => payload.clientUserMessageId === 'handoff_b' ||
+        (payload.coalesced as { firstClientUserMessageId?: string } | undefined)?.firstClientUserMessageId === 'handoff_a'))
+        .toHaveLength(1);
+      expect(['a', 'b', 'c'].map(input => lookup(store, 'turn_flight', `handoff_${input}`)?.status))
+        .toEqual(['delivered', 'delivered', 'delivered']);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  const flight = (store: OutcomeReturns) => {
+    const sent: Payload[] = [];
+    let result = false;
+    (store as any).run = async (_argv: string[], payload: Payload) => { sent.push(payload); return result; };
+    return { sent, succeed: () => { result = true; }, turns: () => sent.filter(payload => payload.kind === 'turn') };
+  };
+
+  test('a return whose send timed out keeps its ID; a late input gets its own return', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const run = flight(store);
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_timeout', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_timeout', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      // The receiver may hold it: the command timed out after submitting.
+      await store.deliverDue();
+      const earlier = outcomeReturnId(thread, 'turn_timeout', 'handoff_b');
+      expect(lookup(store, 'turn_timeout', 'handoff_b')).toMatchObject({ status: 'pending', attempts: 1 });
+      await store.watch(thread, 'turn_timeout', sender, 'handoff_c', 'wake_c');
+      expect(lookup(store, 'turn_timeout', 'handoff_b')).not.toHaveProperty('coalescedInto');
+      expect(lookup(store, 'turn_timeout', 'handoff_a')).toMatchObject({ coalescedInto: earlier });
+      expect(lookup(store, 'turn_timeout', 'handoff_c')).not.toHaveProperty('coalesced');
+      run.succeed();
+      f.advance(16 * 60_000);
+      await store.deliverDue();
+      expect(run.turns().map(payload => [payload.id, payload.clientUserMessageId,
+        (payload.coalesced as { count?: number } | undefined)?.count])).toEqual([
+        [earlier, 'handoff_b', 2], [earlier, 'handoff_b', 2],
+        [outcomeReturnId(thread, 'turn_timeout', 'handoff_c'), 'handoff_c', undefined]]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a return whose send was cut by a stop keeps its ID after a reopen', async () => {
+    const f = await fixture();
+    let release: ((ok: boolean) => void) | undefined;
+    try {
+      const first = await f.make(0);
+      let started!: () => void;
+      const sending = new Promise<void>(resolve => { started = resolve; });
+      let calls = 0;
+      // Only the first send is held; the old process's later sends fail.
+      (first as any).run = () => {
+        if (calls++) return Promise.resolve(false);
+        started();
+        return new Promise<boolean>(resolve => { release = resolve; });
+      };
+      for (const input of ['a', 'b']) await first.watch(thread, 'turn_stop', sender, `handoff_${input}`, `wake_${input}`);
+      await first.turnEnded(thread, 'turn_stop', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      const pass = first.deliverDue();
+      await sending;
+      // The process ends during the send; the next one opens the same state file.
+      const second = await f.make(0);
+      const run = flight(second);
+      run.succeed();
+      const earlier = outcomeReturnId(thread, 'turn_stop', 'handoff_b');
+      expect(lookup(second, 'turn_stop', 'handoff_b')).toMatchObject({ status: 'pending', attempts: 0 });
+      await second.watch(thread, 'turn_stop', sender, 'handoff_c', 'wake_c');
+      // The new process learns the turn's end again (its read of the saved turn).
+      await second.turnEnded(thread, 'turn_stop', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      expect(lookup(second, 'turn_stop', 'handoff_b')).not.toHaveProperty('coalescedInto');
+      expect(lookup(second, 'turn_stop', 'handoff_c')).toMatchObject({ status: 'pending' });
+      await second.deliverDue();
+      expect(run.turns().map(payload => [payload.id,
+        (payload.coalesced as { count?: number } | undefined)?.count])).toEqual([
+        [earlier, 2], [outcomeReturnId(thread, 'turn_stop', 'handoff_c'), undefined]]);
+      release(false);
+      await pass;
+    } finally { release?.(false); await f.cleanup(); }
+  }, 30_000);
+
+  test('a return is not sent when its send could not be recorded first', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const save = (store as any).save.bind(store);
+      let failing = false;
+      (store as any).save = async () => { if (failing) throw new Error('disk full'); return save(); };
+      const run = flight(store);
+      run.succeed();
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_nosave', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_nosave', 'completed', '', [userItem('wake_a'), userItem('wake_b')]);
+      failing = true;
+      await store.deliverDue().catch(() => undefined);
+      expect(run.turns()).toEqual([]);
+      const entry = () => (store as any).entries.find((item: { clientUserMessageId: string }) =>
+        item.clientUserMessageId === 'handoff_b');
+      expect(entry()).toMatchObject({ status: 'pending', attempts: 0 });
+      expect(entry()).not.toHaveProperty('sendStartedAt');
+      failing = false;
+      await store.deliverDue();
+      expect(run.turns().map(payload => payload.clientUserMessageId)).toEqual(['handoff_b']);
+      expect(entry()).toMatchObject({ status: 'delivered', sendStartedAt: expect.any(String) });
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('a stored return with a failed attempt and no send record is never regrouped', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(null);
+      for (const input of ['a', 'b']) await store.watch(thread, 'turn_legacy', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_legacy', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      // As an earlier release stored it after one failed attempt.
+      const carrier = (store as any).entries.find((item: { clientUserMessageId: string }) =>
+        item.clientUserMessageId === 'handoff_b');
+      carrier.attempts = 1;
+      expect(carrier).not.toHaveProperty('sendStartedAt');
+      await (store as any).save();
+      await store.stop();
+      const reopened = await f.make(null);
+      await reopened.watch(thread, 'turn_legacy', sender, 'handoff_c', 'wake_c');
+      await reopened.turnEnded(thread, 'turn_legacy', 'completed', '', ['a', 'b', 'c'].map(input => userItem(`wake_${input}`)));
+      expect(lookup(reopened, 'turn_legacy', 'handoff_c')).toMatchObject({ status: 'pending' });
+      expect(lookup(reopened, 'turn_legacy', 'handoff_b')).not.toHaveProperty('coalescedInto');
+      expect(lookup(reopened, 'turn_legacy', 'handoff_a')).toMatchObject({
+        coalescedInto: outcomeReturnId(thread, 'turn_legacy', 'handoff_b') });
+      expect(lookup(reopened, 'turn_legacy', 'handoff_c')).not.toHaveProperty('coalesced');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('the receiver limits mirror Blue and the budgets stay inside them', () => {
+    // Blue fe494f92: src/peer-client.ts:391 and src/agent-control.ts:1577 reject a
+    // document over 16384 characters; src/peer-client.ts:441 cuts the delivered
+    // text (head, blank line, summary) to 4000. Change these with Blue.
+    expect(returnsModule.OUTCOME_RECEIVER_DOCUMENT_LIMIT).toBe(16_384);
+    expect(returnsModule.OUTCOME_RECEIVER_MESSAGE_LIMIT).toBe(4000);
+    // '[Outcome return: usageLimited] thread ' (38) + 160 + ' finished the turn started by your message ' (43)
+    // + 160 + '.' + '\n\n'.
+    expect(returnsModule.OUTCOME_RECEIVER_HEAD_MAX).toBe(404);
+    expect(returnsModule.OUTCOME_DOCUMENT_BUDGET).toBe(12_000);
+    expect(returnsModule.OUTCOME_TURN_TEXT_BUDGET + returnsModule.OUTCOME_RECEIVER_HEAD_MAX)
+      .toBeLessThanOrEqual(returnsModule.OUTCOME_RECEIVER_MESSAGE_LIMIT);
+    expect(OUTCOME_SUMMARY_LIMIT).toBeLessThanOrEqual(returnsModule.OUTCOME_TURN_TEXT_BUDGET);
+  });
+
+  const longest = (prefix: string) => prefix.padEnd(160, 'x');
+  const maxBase = () => ({ version: 1 as const, kind: 'turn' as const, id: 'f'.repeat(64),
+    to: { computer: 'c'.padEnd(63, 'x'), thread: longest('t') },
+    from: { threadId: longest('th'), turnId: longest('tu') }, clientUserMessageId: longest('latest'),
+    outcome: 'usageLimited' as const, admission: 'steered' as const, reply: 'no_separate_reply' as const });
+  const maxItem = (index: number) => ({ id: index.toString(16).padStart(64, '0'),
+    clientUserMessageId: longest(`h${index}`), outcome: 'usageLimited' as const, result: 'closed_unanswered' as const });
+
+  test('the smallest grouped return is far inside the budget, whatever the counts', () => {
+    // Every field at its longest: IDs of 160 characters, a 63-character computer,
+    // and the largest store's counts. About 1.4k characters against 12k: a group
+    // can always be formed, and one listed item (about 330) is what the budget limits.
+    const minimal = returnsModule.fitTurnPayload(maxBase(), '', { count: OUTCOME_RETURN_LIMIT,
+      firstClientUserMessageId: longest('first'), latestClientUserMessageId: longest('latest'),
+      actionable: [], more: OUTCOME_RETURN_LIMIT - 1 });
+    expect(minimal).not.toBeNull();
+    expect(JSON.stringify(minimal).length).toBeLessThan(2000);
+    expect(JSON.stringify(maxItem(1)).length).toBeLessThan(400);
+    expect(JSON.stringify(maxItem(1)).length * COALESCED_ACTIONABLE_LIMIT)
+      .toBeGreaterThan(returnsModule.OUTCOME_DOCUMENT_BUDGET);
+  });
+
+  /** What Blue fe494f92 shows the sender for a turn return (src/peer-client.ts:391, 436-443). */
+  const receiverText = (payload: Payload) => {
+    if (JSON.stringify(payload).length > 16_384) throw new Error('invalid outcome return');
+    const head = `[Outcome return: ${payload.outcome}] thread ${(payload.from as { threadId: string }).threadId} ` +
+      `finished the turn started by your message ${payload.clientUserMessageId}.`;
+    const summary = (payload.summary as string).trim();
+    return summary ? `${head}\n\n${summary}`.slice(0, 4000) : head;
+  };
+
+  test('every grouped input needing follow-through is named in the text the sender sees; the rest keep their own return', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const run = flight(store);
+      run.succeed();
+      const longThread = longest('thread');
+      const longTurn = longest('turn');
+      const longSender = { computer: 'c'.padEnd(63, 'x'), thread: longest('sender') };
+      const inputs = Array.from({ length: 30 }, (_, index) => String(index).padStart(2, '0'));
+      for (const input of inputs) {
+        await store.watch(longThread, longTurn, longSender, longest(`h${input}`), longest(`w${input}`));
+      }
+      await store.turnEnded(longThread, longTurn, 'completed', '', inputs.map(input => userItem(longest(`w${input}`))));
+      const carrierId = outcomeReturnId(longThread, longTurn, longest('h29'));
+      // The longest free-form text, every character escaped in JSON.
+      (store as any).entries.find((entry: { id: string }) => entry.id === carrierId).summary =
+        '"\\\n'.repeat(OUTCOME_SUMMARY_LIMIT / 3);
+      const grouped = store.list().filter(entry => 'coalescedInto' in entry && entry.coalescedInto === carrierId)
+        .map(entry => entry.clientUserMessageId);
+      // 2500 characters of sentence: about 430 fixed and 182 per named 160-character ID.
+      expect(grouped).toEqual(inputs.slice(0, 11).map(input => longest(`h${input}`)));
+      await store.deliverDue();
+      const turns = run.turns();
+      const carrier = turns.find(payload => payload.id === carrierId)!;
+      expect(JSON.stringify(carrier).length).toBeLessThanOrEqual(returnsModule.OUTCOME_DOCUMENT_BUDGET);
+      const text = receiverText(carrier);
+      expect(text.length).toBeLessThan(4000);
+      for (const id of grouped) expect(text).toContain(`${id} (closed_unanswered)`);
+      // The list is whole: it ends with its full stop before the free-form text.
+      expect(text).toContain(`${grouped.at(-1)} (closed_unanswered).\n\n"`);
+      expect(carrier.coalesced).toMatchObject({ count: 12, more: 0 });
+      expect((carrier.coalesced as { actionable: Payload[] }).actionable.map(item => item.clientUserMessageId))
+        .toEqual(grouped);
+      // Each input that did not fit is sent on its own, with its own notice, as without grouping.
+      const alone = inputs.slice(11, -1).map(input => longest(`h${input}`));
+      expect(turns.filter(payload => payload.id !== carrierId).map(payload => payload.clientUserMessageId)).toEqual(alone);
+      expect(run.sent.filter(payload => payload.kind === 'unanswered').map(payload => payload.clientUserMessageId))
+        .toEqual(inputs.slice(11).map(input => longest(`h${input}`)));
+      for (const payload of turns) expect(() => receiverText(payload)).not.toThrow();
+      expect(store.list()).toHaveLength(30);
+      expect(store.list().every(entry => entry.status === 'delivered')).toBe(true);
+    } finally { await f.cleanup(); }
+  }, 120_000);
+
+  test('a middle input needing follow-through is named in the text the sender sees', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const run = flight(store);
+      run.succeed();
+      for (const input of ['a', 'b', 'c', 'd']) await store.watch(thread, 'turn_middle', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_middle', 'completed', '', ['a', 'b', 'c', 'd'].map(input => userItem(`wake_${input}`)));
+      await store.deliverDue();
+      const [carrier] = run.turns();
+      const text = receiverText(carrier!);
+      for (const input of ['a', 'b', 'c']) expect(text).toContain(`handoff_${input} (closed_unanswered)`);
+      expect(text).toContain('first handoff_a, latest handoff_d');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('the sentence budget holds at its exact boundary', async () => {
+    const result = ' (closed_unanswered)';
+    // k inputs with 160-character IDs and one tuned input, so the sentence is exactly the budget.
+    const sentence = (k: number, tuned: number) => returnsModule.coalescedSummary({ count: k + 2,
+      firstClientUserMessageId: longest('h0'), latestClientUserMessageId: longest('last'),
+      actionable: [...Array.from({ length: k }, (_, index) => longest(`h${index}`)), 'u'.repeat(tuned)]
+        .map(clientUserMessageId => ({ id: 'f'.repeat(64), clientUserMessageId, outcome: 'completed' as const,
+          result: 'closed_unanswered' as const })), more: 0 }).length;
+    // Each named 160-character ID adds 182 characters: the ID, its result and the separator.
+    expect(160 + result.length + ', '.length).toBe(182);
+    const k = Math.floor((returnsModule.OUTCOME_COALESCED_SENTENCE_BUDGET - sentence(0, 1)) / 182);
+    const tuned = returnsModule.OUTCOME_COALESCED_SENTENCE_BUDGET - sentence(k, 1) + 1;
+    expect(tuned).toBeGreaterThanOrEqual(1);
+    expect(tuned).toBeLessThan(160);
+    expect(sentence(k, tuned)).toBe(returnsModule.OUTCOME_COALESCED_SENTENCE_BUDGET);
+    for (const [length, fits] of [[tuned, true], [tuned + 1, false]] as const) {
+      const f = await fixture();
+      try {
+        const store = await f.make(null);
+        const ids = [...Array.from({ length: k }, (_, index) => longest(`h${index}`)), 'u'.repeat(length), longest('last')];
+        for (const [index, id] of ids.entries()) await store.watch(thread, 'turn_edge', sender, id, `wake_${index}`);
+        await store.turnEnded(thread, 'turn_edge', 'completed', '', ids.map((_, index) => userItem(`wake_${index}`)));
+        const carrierId = outcomeReturnId(thread, 'turn_edge', longest('last'));
+        const tunedEntry = store.list().find(entry => entry.clientUserMessageId === 'u'.repeat(length))!;
+        expect('coalescedInto' in tunedEntry && tunedEntry.coalescedInto === carrierId).toBe(fits);
+        expect(store.list().filter(entry => 'coalescedInto' in entry && entry.coalescedInto === carrierId))
+          .toHaveLength(fits ? k + 1 : k);
+        if (fits) {
+          const carrier = (store as any).entries.find((entry: { id: string }) => entry.id === carrierId);
+          expect(returnsModule.coalescedSummary(carrier.coalesced).length)
+            .toBe(returnsModule.OUTCOME_COALESCED_SENTENCE_BUDGET);
+        }
+      } finally { await f.cleanup(); }
+    }
+  }, 120_000);
+
+  test('a return that cannot fit the receiver is marked failed once and never sent or retried', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const run = flight(store);
+      run.succeed();
+      await store.watch(thread, 'turn_huge', sender, 'handoff_huge', 'wake_huge');
+      await store.turnEnded(thread, 'turn_huge', 'completed', '', [userItem('wake_huge')]);
+      // A field no accepted input can have, so that no form of the return fits.
+      (store as any).entries[0].sender = { ...sender, thread: 'x'.repeat(20_000) };
+      await store.deliverDue();
+      expect(run.turns()).toEqual([]);
+      expect((store as any).entries[0]).toMatchObject({ status: 'failed', attempts: 0 });
+      f.advance(60 * 60_000);
+      await store.deliverDue();
+      expect(run.turns()).toEqual([]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('the delivery of an outcome is still never watched', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      await store.watch(thread, 'turn_guard', sender, 'handoff_a', 'wake_a');
+      expect(await store.watch(thread, 'turn_guard', sender, `outcome-${outcomeReturnId(thread, 'turn_x', 'handoff_x')}`,
+        'wake_delivery')).toBe(true);
+      await store.turnEnded(thread, 'turn_guard', 'completed', '', [userItem('wake_a'), userItem('wake_delivery')]);
+      await store.deliverDue();
+      expect(store.list()).toHaveLength(1);
+      expect(await ofKind(f.received, 'turn')).toEqual([expect.not.objectContaining({ coalesced: expect.anything() })]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
 });
