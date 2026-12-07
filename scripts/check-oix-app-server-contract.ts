@@ -368,4 +368,17 @@ async function main() {
   }
 }
 
-await main();
+// Importing the Workstation client also loads application modules that can
+// keep event-loop handles open. This standalone CLI owns its process; exit
+// only after the app-server, stub and disposable home have been cleaned up.
+let status = 0;
+try {
+  await main();
+} catch (error) {
+  console.error(error);
+  status = 1;
+}
+await Promise.all([process.stdout, process.stderr].map(
+  (stream) => new Promise<void>((done) => stream.write("", () => done())),
+));
+process.exit(status);
