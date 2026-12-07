@@ -179,6 +179,10 @@ File tabs refer to files on the connected computer. Electron may return a
 workspace-scoped `/api/files` route. A browser request must not turn an
 arbitrary absolute path into filesystem access: the server resolves it and
 proves that it remains inside the configured workspace.
+Writes follow every symlink on the path explicitly, including a dangling one,
+and are refused unless the real target is inside the workspace; the file is
+then opened without following a symlink in its final component, so a link
+swapped in after the check cannot redirect the write.
 
 Anonymous publication does not use this route. It uses
 `/api/public-workspace/file` with its own publication-root and MIME allowlist.

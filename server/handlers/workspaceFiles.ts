@@ -1,6 +1,11 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
-import { canWritePathInWorkspace } from '../utils/workspacePathValidation';
+import {
+  canWritePathInWorkspace,
+  resolveWritablePathInWorkspace,
+  writeFileNoFollow,
+  WorkspaceWriteRefusedError,
+} from '../utils/workspacePathValidation';
 import { getCurrentWorkspace } from '../utils/workspace';
 import {
   createBookmark,
@@ -15,7 +20,6 @@ import {
   readTextFile,
   renameFile,
   trashFile,
-  writeTextFile,
 } from './files';
 
 class WorkspaceFileAccessError extends Error {
@@ -74,7 +78,20 @@ export async function readWorkspaceTextFile(inputPath: string) {
 }
 
 export async function writeWorkspaceTextFile(inputPath: string, content: string) {
-  return writeTextFile(resolveWritableWorkspacePath(inputPath), content);
+  const workspace = workspaceRoot();
+  const target = resolveWritablePathInWorkspace(candidatePath(inputPath, workspace), workspace);
+  if (!target) throw new WorkspaceFileAccessError('File access is outside the configured workspace.');
+  try {
+    // Writes the real target (an inside alias writes its inside file) and
+    // never follows a symlink swapped into the final component after the check.
+    writeFileNoFollow(target, workspace, content);
+  } catch (error) {
+    if (error instanceof WorkspaceWriteRefusedError) {
+      throw new WorkspaceFileAccessError('File access is outside the configured workspace.');
+    }
+    throw error;
+  }
+  return { success: true };
 }
 
 export async function isWorkspaceDirectory(inputPath: string) {
