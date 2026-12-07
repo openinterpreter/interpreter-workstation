@@ -7,6 +7,8 @@
 
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { writeFileNoFollow } from '../utils/workspacePathValidation';
 import { thumbnailService, type ThumbnailResult } from '../thumbnailService';
 import { detectRunnableProject } from '../utils/runnableProjects';
 import { normalizeFileUrlPathname } from '../utils/fileUrlPathname';
@@ -53,6 +55,10 @@ function isWithinWorkspace(workspacePath: string, candidatePath: string): boolea
   return relativePath !== '' && !relativePath.startsWith('..') && !path.isAbsolute(relativePath);
 }
 
+async function pathEntryExists(filePath: string): Promise<boolean> {
+  return fs.lstat(filePath).then(() => true, () => false);
+}
+
 export async function moveFile(
   sourcePath: string,
   destPath: string,
@@ -63,7 +69,8 @@ export async function moveFile(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const workspacePath = getCurrentWorkspace();
-    const sourceStats = await fs.stat(sourcePath);
+    // lstat: a symlink source moves as the link itself.
+    const sourceStats = await fs.lstat(sourcePath);
     const updateReferences = options?.updateReferences !== false;
     const shouldPropagateVaultRename = Boolean(
       updateReferences
@@ -139,24 +146,27 @@ export async function duplicateFile(
     const ext = path.extname(filePath);
     const baseName = path.basename(filePath, ext);
 
-    // Find a unique name: "file copy.txt", "file copy 2.txt", etc.
-    let copyNum = 0;
-    let newPath: string;
-    do {
-      const suffix = copyNum === 0 ? ' copy' : ` copy ${copyNum + 1}`;
-      newPath = path.join(dir, `${baseName}${suffix}${ext}`);
-      copyNum++;
-    } while (await fs.access(newPath).then(() => true).catch(() => false));
-
+    // Find a unique name: "file copy.txt", "file copy 2.txt", etc. A name
+    // taken by anything, including a dangling symlink (lstat, not access), is
+    // skipped, and files are copied exclusively so nothing is written through
+    // a link that appears in between.
     const stat = await fs.stat(filePath);
-    if (stat.isDirectory()) {
-      // For directories, use recursive copy
-      await fs.cp(filePath, newPath, { recursive: true });
-    } else {
-      await fs.copyFile(filePath, newPath);
+    for (let copyNum = 0; ; copyNum++) {
+      const suffix = copyNum === 0 ? ' copy' : ` copy ${copyNum + 1}`;
+      const newPath = path.join(dir, `${baseName}${suffix}${ext}`);
+      if (await pathEntryExists(newPath)) continue;
+      try {
+        if (stat.isDirectory()) {
+          await fs.cp(filePath, newPath, { recursive: true, errorOnExist: true, force: false });
+        } else {
+          await fs.copyFile(filePath, newPath, fsConstants.COPYFILE_EXCL);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
+      return { success: true, newPath };
     }
-
-    return { success: true, newPath };
   } catch (error: any) {
     return { success: false, error: error.message };
   }
@@ -308,21 +318,24 @@ export async function createFile(
     }
 
     const { baseName, ext } = typeConfig[type];
-    let filePath = path.join(workspacePath, `${baseName}${ext}`);
-
-    // Find unique name: Note.md, Note (1).md, Note (2).md, etc.
-    let num = 1;
-    while (await fs.access(filePath).then(() => true).catch(() => false)) {
-      filePath = path.join(workspacePath, `${baseName} (${num})${ext}`);
-      num++;
-    }
-
     const initialContent = type === 'automation'
       ? JSON.stringify({ version: 1, name: baseName, blocks: [] }, null, 2)
       : '';
-    await fs.writeFile(filePath, initialContent);
-    invalidateVaultIndex(getCurrentWorkspace());
-    return { success: true, path: filePath };
+
+    // Find unique name: Note.md, Note (1).md, Note (2).md, etc. The file is
+    // created exclusively ("wx"), which also fails on any existing symlink
+    // (dangling included), so a planted link is skipped, never written through.
+    for (let num = 0; ; num++) {
+      const filePath = path.join(workspacePath, num === 0 ? `${baseName}${ext}` : `${baseName} (${num})${ext}`);
+      try {
+        await fs.writeFile(filePath, initialContent, { flag: 'wx' });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
+      invalidateVaultIndex(getCurrentWorkspace());
+      return { success: true, path: filePath };
+    }
   } catch (error: any) {
     return { success: false, error: error.message };
   }
@@ -339,7 +352,10 @@ export async function createBookmark(
     const filename = `${sanitizedTitle}.url`;
     const filePath = path.join(destFolder, filename);
     const content = `[InternetShortcut]\nURL=${url}\n`;
-    await fs.writeFile(filePath, content);
+    // Overwrites an existing bookmark file of the same name, but never writes
+    // through a symlink in its place.
+    // destFolder is a validated real directory; protect the final component.
+    await writeFileNoFollow(filePath, content, { workspace: null });
     invalidateVaultIndex(getCurrentWorkspace());
     return { success: true, path: filePath };
   } catch (error: any) {

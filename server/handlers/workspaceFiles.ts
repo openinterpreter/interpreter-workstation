@@ -1,6 +1,12 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
-import { canWritePathInWorkspace } from '../utils/workspacePathValidation';
+import {
+  resolveEntryInWorkspace,
+  resolveEntryNameInWorkspace,
+  resolveWritablePathInWorkspace,
+  writeFileNoFollow,
+  WorkspaceWriteRefusedError,
+} from '../utils/workspacePathValidation';
 import { getCurrentWorkspace } from '../utils/workspace';
 import {
   createBookmark,
@@ -15,7 +21,6 @@ import {
   readTextFile,
   renameFile,
   trashFile,
-  writeTextFile,
 } from './files';
 
 class WorkspaceFileAccessError extends Error {
@@ -54,13 +59,41 @@ export function resolveReadableWorkspacePath(inputPath: string): string {
   }
 }
 
+/**
+ * The real path a mutation of `inputPath` lands on (every symlink followed the
+ * way the kernel follows it), validated to be inside the workspace. Callers
+ * operate on this path, never on the path as typed.
+ */
 export function resolveWritableWorkspacePath(inputPath: string): string {
   const workspace = workspaceRoot();
-  const candidate = candidatePath(inputPath, workspace);
-  if (!canWritePathInWorkspace(candidate, workspace)) {
+  const target = resolveWritablePathInWorkspace(candidatePath(inputPath, workspace), workspace);
+  if (!target) {
     throw new WorkspaceFileAccessError('File access is outside the configured workspace.');
   }
-  return candidate;
+  return target;
+}
+
+/**
+ * A destination NAME in its validated real parent directory. An existing
+ * symlink at that name is replaced itself by a rename, never written through.
+ */
+function resolveWorkspaceDestination(inputPath: string): string {
+  const workspace = workspaceRoot();
+  const destination = resolveEntryNameInWorkspace(candidatePath(inputPath, workspace), workspace);
+  if (!destination) {
+    throw new WorkspaceFileAccessError('File access is outside the configured workspace.');
+  }
+  return destination;
+}
+
+/** The directory entry itself (a symlink is not followed), inside the workspace. */
+function resolveWorkspaceEntry(inputPath: string): string {
+  const workspace = workspaceRoot();
+  const entry = resolveEntryInWorkspace(candidatePath(inputPath, workspace), workspace);
+  if (!entry) {
+    throw new WorkspaceFileAccessError('File is unavailable in the configured workspace.');
+  }
+  return entry;
 }
 
 function validateLeafName(name: string): void {
@@ -74,7 +107,19 @@ export async function readWorkspaceTextFile(inputPath: string) {
 }
 
 export async function writeWorkspaceTextFile(inputPath: string, content: string) {
-  return writeTextFile(resolveWritableWorkspacePath(inputPath), content);
+  const workspace = workspaceRoot();
+  const target = resolveWritableWorkspacePath(inputPath);
+  try {
+    // Writes the real target (an inside alias writes its inside file) and
+    // never follows a symlink swapped into the final component after the check.
+    await writeFileNoFollow(target, content, { workspace });
+  } catch (error) {
+    if (error instanceof WorkspaceWriteRefusedError) {
+      throw new WorkspaceFileAccessError('File access is outside the configured workspace.');
+    }
+    throw error;
+  }
+  return { success: true };
 }
 
 export async function isWorkspaceDirectory(inputPath: string) {
@@ -109,22 +154,26 @@ export async function getWorkspaceFileThumbnails(paths: string[], size?: number)
   };
 }
 
+// Move and rename act on directory entries: the entry the user named moves
+// (a symlink moves as the link), and the destination is a name in a validated
+// real directory (an existing symlink there is replaced, not written through).
 export async function moveWorkspaceFile(sourcePath: string, destinationPath: string) {
   return moveFile(
-    resolveReadableWorkspacePath(sourcePath),
-    resolveWritableWorkspacePath(destinationPath),
+    resolveWorkspaceEntry(sourcePath),
+    resolveWorkspaceDestination(destinationPath),
   );
 }
 
 export async function renameWorkspaceFile(inputPath: string, newName: string) {
   validateLeafName(newName);
-  const sourcePath = resolveReadableWorkspacePath(inputPath);
-  resolveWritableWorkspacePath(path.join(path.dirname(sourcePath), newName));
+  const sourcePath = resolveWorkspaceEntry(inputPath);
+  resolveWorkspaceDestination(path.join(path.dirname(sourcePath), newName));
   return renameFile(sourcePath, newName);
 }
 
 export async function trashWorkspaceFile(inputPath: string) {
-  return trashFile(resolveReadableWorkspacePath(inputPath));
+  // Trashing a symlink removes the link, never its target.
+  return trashFile(resolveWorkspaceEntry(inputPath));
 }
 
 export async function duplicateWorkspaceFile(inputPath: string) {
