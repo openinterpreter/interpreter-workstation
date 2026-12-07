@@ -119,6 +119,7 @@ import {
 } from './workspaceInitialization';
 import { existsSync, statSync, realpathSync, readFileSync } from "node:fs";
 import { canWritePathInWorkspace } from "./utils/workspacePathValidation";
+import { defaultEmptyBody, jsonErrorHandler, wildcardTail, type WildcardParams } from "./utils/expressRouting";
 import { isAbsoluteFilesystemPath, isTrustedAbsoluteFileReadRequest } from "./utils/fileApiAccess";
 import { shouldServeBuiltRendererRequest } from "./utils/builtRendererRouting";
 import {
@@ -151,6 +152,7 @@ if (process.env.INTERPRETER_SUPERVISOR_VERIFY_URL &&
     express.json({ limit: '6292000b' }));
 }
 app.use(express.json({ limit: '50mb' }));
+app.use(defaultEmptyBody);
 
 // NOTE(victor): express.json() throws a SyntaxError with status 400 for malformed
 // JSON bodies. Without this handler, the error reaches the unhandled-rejection path
@@ -773,10 +775,10 @@ app.post('/api/tool-settings/:serverId', async (req, res) => {
 // FILE API ENDPOINTS
 
 // Read file content
-app.get('/api/files/:path(*)', async (req, res) => {
+app.get('/api/files/{*path}', async (req: express.Request<WildcardParams>, res: express.Response) => {
   try {
     const currentWorkspace = await ensureWorkspaceInitialized();
-    const decodedPath = decodeURIComponent(req.params.path);
+    const decodedPath = decodeURIComponent(wildcardTail(req.params.path));
     const rawMode = req.query.raw === 'true';
     const isAbsolutePath = isAbsoluteFilesystemPath(decodedPath);
     const workstationPolicy = getWorkstationHostPolicy();
@@ -884,14 +886,14 @@ app.get('/api/files/:path(*)', async (req, res) => {
 });
 
 // Write file content
-app.put('/api/files/:path(*)', async (req, res) => {
+app.put('/api/files/{*path}', async (req: express.Request<WildcardParams>, res: express.Response) => {
   try {
     const currentWorkspace = await ensureWorkspaceInitialized();
     if (!currentWorkspace) {
       return res.status(400).json({ error: "No workspace set" });
     }
 
-    const decodedPath = decodeURIComponent(req.params.path);
+    const decodedPath = decodeURIComponent(wildcardTail(req.params.path));
     const isAbsolutePath = isAbsoluteFilesystemPath(decodedPath);
 
     // Support both absolute and workspace-relative paths
@@ -1020,5 +1022,6 @@ app.post('/api/approvals/:id/deny', (req, res) => {
 
 // Sentry error handler - must be after all routes
 Sentry.setupExpressErrorHandler(app);
+app.use(jsonErrorHandler);
 
 export { app, toolManager, approvalManager, agentTabManager };

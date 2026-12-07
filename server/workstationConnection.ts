@@ -121,7 +121,7 @@ export function workstationPasswordSessionExpiry(
 }
 
 export function isWorkstationSessionAuthenticated(
-  request: Request,
+  request: Pick<Request, 'header'>,
   policy: WorkstationHostPolicy,
   now = Date.now(),
 ): boolean {

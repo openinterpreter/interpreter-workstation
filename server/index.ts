@@ -31,6 +31,7 @@ import { initializeWhatsAppBridge } from "./services/whatsappBridge";
 import { PRELAUNCH_SECURITY_DISABLE_HTTP_TOOL_EXECUTION } from "./securityFlags";
 import { setServerPort } from "./utils/serverPort";
 import { startInterpreterCliSocketServer } from "./utils/interpreterCliSocketServer";
+import { defaultEmptyBody } from "./utils/expressRouting";
 
 // Port is resolved dynamically at startup (see bottom of file).
 let SERVER_PORT = 5177;
@@ -66,6 +67,7 @@ if (process.env.INTERPRETER_SUPERVISOR_VERIFY_URL &&
     express.json({ limit: '6292000b' }));
 }
 app.use(express.json());
+app.use(defaultEmptyBody);
 
 // ============================================================================
 // FEATURE FLAGS
