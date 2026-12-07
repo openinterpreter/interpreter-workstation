@@ -72,6 +72,10 @@ coupling boundaries.
 
 ## Connect through a relay
 
+For a complete fresh-host example with all six publication settings, an
+allowlisted HTTPS Caddy relay, a maintained viewer URL and read-only denial
+checks, follow the [worked public viewer setup](remote-workstation.md#worked-example-publish-one-existing-thread-on-a-fresh-host).
+
 A browser talks to a public relay, never directly to the private sidecar. The
 relay forwards only these reads and adds the sidecar bearer token upstream:
 

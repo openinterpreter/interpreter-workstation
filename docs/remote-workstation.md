@@ -410,26 +410,227 @@ Workstation shell, use the versioned [publication API contract](publication-api.
 It documents message schemas, pagination, polling, files, errors, compatibility,
 and includes a framework-free client.
 
-Configure the private sidecar:
+## Worked example: publish one existing thread on a fresh host
+
+This example uses two HTTPS names. `viewer.example.com` serves the
+repository's standalone viewer page, and `publication.example.com` serves only
+the three read endpoints. Replace both names with DNS names you control. The
+sidecar, its persistent OIX home, and the published files live on this host;
+the relay is not an OIX app-server and cannot create a thread. Start with a
+thread that already exists in the persistent `--home` below. Review its content
+and the dedicated publication directory before making them public. Do not
+publish an entire home or workspace.
+
+On Linux, start from a recursive checkout of Workstation with Node 22, pnpm 9,
+Bun, Caddy, OpenSSL and jq installed. From the repository root, install the
+locked dependencies, download the pinned OIX runtime, and create the private
+state, agent workspace, and publication directories. Keep the OIX home and
+private state outside the agent's workspace and publication root.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm run download:oix -- --current-platform
+sudo install -d -m 0700 -o "$USER" /srv/workstation/state
+sudo install -d -m 0700 -o "$USER" /srv/workstation/oix-home
+sudo install -d -m 0700 -o "$USER" /srv/workstation/workspace
+sudo install -d -m 0755 -o "$USER" /srv/workstation/published
+sudo install -d -m 0755 -o "$USER" /srv/workstation/viewer
+install -m 0644 examples/publication-viewer/index.html /srv/workstation/viewer/index.html
+printf 'Published files only\n' > /srv/workstation/published/README.txt
+```
+
+To create a sample thread on an empty host, follow [Run a private browser
+Workstation](#run-a-private-browser-workstation) with `--host 127.0.0.1`,
+`--home /srv/workstation/oix-home` and `--workspace /srv/workstation/workspace`. Open
+the private shell locally at `http://127.0.0.1:5177/?surface=workstation&access=read-write&auth=password`
+or use a private management tunnel. Sign in to the shell, configure an OIX
+profile using your own provider account, and complete one short conversation
+with content you intend to publish. From that signed-in browser session,
+open `http://127.0.0.1:5177/api/agent/threads` and copy the matching
+`data[].id`. You can also use the thread ID returned when creating an
+existing conversation. Stop the initial sidecar before starting the publication
+instance below on the same port. Confirm that the chosen ID refers to a
+persisted thread in this exact OIX home. Use the thread ID instead of a display
+title, Goal ID, turn ID, or an ID from another host. The list may be paginated,
+and an empty or incomplete response is not evidence that a thread does not
+exist. Write the verified ID as a single line to the configured file using an
+atomic same-directory rename; replace `YOUR_VERIFIED_THREAD_ID` below:
+
+```bash
+THREAD_ID='YOUR_VERIFIED_THREAD_ID'
+case "$THREAD_ID" in
+  ''|*[!A-Za-z0-9_-]*) echo 'Invalid thread ID' >&2; exit 1 ;;
+esac
+test "${#THREAD_ID}" -le 200 || exit 1
+tmp=$(mktemp /srv/workstation/state/.public-thread-id.XXXXXX)
+chmod 0600 "$tmp"
+printf '%s\n' "$THREAD_ID" > "$tmp"
+mv -f "$tmp" /srv/workstation/state/public-thread-id
+```
+
+Configure all six publication settings for the sidecar (in its private service
+environment in a persistent deployment). The cache is a private durable
+snapshot, **not** a file under the public workspace root. Create one random
+relay token in a mode-0600 file outside the published directory; supply the
+same value privately to Caddy as `PUBLIC_RELAY_TOKEN`. Never put its value in a
+URL, repository, browser bundle, or world-readable environment file:
 
 ```bash
 export INTERPRETER_PUBLIC_THREAD_ID_FILE=/srv/workstation/state/public-thread-id
-export INTERPRETER_PUBLIC_THREAD_TOKEN='a-long-random-relay-secret'
+umask 077
+openssl rand -hex 32 > /srv/workstation/state/public-relay-token
+export INTERPRETER_PUBLIC_THREAD_TOKEN="$(cat /srv/workstation/state/public-relay-token)"
 export INTERPRETER_PUBLIC_THREAD_TITLE='Published conversation'
+export INTERPRETER_PUBLIC_THREAD_CACHE_FILE=/srv/workstation/state/public-thread-cache.json
 export INTERPRETER_PUBLIC_WORKSPACE_ROOT=/srv/workstation/published
 export INTERPRETER_PUBLIC_WORKSPACE_NAME='Published files'
 
+unset INTERPRETER_PUBLIC_THREAD_ID
 pnpm headless -- \
   --home /srv/workstation/oix-home \
-  --workspace /srv/workstation \
+  --workspace /srv/workstation/workspace \
+  --host 127.0.0.1 \
   --port 5177
 ```
 
-Keep this sidecar on loopback and expose only the relay. The publication root
-must be a dedicated subtree. The server rejects traversal and symlink escapes,
-omits special files, caps response sizes, allowlists preview MIME types, and
-does not expose prompt, Goal mutation, approval, terminal, settings, or file
-mutation routes.
+Set `INTERPRETER_PUBLIC_THREAD_TOKEN` in the sidecar's private service
+environment before starting it. Alternatively, set
+`INTERPRETER_PUBLIC_THREAD_ID` directly instead of unsetting it and setting
+the ID file. A nonempty direct setting takes precedence over the file.
+The file form is useful when an
+operator must atomically change the published persisted thread without
+reconfiguring the service. Restart the sidecar after changing its environment;
+the file itself is read at request time.
+
+Install Caddy, configure DNS and HTTPS for both names, and give its service
+the private `PUBLIC_RELAY_TOKEN` environment variable. The Caddyfile below
+serves the standalone viewer from the directory above.
+Expose only TCP 443 to the public internet. Keep port 5177 bound to loopback
+and block public access to all other ports, including 80. With both names
+pointing to Caddy and TLS reaching it directly, automatic HTTPS can issue
+certificates using TLS-ALPN on 443. See [Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https).
+
+```caddyfile
+{
+    auto_https disable_redirects
+}
+
+(publication_upstream) {
+    reverse_proxy 127.0.0.1:5177 {
+        header_up Authorization "Bearer {$PUBLIC_RELAY_TOKEN}"
+        header_up -Cookie
+        header_down -Access-Control-*
+    }
+}
+
+viewer.example.com {
+    root * /srv/workstation/viewer
+    file_server
+}
+
+publication.example.com {
+    header Access-Control-Allow-Origin "https://viewer.example.com"
+    header Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+    header Access-Control-Allow-Headers "Content-Type"
+    header Vary "Origin"
+    @options {
+        path /snapshot /workspace /file
+        method OPTIONS
+    }
+    @snapshot {
+        path /snapshot
+        method GET HEAD
+    }
+    @workspace {
+        path /workspace
+        method GET HEAD
+    }
+    @file {
+        path /file
+        method GET HEAD
+    }
+    @known path /snapshot /workspace /file
+    route {
+        handle @options {
+            header Allow "GET, HEAD, OPTIONS"
+            respond "" 204
+        }
+
+        handle @snapshot {
+            rewrite * /api/public-thread/snapshot
+            import publication_upstream
+        }
+
+        handle @workspace {
+            rewrite * /api/public-workspace
+            import publication_upstream
+        }
+
+        handle @file {
+            rewrite * /api/public-workspace/file
+            import publication_upstream
+        }
+
+        handle @known {
+            header Allow "GET, HEAD, OPTIONS"
+            respond "Method Not Allowed" 405
+        }
+        handle {
+            respond "Not Found" 404
+        }
+    }
+}
+```
+
+For an initial foreground check, run this in a second terminal as the same
+user, with permission to bind TCP 443. For a persistent Caddy service, supply
+the same value through its restricted service environment and reload Caddy.
+Keep the private state directory accessible only to the sidecar user.
+
+```bash
+export PUBLIC_RELAY_TOKEN="$(cat /srv/workstation/state/public-relay-token)"
+caddy validate --config Caddyfile
+caddy run --config Caddyfile
+```
+
+Open the viewer to see the conversation.
+
+```text
+https://viewer.example.com/?endpoint=https%3A%2F%2Fpublication.example.com
+```
+
+The standalone page fetches `https://publication.example.com/snapshot`.
+The relay also supports browsing via `/workspace` and opening published files
+via `/file?path=README.txt`. The example sets CORS for the exact viewer origin.
+For a richer viewer, use the maintained component with the same publication
+endpoint and set the CORS origin to the renderer's origin. Confirm in the
+browser's network panel that requests carry no bearer token.
+[Maintained conversation component](publication-api.md#use-the-maintained-conversation-component)
+
+Verify behavior before sharing the viewer URL:
+
+```bash
+base=https://publication.example.com
+curl -fsS "$base/snapshot?limit=1" | jq '{threadId, schemaVersion, title}'
+curl -fsS "$base/workspace" | jq '{name, capabilities, entries}'
+curl -fsS "$base/file?path=README.txt"
+curl -fsSI "$base/file?path=README.txt"
+curl -si -X OPTIONS -H 'Origin: https://viewer.example.com' \
+  -H 'Access-Control-Request-Method: GET' "$base/snapshot"            # 204
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST "$base/snapshot"    # 405
+curl -sS -o /dev/null -w '%{http_code}\n' "$base/api/agent/threads"  # 404
+curl -sS -o /dev/null -w '%{http_code}\n' "$base/file?path=../state/public-thread-id" # 400 or 404
+```
+
+Confirm `threadId` equals the verified file value, the expected Goal and
+messages render in the viewer, the listing contains only reviewed published
+files, and the browser's composer/Goal edits/approval/terminal controls are
+absent. Test mutation denial at the relay (POST is 405; private API paths are
+404), not only by looking at disabled UI. An upstream `401` means the two
+service token values differ; `503` means the thread/configuration is not ready.
+Do not work around those errors by exposing the private sidecar. The server
+rejects traversal and symlink escapes, omits special files, caps response
+sizes, allowlists preview MIME types, and exposes no mutation routes here.
 
 ## Read-only shell behavior
 
