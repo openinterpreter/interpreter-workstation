@@ -152,6 +152,7 @@ import {
   normalizeHeadlessTaskWorkspace,
 } from '../utils/headlessTaskWorkspace';
 import type { v2 } from '../handlers/codex-generated-types/index';
+import { hasDotSegment, sendFileUnderRoot, wildcardTail, type WildcardParams } from '../utils/expressRouting';
 import {
   isThreadHistoryCursor,
   parseThreadHistoryLimit,
@@ -1917,8 +1918,8 @@ router.delete('/threads/:threadId/goal', async (req: Request, res: Response) => 
   }
 });
 
-router.all('/groq-proxy/*', async (req: Request, res: Response) => {
-  const suffix = req.params[0];
+router.all('/groq-proxy/{*path}', async (req: Request<WildcardParams>, res: Response) => {
+  const suffix = wildcardTail(req.params.path);
   const targetPath = suffix ? `/${suffix}` : '';
   const targetUrl = `https://api.groq.com/openai/v1${targetPath}`;
 
@@ -2268,14 +2269,14 @@ router.post('/chat/background/stop', async (req: Request, res: Response) => {
   }
 });
 
-router.get('/voice/moonshine-assets/*', async (req: Request, res: Response) => {
+router.get('/voice/moonshine-assets/{*path}', async (req: Request<WildcardParams>, res: Response) => {
   const assetRoot = process.env.MOONSHINE_ASSET_DIR?.trim();
   if (!assetRoot) {
     return res.status(500).json({ error: 'Moonshine asset directory is not configured.' });
   }
 
-  const requestedPath = req.params[0];
-  if (typeof requestedPath !== 'string' || !requestedPath.trim()) {
+  const requestedPath = wildcardTail(req.params.path);
+  if (!requestedPath.trim()) {
     return res.status(400).json({ error: 'Missing Moonshine asset path.' });
   }
 
@@ -2293,6 +2294,10 @@ router.get('/voice/moonshine-assets/*', async (req: Request, res: Response) => {
   if (resolvedAssetPath !== resolvedRoot && !resolvedAssetPath.startsWith(rootPrefix)) {
     return res.status(400).json({ error: 'Invalid Moonshine asset path.' });
   }
+  // Nothing below a dot-segment inside the asset root is served.
+  if (hasDotSegment(path.relative(resolvedRoot, resolvedAssetPath))) {
+    return res.status(404).json({ error: 'Moonshine asset not found.' });
+  }
 
   try {
     const assetStat = await stat(resolvedAssetPath);
@@ -2304,7 +2309,7 @@ router.get('/voice/moonshine-assets/*', async (req: Request, res: Response) => {
   }
 
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-  return res.sendFile(resolvedAssetPath, (error) => {
+  return sendFileUnderRoot(res, resolvedRoot, resolvedAssetPath, (error) => {
     if (error && !res.headersSent) {
       res.status(500).json({ error: 'Failed to serve Moonshine asset.' });
     }
