@@ -81,9 +81,9 @@ mock.module('../utils/goalNotices', () => ({
 }));
 
 const { app } = await import('../server');
-const { startWakeSources } = await import('../utils/wakeSourcesRuntime');
-const { startOutcomeReturns } = await import('../utils/outcomeReturnsRuntime');
-const { startGoalNotices } = await import('../utils/goalNoticesRuntime');
+const { startWakeSources, stopWakeSources } = await import('../utils/wakeSourcesRuntime');
+const { startOutcomeReturns, stopOutcomeReturns } = await import('../utils/outcomeReturnsRuntime');
+const { startGoalNotices, stopGoalNotices } = await import('../utils/goalNoticesRuntime');
 startWakeSources();
 startOutcomeReturns();
 startGoalNotices();
@@ -114,13 +114,42 @@ app.post('/fixture/turn-ended', (req, res) => {
 });
 app.get('/fixture/native-inputs', (_req, res) => res.json(native.inputs));
 
+// An orderly stop, as the standalone server stops (shutdownServer in
+// ../standalone.ts): the durable stores settle their in-flight writes before
+// the process exits. The test restarts this host right after it has seen an
+// entry in the outcome-return listing, which shows an entry before its write
+// has reached disk; exiting at once could lose it, and the restarted host
+// would never deliver it. A route rather than SIGTERM: a dependency
+// (when-exit, through atomically) registers its own SIGTERM listener first
+// and re-raises the signal, so a handler here would not run before the exit.
+let stopping = false;
+app.post('/fixture/stop', (_req, res) => {
+  if (stopping) { res.status(409).json({ error: 'stopping' }); return; }
+  stopping = true;
+  void (async () => {
+    try {
+      await stopWakeSources();
+      stopGoalNotices();
+      await stopOutcomeReturns();
+      process.stdout.write('FIXTURE_STOPPED\n');
+      res.json({ stopped: true });
+    } catch (error) {
+      res.status(500).json({ error: String(error) });
+    } finally {
+      server.closeAllConnections();
+      server.close();
+      process.exit(0);
+    }
+  })();
+});
+
 // The actual server app on a loopback listener, as the supervisor peer fixture does.
 const server = createServer(app);
 server.listen(0, '127.0.0.1', () => {
   const address = server.address();
   if (address && typeof address !== 'string') process.stdout.write(`FIXTURE_PORT=${address.port}\n`);
 });
-// Exit promptly when the test stops this host.
+// Exit promptly when the test reaps this host after a test ends.
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => { server.closeAllConnections(); server.close(); process.exit(0); });
 }
