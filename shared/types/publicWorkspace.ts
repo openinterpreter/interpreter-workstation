@@ -14,4 +14,6 @@ export type PublicWorkspaceListing = {
   path: string;
   capabilities: PublicWorkspaceCapability[];
   entries: PublicWorkspaceEntry[];
+  /** Present only when the listing was cut short (entry cap or scan limit). */
+  truncated?: true;
 };

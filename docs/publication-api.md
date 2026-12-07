@@ -179,6 +179,8 @@ GET /publication/workspace?path=papers%2F00042
 The response contains the display `name`, current relative `path`,
 `capabilities`, and sorted `entries`. Directories precede files. A file entry
 may include `size`; every entry includes `modifiedAt` in Unix milliseconds.
+A listing holds at most 1,000 entries; when a directory has more (or is too
+large to scan), the response includes `"truncated": true`.
 Treat paths as opaque relative paths and pass them back with `URLSearchParams`.
 
 Fetch one file with:
