@@ -435,36 +435,96 @@ describe("download-oix per-target provenance (injected fetch)", () => {
     assert.equal(downloadOix.inspectPlatform({ oixDir, platform: A, version: NEW_VERSION, pin, depth: "executables" }).status, "stale");
   });
 
-  test("an overlapping run fails cleanly while another holds the lock; a dead holder is taken over", () => {
-    if (process.platform === "win32") return;
+  test("an existing lock: the run refuses, names it, and changes nothing", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A, B]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    const { fetchAsset } = fakeFetch(releases);
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+    writeStalePlatform(oixDir, B);
+    const otherStaging = path.join(oixDir, ".tmp", "other-run", B, "install");
+    fs.mkdirSync(otherStaging, { recursive: true });
+    const dead = spawnSync("true");
+    const lockPath = path.join(oixDir, downloadOix.LOCK_FILE);
+    const lock = JSON.stringify({ pid: dead.pid, host: os.hostname(), started: "2026-12-07T00:00:00.000Z", run: "x" });
+    fs.writeFileSync(lockPath, lock);
+    const { calls, fetchAsset: counting } = fakeFetch(releases);
+
+    assert.throws(
+      () => downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [B], pin, fetchAsset: counting, log: quiet }),
+      (error: Error) => error.message.includes(lockPath) && error.message.includes(`pid ${dead.pid}`)
+        && error.message.includes("2026-12-07T00:00:00.000Z") && /--break-lock/.test(error.message),
+    );
+    assert.deepEqual(calls, []);
+    assert.equal(fs.readFileSync(lockPath, "utf8"), lock);
+    assert.equal(fs.readFileSync(path.join(oixDir, "VERSION"), "utf8"), NEW_VERSION);
+    assert.match(readBinary(oixDir, A), /0\.0\.70/);
+    assert.match(readBinary(oixDir, B), /0\.0\.69/);
+    assert.ok(fs.existsSync(otherStaging));
+    const verified = downloadOix.verifyRuntime({ oixDir, platforms: [A], pin });
+    assert.equal(verified.ok, true);
+    assert.match(downloadOix.formatVerifyReport(verified), /download-oix lock present: .*download-oix\.lock/);
+
+    // --break-lock: deliberate, logged, then the run proceeds and releases.
+    const logged: string[] = [];
+    downloadOix.syncRuntime({
+      oixDir, version: NEW_VERSION, platforms: [B], pin, fetchAsset: counting, breakLock: true, log: (line: string) => logged.push(line),
+    });
+    assert.ok(logged.some((line) => /WARNING: --break-lock: removing/.test(line)));
+    assert.match(readBinary(oixDir, B), /0\.0\.70/);
+    assert.equal(fs.existsSync(lockPath), false);
+  });
+
+  test("lost lock: the former owner stops at its next mutation and touches nothing shared", () => {
     const releases = tempDir("rel");
     const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
     const oixDir = path.join(tempDir("oix"), "oix");
     writeStalePlatform(oixDir, A);
-    const { calls, fetchAsset } = fakeFetch(releases);
-    const holder = spawn("sleep", ["30"], { stdio: "ignore" });
-    try {
-      fs.writeFileSync(
-        path.join(oixDir, downloadOix.LOCK_FILE),
-        JSON.stringify({ pid: holder.pid, host: os.hostname(), started: "now" }),
-      );
-      assert.throws(
-        () => downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet }),
-        /Another download-oix run holds/,
-      );
-      assert.deepEqual(calls, []);
-      assert.match(readBinary(oixDir, A), /0\.0\.69/);
-    } finally {
-      holder.kill();
-    }
-    const dead = spawnSync("true");
-    fs.writeFileSync(
-      path.join(oixDir, downloadOix.LOCK_FILE),
-      JSON.stringify({ pid: dead.pid, host: os.hostname(), started: "earlier" }),
+    fs.writeFileSync(path.join(oixDir, "VERSION"), "written by run B");
+    const lockPath = path.join(oixDir, downloadOix.LOCK_FILE);
+    let releaseB: ReturnType<typeof downloadOix.acquireOixLock> | undefined;
+    let stagingOfA = "";
+    const fetchAsset = (version: string, asset: string, destinationDir: string) => {
+      fs.copyFileSync(path.join(releases, version, asset), path.join(destinationDir, asset));
+      if (!releaseB) {
+        stagingOfA = path.dirname(path.dirname(destinationDir));
+        // An operator breaks A's lock and run B takes it and starts staging.
+        releaseB = downloadOix.acquireOixLock(oixDir, { breakLock: true, log: quiet });
+        fs.mkdirSync(path.join(oixDir, ".tmp", "run-b", A, "install"), { recursive: true });
+      }
+    };
+
+    assert.throws(
+      () => downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet }),
+      /Lost .*download-oix\.lock/,
     );
+
+    assert.ok(releaseB);
+    assert.equal(fs.readFileSync(path.join(oixDir, "VERSION"), "utf8"), "written by run B");
+    assert.ok(fs.existsSync(path.join(oixDir, ".tmp", "run-b", A, "install")));
+    assert.ok(stagingOfA);
+    assert.equal(fs.existsSync(stagingOfA), false, "A removes its own staging");
+    assert.match(readBinary(oixDir, A), /0\.0\.69/);
+    assert.deepEqual(downloadOix.previousCopies(oixDir, A), []);
+    releaseB.assertHeld();
+    releaseB();
+    assert.equal(fs.existsSync(lockPath), false);
+  });
+
+  test("a normal failure releases the lock", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    assert.throws(
+      () => downloadOix.syncRuntime({
+        oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset: () => { throw new Error("HTTP 502"); }, log: quiet,
+      }),
+      /HTTP 502/,
+    );
+    assert.equal(fs.existsSync(path.join(oixDir, downloadOix.LOCK_FILE)), false);
+    const { fetchAsset } = fakeFetch(releases);
     downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
     assert.match(readBinary(oixDir, A), /0\.0\.70/);
-    assert.equal(fs.existsSync(path.join(oixDir, downloadOix.LOCK_FILE)), false);
   });
 
   test("host-managed trees are refused for writes and reported as not comparable", () => {
@@ -554,42 +614,6 @@ describe("download-oix per-target provenance (injected fetch)", () => {
     );
   });
 
-  test("three runs around one stale lock: at most one proceeds", () => {
-    if (process.platform === "win32") return;
-    const oixDir = path.join(tempDir("oix"), "oix");
-    fs.mkdirSync(oixDir, { recursive: true });
-    const lockPath = path.join(oixDir, downloadOix.LOCK_FILE);
-    const dead = spawnSync("true");
-    const stale = JSON.stringify({ pid: dead.pid, host: os.hostname(), started: "earlier" });
-    fs.writeFileSync(lockPath, stale);
-    // A takes over the stale lock. B, acting on its stale read, moves A's
-    // fresh lock aside; before B can put it back, C creates a new lock.
-    const releaseA = downloadOix.acquireOixLock(oixDir);
-    let releaseC: ReturnType<typeof downloadOix.acquireOixLock> | undefined;
-    const tookOver = downloadOix.takeOverStaleLock(lockPath, stale, {
-      afterMoveAside: () => { releaseC = downloadOix.acquireOixLock(oixDir); },
-    });
-    assert.equal(tookOver, false);
-    assert.ok(releaseC);
-    assert.throws(() => downloadOix.acquireOixLock(oixDir), /Another download-oix run holds/);
-    const proceeds = [releaseA, releaseC].filter((release) => {
-      try {
-        release.assertHeld();
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    assert.equal(proceeds.length, 1);
-    assert.equal(proceeds[0], releaseC);
-    // A's moved lock is kept, not deleted.
-    assert.equal(fs.readdirSync(oixDir).filter((name) => name.includes(".stale-")).length, 1);
-    releaseA();
-    releaseC.assertHeld();
-    releaseC();
-    assert.equal(fs.existsSync(lockPath), false);
-  });
-
   test("weak file IDs (inode 0) are never served from the hash cache", () => {
     const dir = tempDir("weak");
     const first = path.join(dir, "a");
@@ -602,31 +626,6 @@ describe("download-oix per-target provenance (injected fetch)", () => {
     assert.equal(a, sha256(first));
     assert.equal(b, sha256(second));
     assert.notEqual(a, b);
-  });
-
-  test("two runs taking over the same stale lock: only one proceeds", () => {
-    if (process.platform === "win32") return;
-    const oixDir = path.join(tempDir("oix"), "oix");
-    fs.mkdirSync(oixDir, { recursive: true });
-    const lockPath = path.join(oixDir, downloadOix.LOCK_FILE);
-    const dead = spawnSync("true");
-    const stale = JSON.stringify({ pid: dead.pid, host: os.hostname(), started: "earlier" });
-    fs.writeFileSync(lockPath, stale);
-    // Both runs observed the same dead holder. Run A takes over first and holds the lock.
-    const releaseA = downloadOix.acquireOixLock(oixDir);
-    const heldByA = fs.readFileSync(lockPath, "utf8");
-    assert.notEqual(heldByA, stale);
-    // Run B now acts on its stale observation: it must not remove A's lock.
-    assert.equal(downloadOix.takeOverStaleLock(lockPath, stale), false);
-    assert.equal(fs.readFileSync(lockPath, "utf8"), heldByA);
-    assert.throws(() => downloadOix.acquireOixLock(oixDir), /Another download-oix run holds/);
-    assert.deepEqual(fs.readdirSync(oixDir).filter((name) => name.includes(".stale-")), []);
-    releaseA();
-    assert.equal(fs.existsSync(lockPath), false);
-    // A lone takeover of a genuinely stale lock succeeds.
-    fs.writeFileSync(lockPath, stale);
-    assert.equal(downloadOix.takeOverStaleLock(lockPath, stale), true);
-    assert.equal(fs.existsSync(lockPath), false);
   });
 
   test("verify on packaged output reports signed output as not comparable", () => {

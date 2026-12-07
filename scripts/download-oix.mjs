@@ -5,6 +5,7 @@
  * Usage:
  *   node scripts/download-oix.mjs [--current-platform]
  *   node scripts/download-oix.mjs --platform darwin-x64
+ *   node scripts/download-oix.mjs --current-platform --break-lock   (remove an existing lock first)
  *   node scripts/download-oix.mjs --verify [--current-platform | --platform <key>] [--oix-dir <dir>]
  *   node scripts/download-oix.mjs <version> --allow-unpinned [--platform <key>]   (local only; refused in CI)
  *
@@ -122,6 +123,7 @@ export function parseArgs(args) {
   const currentPlatformOnly = args.includes('--current-platform');
   const verify = args.includes('--verify');
   const allowUnpinned = args.includes('--allow-unpinned');
+  const breakLock = args.includes('--break-lock');
   const platformIndex = args.indexOf('--platform');
   const requestedPlatform = platformIndex !== -1 ? args[platformIndex + 1] : undefined;
   const oixDirIndex = args.indexOf('--oix-dir');
@@ -129,7 +131,7 @@ export function parseArgs(args) {
   const version = args.find((arg, index) => !arg.startsWith('--')
     && args[index - 1] !== '--platform' && args[index - 1] !== '--oix-dir') || PINNED_VERSION;
 
-  return { version, currentPlatformOnly, requestedPlatform, verify, allowUnpinned, oixDir };
+  return { version, currentPlatformOnly, requestedPlatform, verify, allowUnpinned, oixDir, breakLock };
 }
 
 export function getPlatformsToDownload({
@@ -474,103 +476,63 @@ function writeFileAtomic(filePath, contents) {
 
 export const LOCK_FILE = '.download-oix.lock';
 
-function processIsAlive(pid) {
+function describeLock(lockPath) {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
+    const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    return `pid ${holder.pid} on ${holder.host}, started ${holder.started}`;
+  } catch {
+    return 'unreadable lock';
   }
 }
 
-/**
- * Exclusive per-output-root lock. A lock left by a process that is gone on
- * this host is taken over; any other holder makes this run fail cleanly.
- */
-/**
- * Move a stale lock (whose content was `observed`) out of the way atomically.
- * If what was moved is not the stale lock (another run took over first and
- * now holds it), put it back with an exclusive link and report false; the
- * caller then fails or retries its exclusive create, so only one run whose
- * own create succeeded proceeds.
- */
-export function takeOverStaleLock(lockPath, observed, { afterMoveAside = () => {} } = {}) {
-  const aside = `${lockPath}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
-  try {
-    renameWithRetry(lockPath, aside);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return true;
-    throw error;
-  }
-  afterMoveAside();
-  let moved = null;
-  try {
-    moved = fs.readFileSync(aside, 'utf8');
-  } catch {
-    moved = null;
-  }
-  if (moved === observed) {
-    fs.rmSync(aside, { force: true });
-    return true;
-  }
-  try {
-    fs.linkSync(aside, lockPath);
-    fs.rmSync(aside, { force: true });
-  } catch {
-    // Another run created a lock meanwhile. The moved lock is left where it
-    // is, never deleted; its owner finds it no longer holds the lock at its
-    // next assertHeld() and stops without changing anything.
-  }
-  return false;
+/** Lock presence for --verify (read only). */
+export function readOixLock(oixDir) {
+  const lockPath = path.join(oixDir, LOCK_FILE);
+  return fs.existsSync(lockPath) ? { path: lockPath, holder: describeLock(lockPath) } : null;
 }
 
-export function acquireOixLock(oixDir) {
+/**
+ * Exclusive per-output-root lock, fail closed. An existing lock is never
+ * taken over automatically, whatever its pid: the run stops and names it.
+ * `breakLock` (the --break-lock flag) removes it, deliberately and loudly.
+ * The returned release() removes the lock only while this run holds it;
+ * holds()/assertHeld() check that before every mutation of shared state.
+ */
+export function acquireOixLock(oixDir, { breakLock = false, log = console.log } = {}) {
   const lockPath = path.join(oixDir, LOCK_FILE);
   const body = JSON.stringify({
     pid: process.pid, host: os.hostname(), started: new Date().toISOString(), run: randomBytes(8).toString('hex'),
   });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      fs.writeFileSync(lockPath, body, { flag: 'wx' });
-      const release = () => {
-        try {
-          if (fs.readFileSync(lockPath, 'utf8') === body) fs.rmSync(lockPath, { force: true });
-        } catch {
-          // already gone
-        }
-      };
-      release.assertHeld = () => {
-        let current = null;
-        try {
-          current = fs.readFileSync(lockPath, 'utf8');
-        } catch {
-          current = null;
-        }
-        if (current !== body) {
-          throw new Error(`Lost ${lockPath} to another download-oix run; stopping without changes.`);
-        }
-      };
-      return release;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      let holder = null;
-      let observed = null;
-      try {
-        observed = fs.readFileSync(lockPath, 'utf8');
-        holder = JSON.parse(observed);
-      } catch {
-        holder = null;
-      }
-      if (holder && holder.host === os.hostname() && Number.isInteger(holder.pid) && !processIsAlive(holder.pid)
-        && takeOverStaleLock(lockPath, observed)) {
-        continue;
-      }
-      throw new Error(
-        `Another download-oix run holds ${lockPath}${holder ? ` (pid ${holder.pid} on ${holder.host} since ${holder.started})` : ''}; not running concurrently.`,
-      );
-    }
+  if (breakLock && fs.existsSync(lockPath)) {
+    log(`WARNING: --break-lock: removing ${lockPath} (${describeLock(lockPath)})`);
+    fs.rmSync(lockPath, { force: true });
   }
-  throw new Error(`Could not take ${lockPath}`);
+  try {
+    fs.writeFileSync(lockPath, body, { flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+    throw new Error(
+      `download-oix lock ${lockPath} exists (${describeLock(lockPath)}). Another run may be active, or a run was killed. `
+      + 'Confirm no download-oix run is active for this checkout, then delete the lock file or rerun with --break-lock.',
+    );
+  }
+  const holds = () => {
+    try {
+      return fs.readFileSync(lockPath, 'utf8') === body;
+    } catch {
+      return false;
+    }
+  };
+  const release = () => {
+    if (holds()) fs.rmSync(lockPath, { force: true });
+  };
+  release.holds = holds;
+  release.assertHeld = () => {
+    if (!holds()) {
+      throw new Error(`Lost ${lockPath} (it was broken or replaced); stopping without changing shared state.`);
+    }
+  };
+  return release;
 }
 
 const PREVIOUS_MARK = '.previous-';
@@ -596,21 +558,25 @@ export function previousCopies(oixDir, platform) {
  * previous copy exists, the newest copy is restored first. Previous copies
  * are removed only once the target verifies as current.
  */
-export function reconcilePrevious({ oixDir, platform, version = PINNED_VERSION, pin = RUNTIME_PIN, log = console.log }) {
+export function reconcilePrevious({
+  oixDir, platform, version = PINNED_VERSION, pin = RUNTIME_PIN, log = console.log, assertHeld = () => {},
+}) {
   const copies = previousCopies(oixDir, platform);
   if (copies.length === 0) return;
+  assertHeld();
   const platformDir = path.join(oixDir, platform);
   if (!fs.existsSync(platformDir)) {
     log(`restore ${platform}: previous directory from an interrupted swap (${copies[0]})`);
     renameWithRetry(copies[0], platformDir);
   }
-  removePreviousIfCurrent({ oixDir, platform, version, pin });
+  removePreviousIfCurrent({ oixDir, platform, version, pin, assertHeld });
 }
 
-function removePreviousIfCurrent({ oixDir, platform, version, pin }) {
+function removePreviousIfCurrent({ oixDir, platform, version, pin, assertHeld = () => {} }) {
   const copies = previousCopies(oixDir, platform);
   if (copies.length === 0) return;
   if (inspectPlatform({ oixDir, platform, version, pin, depth: 'full' }).status !== 'current') return;
+  assertHeld();
   for (const copy of copies) {
     fs.rmSync(copy, { recursive: true, force: true });
   }
@@ -634,6 +600,7 @@ export function installPlatform({
   fetchAsset = downloadReleaseAsset,
   rename = fs.renameSync,
   assertHeld = () => {},
+  stagingBase = path.join(oixDir, '.tmp', randomBytes(8).toString('hex')),
 }) {
   const config = getArchiveConfig(platform);
   if (!config) {
@@ -642,7 +609,7 @@ export function installPlatform({
   const move = (from, to) => renameWithRetry(from, to, { rename });
   const expectedArchive = pinnedArchiveSha256(version, platform, pin);
   const platformDir = path.join(oixDir, platform);
-  const stagingRoot = path.join(oixDir, '.tmp', `${platform}.${process.pid}-${randomBytes(4).toString('hex')}`);
+  const stagingRoot = path.join(stagingBase, platform);
   const downloadDir = path.join(stagingRoot, 'download');
   const extractDir = path.join(stagingRoot, 'extract');
   const installDir = path.join(stagingRoot, 'install');
@@ -751,7 +718,8 @@ export function installPlatform({
  * Bring each requested platform directory to `version`. Current directories
  * are left alone (no fetch); any other is replaced through installPlatform.
  * The global VERSION file is rewritten from the result, and removed on
- * failure. Refuses host-managed trees and concurrent runs.
+ * failure while this run still holds the lock. Refuses host-managed trees,
+ * and fails closed on an existing lock unless breakLock is given.
  */
 export function syncRuntime({
   oixDir,
@@ -763,6 +731,7 @@ export function syncRuntime({
   env = process.env,
   log = console.log,
   rename = fs.renameSync,
+  breakLock = false,
 }) {
   if (version !== pin.version) {
     if (!allowUnpinned) {
@@ -776,17 +745,27 @@ export function syncRuntime({
   }
   refuseHostManaged(oixDir, 'download the OIX runtime');
   fs.mkdirSync(oixDir, { recursive: true });
-  const release = acquireOixLock(oixDir);
+  const release = acquireOixLock(oixDir, { breakLock, log });
+  const { assertHeld } = release;
+  const tmpRoot = path.join(oixDir, '.tmp');
+  const stagingBase = path.join(tmpRoot, randomBytes(8).toString('hex'));
+  const onSignal = (signal) => {
+    release();
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
   const versionFilePath = path.join(oixDir, 'VERSION');
   const fetched = [];
   const current = [];
   try {
     // Restore any previous copy left by an interrupted swap before cleanup.
     for (const platform of platforms) {
-      reconcilePrevious({ oixDir, platform, version, pin, log });
+      reconcilePrevious({ oixDir, platform, version, pin, log, assertHeld });
     }
-    // Under the lock nothing else is staging: anything in .tmp is a leftover.
-    fs.rmSync(path.join(oixDir, '.tmp'), { recursive: true, force: true });
+    // Only the lock holder clears staging left by dead runs.
+    assertHeld();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
     for (const platform of platforms) {
       const before = inspectPlatform({ oixDir, platform, version, pin, depth: 'full' });
       if (before.status === 'current') {
@@ -799,18 +778,28 @@ export function syncRuntime({
       }
       const config = getArchiveConfig(platform);
       log(`download ${platform}: ${config.asset}...`);
-      release.assertHeld();
-      installPlatform({ oixDir, platform, version, pin, fetchAsset, rename, assertHeld: release.assertHeld });
-      removePreviousIfCurrent({ oixDir, platform, version, pin });
+      assertHeld();
+      installPlatform({ oixDir, platform, version, pin, fetchAsset, rename, assertHeld, stagingBase });
+      removePreviousIfCurrent({ oixDir, platform, version, pin, assertHeld });
       log(`ok ${platform}: done`);
       fetched.push(platform);
     }
+    assertHeld();
     writeFileAtomic(versionFilePath, version);
   } catch (error) {
-    fs.rmSync(versionFilePath, { force: true });
+    // Shared markers are touched only while this run still holds the lock.
+    if (release.holds()) fs.rmSync(versionFilePath, { force: true });
     throw error;
   } finally {
-    fs.rmSync(path.join(oixDir, '.tmp'), { recursive: true, force: true });
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    // Run-local cleanup only.
+    fs.rmSync(stagingBase, { recursive: true, force: true });
+    try {
+      fs.rmdirSync(tmpRoot);
+    } catch {
+      // not empty (another run's staging) or already gone
+    }
     release();
   }
   return { fetched, current };
@@ -850,11 +839,15 @@ export function verifyRuntime({ oixDir, platforms, pin = RUNTIME_PIN }) {
     note: null,
     reports,
     leftovers,
+    lock: readOixLock(oixDir),
   };
 }
 
-export function formatVerifyReport({ ok, note, reports, leftovers = [] }) {
+export function formatVerifyReport({ ok, note, reports, leftovers = [], lock = null }) {
   const lines = [];
+  if (lock) {
+    lines.push(`download-oix lock present: ${lock.path} (${lock.holder})`);
+  }
   for (const leftover of leftovers) {
     lines.push(`leftover previous copy from an interrupted swap: ${leftover}`);
   }
@@ -1019,6 +1012,7 @@ async function main() {
     verify,
     allowUnpinned,
     oixDir: explicitOixDir,
+    breakLock,
   } = parseArgs(process.argv.slice(2));
 
   if (explicitOixDir && !verify) {
@@ -1073,7 +1067,7 @@ async function main() {
   }
 
   try {
-    syncRuntime({ oixDir: OIX_DIR, version, platforms: platformKeysToDownload, allowUnpinned });
+    syncRuntime({ oixDir: OIX_DIR, version, platforms: platformKeysToDownload, allowUnpinned, breakLock });
   } catch (err) {
     console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);

@@ -57,10 +57,24 @@ to the recorded digest, and every recorded executable is still executable.
 Anything else (no record, an older version, a tampered, missing or extra file,
 a lost executable bit) is replaced, never patched in place.
 `resources/oix/VERSION` is a derived summary written after a successful run
-and removed after a failed one; nothing trusts it. A lock file
-(`resources/oix/.download-oix.lock`, pid and host) keeps runs from
-overlapping: a second run fails cleanly, and a lock whose process is gone on
-the same host is taken over.
+and removed after a failed one; nothing trusts it.
+
+A lock file (`resources/oix/.download-oix.lock`: pid, host, start time, run
+id) keeps runs from overlapping, and it fails closed: if the lock exists, the
+run does not proceed and exits non-zero naming the lock and its holder. It is
+never taken over automatically, even when its pid looks dead. The lock is
+released when a run ends, also on failure and (best effort) on SIGINT or
+SIGTERM; only a hard kill leaves it behind. Then confirm no `download-oix` run
+is active for this checkout and delete the file, or rerun with `--break-lock`,
+which removes it deliberately and logs a warning. Correctness comes before
+convenience here: automatic takeover could let two runs replace the same
+directories, while CI and host prepare always start from a fresh tree and
+never meet a leftover lock. Each run stages under its own
+`resources/oix/.tmp/<run-id>/`, deletes only its own staging, and writes or
+deletes `VERSION` only right after confirming it still holds the lock; a run
+that finds its lock broken stops without touching anything shared. Staging
+left by dead runs is cleared only by the lock holder, after any previous copy
+is reconciled. `--verify` ignores the lock but reports it.
 
 The script writes only to its own checkout's `resources/oix`. It refuses to
 modify, and does not compare with the pin, a host-managed tree: an installed
@@ -72,9 +86,7 @@ therefore `typecheck`. Trees that Blue builds before using them are not
 host-managed and run the downloader as before: host-prepare's staging copy
 (`.workstation-stage-<rev>.XXXX/extracted/workstation`, revision marker only)
 and the starter-kit `--source-archive` install (`<root>/workstation` with the
-revision and archive markers). A lock left by a process that is gone is moved
-aside atomically before the next run's exclusive create, so of two runs taking
-over the same stale lock only one proceeds.
+revision and archive markers).
 
 Read back what is installed, without network or writes, against the
 committed pin:
