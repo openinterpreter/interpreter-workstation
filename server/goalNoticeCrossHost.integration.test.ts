@@ -83,15 +83,55 @@ async function start(home: string, threads: string[], env: Record<string, string
   throw Error(`step "start host ${home}" failed (exit ${child.exitCode}): ${tail(log)} ${tail(`${log}.err`)}`);
 }
 
-async function stop(host: Host) { await reap(host.child); }
+/** Bound on an orderly stop: the host's stores wait for an outstanding turn
+ * read (RECONCILE_TIMEOUT_MS, 10 s in outcomeReturns.ts) and then their
+ * fsynced writes (well under a second each); 10 s + 5 s of writes, doubled
+ * for a contended CI runner, is 30 s. */
+const STOP_MS = 30_000;
 
-/** Poll until `done`; a timeout fails loudly with the step's name and last value. */
-async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, step: string, ms = 45_000): Promise<T> {
+/** Stop a host the way the standalone server shuts down: its durable stores
+ * settle their in-flight writes before it exits (the fixture's stop route). A
+ * host that does not stop in order fails the test rather than being killed,
+ * since a killed host can lose a write the test has already seen listed. */
+async function stop(host: Host) {
+  currentStep = `orderly stop of ${host.home}`;
+  children.delete(host.child);
+  // The host closes the connection as it exits; the exit and its log line are the answer.
+  await fetch(`${host.base}/fixture/stop`, { method: 'POST' }).catch(() => null);
+  const exited = await Promise.race([host.child.exited.then(() => true), Bun.sleep(STOP_MS).then(() => false)]);
+  const output = existsSync(host.log) ? readFileSync(host.log, 'utf8') : '';
+  if (!exited || host.child.exitCode !== 0 || !output.includes('FIXTURE_STOPPED')) {
+    children.add(host.child);
+    const err = existsSync(`${host.log}.err`) ? readFileSync(`${host.log}.err`, 'utf8').slice(-1500) : '';
+    throw Error(`step "orderly stop of ${host.home}" failed: exited=${exited} exit=${host.child.exitCode} ` +
+      `stopped=${output.includes('FIXTURE_STOPPED')} ${err}`);
+  }
+}
+
+/** The worker's Goal notices as stored on disk, which is what a restarted host loads. */
+function storedGoalEntries(home: string, thread = WORKER_THREAD) {
+  const found = Bun.spawnSync(['find', home, '-name', 'outcome-returns-2.json']).stdout.toString()
+    .trim().split('\n').filter(Boolean);
+  if (found.length !== 1) return [];
+  const state = JSON.parse(readFileSync(found[0]!, 'utf8')) as
+    { entries: Array<{ kind?: string; threadId: string; status: string }> };
+  return state.entries.filter(entry => entry.kind === 'goal' && entry.threadId === thread);
+}
+
+/** Poll until `done`; a timeout fails loudly with the step's name, its last
+ * value and, from `context`, the other state that explains it. */
+async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, step: string, ms = 45_000,
+  context?: () => Promise<unknown>): Promise<T> {
   currentStep = step;
-  const deadline = Date.now() + ms;
+  const started = Date.now();
+  const deadline = started + ms;
   let value = await read();
   while (!done(value)) {
-    if (Date.now() > deadline) throw Error(`step "${step}" timed out: ${JSON.stringify(value).slice(0, 1500)}`);
+    if (Date.now() > deadline) {
+      const extra = context ? ` context: ${JSON.stringify(await context().catch(String)).slice(0, 2500)}` : '';
+      throw Error(`step "${step}" timed out after ${Date.now() - started} ms; last value: ` +
+        `${JSON.stringify(value).slice(0, 1500)}${extra}`);
+    }
     await Bun.sleep(100);
     value = await read();
   }
@@ -164,6 +204,7 @@ async function cluster(options: { duplicate?: boolean; command?: boolean } = {})
       await stop(worker.host);
       worker.host = await start(workerHome, [WORKER_THREAD, WORKER_THREAD_2], workerEnv(command));
     },
+    storedGoalEntries: () => storedGoalEntries(workerHome),
     /** Replace the worker's assigner records while it is stopped, as an earlier release left them. */
     seedAssigners: async (records: unknown[]) => {
       await stop(worker.host);
@@ -179,9 +220,13 @@ async function cluster(options: { duplicate?: boolean; command?: boolean } = {})
 
 /** Wait until `count` Goal notices are delivered and admitted on the caller. */
 async function delivered(c: Awaited<ReturnType<typeof cluster>>, count: number) {
+  // On a timeout: the worker's notices as listed and as stored, what the relay
+  // was asked to deliver, and what the caller admitted.
+  const context = async () => ({ stored: c.storedGoalEntries(), relayed: c.relayed(),
+    admitted: (await c.goalInputs()).map(input => input.threadId) });
   await until(c.goalEntries, entries => entries.filter(entry => entry.status === 'delivered').length >= count,
-    `${count} delivered Goal notices`);
-  return until(c.goalInputs, inputs => inputs.length >= count, `${count} admitted Goal notices`);
+    `${count} delivered Goal notices`, undefined, context);
+  return until(c.goalInputs, inputs => inputs.length >= count, `${count} admitted Goal notices`, undefined, context);
 }
 
 describe('Goal notices between two hosts', () => {
@@ -254,6 +299,9 @@ describe('Goal notices between two hosts', () => {
     await until(c.goalEntries, entries => entries.length === 1, 'the recorded notice');
     expect((await c.goalEntries())[0]).toMatchObject({ status: 'pending', sender: { thread: ORIGINAL } });
     expect(await c.goalInputs()).toEqual([]);
+    // The listing shows the notice before its write has reached disk; the
+    // restart is what is under test, so it starts from the stored notice.
+    await until(async () => c.storedGoalEntries(), entries => entries.length === 1, 'the stored notice');
     await c.restartWorker(true);
     const inputs = await delivered(c, 1);
     // A little longer: a second delivery would have been made by now.
