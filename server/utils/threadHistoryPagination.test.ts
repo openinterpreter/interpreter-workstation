@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  isThreadHistoryCursor,
   paginateThreadTurns,
   parseThreadHistoryLimit,
 } from './threadHistoryPagination';
@@ -28,5 +29,15 @@ describe('thread history pagination', () => {
     expect(parseThreadHistoryLimit('nope')).toBe(24);
     expect(parseThreadHistoryLimit('0')).toBe(1);
     expect(parseThreadHistoryLimit('1000')).toBe(100);
+  });
+
+  test('a history cursor is a non-empty printable string of at most 1024 characters', () => {
+    for (const value of ['opaque-older', 'a', 'a'.repeat(1024), 'with space/and=symbols']) {
+      expect(isThreadHistoryCursor(value)).toBe(true);
+    }
+    for (const value of [undefined, null, '', 'a'.repeat(1025), 'bad\ncursor', 'nul\u0000', 'del\u007f',
+      7, { page: 'x' }, ['x']]) {
+      expect(isThreadHistoryCursor(value)).toBe(false);
+    }
   });
 });
