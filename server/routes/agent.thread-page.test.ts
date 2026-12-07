@@ -7,8 +7,10 @@ import request from 'supertest';
 import { type CodexClient, CodexService, getCodexService } from '../../src/lib/codex/service';
 import type { v2 } from '../handlers/codex-generated-types/index';
 import agentRouter from './agent';
+import { useExpress4QueryParser } from '../utils/expressRouting';
 
-const app = express();
+// Same query parsing as the production app (server/server.ts).
+const app = useExpress4QueryParser(express());
 app.use('/api/agent', agentRouter);
 const id = '00000000-0000-4000-8000-000000000001';
 

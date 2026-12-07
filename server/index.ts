@@ -31,11 +31,12 @@ import { initializeWhatsAppBridge } from "./services/whatsappBridge";
 import { PRELAUNCH_SECURITY_DISABLE_HTTP_TOOL_EXECUTION } from "./securityFlags";
 import { setServerPort } from "./utils/serverPort";
 import { startInterpreterCliSocketServer } from "./utils/interpreterCliSocketServer";
+import { defaultEmptyBody, jsonErrorHandler, useExpress4QueryParser } from "./utils/expressRouting";
 
 // Port is resolved dynamically at startup (see bottom of file).
 let SERVER_PORT = 5177;
 
-const app = express();
+const app = useExpress4QueryParser(express());
 
 // Enable CORS for all routes
 app.use((req, res, next) => {
@@ -66,6 +67,7 @@ if (process.env.INTERPRETER_SUPERVISOR_VERIFY_URL &&
     express.json({ limit: '6292000b' }));
 }
 app.use(express.json());
+app.use(defaultEmptyBody);
 
 // ============================================================================
 // FEATURE FLAGS
@@ -359,6 +361,9 @@ if (ENABLE_DIRECT_TOOL_SERVER_HTTP) {
     }
   });
 }
+
+// Last: answers errors (including rejected async handlers) without a stack trace.
+app.use(jsonErrorHandler);
 
 // Initialize on startup
 (async () => {

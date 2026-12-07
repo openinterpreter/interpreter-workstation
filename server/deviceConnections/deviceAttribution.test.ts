@@ -56,7 +56,7 @@ describe('paired-device input attribution', () => {
     app.use(DEVICE_ATTRIBUTED_INPUT_PATHS, createDeviceInputAttributionMiddleware(async (id) => (
       { id, label: 'Phone', kind: 'web', createdAt: '2026-11-01T00:00:00.000Z', lastSeenAt: null }
     )));
-    app.post('/api/agent/*', (req, res) => res.json({ message: req.body.message }));
+    app.post('/api/agent/{*rest}', (req, res) => res.json({ message: req.body.message }));
     const fromDevice = (path: string) => request(app).post(path)
       .set(CLIENT_DEVICE_HEADER, DEVICE_ID)
       .set(DEVICE_GATEWAY_TOKEN_HEADER, getDeviceGatewayToken())
