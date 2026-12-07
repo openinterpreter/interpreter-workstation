@@ -533,14 +533,17 @@ function validCoalesced(value: unknown): value is CoalescedReturn {
     Number.isSafeInteger(c.more) && c.more >= 0 && c.actionable.length + c.more < c.count;
 }
 
-/** The fixed sentence that opens a coalesced return's summary: counts and
- * the first and latest request IDs only, never the per-input list (that is in
- * `coalesced.actionable`), so its length is bounded by two IDs. */
+/** The fixed sentence that opens a coalesced return's summary: IDs, counts
+ * and result words only. It names every listed input needing follow-through,
+ * since the receiver shows the sender only the text. `more` is 0 for every
+ * group formed now (an input that does not fit is not grouped); it is kept
+ * for carriers stored by earlier builds. */
 export function coalescedSummary(c: CoalescedReturn): string {
-  const followUp = c.actionable.length + c.more;
+  const named = c.actionable.map(item => `${item.clientUserMessageId} (${item.result})`).join(', ');
   return `This return covers ${c.count} inputs from you in this turn, first ${c.firstClientUserMessageId}, ` +
-    `latest ${c.latestClientUserMessageId}; ${followUp} earlier ${followUp === 1 ? 'input needs' : 'inputs need'} ` +
-    'follow-through.';
+    `latest ${c.latestClientUserMessageId}; ` + (named
+    ? `earlier inputs needing follow-through: ${named}${c.more ? ` and ${c.more} more` : ''}.`
+    : c.more ? `${c.more} earlier inputs need follow-through.` : 'no earlier input needs follow-through.');
 }
 
 /** The receiving Blue command rejects a return document longer than this
@@ -561,6 +564,9 @@ export const OUTCOME_DOCUMENT_BUDGET = 12_000;
 /** Most characters of a turn return's summary, so that the receiver's head
  * and the summary stay within its message cut (4000 - 404 = 3596). */
 export const OUTCOME_TURN_TEXT_BUDGET = 3500;
+/** Most characters of a coalesced return's opening sentence; the other 1000
+ * of the text budget are kept for the free-form summary after it. */
+export const OUTCOME_COALESCED_SENTENCE_BUDGET = 2500;
 
 type TurnPayload = Extract<OutcomeReturnPayload, { kind: 'turn' }>;
 const cutText = (text: string, length: number) => {
@@ -571,28 +577,30 @@ const cutText = (text: string, length: number) => {
 
 /** A turn return within both receiver limits. A coalesced return's sentence
  * comes first and is never cut; the free-form summary is cut to the text
- * budget. If the document is still over budget, `actionable` items move to
- * `more` (the counts never change), then the free-form summary is shortened.
- * Null when even the minimal return (sentence only, no listed items) is over
- * budget: the caller then must not group. */
+ * budget, and shortened further while the document is over budget. Only a
+ * carrier stored by an earlier build can still be over: its listed items then
+ * move to `more`. Null when even that is over budget. */
 export function fitTurnPayload(base: Omit<TurnPayload, 'summary' | 'coalesced'>, free: string,
   coalesced?: CoalescedReturn): TurnPayload | null {
   const c = coalesced && structuredClone(coalesced);
-  const sentence = c ? coalescedSummary(c) : '';
+  let sentence = c ? coalescedSummary(c) : '';
   let text = cutText(free, OUTCOME_TURN_TEXT_BUDGET - (sentence ? sentence.length + 2 : 0));
   const build = (): TurnPayload => ({ ...base, summary: [sentence, text].filter(Boolean).join('\n\n'),
     ...(c && { coalesced: c }) });
   let payload = build();
-  while (JSON.stringify(payload).length > OUTCOME_DOCUMENT_BUDGET && c?.actionable.length) {
-    c.actionable.pop();
-    c.more += 1;
-    payload = build();
-  }
   while (JSON.stringify(payload).length > OUTCOME_DOCUMENT_BUDGET && text) {
     text = cutText(text, Math.floor(text.length / 2));
     payload = build();
   }
-  return JSON.stringify(payload).length > OUTCOME_DOCUMENT_BUDGET ? null : payload;
+  while ((JSON.stringify(payload).length > OUTCOME_DOCUMENT_BUDGET ||
+      payload.summary.length > OUTCOME_TURN_TEXT_BUDGET) && c?.actionable.length) {
+    c.actionable.pop();
+    c.more += 1;
+    sentence = coalescedSummary(c);
+    payload = build();
+  }
+  return JSON.stringify(payload).length > OUTCOME_DOCUMENT_BUDGET ||
+    payload.summary.length > OUTCOME_TURN_TEXT_BUDGET ? null : payload;
 }
 
 /** The fields of a turn return other than its summary and grouping. */
@@ -985,31 +993,62 @@ export class OutcomeReturns {
     }
     for (const inputs of bySender.values()) {
       const carrier = inputs[inputs.length - 1]!;
-      const earlier = inputs.slice(0, -1);
-      if (!earlier.length) continue;
-      const actionable = earlier.filter(entry => entry.result !== 'delivered')
-        .map((entry): CoalescedInput => ({ id: entry.id, clientUserMessageId: entry.clientUserMessageId,
-          outcome: entry.outcome ?? 'failed', result: entry.result ?? 'unknown' }));
-      // Listed items fit the document budget with no free-form text; the
-      // send fits again with it. A group whose minimal return would not fit
-      // (impossible with IDs of at most 160 characters) is not formed, so
-      // its inputs are sent ungrouped.
-      const fitted = fitTurnPayload(turnPayloadBase(carrier), '', {
-        count: inputs.length, firstClientUserMessageId: inputs[0]!.clientUserMessageId,
-        latestClientUserMessageId: carrier.clientUserMessageId,
-        actionable: actionable.slice(0, COALESCED_ACTIONABLE_LIMIT),
-        more: Math.max(0, actionable.length - COALESCED_ACTIONABLE_LIMIT) });
-      if (!fitted?.coalesced) continue;
-      for (const entry of earlier) {
-        if (entry.coalescedInto === carrier.id) continue;
-        entry.status = 'coalesced';
-        entry.coalescedInto = carrier.id;
-        delete entry.coalesced;
-        delete entry.nextAttemptAt;
-        if (entry.notice?.status === 'pending') delete entry.notice;
-        entry.updatedAt = at;
+      const candidates = inputs.slice(0, -1);
+      // The receiver shows the sender only the text, so every grouped input
+      // needing follow-through is named in the sentence. Inputs are added in
+      // order while the sentence stays within its budget; the first one always
+      // fits. The rest are not grouped and keep their own return and notice.
+      // The sentence is sized with the largest count and the first candidate,
+      // which bound the final ones.
+      const earlier: OutcomeReturn[] = [];
+      const actionable: CoalescedInput[] = [];
+      let full = false;
+      for (const entry of candidates) {
+        if (entry.result === 'delivered') { earlier.push(entry); continue; }
+        if (full) continue;
+        const item: CoalescedInput = { id: entry.id, clientUserMessageId: entry.clientUserMessageId,
+          outcome: entry.outcome ?? 'failed', result: entry.result ?? 'unknown' };
+        const trial = coalescedSummary({ count: inputs.length, firstClientUserMessageId: inputs[0]!.clientUserMessageId,
+          latestClientUserMessageId: carrier.clientUserMessageId, actionable: [...actionable, item], more: 0 });
+        if (trial.length > OUTCOME_COALESCED_SENTENCE_BUDGET || actionable.length >= COALESCED_ACTIONABLE_LIMIT) {
+          full = true;
+          continue;
+        }
+        earlier.push(entry);
+        actionable.push(item);
       }
-      carrier.coalesced = fitted.coalesced;
+      const grouped = new Set(earlier.map(entry => entry.id));
+      const coalesced: CoalescedReturn | undefined = earlier.length ? { count: earlier.length + 1,
+        firstClientUserMessageId: earlier[0]!.clientUserMessageId,
+        latestClientUserMessageId: carrier.clientUserMessageId, actionable, more: 0 } : undefined;
+      // A group whose return would not fit the document budget even without
+      // free-form text (impossible with IDs of at most 160 characters) is not
+      // formed, so its inputs are sent ungrouped.
+      const fitted = coalesced && fitTurnPayload(turnPayloadBase(carrier), '', coalesced);
+      const keep = fitted?.coalesced?.actionable.length === actionable.length ? fitted.coalesced : undefined;
+      for (const entry of candidates) {
+        if (keep && grouped.has(entry.id)) {
+          if (entry.coalescedInto === carrier.id) continue;
+          entry.status = 'coalesced';
+          entry.coalescedInto = carrier.id;
+          delete entry.coalesced;
+          delete entry.nextAttemptAt;
+          if (entry.notice?.status === 'pending') delete entry.notice;
+          entry.updatedAt = at;
+          continue;
+        }
+        // Not grouped (any more): its own return and notice, as without grouping.
+        if (entry.status === 'coalesced') {
+          entry.status = 'pending';
+          delete entry.coalescedInto;
+          entry.nextAttemptAt = at;
+          entry.updatedAt = at;
+          this.noticeUnanswered(entry, at);
+        }
+        if (entry.coalesced) { delete entry.coalesced; entry.updatedAt = at; }
+      }
+      if (keep) carrier.coalesced = keep;
+      else delete carrier.coalesced;
       carrier.updatedAt = at;
     }
   }
@@ -1404,7 +1443,14 @@ export class OutcomeReturns {
             }
           }
           const fitted = fitTurnPayload(turnPayloadBase(found), found.summary ?? '', found.coalesced);
-          if (!fitted) console.error('[Outcome returns] A return does not fit the receiver limits; not sent.');
+          if (!fitted) {
+            // Never sent, never retried: no later attempt could make it fit.
+            console.error('[Outcome returns] A return cannot fit the receiver limits; it is marked failed unsent.');
+            found.status = 'failed';
+            delete found.nextAttemptAt;
+            found.updatedAt = new Date(this.now()).toISOString();
+            await this.save();
+          }
           return fitted;
         });
         if (!turn) continue;

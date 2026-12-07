@@ -1735,7 +1735,8 @@ describe('one return per sender per turn', () => {
           actionable: [{ id: outcomeReturnId(thread, 'turn_mixed', 'handoff_b'), clientUserMessageId: 'handoff_b',
             outcome: 'completed', result: 'closed_unanswered' }], more: 0 } });
       expect(turns[1]!.summary).toBe('This return covers 2 inputs from you in this turn, first handoff_b, ' +
-        `latest handoff_c; 1 earlier input needs follow-through.\n\n${NO_SEPARATE_REPLY_SUMMARY}`);
+        `latest handoff_c; earlier inputs needing follow-through: handoff_b (closed_unanswered).\n\n` +
+        NO_SEPARATE_REPLY_SUMMARY);
       expect((await ofKind(f.received, 'unanswered')).map(payload => payload.returnId)).toEqual([carrier]);
       expect(lookup(store, 'turn_mixed', 'handoff_a')).toMatchObject({ status: 'delivered', reply: 'own_reply',
         result: 'delivered' });
@@ -1824,9 +1825,15 @@ describe('one return per sender per turn', () => {
       for (const input of inputs) await store.watch(thread, 'turn_large', sender, `handoff_${input}`, `wake_${input}`);
       await store.turnEnded(thread, 'turn_large', 'completed', '', inputs.map(input => userItem(`wake_${input}`)));
       const carrier = lookup(store, 'turn_large', `handoff_${inputs.at(-1)}`);
-      expect(carrier).toMatchObject({ status: 'pending', coalesced: { count: inputs.length, more: 3 } });
+      // Fifty are named and grouped; the other three keep their own return and notice.
+      expect(carrier).toMatchObject({ status: 'pending', coalesced: { count: COALESCED_ACTIONABLE_LIMIT + 1, more: 0 } });
       expect((carrier as { coalesced: { actionable: unknown[] } }).coalesced.actionable)
         .toHaveLength(COALESCED_ACTIONABLE_LIMIT);
+      for (const input of inputs.slice(COALESCED_ACTIONABLE_LIMIT, -1)) {
+        const entry = lookup(store, 'turn_large', `handoff_${input}`);
+        expect(entry).toMatchObject({ status: 'pending', notice: { status: 'pending' } });
+        expect(entry).not.toHaveProperty('coalescedInto');
+      }
       // The bounded record reloads.
       await store.stop();
       expect((await f.make(null)).list()).toHaveLength(inputs.length);
@@ -2191,27 +2198,16 @@ describe('one return per sender per turn', () => {
       .toBeGreaterThan(returnsModule.OUTCOME_DOCUMENT_BUDGET);
   });
 
-  test('items move to more at exactly the document budget, never the counts or the sentence', () => {
-    const items = (n: number) => Array.from({ length: n }, (_, index) => maxItem(index));
-    const group = (n: number) => ({ count: n + 1, firstClientUserMessageId: maxItem(0).clientUserMessageId,
-      latestClientUserMessageId: longest('latest'), actionable: items(n), more: 0 });
-    const n = 25;
-    const length = (pad: number) =>
-      JSON.stringify(returnsModule.fitTurnPayload(maxBase(), 'a'.repeat(pad), group(n))).length;
-    const pad = returnsModule.OUTCOME_DOCUMENT_BUDGET - length(1) + 1;
-    const under = returnsModule.fitTurnPayload(maxBase(), 'a'.repeat(pad), group(n))!;
-    expect(JSON.stringify(under).length).toBe(returnsModule.OUTCOME_DOCUMENT_BUDGET);
-    expect(under.coalesced).toMatchObject({ count: n + 1, more: 0 });
-    expect(under.coalesced!.actionable).toHaveLength(n);
-    const over = returnsModule.fitTurnPayload(maxBase(), 'a'.repeat(pad + 1), group(n))!;
-    expect(JSON.stringify(over).length).toBeLessThanOrEqual(returnsModule.OUTCOME_DOCUMENT_BUDGET);
-    expect(over.coalesced).toMatchObject({ count: n + 1, more: 1 });
-    expect(over.coalesced!.actionable).toHaveLength(n - 1);
-    expect(over.summary).toBe(`${under.summary}a`);
-    expect(over.summary.startsWith(`This return covers ${n + 1} inputs from you in this turn`)).toBe(true);
-  });
+  /** What Blue fe494f92 shows the sender for a turn return (src/peer-client.ts:391, 436-443). */
+  const receiverText = (payload: Payload) => {
+    if (JSON.stringify(payload).length > 16_384) throw new Error('invalid outcome return');
+    const head = `[Outcome return: ${payload.outcome}] thread ${(payload.from as { threadId: string }).threadId} ` +
+      `finished the turn started by your message ${payload.clientUserMessageId}.`;
+    const summary = (payload.summary as string).trim();
+    return summary ? `${head}\n\n${summary}`.slice(0, 4000) : head;
+  };
 
-  test('a grouped return of 60 inputs with the longest IDs and summary fits both receiver limits', async () => {
+  test('every grouped input needing follow-through is named in the text the sender sees; the rest keep their own return', async () => {
     const f = await fixture();
     try {
       const store = await f.make(0);
@@ -2220,35 +2216,112 @@ describe('one return per sender per turn', () => {
       const longThread = longest('thread');
       const longTurn = longest('turn');
       const longSender = { computer: 'c'.padEnd(63, 'x'), thread: longest('sender') };
-      const inputs = Array.from({ length: 60 }, (_, index) => String(index).padStart(2, '0'));
+      const inputs = Array.from({ length: 30 }, (_, index) => String(index).padStart(2, '0'));
       for (const input of inputs) {
         await store.watch(longThread, longTurn, longSender, longest(`h${input}`), longest(`w${input}`));
       }
       await store.turnEnded(longThread, longTurn, 'completed', '', inputs.map(input => userItem(longest(`w${input}`))));
-      const carrierId = outcomeReturnId(longThread, longTurn, longest('h59'));
+      const carrierId = outcomeReturnId(longThread, longTurn, longest('h29'));
       // The longest free-form text, every character escaped in JSON.
       (store as any).entries.find((entry: { id: string }) => entry.id === carrierId).summary =
         '"\\\n'.repeat(OUTCOME_SUMMARY_LIMIT / 3);
+      const grouped = store.list().filter(entry => 'coalescedInto' in entry && entry.coalescedInto === carrierId)
+        .map(entry => entry.clientUserMessageId);
+      // 2500 characters of sentence: about 430 fixed and 182 per named 160-character ID.
+      expect(grouped).toEqual(inputs.slice(0, 11).map(input => longest(`h${input}`)));
       await store.deliverDue();
-      const [payload] = run.turns();
-      const document = JSON.stringify(payload);
-      expect(document.length).toBeLessThanOrEqual(16_384);
-      expect(document.length).toBeLessThanOrEqual(returnsModule.OUTCOME_DOCUMENT_BUDGET);
-      const summary = payload!.summary as string;
-      expect(summary.length + 404).toBeLessThanOrEqual(4000);
-      expect(summary.startsWith('This return covers 60 inputs from you in this turn, first ' +
-        `${longest('h00')}, latest ${longest('h59')}; 59 earlier inputs need follow-through.`)).toBe(true);
-      const coalesced = payload!.coalesced as { count: number; actionable: unknown[]; more: number };
-      expect(coalesced.count).toBe(60);
-      expect(coalesced.actionable.length + coalesced.more).toBe(59);
-      expect(coalesced.actionable.length).toBeLessThan(COALESCED_ACTIONABLE_LIMIT);
-      // Nothing is lost from the records: every input is kept and delivered through the carrier.
-      const listed = store.list();
-      expect(listed).toHaveLength(60);
-      expect(listed.filter(entry => 'coalescedInto' in entry && entry.coalescedInto === carrierId)).toHaveLength(59);
-      expect(listed.every(entry => entry.status === 'delivered')).toBe(true);
+      const turns = run.turns();
+      const carrier = turns.find(payload => payload.id === carrierId)!;
+      expect(JSON.stringify(carrier).length).toBeLessThanOrEqual(returnsModule.OUTCOME_DOCUMENT_BUDGET);
+      const text = receiverText(carrier);
+      expect(text.length).toBeLessThan(4000);
+      for (const id of grouped) expect(text).toContain(`${id} (closed_unanswered)`);
+      // The list is whole: it ends with its full stop before the free-form text.
+      expect(text).toContain(`${grouped.at(-1)} (closed_unanswered).\n\n"`);
+      expect(carrier.coalesced).toMatchObject({ count: 12, more: 0 });
+      expect((carrier.coalesced as { actionable: Payload[] }).actionable.map(item => item.clientUserMessageId))
+        .toEqual(grouped);
+      // Each input that did not fit is sent on its own, with its own notice, as without grouping.
+      const alone = inputs.slice(11, -1).map(input => longest(`h${input}`));
+      expect(turns.filter(payload => payload.id !== carrierId).map(payload => payload.clientUserMessageId)).toEqual(alone);
+      expect(run.sent.filter(payload => payload.kind === 'unanswered').map(payload => payload.clientUserMessageId))
+        .toEqual(inputs.slice(11).map(input => longest(`h${input}`)));
+      for (const payload of turns) expect(() => receiverText(payload)).not.toThrow();
+      expect(store.list()).toHaveLength(30);
+      expect(store.list().every(entry => entry.status === 'delivered')).toBe(true);
     } finally { await f.cleanup(); }
   }, 120_000);
+
+  test('a middle input needing follow-through is named in the text the sender sees', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const run = flight(store);
+      run.succeed();
+      for (const input of ['a', 'b', 'c', 'd']) await store.watch(thread, 'turn_middle', sender, `handoff_${input}`, `wake_${input}`);
+      await store.turnEnded(thread, 'turn_middle', 'completed', '', ['a', 'b', 'c', 'd'].map(input => userItem(`wake_${input}`)));
+      await store.deliverDue();
+      const [carrier] = run.turns();
+      const text = receiverText(carrier!);
+      for (const input of ['a', 'b', 'c']) expect(text).toContain(`handoff_${input} (closed_unanswered)`);
+      expect(text).toContain('first handoff_a, latest handoff_d');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  test('the sentence budget holds at its exact boundary', async () => {
+    const result = ' (closed_unanswered)';
+    // k inputs with 160-character IDs and one tuned input, so the sentence is exactly the budget.
+    const sentence = (k: number, tuned: number) => returnsModule.coalescedSummary({ count: k + 2,
+      firstClientUserMessageId: longest('h0'), latestClientUserMessageId: longest('last'),
+      actionable: [...Array.from({ length: k }, (_, index) => longest(`h${index}`)), 'u'.repeat(tuned)]
+        .map(clientUserMessageId => ({ id: 'f'.repeat(64), clientUserMessageId, outcome: 'completed' as const,
+          result: 'closed_unanswered' as const })), more: 0 }).length;
+    // Each named 160-character ID adds 182 characters: the ID, its result and the separator.
+    expect(160 + result.length + ', '.length).toBe(182);
+    const k = Math.floor((returnsModule.OUTCOME_COALESCED_SENTENCE_BUDGET - sentence(0, 1)) / 182);
+    const tuned = returnsModule.OUTCOME_COALESCED_SENTENCE_BUDGET - sentence(k, 1) + 1;
+    expect(tuned).toBeGreaterThanOrEqual(1);
+    expect(tuned).toBeLessThan(160);
+    expect(sentence(k, tuned)).toBe(returnsModule.OUTCOME_COALESCED_SENTENCE_BUDGET);
+    for (const [length, fits] of [[tuned, true], [tuned + 1, false]] as const) {
+      const f = await fixture();
+      try {
+        const store = await f.make(null);
+        const ids = [...Array.from({ length: k }, (_, index) => longest(`h${index}`)), 'u'.repeat(length), longest('last')];
+        for (const [index, id] of ids.entries()) await store.watch(thread, 'turn_edge', sender, id, `wake_${index}`);
+        await store.turnEnded(thread, 'turn_edge', 'completed', '', ids.map((_, index) => userItem(`wake_${index}`)));
+        const carrierId = outcomeReturnId(thread, 'turn_edge', longest('last'));
+        const tunedEntry = store.list().find(entry => entry.clientUserMessageId === 'u'.repeat(length))!;
+        expect('coalescedInto' in tunedEntry && tunedEntry.coalescedInto === carrierId).toBe(fits);
+        expect(store.list().filter(entry => 'coalescedInto' in entry && entry.coalescedInto === carrierId))
+          .toHaveLength(fits ? k + 1 : k);
+        if (fits) {
+          const carrier = (store as any).entries.find((entry: { id: string }) => entry.id === carrierId);
+          expect(returnsModule.coalescedSummary(carrier.coalesced).length)
+            .toBe(returnsModule.OUTCOME_COALESCED_SENTENCE_BUDGET);
+        }
+      } finally { await f.cleanup(); }
+    }
+  }, 120_000);
+
+  test('a return that cannot fit the receiver is marked failed once and never sent or retried', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const run = flight(store);
+      run.succeed();
+      await store.watch(thread, 'turn_huge', sender, 'handoff_huge', 'wake_huge');
+      await store.turnEnded(thread, 'turn_huge', 'completed', '', [userItem('wake_huge')]);
+      // A field no accepted input can have, so that no form of the return fits.
+      (store as any).entries[0].sender = { ...sender, thread: 'x'.repeat(20_000) };
+      await store.deliverDue();
+      expect(run.turns()).toEqual([]);
+      expect((store as any).entries[0]).toMatchObject({ status: 'failed', attempts: 0 });
+      f.advance(60 * 60_000);
+      await store.deliverDue();
+      expect(run.turns()).toEqual([]);
+    } finally { await f.cleanup(); }
+  }, 30_000);
 
   test('the delivery of an outcome is still never watched', async () => {
     const f = await fixture();
