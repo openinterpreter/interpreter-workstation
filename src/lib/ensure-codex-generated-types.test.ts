@@ -181,6 +181,36 @@ describe("generated protocol types are bound to the verified runtime", () => {
 // accepted the cache (exit 0, no generator run); fake archive bytes never
 // match the committed pin, so a correct step must refuse.
 describe.skipIf(process.platform === "win32")("ensure-codex-generated-types CLI", () => {
+  test("typecheck reaches the runtime only through ensure-codex-generated-types", () => {
+    const scripts = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")).scripts;
+    assert.match(scripts.typecheck, /^pnpm run ensure:codex-generated-types && /);
+    assert.equal(scripts["ensure:codex-generated-types"], "node scripts/ensure-codex-generated-types.mjs");
+  });
+
+  test("refuses inside an installed host release and leaves it untouched", () => {
+    const release = path.join(tempDir("services"), "workstation-release-abc");
+    fs.mkdirSync(path.join(release, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(release, ".blue-workstation-revision"), "abc\n");
+    for (const script of ["download-oix.mjs", "ensure-codex-generated-types.mjs"]) {
+      fs.copyFileSync(path.join(process.cwd(), "scripts", script), path.join(release, "scripts", script));
+    }
+    const platformDir = path.join(release, "resources", "oix", downloadOix.getPlatformKey());
+    fs.mkdirSync(path.join(platformDir, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(platformDir, "bin", "interpreter"), "source built", { mode: 0o755 });
+    fs.mkdirSync(path.join(platformDir, "bundled-0.0.70-original"));
+    fs.writeFileSync(path.join(platformDir, "bundled-0.0.70-original", "interpreter"), "original");
+
+    const result = spawnSync(process.execPath, [path.join(release, "scripts", "ensure-codex-generated-types.mjs")], {
+      cwd: release,
+      encoding: "utf8",
+    });
+
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /host-managed runtime/);
+    assert.equal(fs.readFileSync(path.join(platformDir, "bin", "interpreter"), "utf8"), "source built");
+    assert.equal(fs.readFileSync(path.join(platformDir, "bundled-0.0.70-original", "interpreter"), "utf8"), "original");
+  });
+
   test("placeholder executable with matching fingerprint and VERSION is not accepted", () => {
     const root = tempDir("cli");
     fs.mkdirSync(path.join(root, "scripts"), { recursive: true });

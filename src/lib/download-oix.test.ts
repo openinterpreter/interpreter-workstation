@@ -87,6 +87,7 @@ describe("download-oix helpers", () => {
       requestedPlatform: undefined,
       verify: false,
       allowUnpinned: false,
+      oixDir: undefined,
     });
     assert.deepEqual(parseArgs(["rust-v0.0.33", "--platform", "linux-x64"]), {
       version: "rust-v0.0.33",
@@ -94,6 +95,7 @@ describe("download-oix helpers", () => {
       requestedPlatform: "linux-x64",
       verify: false,
       allowUnpinned: false,
+      oixDir: undefined,
     });
     assert.equal(parseArgs(["--verify", "--current-platform"]).verify, true);
   });

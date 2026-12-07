@@ -5,20 +5,23 @@
  * Usage:
  *   node scripts/download-oix.mjs [--current-platform]
  *   node scripts/download-oix.mjs --platform darwin-x64
- *   node scripts/download-oix.mjs --verify [--current-platform | --platform <key>]
- *   node scripts/download-oix.mjs <version> --allow-unpinned [--platform <key>]
+ *   node scripts/download-oix.mjs --verify [--current-platform | --platform <key>] [--oix-dir <dir>]
+ *   node scripts/download-oix.mjs <version> --allow-unpinned [--platform <key>]   (local only; refused in CI)
  *
  * Each resources/oix/<platform>/ directory carries its own provenance record
  * (oix-provenance.json), written only after the archive matched the committed
  * digest in RUNTIME_PIN and was extracted into fresh staging. A platform
  * directory is current only when its own record matches the pin and every file
- * on disk hashes to the recorded digest. resources/oix/VERSION is a derived
- * summary and is never trusted.
+ * on disk hashes to the recorded digest (executables also keep their mode).
+ * resources/oix/VERSION is a derived summary and is never trusted. The script
+ * writes only to this checkout's resources/oix and refuses host-managed
+ * release trees (see hostManagedReason).
  */
 
 import { execFileSync } from 'child_process';
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -121,9 +124,12 @@ export function parseArgs(args) {
   const allowUnpinned = args.includes('--allow-unpinned');
   const platformIndex = args.indexOf('--platform');
   const requestedPlatform = platformIndex !== -1 ? args[platformIndex + 1] : undefined;
-  const version = args.find((arg, index) => !arg.startsWith('--') && args[index - 1] !== '--platform') || PINNED_VERSION;
+  const oixDirIndex = args.indexOf('--oix-dir');
+  const oixDir = oixDirIndex !== -1 ? args[oixDirIndex + 1] : undefined;
+  const version = args.find((arg, index) => !arg.startsWith('--')
+    && args[index - 1] !== '--platform' && args[index - 1] !== '--oix-dir') || PINNED_VERSION;
 
-  return { version, currentPlatformOnly, requestedPlatform, verify, allowUnpinned };
+  return { version, currentPlatformOnly, requestedPlatform, verify, allowUnpinned, oixDir };
 }
 
 export function getPlatformsToDownload({
@@ -171,8 +177,26 @@ export function downloadReleaseAsset(version, asset, destinationDir) {
   execFileSync('curl', ['-L', '--fail', '-o', destinationPath, downloadUrl], { stdio: 'pipe' });
 }
 
-export function fileSha256(filePath) {
+const hashMemo = new Map();
+
+/** sha256 of a file, read straight from disk. */
+export function fileSha256Uncached(filePath) {
   return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+/**
+ * sha256 of a file, memoised within this process on (path, device, inode,
+ * size, mtime, ctime) so a run hashes each unchanged file once.
+ */
+export function fileSha256(filePath) {
+  const resolved = path.resolve(filePath);
+  const stat = fs.statSync(resolved, { bigint: true });
+  const key = [resolved, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('\0');
+  const cached = hashMemo.get(key);
+  if (cached) return cached;
+  const digest = fileSha256Uncached(resolved);
+  hashMemo.set(key, digest);
+  return digest;
 }
 
 function manifestDigest(checksumPath, assetName) {
@@ -202,8 +226,8 @@ export function pinnedArchiveSha256(version, platform, pin = RUNTIME_PIN) {
 }
 
 /**
- * Digest every file below dir as a sorted { 'relative/posix/path': sha256 }
- * map. Symlinks are recorded by target, never followed. The provenance record
+ * Digest every file below dir as a { 'relative/posix/path': sha256 } map.
+ * Symlinks are recorded by target, never followed. The provenance record
  * itself is excluded.
  */
 export function hashTree(dir) {
@@ -231,6 +255,28 @@ export function hashTree(dir) {
   return files;
 }
 
+/** Which installed files are executables: mode bits on POSIX targets, .exe on Windows. */
+function listExecutables(installDir, platform, files) {
+  return Object.keys(files)
+    .filter((file) => !files[file].startsWith('symlink:'))
+    .filter((file) => (platform.startsWith('win32')
+      ? file.toLowerCase().endsWith('.exe')
+      : (fs.statSync(path.join(installDir, file)).mode & 0o111) !== 0))
+    .sort();
+}
+
+function checkExecutableModes(platformDir, platform, executables) {
+  if (platform.startsWith('win32') || process.platform === 'win32') {
+    return null;
+  }
+  for (const file of executables) {
+    if ((fs.statSync(path.join(platformDir, file)).mode & 0o111) === 0) {
+      return `${file} is not executable`;
+    }
+  }
+  return null;
+}
+
 function readProvenance(platformDir) {
   const recordPath = path.join(platformDir, PROVENANCE_FILE);
   if (!fs.existsSync(recordPath)) {
@@ -247,23 +293,30 @@ function readProvenance(platformDir) {
   }
 }
 
-function sameFileMap(left, right) {
-  const leftKeys = Object.keys(left).sort();
-  const rightKeys = Object.keys(right).sort();
-  if (leftKeys.length !== rightKeys.length) return false;
-  return leftKeys.every((key, index) => key === rightKeys[index] && left[key] === right[key]);
+function differingKeys(left, right) {
+  return [...new Set([...Object.keys(left), ...Object.keys(right)])]
+    .filter((key) => left[key] !== right[key])
+    .sort();
 }
 
 /**
- * Decide from the platform directory alone whether it holds the runtime for
- * `version`. Returns { status: 'current' | 'missing' | 'stale', reason, record }.
+ * Decide from one platform directory alone whether it holds the runtime for
+ * `version`. `depth: 'full'` compares the whole file tree with the record;
+ * `depth: 'executables'` (the typecheck path) hashes only the recorded
+ * executables and package metadata. Both check the executable bits.
+ * Returns { status: 'current' | 'missing' | 'stale', reason, record }.
  */
-export function inspectPlatform({ oixDir, platform, version = PINNED_VERSION, pin = RUNTIME_PIN }) {
+export function inspectPlatformDir({
+  platformDir,
+  platform,
+  version = PINNED_VERSION,
+  pin = RUNTIME_PIN,
+  depth = 'full',
+}) {
   const config = getArchiveConfig(platform);
   if (!config) {
     throw new Error(`No OIX runtime available for platform: ${platform}`);
   }
-  const platformDir = path.join(oixDir, platform);
   if (!fs.existsSync(platformDir)) {
     return { status: 'missing', reason: 'platform directory missing' };
   }
@@ -284,23 +337,77 @@ export function inspectPlatform({ oixDir, platform, version = PINNED_VERSION, pi
   if (expectedArchive === null && record.pinned !== false) {
     return stale('record claims a pin that is not committed');
   }
-  if (!record.files || typeof record.files !== 'object') return stale('record has no file digests');
-  if (!record.files[config.interpreterPath] || !record.files['codex-package.json']) {
+  if (!record.files || typeof record.files !== 'object' || !Array.isArray(record.executables)) {
+    return stale('record has no file digests');
+  }
+  if (!record.executables.includes(config.interpreterPath) || !record.files['codex-package.json']) {
     return stale('record lacks the interpreter or package metadata');
   }
-  let onDisk;
   try {
-    onDisk = hashTree(platformDir);
+    if (depth === 'full') {
+      const changed = differingKeys(hashTree(platformDir), record.files);
+      if (changed.length > 0) {
+        return stale(`files differ from record: ${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', ...' : ''}`);
+      }
+    } else {
+      for (const file of [...record.executables, 'codex-package.json']) {
+        const fullPath = path.join(platformDir, file);
+        if (!fs.existsSync(fullPath) || fileSha256(fullPath) !== record.files[file]) {
+          return stale(`files differ from record: ${file}`);
+        }
+      }
+    }
+    const modeProblem = checkExecutableModes(platformDir, platform, record.executables);
+    if (modeProblem) return stale(modeProblem);
   } catch {
     return stale('platform directory unreadable');
   }
-  if (!sameFileMap(onDisk, record.files)) {
-    const changed = [...new Set([...Object.keys(onDisk), ...Object.keys(record.files)])]
-      .filter((key) => onDisk[key] !== record.files[key])
-      .sort();
-    return stale(`files differ from record: ${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', ...' : ''}`);
-  }
   return { status: 'current', reason: 'record and files match', record };
+}
+
+export function inspectPlatform({ oixDir, platform, version = PINNED_VERSION, pin = RUNTIME_PIN, depth = 'full' }) {
+  return inspectPlatformDir({ platformDir: path.join(oixDir, platform), platform, version, pin, depth });
+}
+
+/**
+ * Non-null when oixDir belongs to a fleet host's prepared, selected or
+ * rollback release, or holds a runtime replaced by hand. Such trees are never
+ * modified by this script and are not compared with the pin.
+ *
+ * Markers (Blue fleet-update/host-prepare.sh): `.blue-workstation-revision` is
+ * written when the source is extracted, before the build runs this script, so
+ * on its own it marks a release being prepared (allowed). The release is
+ * prepared once `.blue-workstation-archive-sha256` is written after the build,
+ * and installed once moved to `workstation-release-<revision>`.
+ */
+export function hostManagedReason(oixDir) {
+  let dir = path.resolve(oixDir);
+  for (;;) {
+    if (fs.existsSync(path.join(dir, '.blue-workstation-archive-sha256'))) {
+      return `prepared host release (${path.join(dir, '.blue-workstation-archive-sha256')})`;
+    }
+    if (path.basename(dir).startsWith('workstation-release-')
+      && fs.existsSync(path.join(dir, '.blue-workstation-revision'))) {
+      return `installed host release (${path.join(dir, '.blue-workstation-revision')})`;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  for (const platform of PLATFORM_KEYS) {
+    const note = path.join(oixDir, platform, 'SOURCE-BUILT-RUNTIME.txt');
+    if (fs.existsSync(note)) {
+      return `runtime replaced by hand (${note})`;
+    }
+  }
+  return null;
+}
+
+function refuseHostManaged(oixDir, action) {
+  const reason = hostManagedReason(oixDir);
+  if (reason) {
+    throw new Error(`Refusing to ${action}: host-managed runtime, ${reason}. This tree is not modified; use --verify to read it.`);
+  }
 }
 
 function writeFileAtomic(filePath, contents) {
@@ -309,10 +416,60 @@ function writeFileAtomic(filePath, contents) {
   fs.renameSync(tmpPath, filePath);
 }
 
+export const LOCK_FILE = '.download-oix.lock';
+
+function processIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
 /**
- * Fetch, verify and extract one platform into fresh staging, write its
- * provenance record, then swap the staged directory in. Never patches an
- * existing directory.
+ * Exclusive per-output-root lock. A lock left by a process that is gone on
+ * this host is taken over; any other holder makes this run fail cleanly.
+ */
+export function acquireOixLock(oixDir) {
+  const lockPath = path.join(oixDir, LOCK_FILE);
+  const body = JSON.stringify({ pid: process.pid, host: os.hostname(), started: new Date().toISOString() });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(lockPath, body, { flag: 'wx' });
+      return () => {
+        try {
+          if (fs.readFileSync(lockPath, 'utf8') === body) fs.rmSync(lockPath, { force: true });
+        } catch {
+          // already gone
+        }
+      };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      let holder = null;
+      try {
+        holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      } catch {
+        holder = null;
+      }
+      if (holder && holder.host === os.hostname() && Number.isInteger(holder.pid) && !processIsAlive(holder.pid)) {
+        fs.rmSync(lockPath, { force: true });
+        continue;
+      }
+      throw new Error(
+        `Another download-oix run holds ${lockPath}${holder ? ` (pid ${holder.pid} on ${holder.host} since ${holder.started})` : ''}; not running concurrently.`,
+      );
+    }
+  }
+  throw new Error(`Could not take ${lockPath}`);
+}
+
+/**
+ * Fetch, verify and extract one platform into fresh per-run staging, write
+ * and check its provenance record there, then swap it in: the previous
+ * directory is moved aside, the staged one renamed into place, and the
+ * previous one removed. Any failure before the swap leaves the previous
+ * directory exactly as it was; a failed swap restores it.
  */
 export function installPlatform({
   oixDir,
@@ -327,13 +484,12 @@ export function installPlatform({
   }
   const expectedArchive = pinnedArchiveSha256(version, platform, pin);
   const platformDir = path.join(oixDir, platform);
-  const stagingRoot = path.join(oixDir, '.tmp', platform);
+  const stagingRoot = path.join(oixDir, '.tmp', `${platform}.${process.pid}-${randomBytes(4).toString('hex')}`);
   const downloadDir = path.join(stagingRoot, 'download');
   const extractDir = path.join(stagingRoot, 'extract');
   const installDir = path.join(stagingRoot, 'install');
   const previousDir = path.join(stagingRoot, 'previous');
 
-  fs.rmSync(stagingRoot, { recursive: true, force: true });
   fs.mkdirSync(downloadDir, { recursive: true });
   fs.mkdirSync(extractDir, { recursive: true });
   fs.mkdirSync(installDir, { recursive: true });
@@ -342,7 +498,7 @@ export function installPlatform({
     fetchAsset(version, config.asset, downloadDir);
     fetchAsset(version, config.checksumAsset, downloadDir);
     const assetPath = path.join(downloadDir, config.asset);
-    const actual = fileSha256(assetPath);
+    const actual = fileSha256Uncached(assetPath);
     if (expectedArchive !== null && actual !== expectedArchive) {
       throw new Error(
         `Archive ${config.asset} sha256 ${actual} does not match the committed pin ${expectedArchive} for ${version}`,
@@ -380,6 +536,7 @@ export function installPlatform({
       }
     }
 
+    const files = hashTree(installDir);
     const record = {
       schema: PROVENANCE_SCHEMA,
       version,
@@ -388,14 +545,27 @@ export function installPlatform({
       archive: config.asset,
       archiveSha256: actual,
       pinned: expectedArchive !== null,
-      files: hashTree(installDir),
+      executables: listExecutables(installDir, platform, files),
+      files,
     };
     writeFileAtomic(path.join(installDir, PROVENANCE_FILE), `${JSON.stringify(record, null, 2)}\n`);
+    const staged = inspectPlatformDir({ platformDir: installDir, platform, version, pin, depth: 'full' });
+    if (staged.status !== 'current') {
+      throw new Error(`OIX ${platform} did not verify in staging: ${staged.reason}`);
+    }
 
-    if (fs.existsSync(platformDir)) {
+    const hadPrevious = fs.existsSync(platformDir);
+    if (hadPrevious) {
       fs.renameSync(platformDir, previousDir);
     }
-    fs.renameSync(installDir, platformDir);
+    try {
+      fs.renameSync(installDir, platformDir);
+    } catch (error) {
+      if (hadPrevious) {
+        fs.renameSync(previousDir, platformDir);
+      }
+      throw error;
+    }
     return record;
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
@@ -404,8 +574,9 @@ export function installPlatform({
 
 /**
  * Bring each requested platform directory to `version`. Current directories
- * are left alone (no fetch); anything else is discarded and re-fetched. The
- * global VERSION file is rewritten from the result, and removed on failure.
+ * are left alone (no fetch); any other is replaced through installPlatform.
+ * The global VERSION file is rewritten from the result, and removed on
+ * failure. Refuses host-managed trees and concurrent runs.
  */
 export function syncRuntime({
   oixDir,
@@ -414,20 +585,30 @@ export function syncRuntime({
   pin = RUNTIME_PIN,
   fetchAsset = downloadReleaseAsset,
   allowUnpinned = false,
+  env = process.env,
   log = console.log,
 }) {
-  if (version !== pin.version && !allowUnpinned) {
-    throw new Error(
-      `No committed archive digests for ${version} (pinned: ${pin.version}). Pass --allow-unpinned for a local experiment.`,
-    );
+  if (version !== pin.version) {
+    if (!allowUnpinned) {
+      throw new Error(
+        `No committed archive digests for ${version} (pinned: ${pin.version}). Pass --allow-unpinned for a local experiment.`,
+      );
+    }
+    if (env.CI === 'true' || env.CI === '1') {
+      throw new Error('--allow-unpinned is local-only and refused in CI');
+    }
   }
-  const versionFilePath = path.join(oixDir, 'VERSION');
+  refuseHostManaged(oixDir, 'download the OIX runtime');
   fs.mkdirSync(oixDir, { recursive: true });
+  const release = acquireOixLock(oixDir);
+  const versionFilePath = path.join(oixDir, 'VERSION');
   const fetched = [];
   const current = [];
   try {
+    // Under the lock nothing else is staging: anything in .tmp is a leftover.
+    fs.rmSync(path.join(oixDir, '.tmp'), { recursive: true, force: true });
     for (const platform of platforms) {
-      const before = inspectPlatform({ oixDir, platform, version, pin });
+      const before = inspectPlatform({ oixDir, platform, version, pin, depth: 'full' });
       if (before.status === 'current') {
         log(`ok ${platform}: current (${version})`);
         current.push(platform);
@@ -435,44 +616,64 @@ export function syncRuntime({
       }
       if (before.status === 'stale') {
         log(`refresh ${platform}: ${before.reason}`);
-        fs.rmSync(path.join(oixDir, platform), { recursive: true, force: true });
       }
       const config = getArchiveConfig(platform);
       log(`download ${platform}: ${config.asset}...`);
       installPlatform({ oixDir, platform, version, pin, fetchAsset });
-      const after = inspectPlatform({ oixDir, platform, version, pin });
-      if (after.status !== 'current') {
-        fs.rmSync(path.join(oixDir, platform), { recursive: true, force: true });
-        throw new Error(`OIX ${platform} did not verify after install: ${after.reason}`);
-      }
       log(`ok ${platform}: done`);
       fetched.push(platform);
     }
+    writeFileAtomic(versionFilePath, version);
   } catch (error) {
     fs.rmSync(versionFilePath, { force: true });
     throw error;
+  } finally {
+    fs.rmSync(path.join(oixDir, '.tmp'), { recursive: true, force: true });
+    release();
   }
-  writeFileAtomic(versionFilePath, version);
   return { fetched, current };
 }
 
 /**
  * Read-only check for hosts and CI: inspect each platform directory against
- * the committed pin. No network. Returns { ok, reports }.
+ * the committed pin. No network, no writes. Host-managed trees and packaged
+ * (possibly signed) output are reported as not comparable.
+ * Returns { ok, comparable, note, reports }.
  */
 export function verifyRuntime({ oixDir, platforms, pin = RUNTIME_PIN }) {
+  if (fs.existsSync(path.join(oixDir, PROVENANCE_FILE))) {
+    const { record } = readProvenance(oixDir);
+    const signed = !record?.platform || !String(record.platform).startsWith('linux');
+    return {
+      ok: false,
+      comparable: false,
+      note: `${signed ? 'signed' : 'packaged'} output: not comparable to archive digests (the record describes the bytes before packaging${signed ? ' and signing; check the code signature instead' : ''})`,
+      reports: [],
+    };
+  }
+  const hostManaged = hostManagedReason(oixDir);
+  if (hostManaged) {
+    return { ok: false, comparable: false, note: `host-managed runtime: not compared with the pin (${hostManaged})`, reports: [] };
+  }
   const selected = platforms
     ?? PLATFORM_KEYS.filter((platform) => fs.existsSync(path.join(oixDir, platform)));
   const reports = selected.map((platform) => ({
     platform,
-    ...inspectPlatform({ oixDir, platform, version: pin.version, pin }),
+    ...inspectPlatform({ oixDir, platform, version: pin.version, pin, depth: 'full' }),
   }));
-  return { ok: reports.length > 0 && reports.every((report) => report.status === 'current'), reports };
+  return {
+    ok: reports.length > 0 && reports.every((report) => report.status === 'current'),
+    comparable: true,
+    note: null,
+    reports,
+  };
 }
 
-export function formatVerifyReport({ ok, reports }) {
+export function formatVerifyReport({ ok, note, reports }) {
   const lines = [];
-  if (reports.length === 0) {
+  if (note) {
+    lines.push(note);
+  } else if (reports.length === 0) {
     lines.push('no OIX platform directory present');
   }
   for (const report of reports) {
@@ -481,14 +682,12 @@ export function formatVerifyReport({ ok, reports }) {
     if (record) {
       lines.push(`  version ${record.version} target ${record.target}`);
       lines.push(`  archive ${record.archive} sha256 ${record.archiveSha256}`);
-      for (const [file, digest] of Object.entries(record.files ?? {})) {
-        if (file.startsWith('bin/')) {
-          lines.push(`  ${file} sha256 ${digest}`);
-        }
+      for (const file of Array.isArray(record.executables) ? record.executables : []) {
+        lines.push(`  ${file} sha256 ${record.files?.[file]}`);
       }
     }
   }
-  lines.push(ok ? 'verify ok' : 'verify FAILED');
+  if (!note) lines.push(ok ? 'verify ok' : 'verify FAILED');
   return lines.join('\n');
 }
 
@@ -513,13 +712,20 @@ export function generatedTypesOutputDigest(schemasDir) {
  * fingerprint must name the pinned version and that executable's verified
  * digest, and the output tree must still hash to the recorded digest.
  */
-export function readGeneratedTypesState({ schemasDir, oixDir, platform = getPlatformKey(), pin = RUNTIME_PIN }) {
+export function readGeneratedTypesState({
+  schemasDir,
+  oixDir,
+  platform = getPlatformKey(),
+  pin = RUNTIME_PIN,
+  runtime,
+}) {
   const config = getArchiveConfig(platform);
   if (!config) {
     return { status: 'stale', reason: `no OIX runtime for platform ${platform}` };
   }
-  const runtime = inspectPlatform({ oixDir, platform, version: pin.version, pin });
-  const executableSha256 = runtime.status === 'current' ? runtime.record.files[config.interpreterPath] : null;
+  const runtimeState = runtime
+    ?? inspectPlatform({ oixDir, platform, version: pin.version, pin, depth: 'executables' });
+  const executableSha256 = runtimeState.status === 'current' ? runtimeState.record.files[config.interpreterPath] : null;
   const fingerprintPath = path.join(schemasDir, GENERATED_TYPES_FINGERPRINT);
   const outputsPresent = GENERATED_TYPES_REQUIRED_OUTPUTS.every((file) => fs.existsSync(path.join(schemasDir, file)));
   let recorded = null;
@@ -534,7 +740,7 @@ export function readGeneratedTypesState({ schemasDir, oixDir, platform = getPlat
   }
   const outputsSha256 = generatedTypesOutputDigest(schemasDir);
   const result = (status, reason) => ({ ...base, outputsSha256, status, reason });
-  if (runtime.status !== 'current') return result('stale', `generator runtime not current: ${runtime.reason}`);
+  if (runtimeState.status !== 'current') return result('stale', `generator runtime not current: ${runtimeState.reason}`);
   if (!recorded || typeof recorded !== 'object') return result('stale', 'no readable generated-types fingerprint');
   if (recorded.version !== pin.version) return result('stale', `generated for ${recorded.version}`);
   if (recorded.platform !== platform) return result('stale', `generated on ${recorded.platform}`);
@@ -546,7 +752,8 @@ export function readGeneratedTypesState({ schemasDir, oixDir, platform = getPlat
 /**
  * Make the generated protocol types correspond to the verified pinned runtime.
  * A runtime that fails provenance is re-fetched through `download` (fresh
- * staging) or refused; cached outputs are reused only when current.
+ * staging) or refused; cached outputs are reused only when current. The
+ * executable is hashed again immediately before it runs.
  */
 export function ensureGeneratedTypes({
   oixDir,
@@ -561,31 +768,35 @@ export function ensureGeneratedTypes({
   if (!config) {
     throw new Error(`No OIX runtime available for platform: ${platform}`);
   }
-  let runtime = inspectPlatform({ oixDir, platform, version: pin.version, pin });
+  refuseHostManaged(oixDir, 'generate protocol types');
+  let runtime = inspectPlatform({ oixDir, platform, version: pin.version, pin, depth: 'executables' });
   if (runtime.status !== 'current') {
     if (!download) {
       throw new Error(`Refusing to generate protocol types: OIX ${platform} is not current (${runtime.reason})`);
     }
     log(`OIX ${platform} is not current (${runtime.reason}); downloading the pinned runtime...`);
     download();
-    runtime = inspectPlatform({ oixDir, platform, version: pin.version, pin });
+    runtime = inspectPlatform({ oixDir, platform, version: pin.version, pin, depth: 'executables' });
     if (runtime.status !== 'current') {
       throw new Error(`Refusing to generate protocol types: OIX ${platform} is not current (${runtime.reason})`);
     }
   }
-  const state = readGeneratedTypesState({ schemasDir, oixDir, platform, pin });
+  const state = readGeneratedTypesState({ schemasDir, oixDir, platform, pin, runtime });
   if (state.status === 'current') {
     return { generated: false, state };
   }
   const executable = path.join(oixDir, platform, config.interpreterPath);
+  const executableSha256 = runtime.record.files[config.interpreterPath];
+  if (fileSha256Uncached(executable) !== executableSha256) {
+    throw new Error(`Refusing to run ${executable}: it no longer matches its provenance record`);
+  }
   log(`Generating codex app-server protocol types from the verified ${platform} interpreter (${state.reason})...`);
   generate(executable);
   const missing = GENERATED_TYPES_REQUIRED_OUTPUTS.filter((file) => !fs.existsSync(path.join(schemasDir, file)));
   if (missing.length > 0) {
     throw new Error(`Failed to generate codex protocol types: missing ${missing.join(', ')}`);
   }
-  const executableSha256 = runtime.record.files[config.interpreterPath];
-  if (fileSha256(executable) !== executableSha256) {
+  if (fileSha256Uncached(executable) !== executableSha256) {
     throw new Error(`OIX ${platform} interpreter changed during generation`);
   }
   writeFileAtomic(path.join(schemasDir, GENERATED_TYPES_FINGERPRINT), `${JSON.stringify({
@@ -594,7 +805,7 @@ export function ensureGeneratedTypes({
     executableSha256,
     outputsSha256: generatedTypesOutputDigest(schemasDir),
   }, null, 2)}\n`);
-  return { generated: true, state: readGeneratedTypesState({ schemasDir, oixDir, platform, pin }) };
+  return { generated: true, state: readGeneratedTypesState({ schemasDir, oixDir, platform, pin, runtime }) };
 }
 
 export function formatGeneratedTypesState(state) {
@@ -620,7 +831,13 @@ async function main() {
     requestedPlatform,
     verify,
     allowUnpinned,
+    oixDir: explicitOixDir,
   } = parseArgs(process.argv.slice(2));
+
+  if (explicitOixDir && !verify) {
+    console.error('--oix-dir is read-only: it is accepted only with --verify. download-oix writes only to this checkout\'s resources/oix.');
+    process.exit(1);
+  }
 
   if (verify) {
     let platforms;
@@ -632,13 +849,22 @@ async function main() {
       console.error(error instanceof Error ? error.message : String(error));
       process.exit(1);
     }
-    const result = verifyRuntime({ oixDir: OIX_DIR, platforms });
+    const oixDir = explicitOixDir ? path.resolve(explicitOixDir) : OIX_DIR;
+    const result = verifyRuntime({ oixDir, platforms });
     console.log(formatVerifyReport(result));
-    const typesState = readGeneratedTypesState({ schemasDir: SCHEMAS_DIR, oixDir: OIX_DIR });
-    console.log(formatGeneratedTypesState(typesState));
-    // Missing generated types are not a pin mismatch; types generated from
-    // anything but the verified pinned executable are.
-    process.exit(result.ok && typesState.status !== 'stale' ? 0 : 1);
+    if (!result.comparable) {
+      // Not a pass and not a mismatch: the tree is outside what the pin describes.
+      process.exit(3);
+    }
+    let typesOk = true;
+    if (!explicitOixDir) {
+      const typesState = readGeneratedTypesState({ schemasDir: SCHEMAS_DIR, oixDir });
+      console.log(formatGeneratedTypesState(typesState));
+      // Missing generated types are not a pin mismatch; types generated from
+      // anything but the verified pinned executable are.
+      typesOk = typesState.status !== 'stale';
+    }
+    process.exit(result.ok && typesOk ? 0 : 1);
   }
 
   let platformKeysToDownload;
@@ -670,7 +896,7 @@ async function main() {
   // so we generate them from the current host's interpreter, once it is verified.
   const localPlatform = getPlatformKey();
   if (OIX_PLATFORMS[localPlatform]
-    && inspectPlatform({ oixDir: OIX_DIR, platform: localPlatform }).status === 'current') {
+    && inspectPlatform({ oixDir: OIX_DIR, platform: localPlatform, depth: 'executables' }).status === 'current') {
     const { generated } = ensureGeneratedTypes({
       oixDir: OIX_DIR,
       schemasDir: SCHEMAS_DIR,

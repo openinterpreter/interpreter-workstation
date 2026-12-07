@@ -1,6 +1,6 @@
 import { afterEach, describe, test } from "bun:test";
 import assert from "node:assert/strict";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -63,6 +63,7 @@ function buildFakeRelease(root: string, version: string, platforms: string[]): R
     }
     fs.writeFileSync(path.join(pkg, "codex-path", `rg${exe}`), `rg ${version}`);
     fs.writeFileSync(path.join(pkg, "codex-resources", "zsh", "bin", "zsh"), `zsh ${version}`);
+    fs.writeFileSync(path.join(pkg, "codex-resources", "README.txt"), `notes ${version}`);
     fs.writeFileSync(
       path.join(pkg, "codex-package.json"),
       JSON.stringify({ version: version.replace(/^rust-v/, ""), target: targetOf(platform) }),
@@ -101,6 +102,16 @@ function writeStalePlatform(oixDir: string, platform: string) {
   fs.mkdirSync(path.join(dir, "bin"), { recursive: true });
   fs.writeFileSync(path.join(dir, "bin", "interpreter"), binaryBytes(OLD_VERSION, platform, "interpreter"));
   fs.writeFileSync(path.join(dir, "codex-package.json"), JSON.stringify({ version: "0.0.69" }));
+}
+
+/** The previous directory is untouched, not current, and nothing claims the new version. */
+function assertPreviousKeptUnlabelled(oixDir: string, platform: string, pin: { version: string; archiveSha256: Record<string, string> }) {
+  assert.match(readBinary(oixDir, platform), /0\.0\.69/);
+  assert.equal(fs.existsSync(path.join(oixDir, platform, downloadOix.PROVENANCE_FILE)), false);
+  assert.equal(downloadOix.inspectPlatform({ oixDir, platform, version: NEW_VERSION, pin }).status, "stale");
+  assert.equal(fs.existsSync(path.join(oixDir, "VERSION")), false);
+  assert.equal(fs.existsSync(path.join(oixDir, ".tmp")), false);
+  assert.equal(fs.existsSync(path.join(oixDir, downloadOix.LOCK_FILE)), false);
 }
 
 describe("download-oix per-target provenance (injected fetch)", () => {
@@ -214,9 +225,182 @@ describe("download-oix per-target provenance (injected fetch)", () => {
       () => downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet }),
       /does not match the committed pin/,
     );
-    assert.equal(fs.existsSync(path.join(oixDir, A)), false);
-    assert.equal(fs.existsSync(path.join(oixDir, "VERSION")), false);
-    assert.equal(fs.existsSync(path.join(oixDir, ".tmp", A)), false);
+    assertPreviousKeptUnlabelled(oixDir, A, pin);
+  });
+
+  test("download failure with a pre-existing stale directory keeps it, unlabelled", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    writeStalePlatform(oixDir, A);
+    fs.writeFileSync(path.join(oixDir, "VERSION"), NEW_VERSION);
+    let calls = 0;
+    const fetchAsset = (version: string, asset: string, destinationDir: string) => {
+      calls += 1;
+      if (calls === 2) throw new Error("HTTP 502 while downloading");
+      fs.copyFileSync(path.join(releases, version, asset), path.join(destinationDir, asset));
+    };
+
+    assert.throws(
+      () => downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet }),
+      /HTTP 502/,
+    );
+    assertPreviousKeptUnlabelled(oixDir, A, pin);
+  });
+
+  test("a binary that lost its executable bit is not current", () => {
+    if (process.platform === "win32") return;
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    const { fetchAsset } = fakeFetch(releases);
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+    const state = downloadOix.inspectPlatform({ oixDir, platform: A, version: NEW_VERSION, pin });
+    assert.ok(state.record.executables.includes("bin/interpreter"));
+    assert.ok(!state.record.executables.includes("codex-resources/README.txt"));
+    fs.chmodSync(path.join(oixDir, A, "bin", "interpreter"), 0o644);
+
+    for (const depth of ["full", "executables"]) {
+      const after = downloadOix.inspectPlatform({ oixDir, platform: A, version: NEW_VERSION, pin, depth });
+      assert.equal(after.status, "stale");
+      assert.match(after.reason, /bin\/interpreter is not executable/);
+    }
+  });
+
+  test("the typecheck depth hashes executables; full depth also catches other files", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    const { fetchAsset } = fakeFetch(releases);
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+    fs.writeFileSync(path.join(oixDir, A, "codex-resources", "README.txt"), "edited notes");
+
+    assert.equal(downloadOix.inspectPlatform({ oixDir, platform: A, version: NEW_VERSION, pin, depth: "executables" }).status, "current");
+    assert.equal(downloadOix.inspectPlatform({ oixDir, platform: A, version: NEW_VERSION, pin, depth: "full" }).status, "stale");
+    fs.writeFileSync(path.join(oixDir, A, "bin", "i"), "edited");
+    assert.equal(downloadOix.inspectPlatform({ oixDir, platform: A, version: NEW_VERSION, pin, depth: "executables" }).status, "stale");
+  });
+
+  test("an overlapping run fails cleanly while another holds the lock; a dead holder is taken over", () => {
+    if (process.platform === "win32") return;
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    writeStalePlatform(oixDir, A);
+    const { calls, fetchAsset } = fakeFetch(releases);
+    const holder = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      fs.writeFileSync(
+        path.join(oixDir, downloadOix.LOCK_FILE),
+        JSON.stringify({ pid: holder.pid, host: os.hostname(), started: "now" }),
+      );
+      assert.throws(
+        () => downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet }),
+        /Another download-oix run holds/,
+      );
+      assert.deepEqual(calls, []);
+      assert.match(readBinary(oixDir, A), /0\.0\.69/);
+    } finally {
+      holder.kill();
+    }
+    const dead = spawnSync("true");
+    fs.writeFileSync(
+      path.join(oixDir, downloadOix.LOCK_FILE),
+      JSON.stringify({ pid: dead.pid, host: os.hostname(), started: "earlier" }),
+    );
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+    assert.match(readBinary(oixDir, A), /0\.0\.70/);
+    assert.equal(fs.existsSync(path.join(oixDir, downloadOix.LOCK_FILE)), false);
+  });
+
+  test("host-managed trees are refused for writes and reported as not comparable", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    const { calls, fetchAsset } = fakeFetch(releases);
+    const services = tempDir("services");
+    const cases: Array<[string, (release: string, oixDir: string) => void]> = [
+      ["prepared", (release) => fs.writeFileSync(path.join(release, ".blue-workstation-archive-sha256"), "x\n")],
+      ["installed", (release) => fs.writeFileSync(path.join(release, ".blue-workstation-revision"), "x\n")],
+      ["hand-replaced", (_release, oixDir) => fs.writeFileSync(path.join(oixDir, A, "SOURCE-BUILT-RUNTIME.txt"), "built\n")],
+    ];
+    for (const [label, mark] of cases) {
+      const release = path.join(services, label === "installed" ? "workstation-release-abc" : `release-${label}`);
+      const oixDir = path.join(release, "resources", "oix");
+      writeStalePlatform(oixDir, A);
+      fs.mkdirSync(path.join(oixDir, A, "bundled-0.0.70-original"));
+      fs.writeFileSync(path.join(oixDir, A, "bundled-0.0.70-original", "interpreter"), "original");
+      mark(release, oixDir);
+      assert.ok(downloadOix.hostManagedReason(oixDir), label);
+      assert.throws(
+        () => downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet }),
+        /host-managed runtime/,
+        label,
+      );
+      assert.throws(
+        () => downloadOix.ensureGeneratedTypes({
+          oixDir, schemasDir: path.join(release, "types"), platform: A, pin,
+          generate: () => { throw new Error("must not generate"); }, download: () => { throw new Error("must not download"); },
+          log: quiet,
+        }),
+        /host-managed runtime/,
+        label,
+      );
+      const verified = downloadOix.verifyRuntime({ oixDir, pin });
+      assert.equal(verified.comparable, false);
+      assert.match(downloadOix.formatVerifyReport(verified), /host-managed runtime: not compared with the pin/);
+      assert.equal(fs.readFileSync(path.join(oixDir, A, "bundled-0.0.70-original", "interpreter"), "utf8"), "original");
+      assert.match(readBinary(oixDir, A), /0\.0\.69/);
+    }
+    assert.deepEqual(calls, []);
+
+    // A release still being prepared has only the revision marker, outside a
+    // workstation-release-* directory: host-prepare runs the downloader there.
+    const candidate = path.join(services, ".workstation-stage-x", "extracted", "workstation");
+    fs.mkdirSync(candidate, { recursive: true });
+    fs.writeFileSync(path.join(candidate, ".blue-workstation-revision"), "x\n");
+    const candidateOix = path.join(candidate, "resources", "oix");
+    downloadOix.syncRuntime({ oixDir: candidateOix, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
+    assert.equal(downloadOix.verifyRuntime({ oixDir: candidateOix, pin }).ok, true);
+  });
+
+  test("verify on packaged output reports signed output as not comparable", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [B, A]));
+    const oixDir = path.join(tempDir("oix"), "oix");
+    const { fetchAsset } = fakeFetch(releases);
+    downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [B, A], pin, fetchAsset, log: quiet });
+    // electron-builder copies resources/oix/<platform> to Contents/Resources/oix.
+    const packaged = path.join(tempDir("app"), "Contents", "Resources", "oix");
+    fs.cpSync(path.join(oixDir, B), packaged, { recursive: true });
+    fs.appendFileSync(path.join(packaged, "bin", "interpreter"), "\n# code signature\n");
+
+    const result = downloadOix.verifyRuntime({ oixDir: packaged, pin });
+    assert.equal(result.ok, false);
+    assert.equal(result.comparable, false);
+    assert.match(downloadOix.formatVerifyReport(result), /signed output: not comparable to archive digests/);
+
+    const linuxPackaged = path.join(tempDir("app"), "resources", "oix");
+    fs.cpSync(path.join(oixDir, A), linuxPackaged, { recursive: true });
+    assert.match(downloadOix.formatVerifyReport(downloadOix.verifyRuntime({ oixDir: linuxPackaged, pin })), /packaged output: not comparable/);
+  });
+
+  test("--allow-unpinned is refused in CI", () => {
+    const releases = tempDir("rel");
+    const pin = pinFor(NEW_VERSION, buildFakeRelease(releases, NEW_VERSION, [A]));
+    buildFakeRelease(releases, OLD_VERSION, [A]);
+    const oixDir = path.join(tempDir("oix"), "oix");
+    const { fetchAsset } = fakeFetch(releases);
+    assert.throws(
+      () => downloadOix.syncRuntime({
+        oixDir, version: OLD_VERSION, platforms: [A], pin, fetchAsset, allowUnpinned: true, env: { CI: "true" }, log: quiet,
+      }),
+      /local-only and refused in CI/,
+    );
+    const result = downloadOix.syncRuntime({
+      oixDir, version: OLD_VERSION, platforms: [A], pin, fetchAsset, allowUnpinned: true, env: {}, log: quiet,
+    });
+    assert.deepEqual(result.fetched, [A]);
+    assert.equal(downloadOix.verifyRuntime({ oixDir, pin }).ok, false);
   });
 
   test("interrupted extraction left in staging: the next run starts from empty staging", () => {
@@ -227,13 +411,14 @@ describe("download-oix per-target provenance (injected fetch)", () => {
     fs.mkdirSync(path.join(leftover, "bin"), { recursive: true });
     fs.writeFileSync(path.join(leftover, "bin", "planted"), "half-extracted");
     fs.writeFileSync(path.join(leftover, "bin", "interpreter"), "half-extracted");
+    fs.mkdirSync(path.join(oixDir, ".tmp", `${A}.99999-dead`, "install"), { recursive: true });
     const { fetchAsset } = fakeFetch(releases);
 
     downloadOix.syncRuntime({ oixDir, version: NEW_VERSION, platforms: [A], pin, fetchAsset, log: quiet });
 
     assert.equal(fs.existsSync(path.join(oixDir, A, "bin", "planted")), false);
     assert.match(readBinary(oixDir, A), /0\.0\.70/);
-    assert.equal(fs.existsSync(path.join(oixDir, ".tmp", A)), false);
+    assert.equal(fs.existsSync(path.join(oixDir, ".tmp")), false);
   });
 
   test("a single-platform run touches only that platform", () => {
@@ -333,19 +518,19 @@ describe.skipIf(process.platform === "win32")("download-oix CLI against stale pe
     return { root, oixDir: path.join(root, "resources", "oix"), run };
   }
 
-  function assertStaleNotShipped(oixDir: string, status: number | null) {
-    const binary = path.join(oixDir, platform, "bin", "interpreter");
-    const stillStale = fs.existsSync(binary) && fs.readFileSync(binary, "utf8").includes("0.0.69");
-    assert.equal(stillStale, false, "stale per-platform bytes were kept");
-    assert.notEqual(status, 0, "fake bytes that differ from the committed pin must fail closed");
+  // Fake bytes never match the committed pin, so the run must fail closed and
+  // leave the stale bytes unlabelled: no VERSION naming the pin, no record.
+  function assertStaleNotLabelled(oixDir: string, status: number | null) {
+    assert.notEqual(status, 0, "stale per-platform bytes were accepted as the pin");
+    assert.equal(fs.existsSync(path.join(oixDir, "VERSION")), false, "stale per-platform bytes were labelled as the pin");
+    assert.equal(fs.existsSync(path.join(oixDir, platform, downloadOix.PROVENANCE_FILE)), false);
   }
 
   test("missing global VERSION with stale per-platform bytes", () => {
     const { oixDir, run } = cliRoot();
     writeStalePlatform(oixDir, platform);
     const result = run("--platform", platform);
-    assertStaleNotShipped(oixDir, result.status);
-    assert.equal(fs.existsSync(path.join(oixDir, "VERSION")), false);
+    assertStaleNotLabelled(oixDir, result.status);
   });
 
   test("global VERSION says the new pin with stale per-platform bytes", () => {
@@ -353,8 +538,7 @@ describe.skipIf(process.platform === "win32")("download-oix CLI against stale pe
     writeStalePlatform(oixDir, platform);
     fs.writeFileSync(path.join(oixDir, "VERSION"), NEW_VERSION);
     const result = run("--platform", platform);
-    assertStaleNotShipped(oixDir, result.status);
-    assert.equal(fs.existsSync(path.join(oixDir, "VERSION")), false);
+    assertStaleNotLabelled(oixDir, result.status);
   });
 
   test("archive matching the downloaded SHA256SUMS but not the committed pin fails closed", () => {
@@ -363,6 +547,28 @@ describe.skipIf(process.platform === "win32")("download-oix CLI against stale pe
     assert.notEqual(result.status, 0);
     assert.equal(fs.existsSync(path.join(oixDir, platform)), false);
     assert.equal(fs.existsSync(path.join(oixDir, "VERSION")), false);
+  });
+
+  test("refuses to modify an installed host release, and --verify reports it as host-managed", () => {
+    const { root, oixDir, run } = cliRoot();
+    writeStalePlatform(oixDir, platform);
+    fs.writeFileSync(path.join(oixDir, platform, "SOURCE-BUILT-RUNTIME.txt"), "built locally\n");
+    const result = run("--platform", platform);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /host-managed runtime/);
+    assert.equal(fs.existsSync(path.join(root, "fetch.log")), false);
+    assert.match(readBinary(oixDir, platform), /0\.0\.69/);
+    const verified = run("--verify");
+    assert.equal(verified.status, 3);
+    assert.match(verified.stdout, /host-managed runtime: not compared with the pin/);
+  });
+
+  test("--oix-dir is accepted only for --verify", () => {
+    const { root, run } = cliRoot();
+    const result = run("--platform", platform, "--oix-dir", path.join(root, "elsewhere"));
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /--oix-dir is read-only/);
+    assert.equal(fs.existsSync(path.join(root, "elsewhere")), false);
   });
 
   test("--verify reads back without network and fails on stale bytes", () => {
