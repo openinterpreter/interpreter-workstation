@@ -8,7 +8,7 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
-import { writeFileNoFollowAsync } from '../utils/workspacePathValidation';
+import { writeFileNoFollow } from '../utils/workspacePathValidation';
 import { thumbnailService, type ThumbnailResult } from '../thumbnailService';
 import { detectRunnableProject } from '../utils/runnableProjects';
 import { normalizeFileUrlPathname } from '../utils/fileUrlPathname';
@@ -354,7 +354,8 @@ export async function createBookmark(
     const content = `[InternetShortcut]\nURL=${url}\n`;
     // Overwrites an existing bookmark file of the same name, but never writes
     // through a symlink in its place.
-    await writeFileNoFollowAsync(filePath, content);
+    // destFolder is a validated real directory; protect the final component.
+    await writeFileNoFollow(filePath, content, { workspace: null });
     invalidateVaultIndex(getCurrentWorkspace());
     return { success: true, path: filePath };
   } catch (error: any) {

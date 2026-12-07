@@ -21,7 +21,7 @@ import { emitEvent } from './ipcBridge';
 import { IPC_CHANNELS } from '../../electron/ipc/registry';
 import { approvalManager } from '../approvalManager';
 import { getCurrentWorkspace } from './workspace';
-import { resolveWritablePathInWorkspace, writeFileNoFollow, writeFileNoFollowAsync } from './workspacePathValidation';
+import { resolveWritablePathInWorkspace, writeFileNoFollow } from './workspacePathValidation';
 import { getInterpreterAppDataDir } from '../configStore';
 
 function getWorkstationDir(): string {
@@ -839,11 +839,11 @@ class CheckpointManager {
           if (workspace) {
             // Write the validated real path without following a symlink
             // swapped into its final component.
-            writeFileNoFollow(validatedPath, workspace, await fs.readFile(sourcePath));
+            await writeFileNoFollow(validatedPath, await fs.readFile(sourcePath), { workspace });
           } else {
             // No workspace boundary to check, but still never write through a
             // symlink at the final component.
-            await writeFileNoFollowAsync(originalPath, await fs.readFile(sourcePath));
+            await writeFileNoFollow(originalPath, await fs.readFile(sourcePath), { workspace: null });
           }
           restored.push(originalPath);
           console.log(`[CheckpointManager] Restored: ${sourcePath} -> ${originalPath}`);

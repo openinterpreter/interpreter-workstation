@@ -207,4 +207,13 @@ describe('browser workspace file handlers', () => {
       expect(await readFile(join(workspace, 'inside.md'), 'utf8')).toBe('inside');
     });
   });
+
+  test('files.write round-trips a new file, a shorter overwrite and a nested new directory', async () => {
+    const { workspace } = await fixture();
+    await writeWorkspaceTextFile('save.md', 'first long content');
+    await writeWorkspaceTextFile('save.md', 'short');
+    expect(await readFile(join(workspace, 'save.md'), 'utf8')).toBe('short');
+    await writeWorkspaceTextFile('fresh/deeper/note.md', 'nested');
+    expect(await readFile(join(workspace, 'fresh', 'deeper', 'note.md'), 'utf8')).toBe('nested');
+  });
 });

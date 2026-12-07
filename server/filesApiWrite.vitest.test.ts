@@ -1,12 +1,13 @@
 // PUT /api/files on the production app: a symlink inside the workspace never
 // carries a write outside it (dangling or not, as the file or as a parent).
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import { http as mockHttp, passthrough } from 'msw';
 import { server as mockServer } from '../tests/setup/msw-server';
+import { setWriteFileNoFollowTestHooks } from './utils/workspacePathValidation';
 
 const sandbox = mkdtempSync(path.join(tmpdir(), 'files-api-write-'));
 const workspace = path.join(sandbox, 'workspace');
@@ -27,9 +28,13 @@ beforeAll(async () => {
   process.env.HOME = path.join(sandbox, 'home');
   process.env.WORKSTATION_EXPLICIT_WORKSPACE = workspace;
   process.env.INTERPRETER_DISABLE_FILE_WATCHER = '1';
-  mockServer.use(mockHttp.all(/^http:\/\/127\.0\.0\.1:\d+\//, () => passthrough()));
   ({ app } = await import('./server'));
 }, 180_000);
+
+// The suite resets request handlers after each test; loopback stays real.
+beforeEach(() => {
+  mockServer.use(mockHttp.all(/^http:\/\/127\.0\.0\.1:\d+\//, () => passthrough()));
+});
 
 afterAll(() => {
   process.env = savedEnv;
@@ -66,5 +71,38 @@ describe('PUT /api/files and symlinks', () => {
     expect(readFileSync(path.join(workspace, 'dir', 'sub', 'new.txt'), 'utf8')).toBe('nested');
     expect((await put('inside.txt', 'replaced')).status).toBe(200);
     expect(readFileSync(path.join(workspace, 'inside.txt'), 'utf8')).toBe('replaced');
+  });
+});
+
+describe('PUT /api/files editor saves', () => {
+  test('round-trips a new file, a shorter overwrite and a nested new directory', async () => {
+    expect((await put('save.md', 'first long content')).status).toBe(200);
+    expect(readFileSync(path.join(workspace, 'save.md'), 'utf8')).toBe('first long content');
+    expect((await put('save.md', 'short')).status).toBe(200);
+    expect(readFileSync(path.join(workspace, 'save.md'), 'utf8')).toBe('short');
+    expect((await put('fresh%2Fdeeper%2Fnote.md', 'nested')).status).toBe(200);
+    expect(readFileSync(path.join(workspace, 'fresh', 'deeper', 'note.md'), 'utf8')).toBe('nested');
+  });
+
+  test('another request is served while a write is pending', async () => {
+    let reached!: () => void;
+    const writePending = new Promise<void>((resolve) => { reached = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    setWriteFileNoFollowTestHooks({ beforeWrite: async () => { reached(); await held; } });
+    try {
+      const pendingWrite = put('held.md', 'held-content').then((response) => response);
+      await writePending;
+      const other = await request(app).get('/api/approvals');
+      expect(other.status).toBe(200);
+      expect(existsSync(path.join(workspace, 'held.md'))).toBe(true);
+      expect(readFileSync(path.join(workspace, 'held.md'), 'utf8')).toBe('');
+      release();
+      expect((await pendingWrite).status).toBe(200);
+      expect(readFileSync(path.join(workspace, 'held.md'), 'utf8')).toBe('held-content');
+    } finally {
+      setWriteFileNoFollowTestHooks(null);
+      release();
+    }
   });
 });

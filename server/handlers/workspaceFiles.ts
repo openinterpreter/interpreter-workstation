@@ -112,7 +112,7 @@ export async function writeWorkspaceTextFile(inputPath: string, content: string)
   try {
     // Writes the real target (an inside alias writes its inside file) and
     // never follows a symlink swapped into the final component after the check.
-    writeFileNoFollow(target, workspace, content);
+    await writeFileNoFollow(target, content, { workspace });
   } catch (error) {
     if (error instanceof WorkspaceWriteRefusedError) {
       throw new WorkspaceFileAccessError('File access is outside the configured workspace.');

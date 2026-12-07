@@ -1,17 +1,12 @@
 import {
-  closeSync,
   constants,
-  fstatSync,
-  ftruncateSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readlinkSync,
   realpathSync,
   unlinkSync,
-  writeSync,
 } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
+import { open, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 
 function isWithin(rootPath: string, candidatePath: string): boolean {
@@ -179,38 +174,70 @@ function ensureDirectoryInside(realWorkspace: string, realDirectory: string): vo
   }
 }
 
+/** Test seams: awaited between the existence check and the open, and after
+ * the parent re-check just before the content is written. */
+export interface WriteFileNoFollowHooks {
+  beforeOpen?: () => void | Promise<void>;
+  beforeWrite?: () => void | Promise<void>;
+}
+
+let defaultHooks: WriteFileNoFollowHooks = {};
+
+/** Test-only: hooks used when a caller passes none (request-path tests). */
+export function setWriteFileNoFollowTestHooks(hooks: WriteFileNoFollowHooks | null): void {
+  defaultHooks = hooks ?? {};
+}
+
+export type WriteFileNoFollowOptions = {
+  /**
+   * The workspace boundary. With a workspace, containment is checked, missing
+   * parents are created below the validated real parent and the parent is
+   * re-checked after the open. `null` means no boundary exists (checkpoint
+   * restore with no workspace set, or a caller that already resolved a real
+   * parent): only the final component is protected and no directory is made.
+   */
+  workspace: string | null;
+  hooks?: WriteFileNoFollowHooks;
+};
+
 /**
  * Write `data` to `realTarget` (a path returned by
- * resolveWritablePathInWorkspace).
+ * resolveWritablePathInWorkspace, or a real path for `workspace: null`).
  *
  * - The containment check runs first; missing parents are then created below
- *   the validated real parent only.
+ *   the validated real parent only, one level at a time.
  * - The final component is opened with O_NOFOLLOW (lstat immediately before
  *   the open where the flag is unavailable, i.e. Windows), so a symlink
- *   swapped in after the check is refused instead of followed.
+ *   swapped in after the check is refused instead of followed. An absent file
+ *   is created exclusively (O_EXCL; EEXIST refuses), the only proof that the
+ *   file is ours; an existing file is opened without O_CREAT.
  * - After the open, the parent is resolved again; if it changed, the write is
- *   refused before any byte is written and a file this call created is
- *   removed.
+ *   refused before any byte is written. Only a file this call created
+ *   exclusively is removed; an existing file is never truncated or removed.
+ * - Truncation and the content write happen only after that re-check, through
+ *   the opened handle, asynchronously.
+ *
+ * Synchronous steps are metadata only and bounded by the path depth (lstat,
+ * realpath, readlink, mkdir of missing levels); the open, stat of the handle,
+ * truncate, write and close are asynchronous.
  *
  * Residual risk: a process that can already write inside the workspace could
  * swap a parent directory for a link between the open and the re-check; the
  * re-check refuses the write, but an empty file may briefly exist there.
  */
-/** Test seam: runs between the existence check and the open. */
-export interface WriteFileNoFollowHooks {
-  beforeOpen?: () => void;
-}
-
-export function writeFileNoFollow(
+export async function writeFileNoFollow(
   realTarget: string,
-  workspacePath: string,
   data: string | Uint8Array,
-  hooks: WriteFileNoFollowHooks = {},
-): void {
-  const realWorkspace = realWorkspaceOf(workspacePath);
+  options: WriteFileNoFollowOptions,
+): Promise<void> {
+  const hooks = options.hooks ?? defaultHooks;
   const parent = dirname(realTarget);
-  if (!realWorkspace || !isWithin(realWorkspace, parent) || realTarget === realWorkspace) refuse();
-  ensureDirectoryInside(realWorkspace, parent);
+  const bounded = options.workspace !== null;
+  if (bounded) {
+    const realWorkspace = realWorkspaceOf(options.workspace!);
+    if (!realWorkspace || !isWithin(realWorkspace, parent) || realTarget === realWorkspace) refuse();
+    ensureDirectoryInside(realWorkspace, parent);
+  }
 
   let existed = true;
   try {
@@ -220,65 +247,45 @@ export function writeFileNoFollow(
     existed = false;
   }
 
-  hooks.beforeOpen?.();
-  // An absent file is created exclusively: that is the only proof that the
-  // file opened is ours. An existing file is opened without O_CREAT.
+  await hooks.beforeOpen?.();
   const flags = existed
     ? constants.O_WRONLY | NO_FOLLOW
     : constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
-  let fd: number;
+  let handle: FileHandle;
   try {
-    fd = openSync(realTarget, flags, 0o666);
+    handle = await open(realTarget, flags, 0o666);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ELOOP' || code === 'EEXIST' || code === 'ENOENT') refuse();
     throw error;
   }
   try {
-    let parentNow: string | null = null;
-    try {
-      parentNow = realpathSync(parent);
-    } catch {
-      parentNow = null;
-    }
-    if (parentNow !== parent) {
-      // Nothing has been written yet. Only a file this call created
-      // exclusively is removed; an existing file is never touched.
-      if (!existed) {
-        try {
-          const opened = fstatSync(fd);
-          const atPath = lstatSync(realTarget);
-          if (opened.ino === atPath.ino && opened.dev === atPath.dev) unlinkSync(realTarget);
-        } catch {
-          // Nothing provably ours to remove.
-        }
+    if (bounded) {
+      let parentNow: string | null = null;
+      try {
+        parentNow = realpathSync(parent);
+      } catch {
+        parentNow = null;
       }
-      refuse();
+      if (parentNow !== parent) {
+        // Nothing has been written yet. Only a file this call created
+        // exclusively is removed; an existing file is never touched.
+        if (!existed) {
+          try {
+            const opened = await handle.stat();
+            const atPath = lstatSync(realTarget);
+            if (opened.ino === atPath.ino && opened.dev === atPath.dev) unlinkSync(realTarget);
+          } catch {
+            // Nothing provably ours to remove.
+          }
+        }
+        refuse();
+      }
     }
-    const buffer = typeof data === 'string' ? Buffer.from(data, 'utf-8') : data;
-    // Truncate through the descriptor: the file opened is the file written.
-    ftruncateSync(fd, 0);
-    let offset = 0;
-    while (offset < buffer.byteLength) {
-      offset += writeSync(fd, buffer, offset, buffer.byteLength - offset);
-    }
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/**
- * Create or replace `filePath` without following a symlink at its final
- * component (O_NOFOLLOW; lstat immediately before the open where the flag is
- * unavailable). For writes that have no workspace boundary to check.
- */
-export async function writeFileNoFollowAsync(filePath: string, content: string | Uint8Array): Promise<void> {
-  if (!NO_FOLLOW && await lstat(filePath).then((stats) => stats.isSymbolicLink(), () => false)) {
-    throw new Error('Refusing to write through a symbolic link.');
-  }
-  const handle = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | NO_FOLLOW, 0o666);
-  try {
-    await handle.writeFile(content);
+    await hooks.beforeWrite?.();
+    // Truncate through the handle: the file opened is the file written.
+    await handle.truncate(0);
+    await handle.writeFile(data);
   } finally {
     await handle.close();
   }

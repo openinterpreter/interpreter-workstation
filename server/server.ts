@@ -929,7 +929,7 @@ app.put('/api/files/:path(*)', async (req, res) => {
 
     // Creates missing parents below the validated real parent and opens the
     // final component without following a symlink swapped in after the check.
-    writeFileNoFollow(writeTarget, currentWorkspace, data);
+    await writeFileNoFollow(writeTarget, data, { workspace: currentWorkspace });
 
     res.json({ success: true });
   } catch (error: any) {
