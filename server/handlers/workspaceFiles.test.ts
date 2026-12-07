@@ -90,11 +90,25 @@ describe('browser workspace file handlers', () => {
       expect(await readFile(join(workspace, 'inside.md'), 'utf8')).toBe('existing');
     });
 
-    test('move and rename refuse a dangling outside symlink as destination', async () => {
+    test('move and rename onto a dangling outside symlink replace the link, never write outside', async () => {
       const { workspace, outside } = await fixture();
       await symlink(join(outside, 'moved.md'), join(workspace, 'dest-link.md'));
-      await expect(moveWorkspaceFile('inside.md', 'dest-link.md')).rejects.toThrow('outside');
-      await expect(renameWorkspaceFile('inside.md', 'dest-link.md')).rejects.toThrow('outside');
+      await symlink(join(outside, 'renamed.md'), join(workspace, 'rename-link.md'));
+      await writeFile(join(workspace, 'second.md'), 'second', 'utf8');
+      expect((await moveWorkspaceFile('inside.md', 'dest-link.md')).success).toBe(true);
+      expect((await renameWorkspaceFile('second.md', 'rename-link.md')).success).toBe(true);
+      expect(await readFile(join(workspace, 'dest-link.md'), 'utf8')).toBe('inside');
+      expect(await readFile(join(workspace, 'rename-link.md'), 'utf8')).toBe('second');
+      expect(existsSync(join(outside, 'moved.md'))).toBe(false);
+      expect(existsSync(join(outside, 'renamed.md'))).toBe(false);
+    });
+
+    test('move and rename refuse a destination whose directory is outside', async () => {
+      const { workspace, outside } = await fixture();
+      await symlink(outside, join(workspace, 'out-dir'));
+      await expect(moveWorkspaceFile('inside.md', 'out-dir/moved.md')).rejects.toThrow('outside');
+      await expect(renameWorkspaceFile('inside.md', '../x.md')).rejects.toThrow();
+      expect(existsSync(join(outside, 'moved.md'))).toBe(false);
       expect(await readFile(join(workspace, 'inside.md'), 'utf8')).toBe('inside');
     });
 
@@ -153,9 +167,35 @@ describe('browser workspace file handlers', () => {
       const { workspace } = await layouts();
       await moveWorkspaceFile('secret.md', 'docs/moved.md');
       expect(await readFile(join(workspace, 'a', 'b', 'moved.md'), 'utf8')).toBe('secret');
+      // The destination is the NAME note.md in ws/a/b: the link there is
+      // replaced itself; its target (ws/a/shared.md) is never written.
       const renamed = await renameWorkspaceFile('docs/moved.md', 'note.md');
       expect(renamed.success).toBe(true);
-      expect(await readFile(join(workspace, 'a', 'shared.md'), 'utf8')).toBe('secret');
+      expect((await lstat(join(workspace, 'a', 'b', 'note.md'))).isSymbolicLink()).toBe(false);
+      expect(await readFile(join(workspace, 'a', 'b', 'note.md'), 'utf8')).toBe('secret');
+      expect(existsSync(join(workspace, 'a', 'shared.md'))).toBe(false);
+    });
+
+    test('renaming onto a symlink name replaces the link, not its target', async () => {
+      const { workspace } = await fixture();
+      await writeFile(join(workspace, 'a.md'), 'from-a', 'utf8');
+      await writeFile(join(workspace, 'c.md'), 'c-content', 'utf8');
+      await symlink(join(workspace, 'c.md'), join(workspace, 'b.md'));
+      const result = await renameWorkspaceFile('a.md', 'b.md');
+      expect(result.success).toBe(true);
+      expect((await lstat(join(workspace, 'b.md'))).isSymbolicLink()).toBe(false);
+      expect(await readFile(join(workspace, 'b.md'), 'utf8')).toBe('from-a');
+      expect(await readFile(join(workspace, 'c.md'), 'utf8')).toBe('c-content');
+    });
+
+    test('moving or renaming a symlink moves the link itself', async () => {
+      const { workspace } = await fixture();
+      await symlink(join(workspace, 'inside.md'), join(workspace, 'lnk.md'));
+      expect((await moveWorkspaceFile('lnk.md', 'moved-lnk.md')).success).toBe(true);
+      expect((await lstat(join(workspace, 'moved-lnk.md'))).isSymbolicLink()).toBe(true);
+      expect((await renameWorkspaceFile('moved-lnk.md', 'renamed-lnk.md')).success).toBe(true);
+      expect((await lstat(join(workspace, 'renamed-lnk.md'))).isSymbolicLink()).toBe(true);
+      expect(await readFile(join(workspace, 'inside.md'), 'utf8')).toBe('inside');
     });
 
     test('trashing a symlink removes the link, never its target', async () => {

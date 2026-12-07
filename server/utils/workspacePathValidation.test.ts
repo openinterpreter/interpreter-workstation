@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -245,5 +245,46 @@ describe('writeFileNoFollow ordering', () => {
     symlinkSync(join(root, 'out'), join(workspace, 'new'));
     expect(() => writeFileNoFollow(target, workspace, 'x')).toThrow(WorkspaceWriteRefusedError);
     expect(existsSync(join(root, 'out', 'f.txt'))).toBe(false);
+  });
+});
+
+describe('writeFileNoFollow parent swap between check and open', () => {
+  function layout() {
+    const root = mkdtempSync(join(tmpdir(), 'ws-swap-'));
+    tempDirs.push(root);
+    const workspace = join(root, 'ws');
+    const out = join(root, 'out');
+    mkdirSync(join(workspace, 'pd'), { recursive: true });
+    mkdirSync(out);
+    const swap = () => {
+      renameSync(join(workspace, 'pd'), join(workspace, 'pd-old'));
+      symlinkSync(out, join(workspace, 'pd'));
+    };
+    return { workspace, out, swap };
+  }
+
+  it('an absent target landing on an existing outside file is refused and the file is intact', () => {
+    const { workspace, out, swap } = layout();
+    writeFileSync(join(out, 'victim.txt'), 'victim');
+    const target = resolveWritablePathInWorkspace(join(workspace, 'pd', 'victim.txt'), workspace)!;
+    expect(() => writeFileNoFollow(target, workspace, 'x', { beforeOpen: swap })).toThrow(WorkspaceWriteRefusedError);
+    expect(readFileSync(join(out, 'victim.txt'), 'utf8')).toBe('victim');
+  });
+
+  it('a file created exclusively through a swapped parent is removed and nothing is written', () => {
+    const { workspace, out, swap } = layout();
+    const target = resolveWritablePathInWorkspace(join(workspace, 'pd', 'new.txt'), workspace)!;
+    expect(() => writeFileNoFollow(target, workspace, 'x', { beforeOpen: swap })).toThrow(WorkspaceWriteRefusedError);
+    expect(existsSync(join(out, 'new.txt'))).toBe(false);
+  });
+
+  it('a pre-existing file is never deleted or changed on a parent mismatch', () => {
+    const { workspace, out, swap } = layout();
+    writeFileSync(join(workspace, 'pd', 'keep.txt'), 'inside-keep');
+    writeFileSync(join(out, 'keep.txt'), 'outside-keep');
+    const target = resolveWritablePathInWorkspace(join(workspace, 'pd', 'keep.txt'), workspace)!;
+    expect(() => writeFileNoFollow(target, workspace, 'x', { beforeOpen: swap })).toThrow(WorkspaceWriteRefusedError);
+    expect(readFileSync(join(out, 'keep.txt'), 'utf8')).toBe('outside-keep');
+    expect(readFileSync(join(workspace, 'pd-old', 'keep.txt'), 'utf8')).toBe('inside-keep');
   });
 });

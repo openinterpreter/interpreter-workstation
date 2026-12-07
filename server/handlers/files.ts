@@ -8,6 +8,7 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
+import { writeFileNoFollowAsync } from '../utils/workspacePathValidation';
 import { thumbnailService, type ThumbnailResult } from '../thumbnailService';
 import { detectRunnableProject } from '../utils/runnableProjects';
 import { normalizeFileUrlPathname } from '../utils/fileUrlPathname';
@@ -58,22 +59,6 @@ async function pathEntryExists(filePath: string): Promise<boolean> {
   return fs.lstat(filePath).then(() => true, () => false);
 }
 
-async function writeFileNoFollowAsync(filePath: string, content: string): Promise<void> {
-  if (!fsConstants.O_NOFOLLOW && await fs.lstat(filePath).then((stats) => stats.isSymbolicLink(), () => false)) {
-    throw new Error('Refusing to write through a symbolic link.');
-  }
-  const handle = await fs.open(
-    filePath,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0),
-    0o666,
-  );
-  try {
-    await handle.writeFile(content);
-  } finally {
-    await handle.close();
-  }
-}
-
 export async function moveFile(
   sourcePath: string,
   destPath: string,
@@ -84,7 +69,8 @@ export async function moveFile(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const workspacePath = getCurrentWorkspace();
-    const sourceStats = await fs.stat(sourcePath);
+    // lstat: a symlink source moves as the link itself.
+    const sourceStats = await fs.lstat(sourcePath);
     const updateReferences = options?.updateReferences !== false;
     const shouldPropagateVaultRename = Boolean(
       updateReferences

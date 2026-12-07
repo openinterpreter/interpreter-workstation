@@ -38,3 +38,14 @@ test('restore of a regular file inside the workspace still works', async () => {
   expect(result.success).toBe(true);
   expect(readFileSync(file, 'utf8')).toBe('before');
 });
+
+test('restore with no workspace set never writes through a symlink', async () => {
+  const file = path.join(workspace, 'noworkspace.md');
+  writeFileSync(file, 'original');
+  await checkpointManager.createBeforeCheckpoint('msg-noworkspace', [file], { force: true });
+  unlinkSync(file);
+  symlinkSync(path.join(outside, 'planted-nows.md'), file);
+  const result = await checkpointManager.restore('msg-noworkspace', 'before', undefined, { workspace: null });
+  expect(result.success).toBe(false);
+  expect(existsSync(path.join(outside, 'planted-nows.md'))).toBe(false);
+});

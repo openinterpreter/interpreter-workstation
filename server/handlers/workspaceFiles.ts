@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import {
   resolveEntryInWorkspace,
+  resolveEntryNameInWorkspace,
   resolveWritablePathInWorkspace,
   writeFileNoFollow,
   WorkspaceWriteRefusedError,
@@ -72,6 +73,19 @@ export function resolveWritableWorkspacePath(inputPath: string): string {
   return target;
 }
 
+/**
+ * A destination NAME in its validated real parent directory. An existing
+ * symlink at that name is replaced itself by a rename, never written through.
+ */
+function resolveWorkspaceDestination(inputPath: string): string {
+  const workspace = workspaceRoot();
+  const destination = resolveEntryNameInWorkspace(candidatePath(inputPath, workspace), workspace);
+  if (!destination) {
+    throw new WorkspaceFileAccessError('File access is outside the configured workspace.');
+  }
+  return destination;
+}
+
 /** The directory entry itself (a symlink is not followed), inside the workspace. */
 function resolveWorkspaceEntry(inputPath: string): string {
   const workspace = workspaceRoot();
@@ -140,23 +154,21 @@ export async function getWorkspaceFileThumbnails(paths: string[], size?: number)
   };
 }
 
+// Move and rename act on directory entries: the entry the user named moves
+// (a symlink moves as the link), and the destination is a name in a validated
+// real directory (an existing symlink there is replaced, not written through).
 export async function moveWorkspaceFile(sourcePath: string, destinationPath: string) {
   return moveFile(
-    resolveReadableWorkspacePath(sourcePath),
-    resolveWritableWorkspacePath(destinationPath),
+    resolveWorkspaceEntry(sourcePath),
+    resolveWorkspaceDestination(destinationPath),
   );
 }
 
 export async function renameWorkspaceFile(inputPath: string, newName: string) {
   validateLeafName(newName);
-  const sourcePath = resolveReadableWorkspacePath(inputPath);
-  const destination = resolveWritableWorkspacePath(path.join(path.dirname(sourcePath), newName));
-  if (destination === path.join(path.dirname(sourcePath), newName)) {
-    return renameFile(sourcePath, newName);
-  }
-  // The new name is a symlink: rename onto the validated real target.
-  const moved = await moveFile(sourcePath, destination);
-  return moved.success ? { ...moved, newPath: destination } : moved;
+  const sourcePath = resolveWorkspaceEntry(inputPath);
+  resolveWorkspaceDestination(path.join(path.dirname(sourcePath), newName));
+  return renameFile(sourcePath, newName);
 }
 
 export async function trashWorkspaceFile(inputPath: string) {

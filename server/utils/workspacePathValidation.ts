@@ -11,6 +11,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 
 function isWithin(rootPath: string, candidatePath: string): boolean {
@@ -120,6 +121,23 @@ export function resolveWritablePathInWorkspace(targetPath: string, workspacePath
  * Deleting or trashing this path removes the link, never its target.
  */
 export function resolveEntryInWorkspace(targetPath: string, workspacePath: string): string | null {
+  const entry = resolveEntryNameInWorkspace(targetPath, workspacePath);
+  if (!entry) return null;
+  try {
+    lstatSync(entry);
+  } catch {
+    return null;
+  }
+  return entry;
+}
+
+/**
+ * The NAME `targetPath` in its validated real parent directory (real parent +
+ * basename), whether or not an entry exists there. Used as the destination of
+ * move and rename: an existing symlink at that name is replaced itself, never
+ * written through.
+ */
+export function resolveEntryNameInWorkspace(targetPath: string, workspacePath: string): string | null {
   const realWorkspace = realWorkspaceOf(workspacePath);
   if (!realWorkspace) return null;
   const absolute = resolve(targetPath);
@@ -127,13 +145,7 @@ export function resolveEntryInWorkspace(targetPath: string, workspacePath: strin
   if (!name || name === '.' || name === '..') return null;
   const parent = resolveWriteTarget(dirname(absolute));
   if (!parent || !isWithin(realWorkspace, parent)) return null;
-  const entry = join(parent, name);
-  try {
-    lstatSync(entry);
-  } catch {
-    return null;
-  }
-  return entry;
+  return join(parent, name);
 }
 
 export class WorkspaceWriteRefusedError extends Error {
@@ -184,10 +196,16 @@ function ensureDirectoryInside(realWorkspace: string, realDirectory: string): vo
  * swap a parent directory for a link between the open and the re-check; the
  * re-check refuses the write, but an empty file may briefly exist there.
  */
+/** Test seam: runs between the existence check and the open. */
+export interface WriteFileNoFollowHooks {
+  beforeOpen?: () => void;
+}
+
 export function writeFileNoFollow(
   realTarget: string,
   workspacePath: string,
   data: string | Uint8Array,
+  hooks: WriteFileNoFollowHooks = {},
 ): void {
   const realWorkspace = realWorkspaceOf(workspacePath);
   const parent = dirname(realTarget);
@@ -202,11 +220,18 @@ export function writeFileNoFollow(
     existed = false;
   }
 
+  hooks.beforeOpen?.();
+  // An absent file is created exclusively: that is the only proof that the
+  // file opened is ours. An existing file is opened without O_CREAT.
+  const flags = existed
+    ? constants.O_WRONLY | NO_FOLLOW
+    : constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
   let fd: number;
   try {
-    fd = openSync(realTarget, constants.O_WRONLY | constants.O_CREAT | NO_FOLLOW, 0o666);
+    fd = openSync(realTarget, flags, 0o666);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOOP') refuse();
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'EEXIST' || code === 'ENOENT') refuse();
     throw error;
   }
   try {
@@ -217,6 +242,8 @@ export function writeFileNoFollow(
       parentNow = null;
     }
     if (parentNow !== parent) {
+      // Nothing has been written yet. Only a file this call created
+      // exclusively is removed; an existing file is never touched.
       if (!existed) {
         try {
           const opened = fstatSync(fd);
@@ -237,5 +264,22 @@ export function writeFileNoFollow(
     }
   } finally {
     closeSync(fd);
+  }
+}
+
+/**
+ * Create or replace `filePath` without following a symlink at its final
+ * component (O_NOFOLLOW; lstat immediately before the open where the flag is
+ * unavailable). For writes that have no workspace boundary to check.
+ */
+export async function writeFileNoFollowAsync(filePath: string, content: string | Uint8Array): Promise<void> {
+  if (!NO_FOLLOW && await lstat(filePath).then((stats) => stats.isSymbolicLink(), () => false)) {
+    throw new Error('Refusing to write through a symbolic link.');
+  }
+  const handle = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | NO_FOLLOW, 0o666);
+  try {
+    await handle.writeFile(content);
+  } finally {
+    await handle.close();
   }
 }
