@@ -41,7 +41,8 @@ The downloader fetches and extracts into fresh per-run staging under
 target, archive name, verified archive sha256, the list of executables, and
 the sha256 of every installed file), checks the staged tree against it, and
 only then swaps it in: the previous `resources/oix/<platform>/` is moved aside,
-the staged directory renamed into place, and the previous one removed. A
+the staged directory renamed into place, and the previous one removed
+(renames retry briefly on Windows when a file is transiently held). A
 failed download or digest check leaves the previous directory exactly as it
 was (and still not current); a failed swap restores it. A platform directory
 counts as current only when its own record matches the pin, every file hashes
@@ -55,14 +56,18 @@ overlapping: a second run fails cleanly, and a lock whose process is gone on
 the same host is taken over.
 
 The script writes only to its own checkout's `resources/oix`. It refuses to
-modify, and does not compare with the pin, a host-managed tree: a fleet
-release that is prepared (`.blue-workstation-archive-sha256` in an ancestor)
-or installed (an ancestor `workstation-release-*` with
-`.blue-workstation-revision`), or a runtime replaced by hand
-(`SOURCE-BUILT-RUNTIME.txt` beside the binaries). This covers `download:oix`,
-`ensure:codex-generated-types` and therefore `typecheck`. A release still being
-built by host-prepare (revision marker only, in its staging directory) is not
-host-managed: that is where host-prepare runs the downloader.
+modify, and does not compare with the pin, a host-managed tree: an installed
+fleet release (a parent folder named `workstation-release-*` that contains
+`.blue-workstation-revision`), or a runtime replaced by hand (a
+`SOURCE-BUILT-RUNTIME.txt` note in `resources/oix` or under any of its platform
+directories). This covers `download:oix`, `ensure:codex-generated-types` and
+therefore `typecheck`. Trees that Blue builds before using them are not
+host-managed and run the downloader as before: host-prepare's staging copy
+(`.workstation-stage-<rev>.XXXX/extracted/workstation`, revision marker only)
+and the starter-kit `--source-archive` install (`<root>/workstation` with the
+revision and archive markers). A lock left by a process that is gone is moved
+aside atomically before the next run's exclusive create, so of two runs taking
+over the same stale lock only one proceeds.
 
 Read back what is installed, without network or writes, against the
 committed pin:

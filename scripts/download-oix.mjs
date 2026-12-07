@@ -374,35 +374,62 @@ export function inspectPlatform({ oixDir, platform, version = PINNED_VERSION, pi
 }
 
 /**
- * Non-null when oixDir belongs to a fleet host's prepared, selected or
- * rollback release, or holds a runtime replaced by hand. Such trees are never
- * modified by this script and are not compared with the pin.
- *
- * Markers (Blue fleet-update/host-prepare.sh): `.blue-workstation-revision` is
- * written when the source is extracted, before the build runs this script, so
- * on its own it marks a release being prepared (allowed). The release is
- * prepared once `.blue-workstation-archive-sha256` is written after the build,
- * and installed once moved to `workstation-release-<revision>`.
+ * Ancestors of oixDir (itself included) whose folder name is
+ * `workstation-release-*`. Works with either separator through pathApi.
  */
-export function hostManagedReason(oixDir) {
-  let dir = path.resolve(oixDir);
+export function releaseAncestors(oixDir, pathApi = path) {
+  const found = [];
+  let dir = pathApi.resolve(oixDir);
   for (;;) {
-    if (fs.existsSync(path.join(dir, '.blue-workstation-archive-sha256'))) {
-      return `prepared host release (${path.join(dir, '.blue-workstation-archive-sha256')})`;
-    }
-    if (path.basename(dir).startsWith('workstation-release-')
-      && fs.existsSync(path.join(dir, '.blue-workstation-revision'))) {
-      return `installed host release (${path.join(dir, '.blue-workstation-revision')})`;
-    }
-    const parent = path.dirname(dir);
+    if (pathApi.basename(dir).startsWith('workstation-release-')) found.push(dir);
+    const parent = pathApi.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  for (const platform of PLATFORM_KEYS) {
-    const note = path.join(oixDir, platform, 'SOURCE-BUILT-RUNTIME.txt');
-    if (fs.existsSync(note)) {
-      return `runtime replaced by hand (${note})`;
+  return found;
+}
+
+function findFileNamed(dir, name, depth = 4) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.name === name && !entry.isDirectory()) return fullPath;
+    if (entry.isDirectory() && !entry.isSymbolicLink() && depth > 0) {
+      const nested = findFileNamed(fullPath, name, depth - 1);
+      if (nested) return nested;
     }
+  }
+  return null;
+}
+
+/**
+ * Non-null when oixDir is part of an installed fleet release (selected or
+ * rollback) or holds a runtime replaced by hand. Such trees are never
+ * modified by this script and are not compared with the pin.
+ *
+ * Refused: a parent folder named `workstation-release-*` that contains
+ * `.blue-workstation-revision` (where Blue's host-switch selects releases),
+ * or a `SOURCE-BUILT-RUNTIME.txt` note in resources/oix or under any of its
+ * platform directories. Not refused: Blue host-prepare's staging copy
+ * (`.workstation-stage-<rev>.XXXX/extracted/workstation`, revision marker only) and
+ * the starter-kit install (`<root>/workstation` with the revision and
+ * archive markers), both of which run download:oix before the tree is used.
+ */
+export function hostManagedReason(oixDir) {
+  for (const dir of releaseAncestors(oixDir)) {
+    const marker = path.join(dir, '.blue-workstation-revision');
+    if (fs.existsSync(marker)) {
+      return `installed host release (${marker})`;
+    }
+  }
+  const note = findFileNamed(oixDir, 'SOURCE-BUILT-RUNTIME.txt');
+  if (note) {
+    return `runtime replaced by hand (${note})`;
   }
   return null;
 }
@@ -455,6 +482,40 @@ function processIsAlive(pid) {
  * Exclusive per-output-root lock. A lock left by a process that is gone on
  * this host is taken over; any other holder makes this run fail cleanly.
  */
+/**
+ * Move a stale lock (whose content was `observed`) out of the way atomically.
+ * If what was moved is not the stale lock (another run took over first and
+ * now holds it), put it back with an exclusive link and report false; the
+ * caller then fails or retries its exclusive create, so only one run whose
+ * own create succeeded proceeds.
+ */
+export function takeOverStaleLock(lockPath, observed) {
+  const aside = `${lockPath}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    renameWithRetry(lockPath, aside);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return true;
+    throw error;
+  }
+  let moved = null;
+  try {
+    moved = fs.readFileSync(aside, 'utf8');
+  } catch {
+    moved = null;
+  }
+  if (moved === observed) {
+    fs.rmSync(aside, { force: true });
+    return true;
+  }
+  try {
+    fs.linkSync(aside, lockPath);
+  } catch {
+    // Someone created a new lock meanwhile; theirs stands.
+  }
+  fs.rmSync(aside, { force: true });
+  return false;
+}
+
 export function acquireOixLock(oixDir) {
   const lockPath = path.join(oixDir, LOCK_FILE);
   const body = JSON.stringify({ pid: process.pid, host: os.hostname(), started: new Date().toISOString() });
@@ -471,13 +532,15 @@ export function acquireOixLock(oixDir) {
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
       let holder = null;
+      let observed = null;
       try {
-        holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        observed = fs.readFileSync(lockPath, 'utf8');
+        holder = JSON.parse(observed);
       } catch {
         holder = null;
       }
-      if (holder && holder.host === os.hostname() && Number.isInteger(holder.pid) && !processIsAlive(holder.pid)) {
-        fs.rmSync(lockPath, { force: true });
+      if (holder && holder.host === os.hostname() && Number.isInteger(holder.pid) && !processIsAlive(holder.pid)
+        && takeOverStaleLock(lockPath, observed)) {
         continue;
       }
       throw new Error(
