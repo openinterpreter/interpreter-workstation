@@ -86,6 +86,10 @@ GET /workspace      ->     GET /workspace       ->     GET /api/public-workspace
 GET /file           ->     GET /file            ->     GET /api/public-workspace/file
 ```
 
+The workspace listing and file reads cover the published root only. Dot-files
+and anything below a dot-directory are never listed or served; such a path
+answers like a missing file (404).
+
 Keep the sidecar on loopback or a private service network. Do not put its bearer
 token in browser code, URLs, storage, or HTML. The relay may use any public base
 path; clients receive that base path as their `endpoint`.
@@ -175,6 +179,8 @@ GET /publication/workspace?path=papers%2F00042
 The response contains the display `name`, current relative `path`,
 `capabilities`, and sorted `entries`. Directories precede files. A file entry
 may include `size`; every entry includes `modifiedAt` in Unix milliseconds.
+A listing holds at most 1,000 entries; when a directory has more (or is too
+large to scan), the response includes `"truncated": true`.
 Treat paths as opaque relative paths and pass them back with `URLSearchParams`.
 
 Fetch one file with:
