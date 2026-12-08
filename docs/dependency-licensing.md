@@ -47,10 +47,9 @@ Known items requiring explicit release review:
   both dependency trees and fail if another LGPL package or version appears
   without review. Shared libraries remain dynamically loaded and replaceable
   outside ASAR.
-- `buffers@0.1.1` omits license metadata in its npm tarball. The release policy
-  resolves it to MIT using Debian's reviewed source record and upstream commit,
-  and the complete MIT notice is packaged. Any additional `Unknown` entry fails
-  CI.
+- No production package is reported with an `Unknown` license. Any `Unknown`
+  entry fails CI. (`buffers@0.1.1`, which needed a manual MIT resolution, left
+  the tree on 2026-12-08 with unzipper 0.10.14.)
 - JSZip is used under its MIT option, with its selected notice packaged. The
   retained shadcn UI CSS variants carry their MIT attribution in the same
   notice file. CI fails if the production package license policy drifts.
@@ -86,7 +85,7 @@ Audit exception (added 2026-11-17):
   release is published. Check the registry at every release; review on
   2026-12-01 and every two weeks after that while it remains.
 
-Audit exception (tar, revised 2026-12-06):
+Audit exception (tar, revised 2026-12-08):
 
 - The root `pnpm.overrides` sets `"tar@<8.0.2": "8.1.3"`, so
   app-builder-lib, `@openai/agents-core` and onnxruntime-node resolve the
@@ -110,6 +109,17 @@ Audit exception (tar, revised 2026-12-06):
   containment escapes, malicious-header parsing and resource exhaustion
   while extracting, and are fixed only in tar 8 (`GHSA-7c32-79xj-j3jp` in
   8.0.2). `GHSA-ph3c-p786-j4rp` is fixed in 7.5.24 and is no longer ignored.
+- Added 2026-12-08: `GHSA-5qxq-cgm8-6j7r` and `GHSA-343g-5v7x-x325`. Both
+  report that tar's asynchronous extract does not bound the depth of a
+  link target (`linkpath`), so a small crafted archive makes path
+  reservation do quadratic work until the process runs out of memory. They
+  are availability issues, not file writes. Every tar below 8.0.0 is
+  affected and no patched tar 7 release exists. tar 8 cannot be used by
+  node-gyp, for the reason above. Patching node-gyp to the tar 8 API would
+  be a larger change to maintain than the risk on this path. The scope is
+  the same single path: tar 7.5.24 under node-gyp, at build time, where it
+  extracts only the header tarball node-gyp itself downloads. Every other
+  tar user in the lockfile resolves tar 8.
 - The single path is node-gyp > tar 7.5.24, at build time only. node-gyp
   runs when `@electron/rebuild` rebuilds native modules (the local
   `postinstall`; CI sets `CI` and skips it, and packaging uses
@@ -130,8 +140,9 @@ Audit exception (tar, revised 2026-12-06):
   forced. app-builder-lib (`create` with `file`, `extract` with `file`) and
   `@openai/agents-core` (`Header` and `Pax` encoding) were checked against
   tar 8.1.3. The application source does not import tar.
-- Remove the scoped override and these ignored advisories when a node-gyp
-  release supports tar >= 8.0.2. Review with the picomatch entry.
+- Remove the scoped override and these ignored advisories, including the
+  two added on 2026-12-08, when a node-gyp release depends on tar >= 8.0.2.
+  Review with the picomatch entry.
 - These and the picomatch entry are the only ignored advisories. Every
   other finding at high or above still fails CI.
 
