@@ -47,10 +47,9 @@ Known items requiring explicit release review:
   both dependency trees and fail if another LGPL package or version appears
   without review. Shared libraries remain dynamically loaded and replaceable
   outside ASAR.
-- `buffers@0.1.1` omits license metadata in its npm tarball. The release policy
-  resolves it to MIT using Debian's reviewed source record and upstream commit,
-  and the complete MIT notice is packaged. Any additional `Unknown` entry fails
-  CI.
+- No production package is reported with an `Unknown` license. Any `Unknown`
+  entry fails CI. (`buffers@0.1.1`, which needed a manual MIT resolution, left
+  the tree on 2026-12-08 with unzipper 0.10.14.)
 - JSZip is used under its MIT option, with its selected notice packaged. The
   retained shadcn UI CSS variants carry their MIT attribution in the same
   notice file. CI fails if the production package license policy drifts.

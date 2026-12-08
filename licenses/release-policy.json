@@ -19,17 +19,6 @@
       "inventoryLicense": "(MIT OR GPL-3.0-or-later)",
       "selectedLicense": "MIT",
       "notice": "licenses/THIRD_PARTY_NOTICES.md"
-    },
-    {
-      "package": "buffers",
-      "version": "0.1.1",
-      "inventoryLicense": "Unknown",
-      "selectedLicense": "MIT",
-      "notice": "licenses/THIRD_PARTY_NOTICES.md",
-      "evidence": [
-        "https://sources.debian.org/copyright/license/node-buffers/0.1.1-2/",
-        "https://github.com/substack/node-buffers/commit/1b745ee35d33eb166e15ef1866073a07c6d7de87"
-      ]
     }
   ],
   "licenseFamilies": [
