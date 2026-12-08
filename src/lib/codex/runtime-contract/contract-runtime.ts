@@ -54,8 +54,14 @@ export type PendingServerRequest = { request: ServerRequest; respond: (result: u
  * multi-step tool turn is a plain if/else. */
 export type ModelScript = (body: unknown, answered: Set<string>) => string | ScriptedRouteResponse;
 
-// Credentials and host settings must not reach the runtime under test.
-const SCRUBBED_ENV = /(API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|^OPENAI_|^ANTHROPIC_|^GH_|^GITHUB_|^INTERPRETER_(?!CONTRACT_)|^CODEX_|^OPEN_INTERPRETER_)/i;
+// Credentials, proxies, agent sockets and host settings must not reach the
+// runtime under test.
+const SCRUBBED_ENV = /(API_KEY|_KEY$|_KEY_ID$|TOKEN|SECRET|PASSWORD|CREDENTIAL|PROXY|^SSH_|^GPG_|^AWS_|^AZURE_|^GOOGLE_|^GCP_|^CLOUDSDK_|^OPENAI_|^ANTHROPIC_|^GH_|^GITHUB_|^INTERPRETER_(?!CONTRACT_)|^CODEX_|^OPEN_INTERPRETER_)/i;
+
+/** Upper bounds for the waits below. Every check's own time limit is larger
+ * than the sum of the waits it makes, so a slow runtime is recorded as a
+ * failure of that check, never as an unrecorded one. */
+export const WAIT_MS = { notification: 20_000, serverRequest: 20_000, turn: 30_000 } as const;
 
 export type ContractApprovalPolicy = NonNullable<AppConfig["codexApprovalPolicy"]>;
 
@@ -327,7 +333,7 @@ export class ContractRuntime {
   async waitForNotification(
     method: string,
     predicate: (params: any) => boolean = () => true,
-    timeoutMs = 20_000,
+    timeoutMs: number = WAIT_MS.notification,
   ): Promise<any> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -346,7 +352,7 @@ export class ContractRuntime {
     );
   }
 
-  async waitForServerRequest(method: string, timeoutMs = 20_000): Promise<PendingServerRequest> {
+  async waitForServerRequest(method: string, timeoutMs: number = WAIT_MS.serverRequest): Promise<PendingServerRequest> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const index = this.serverRequests.findIndex((entry) => entry.request.method === method);
@@ -356,15 +362,20 @@ export class ContractRuntime {
     throw new Error(`${method}: server request not received within ${timeoutMs}ms`);
   }
 
-  async waitForTurnCompleted(turnId: string, timeoutMs = 45_000): Promise<any> {
+  async waitForTurnCompleted(turnId: string, timeoutMs: number = WAIT_MS.turn): Promise<any> {
     return this.waitForNotification("turn/completed", (p) => p?.turn?.id === turnId, timeoutMs);
   }
 
+  /** Safe after a failed or partial start; always removes the temporary root. */
   async stop(): Promise<void> {
     try {
       await this.transport?.stop();
-    } finally {
+    } catch {
+      // the process may never have started
+    }
+    try {
       await this.provider.stop();
+    } finally {
       // The next runtime's start() replaces the app config and home; resetting
       // them here could race a later group's setup.
       rmSync(this.root, { recursive: true, force: true });

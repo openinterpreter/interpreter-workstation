@@ -215,6 +215,7 @@ async function main() {
     for (const testFile of [
       'scripts/simple-runtime-install.test.mjs',
       'scripts/ensure-extension-submodules.test.mjs',
+      'scripts/compare-runtime-contract.test.mjs',
     ]) {
       const child = spawn(process.execPath, ['--test', testFile], { stdio: 'inherit', env });
       exitCode = await new Promise((resolveExitCode) => {

@@ -19,6 +19,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { setConfigOverride, setInterpreterHomeDir } from "../../../../server/configStore";
 import { usageAllowance } from "../../../../server/utils/usageLimitResume";
 import { createSupervisorGoal } from "../../../../server/utils/supervisorGoalCreate";
 import { buildProviderMenuEntries } from "../../providers/interpreterProviderMenu";
@@ -35,7 +36,7 @@ import {
   type ContractGroup,
   type ContractMethod,
 } from "./contract-methods";
-import { ContractResults } from "./contract-results";
+import { ContractResults, groupOf } from "./contract-results";
 import {
   CONTRACT_RESULT_ENV,
   ContractRuntime,
@@ -50,22 +51,74 @@ import { responseStream, textResponse, toolNames } from "./responses-stream";
 const RUNTIME = contractRuntimePath();
 const RESULT_PATH = process.env[CONTRACT_RESULT_ENV]?.trim() || null;
 const VERBOSE = process.env.INTERPRETER_CONTRACT_VERBOSE === "1";
-const describeRuntime = RUNTIME ? describe : describe.skip;
-const results = new ContractResults();
+const ALL_GROUPS = Object.keys(CONTRACT_GROUPS) as ContractGroup[];
+/** Comma-separated group names; unset means every group. */
+const REQUESTED_GROUPS = parseRequestedGroups(process.env.INTERPRETER_CONTRACT_GROUPS);
+const NETWORK = process.env.INTERPRETER_CONTRACT_NETWORK;
+const results = new ContractResults({
+  path: RUNTIME ? RESULT_PATH : null,
+  runtimePath: RUNTIME,
+  requestedGroups: REQUESTED_GROUPS,
+  networkIsolated: NETWORK === "isolated" ? true : NETWORK === "open" ? false : null,
+});
+/** Setup failures by group; every check of a failed group records a failure. */
+const setupErrors = new Map<ContractGroup, string>();
+
+function parseRequestedGroups(value: string | undefined): ContractGroup[] | null {
+  if (!value?.trim()) return null;
+  const groups = value.split(",").map((group) => group.trim()).filter(Boolean);
+  const unknown = groups.filter((group) => !ALL_GROUPS.includes(group as ContractGroup));
+  if (unknown.length) throw new Error(`Unknown runtime contract group(s): ${unknown.join(", ")}`);
+  return groups as ContractGroup[];
+}
+
+/** describe() for a group that runs, describe.skip() otherwise. */
+function groupDescribe(group: ContractGroup): typeof describe | typeof describe.skip {
+  return RUNTIME && results.isRequested(group) ? describe : describe.skip;
+}
+
+/** Names the runtime only produces for requests Workstation never sends,
+ * recorded at load so an interrupted run keeps their reasons. */
+const NOT_REACHABLE: Partial<Record<ContractMethod, string>> = {
+  "turn/plan/updated":
+    "produced only by the update_plan tool, which the runtime offers only when [tools.update_plan] enabled = true; Workstation never sets that key",
+  "item/plan/delta":
+    "only emitted in the Plan collaboration mode; Workstation's turn/start never sends collaborationMode (app-server-client.ts:2745-2765)",
+  "rawResponseItem/completed":
+    "only emitted when thread/start sets experimentalRawEvents, which Workstation never sends (app-server-client.ts:2234-2251)",
+  "applyPatchApproval":
+    "legacy v1 request; v2 threads, the only kind Workstation starts, use item/fileChange/requestApproval (handler kept at codexServerRequestApprovals.ts:1539)",
+  "execCommandApproval":
+    "legacy v1 request; v2 threads, the only kind Workstation starts, use item/commandExecution/requestApproval (handler kept at codexServerRequestApprovals.ts:1792)",
+};
+
+if (RUNTIME) {
+  for (const [method, reason] of Object.entries(NOT_REACHABLE) as Array<[ContractMethod, string]>) {
+    if (results.isRequested(groupOf(method))) results.record(method, "skip", reason);
+  }
+}
 
 if (!RUNTIME) {
   console.warn(
     "[runtime-contract] skipped: set INTERPRETER_CONTRACT_RUNTIME=/path/to/interpreter to run the runtime contract suite.",
   );
-} else if (!VERBOSE) {
-  // Workstation's client logs every RPC; keep the test report readable.
-  for (const level of ["log", "info", "warn", "debug", "error"] as const) {
-    console[level] = () => {};
+} else {
+  // An interrupted run must still leave an accurate record.
+  results.flush();
+  if (!VERBOSE) {
+    // Workstation's client logs every RPC; keep the test report readable.
+    for (const level of ["log", "info", "warn", "debug", "error"] as const) {
+      console[level] = () => {};
+    }
   }
 }
 
 afterAll(() => {
-  if (RUNTIME && RESULT_PATH) results.write(RESULT_PATH, RUNTIME);
+  results.flush();
+  // Release Workstation's config store (its handles keep the process alive);
+  // done once here because a group's teardown could race the next group's setup.
+  setConfigOverride(null);
+  setInterpreterHomeDir(null);
 });
 
 // ---------------------------------------------------------------------------
@@ -85,38 +138,44 @@ function reasonOf(error: unknown): string {
   return String(error).slice(0, 600);
 }
 
-/** Thrown inside a check when the runtime cannot be made to produce the event
- * at all (for example the tool that causes it is not offered). Recorded as a
- * skip with the reason, not as a pass. */
-class NotTriggerable extends Error {}
+/** Default time limit of one check. Every check's waits (WAIT_MS in
+ * contract-runtime.ts) add up to less than its limit. */
+const CHECK_MS = 60_000;
 
-/** One bun test per contract name; its outcome is recorded for the JSON. */
-function contract(method: ContractMethod, check: () => Promise<void>, timeoutMs = 30_000): void {
+/** One bun test per contract name; its outcome is recorded for the JSON. The
+ * check gets its own deadline a little before bun's, so a slow runtime is
+ * recorded as this check's failure. */
+function contract(method: ContractMethod, check: () => Promise<void>, timeoutMs = CHECK_MS): void {
+  const group = groupOf(method);
   test(method, async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await check();
+      const setupError = setupErrors.get(group);
+      if (setupError) throw new Error(`group setup failed: ${setupError}`);
+      await Promise.race([
+        check(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`check timed out after ${timeoutMs - 3_000} ms`)), timeoutMs - 3_000);
+        }),
+      ]);
       results.record(method, "pass");
     } catch (error) {
-      if (error instanceof NotTriggerable) {
-        results.record(method, "skip", error.message);
-        console.info(`[runtime-contract] ${method} skipped: ${error.message}`);
-        return;
-      }
       results.record(method, "fail", reasonOf(error));
       throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }, timeoutMs);
 }
 
-/** A name the runtime only produces for requests Workstation never sends. */
-function notReachable(method: ContractMethod, reason: string): void {
-  results.record(method, "skip", reason);
-  test.skip(`${method} (${reason})`, () => {});
+/** Declares the skipped test for a NOT_REACHABLE name. */
+function notReachable(method: ContractMethod): void {
+  test.skip(`${method} (${NOT_REACHABLE[method]})`, () => {});
 }
 
 /** Runs a Workstation call that hides the runtime's answer behind its own
- * error, and on failure adds the runtime's last JSON-RPC response to the
- * recorded reason. Never replays the request: it may have been a mutation. */
+ * error, and on failure adds the runtime's answer to the recorded reason.
+ * Never replays the request: it may have been a mutation. */
 async function explain<T>(rt: ContractRuntime, method: ContractMethod, call: () => Promise<T>): Promise<T> {
   try {
     return await call();
@@ -125,19 +184,69 @@ async function explain<T>(rt: ContractRuntime, method: ContractMethod, call: () 
   }
 }
 
-function useRuntime(options: { chatGptAccount?: boolean; apiKey?: string } = {}) {
-  const handle = {} as { rt: ContractRuntime; service: CodexService };
+type RuntimeHandle = { rt: ContractRuntime; service: CodexService };
+
+/** Starts one runtime for a group. A setup failure is recorded for the group
+ * (its checks then fail with that reason) and the temporary root is removed. */
+function useRuntime(
+  group: ContractGroup,
+  options: { chatGptAccount?: boolean; apiKey?: string; provisionProvider?: boolean } = {},
+): RuntimeHandle {
+  const handle = {} as RuntimeHandle;
   beforeAll(async () => {
     handle.rt = new ContractRuntime(RUNTIME!, options);
-    await handle.rt.start();
-    results.runtimeVersion = handle.rt.runtimeVersion;
-    await handle.rt.provisionStubProvider();
-    handle.service = new CodexService(handle.rt.client);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        (async () => {
+          await handle.rt.start();
+          results.runtimeVersion = handle.rt.runtimeVersion;
+          if (options.provisionProvider !== false) await handle.rt.provisionStubProvider();
+          handle.service = new CodexService(handle.rt.client);
+        })(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("runtime start timed out after 45000 ms")), 45_000);
+        }),
+      ]);
+    } catch (error) {
+      const reason = reasonOf(error);
+      if (!setupErrors.has(group)) setupErrors.set(group, reason);
+      results.recordSetupFailure(group, reason);
+      await handle.rt.stop();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }, 60_000);
   afterAll(async () => {
     await handle.rt?.stop();
   }, 30_000);
   return handle;
+}
+
+/** Group setup beyond the runtime start, recorded like a start failure. */
+function setUp(group: ContractGroup, ctx: RuntimeHandle, body: () => Promise<void> | void, timeoutMs = 50_000): void {
+  beforeAll(async () => {
+    if (setupErrors.has(group) || !ctx.rt) return;
+    try {
+      await body();
+    } catch (error) {
+      setupErrors.set(group, reasonOf(error));
+      results.recordSetupFailure(group, reasonOf(error));
+    }
+  }, timeoutMs);
+}
+
+/** The user layer of the runtime's configuration, as Workstation reads it
+ * (service.ts:1304, modelConfigTomlStore.ts:974). */
+async function userConfig(rt: ContractRuntime): Promise<Record<string, any>> {
+  const response = await rt.client.configRead({ includeLayers: true });
+  return (response.layers?.find((layer) => layer.name.type === "user")?.config ?? {}) as Record<string, any>;
+}
+
+function groupCompleted(group: ContractGroup): void {
+  afterAll(() => {
+    if (!setupErrors.has(group)) results.recordGroupCompleted(group);
+  });
 }
 
 function functionCall(callId: string, name: string, args: Record<string, unknown>, namespace?: string): string {
@@ -201,8 +310,9 @@ test("the suite covers exactly the names Workstation declares", () => {
 //    with `-t providers-and-models`).
 // ---------------------------------------------------------------------------
 
-describeRuntime("providers-and-models", () => {
-  const ctx = useRuntime();
+groupDescribe("providers-and-models")("providers-and-models", () => {
+  const ctx = useRuntime("providers-and-models");
+  groupCompleted("providers-and-models");
 
   contract("interpreter/provider/list", async () => {
     // server/handlers/providers.ts:558-565 sends {} or { includeUnconfigured }.
@@ -254,6 +364,8 @@ describeRuntime("providers-and-models", () => {
         }
       }
     }
+    // The provisioned provider has models to pick from.
+    expect((await ctx.rt.client.interpreterModelList({ modelProvider: ctx.rt.modelProvider })).data.length).toBeGreaterThan(0);
     // The hosted model picker lists OpenRouter models (use-hosted-model-catalog.ts:38).
     const openRouter = await ctx.rt.client.interpreterModelList({ modelProvider: "openrouter" });
     expect(Array.isArray(openRouter.data)).toBe(true);
@@ -263,13 +375,17 @@ describeRuntime("providers-and-models", () => {
     // providers.ts:607-618 sends { model, reasoningEffort?, profile? }.
     const result = await ctx.rt.client.interpreterModelSet({ model: STUB_MODEL, reasoningEffort: "low" });
     expect(result).toEqual({});
+    // The selection is the runtime's default from now on.
+    const config = await userConfig(ctx.rt);
+    expect(config.model).toBe(STUB_MODEL);
+    expect(config.model_reasoning_effort).toBe("low");
   });
 
   let harnessIds: Array<string | null> = [];
   contract("interpreter/harness/list", async () => {
     // providers.ts:625-634 sends { providerId, model? }; ProfileManager.tsx:101-124
     // reads id (null = native), label and description.
-    for (const params of [{ providerId: ctx.rt.modelProvider, model: STUB_MODEL }, { providerId: "openai" }]) {
+    for (const params of [{ providerId: ctx.rt.modelProvider, model: STUB_MODEL }, { providerId: "openai" }, { providerId: "anthropic" }]) {
       const { data } = await ctx.rt.client.interpreterHarnessList(params);
       expect(data.length).toBeGreaterThan(0);
       for (const harness of data) {
@@ -277,15 +393,18 @@ describeRuntime("providers-and-models", () => {
         expect(typeof harness.label).toBe("string");
         expect(typeof harness.description).toBe("string");
       }
-      harnessIds = data.map((harness) => harness.id ?? null);
+      harnessIds.push(...data.map((harness) => harness.id ?? null));
     }
   });
 
   contract("interpreter/harness/set", async () => {
     // providers.ts:637-646 sends { harness?, profile? }; omitted = automatic.
-    expect(await ctx.rt.client.interpreterHarnessSet({})).toEqual({});
     const explicit = harnessIds.find((id): id is string => typeof id === "string");
-    if (explicit) expect(await ctx.rt.client.interpreterHarnessSet({ harness: explicit })).toEqual({});
+    if (!explicit) throw new Error("interpreter/harness/list offered no explicit harness id to select");
+    expect(await ctx.rt.client.interpreterHarnessSet({ harness: explicit })).toEqual({});
+    expect((await userConfig(ctx.rt)).harness).toBe(explicit);
+    expect(await ctx.rt.client.interpreterHarnessSet({})).toEqual({});
+    expect((await userConfig(ctx.rt)).harness).toBeUndefined();
   });
 
   contract("model/list", async () => {
@@ -329,14 +448,24 @@ describeRuntime("providers-and-models", () => {
 // 2. Connection, configuration and skills.
 // ---------------------------------------------------------------------------
 
-describeRuntime("connection-and-config", () => {
-  const ctx = useRuntime();
+groupDescribe("connection-and-config")("connection-and-config", () => {
+  const ctx = useRuntime("connection-and-config");
+  groupCompleted("connection-and-config");
 
   contract("initialize", async () => {
-    // app-server-client.ts:2959 sends clientInfo codex_ui and experimentalApi.
-    // The client only proceeds when the runtime answered with a result.
-    const first = ctx.rt.raw.find((message) => message.id !== undefined && !message.method);
-    expect(first && "result" in first).toBe(true);
+    // app-server-client.ts:2950-2985 sends clientInfo codex_ui and
+    // experimentalApi and reads no field of the result: it needs a result, not
+    // an error. The result must still be the generated InitializeResponse and
+    // reflect what Workstation sent (its client name, the home it passed in
+    // CODEX_HOME by buildCodexSpawnEnv, app-server-client.ts:1096-1120).
+    const first = ctx.rt.raw.find((message) => message.id !== undefined && !message.method) as
+      { result?: Record<string, unknown> } | undefined;
+    const result = first?.result;
+    expect(result).toBeTruthy();
+    expect(String(result!.userAgent)).toStartWith("codex_ui/");
+    expect(result!.codexHome).toBe(ctx.rt.codexHome);
+    expect(typeof result!.platformFamily).toBe("string");
+    expect(typeof result!.platformOs).toBe("string");
     // server/utils/oixRuntime.ts:347-358 probed --version and app-server --help.
     expect(ctx.rt.runtimeVersion).toMatch(/^\d+\.\d+\.\d+/);
   });
@@ -353,6 +482,9 @@ describeRuntime("connection-and-config", () => {
     // reads filePath from the response (app-server-client.ts:2818-2821).
     await ctx.rt.client.configValueWrite("cli_auth_credentials_store", "file");
     await ctx.rt.client.configValueWrite("mcp_oauth_credentials_store", "file");
+    const config = await userConfig(ctx.rt);
+    expect(config.cli_auth_credentials_store).toBe("file");
+    expect(config.mcp_oauth_credentials_store).toBe("file");
   });
 
   contract("config/batchWrite", async () => {
@@ -360,6 +492,7 @@ describeRuntime("connection-and-config", () => {
       edits: [{ keyPath: "model_providers.contract-batch", value: { name: "Contract", base_url: `${ctx.rt.baseUrl}/v1`, wire_api: "responses" }, mergeStrategy: "upsert" }],
     } as never);
     expect(typeof response.filePath).toBe("string");
+    expect((await userConfig(ctx.rt)).model_providers?.["contract-batch"]?.wire_api).toBe("responses");
   });
 
   contract("config/read", async () => {
@@ -415,8 +548,9 @@ describeRuntime("connection-and-config", () => {
 // 3. Threads.
 // ---------------------------------------------------------------------------
 
-describeRuntime("threads", () => {
-  const ctx = useRuntime();
+groupDescribe("threads")("threads", () => {
+  const ctx = useRuntime("threads");
+  groupCompleted("threads");
   let threadId = "";
   let turnId = "";
 
@@ -427,7 +561,7 @@ describeRuntime("threads", () => {
     return page.data.map((thread) => thread.id);
   }
 
-  beforeAll(() => {
+  setUp("threads", ctx, () => {
     ctx.rt.scripts.set("hello", () => textResponse("hello from the stub"));
   });
 
@@ -503,6 +637,7 @@ describeRuntime("threads", () => {
   contract("thread/name/set", async () => {
     // agentThreads.ts:137 via service.ts:2208 sends { threadId, name }.
     await ctx.service.setThreadName(threadId, "Contract thread");
+    expect((await ctx.service.readThreadMetadata(threadId)).name).toBe("Contract thread");
   });
 
   contract("thread/name/updated", async () => {
@@ -543,12 +678,14 @@ describeRuntime("threads", () => {
 // 4. Goals, Goal documents and caller policy.
 // ---------------------------------------------------------------------------
 
-describeRuntime("goals-and-caller-policy", () => {
-  const ctx = useRuntime();
+groupDescribe("goals-and-caller-policy")("goals-and-caller-policy", () => {
+  const ctx = useRuntime("goals-and-caller-policy");
+  groupCompleted("goals-and-caller-policy");
   let threadId = "";
   let revision: ThreadGoalRevision | null = null;
+  let objective = "";
 
-  beforeAll(async () => {
+  setUp("goals-and-caller-policy", ctx, async () => {
     threadId = await ctx.rt.startThread();
   }, 30_000);
 
@@ -564,12 +701,28 @@ describeRuntime("goals-and-caller-policy", () => {
     const updated = await explain(ctx.rt, "thread/goal/set", () => ctx.service.setThreadGoalWithRevision(threadId, current.revision!, { objective: "Contract objective 2" }));
     expect(updated.goal.objective).toBe("Contract objective 2");
     revision = updated.revision;
+    objective = "Contract objective 2";
+    // An existing Goal edited from the Goal bar: ThreadGoalBar.tsx:92-110 ->
+    // PUT /threads/:id/goal (agent.ts:1832-1902) -> service.ts:2583-2589
+    // sends { threadId, objective } without any CAS field.
+    let barError: unknown = null;
+    try {
+      const edited = await ctx.service.setThreadGoal(threadId, { objective: "Contract objective 3" });
+      expect(edited.objective).toBe("Contract objective 3");
+      objective = "Contract objective 3";
+    } catch (error) {
+      barError = error;
+    }
+    revision = (await ctx.service.getThreadGoalWithRevision(threadId)).revision;
+    if (barError) {
+      throw new Error(`the Goal bar's edit of an existing Goal (no CAS fields) was refused: ${reasonOf(barError)}`);
+    }
   });
 
   contract("thread/goal/get", async () => {
     // service.ts:2212 reads goal; service.ts:2329-2352 requires revision with
     // goalId, status, missionRevision, lifecycleRevision.
-    expect((await ctx.service.getThreadGoal(threadId))?.objective).toBe("Contract objective 2");
+    expect((await ctx.service.getThreadGoal(threadId))?.objective).toBe(objective);
     const read = await explain(ctx.rt, "thread/goal/get", () => ctx.service.getThreadGoalWithRevision(threadId));
     expect(read.revision).toEqual(revision);
     expect(await ctx.service.readThreadGoalStatus(threadId)).toBe("paused");
@@ -577,7 +730,7 @@ describeRuntime("goals-and-caller-policy", () => {
 
   contract("thread/goal/updated", async () => {
     // goalNotices.ts:153-162 reads goal and requires goalId to be the Goal's UUID.
-    const params = await ctx.rt.waitForNotification("thread/goal/updated", (p) => p?.threadId === threadId && p?.goal?.objective === "Contract objective 2");
+    const params = await ctx.rt.waitForNotification("thread/goal/updated", (p) => p?.threadId === threadId && p?.goal?.objective === objective);
     expect(params.goalId).toMatch(UUID);
     expect(params.goalId).toBe(revision!.goalId);
     expect(params.goal.status).toBe("paused");
@@ -688,12 +841,13 @@ describeRuntime("goals-and-caller-policy", () => {
 // 5. Turns and streamed items.
 // ---------------------------------------------------------------------------
 
-describeRuntime("turns-and-streaming", () => {
-  const ctx = useRuntime();
+groupDescribe("turns-and-streaming")("turns-and-streaming", () => {
+  const ctx = useRuntime("turns-and-streaming");
+  groupCompleted("turns-and-streaming");
   let threadId = "";
   let turnId = "";
 
-  beforeAll(async () => {
+  setUp("turns-and-streaming", ctx, async () => {
     const scripts: Record<string, ModelScript> = {
       hello: () => textResponse("Hello from the contract stub."),
       reason: () => responseStream([
@@ -709,9 +863,6 @@ describeRuntime("turns-and-streaming", () => {
         : textResponse("Interrupted turn done."),
       fail: () => ({ type: "json", httpStatus: 400, body: { error: { message: "contract bad request", type: "invalid_request_error" } } }),
       big: () => responseStream([{ kind: "text", text: "Large usage." }], { totalTokens: 900_000 }),
-      plan: (_body, answered) => !answered.has("plan-1")
-        ? functionCall("plan-1", "update_plan", { explanation: "Contract plan", plan: [{ step: "Check the contract", status: "in_progress" }] })
-        : textResponse("Planned."),
     };
     for (const [key, script] of Object.entries(scripts)) ctx.rt.scripts.set(key, script);
     threadId = await ctx.rt.startThread();
@@ -804,6 +955,10 @@ describeRuntime("turns-and-streaming", () => {
     expect(steered).toBe(turn.id);
     const params = await ctx.rt.waitForTurnCompleted(turn.id);
     expect(params.turn.status).toBe("completed");
+    // The steer text reached the model inside the same turn.
+    const steeredRequest = ctx.rt.provider.getCapturedRequests().some((request) =>
+      request.path.includes("/responses") && JSON.stringify(request.body ?? "").includes("Contract steer."));
+    expect(steeredRequest).toBe(true);
   });
 
   contract("turn/interrupt", async () => {
@@ -826,7 +981,7 @@ describeRuntime("turns-and-streaming", () => {
     expect(mapNotificationToUiEvents({ method: "error", params } as never).length).toBeGreaterThan(0);
     const completed = await ctx.rt.waitForTurnCompleted(turn.id);
     expect(completed.turn.status).toBe("failed");
-  });
+  }, 90_000);
 
   contract("thread/compacted", async () => {
     // event-mapper.ts:143-151 reads threadId and turnId. Triggered by
@@ -845,35 +1000,25 @@ describeRuntime("turns-and-streaming", () => {
     } catch (error) {
       throw new Error(`${reasonOf(error)}${compactionItem ? "; the runtime compacted (a contextCompaction item was emitted) without sending thread/compacted" : "; no compaction observed"}`);
     }
-  }, 60_000);
+  }, 120_000);
 
-  contract("turn/plan/updated", async () => {
-    // event-mapper.ts:152-162 reads threadId, turnId, explanation and plan.
-    const turn = await ctx.rt.startScriptedTurn(threadId, "plan");
-    await ctx.rt.waitForTurnCompleted(turn.id);
-    if (!offeredTools(ctx.rt).includes("update_plan")) {
-      throw new NotTriggerable(`the runtime offered no update_plan tool to the model (offered: ${offeredTools(ctx.rt).join(", ")})`);
-    }
-    const params = await ctx.rt.waitForNotification("turn/plan/updated", (p) => p?.turnId === turn.id);
-    expect(params.explanation).toBe("Contract plan");
-    expect(params.plan[0].step).toBe("Check the contract");
-  });
-
-  notReachable("item/plan/delta", "only emitted in the Plan collaboration mode; Workstation's turn/start never sends collaborationMode (app-server-client.ts:2745-2765)");
-  notReachable("rawResponseItem/completed", "only emitted when thread/start sets experimentalRawEvents, which Workstation never sends (app-server-client.ts:2234-2251)");
+  notReachable("turn/plan/updated");
+  notReachable("item/plan/delta");
+  notReachable("rawResponseItem/completed");
 });
 
 // ---------------------------------------------------------------------------
 // 6. Background terminals.
 // ---------------------------------------------------------------------------
 
-describeRuntime("background-terminals", () => {
-  const ctx = useRuntime();
+groupDescribe("background-terminals")("background-terminals", () => {
+  const ctx = useRuntime("background-terminals");
+  groupCompleted("background-terminals");
   let threadId = "";
   let turnId = "";
   let owner: Awaited<ReturnType<CodexService["listNativeTerminalOwners"]>>["data"][number] | undefined;
 
-  beforeAll(async () => {
+  setUp("background-terminals", ctx, async () => {
     ctx.rt.scripts.set("tty", (body, answered) => {
       if (!answered.has("tty-1")) return functionCall("tty-1", "exec_command", { cmd: "cat", tty: true, yield_time_ms: 300 });
       if (!answered.has("tty-2")) return functionCall("tty-2", "write_stdin", { session_id: sessionIdFrom(body) ?? 0, chars: "contract\n", yield_time_ms: 300 });
@@ -931,10 +1076,11 @@ describeRuntime("background-terminals", () => {
 // 7. Requests from the runtime to Workstation.
 // ---------------------------------------------------------------------------
 
-describeRuntime("server-requests", () => {
-  const ctx = useRuntime();
+groupDescribe("server-requests")("server-requests", () => {
+  const ctx = useRuntime("server-requests");
+  groupCompleted("server-requests");
 
-  beforeAll(async () => {
+  setUp("server-requests", ctx, async () => {
     const scripts: Record<string, ModelScript> = {
       escalate: (_body, answered) => !answered.has("esc-1")
         ? functionCall("esc-1", "exec_command", { cmd: "touch escalated.txt", sandbox_permissions: "require_escalated", justification: "Contract approval", yield_time_ms: 2000 })
@@ -977,20 +1123,26 @@ describeRuntime("server-requests", () => {
     expect(toolOutput(ctx.rt, "esc-1")).toContain("exited with code 0");
   });
 
-  let patchTools: string[] = [];
+  let applyPatchMissing: string | null = null;
   contract("item/fileChange/requestApproval", async () => {
     // codexServerRequestApprovals.ts:1497-1537 reads itemId, reason, grantRoot
-    // and answers { decision }.
+    // and answers { decision }. Every thread Workstation starts asks for the
+    // tool with include_apply_patch_tool: true (app-server-client.ts:1429-1440).
     askForApprovals();
     const threadId = await ctx.rt.startThread();
     const turn = await ctx.rt.startScriptedTurn(threadId, "patch");
     const pending = ctx.rt.waitForServerRequest("item/fileChange/requestApproval", 8_000);
+    pending.catch(() => {});
     const completed = ctx.rt.waitForTurnCompleted(turn.id);
     const first = await Promise.race([pending.then(() => "request"), completed.then(() => "completed")]);
-    patchTools = offeredTools(ctx.rt);
-    if (first === "completed" && !patchTools.includes("apply_patch")) {
-      pending.catch(() => {});
-      throw new NotTriggerable(`the runtime offered no apply_patch tool to the model (offered: ${patchTools.join(", ")})`);
+    const offered = offeredTools(ctx.rt);
+    if (first === "completed" && !offered.includes("apply_patch")) {
+      const ignored = [...ctx.rt.rawOf("configWarning"), ...ctx.rt.rawOf("warning")]
+        .some((message) => JSON.stringify(message.params ?? "").includes("include_apply_patch_tool"));
+      applyPatchMissing = `Workstation asks for apply_patch (include_apply_patch_tool: true) but the runtime offered no apply_patch tool (offered: ${offered.join(", ")})`
+        + (ignored ? "; the runtime reports include_apply_patch_tool as an ignored setting" : "")
+        + "; it offers apply_patch only for models whose catalogue entry sets apply_patch_tool_type, which the models of an app-managed provider do not";
+      throw new Error(applyPatchMissing);
     }
     const { request, respond } = await pending;
     expect((request.params as { itemId?: string }).itemId).toBe("patch-1");
@@ -1000,9 +1152,7 @@ describeRuntime("server-requests", () => {
 
   contract("item/fileChange/outputDelta", async () => {
     // event-mapper.ts:193-198 reads itemId and delta.
-    if (!patchTools.includes("apply_patch")) {
-      throw new NotTriggerable("produced only by apply_patch, which the runtime did not offer");
-    }
+    if (applyPatchMissing) throw new Error(`produced only by apply_patch: ${applyPatchMissing}`);
     await ctx.rt.waitForNotification("item/fileChange/outputDelta", () => true, 10_000);
   });
 
@@ -1044,19 +1194,20 @@ describeRuntime("server-requests", () => {
     expect(toolOutput(ctx.rt, "dyn-1")).toContain("dynamic result");
   });
 
-  notReachable("applyPatchApproval", "legacy v1 request; v2 threads, the only kind Workstation starts, use item/fileChange/requestApproval (handler kept at codexServerRequestApprovals.ts:1539)");
-  notReachable("execCommandApproval", "legacy v1 request; v2 threads, the only kind Workstation starts, use item/commandExecution/requestApproval (handler kept at codexServerRequestApprovals.ts:1792)");
+  notReachable("applyPatchApproval");
+  notReachable("execCommandApproval");
 });
 
 // ---------------------------------------------------------------------------
 // 8. MCP.
 // ---------------------------------------------------------------------------
 
-describeRuntime("mcp", () => {
-  const ctx = useRuntime();
+groupDescribe("mcp")("mcp", () => {
+  const ctx = useRuntime("mcp");
+  groupCompleted("mcp");
   let oauthCode = "";
 
-  beforeAll(async () => {
+  setUp("mcp", ctx, async () => {
     ctx.rt.scripts.set("mcp", (_body, answered) => {
       if (!answered.has("mcp-1")) return functionCall("mcp-1", "progress", {}, `mcp__${STUB_MCP_SERVER}`);
       return textResponse("MCP tool done.");
@@ -1158,7 +1309,7 @@ describeRuntime("mcp", () => {
     // event-mapper.ts:199-203 reads itemId and message.
     const output = toolOutput(ctx.rt, "mcp-1") ?? "";
     if (output.includes("token=none")) {
-      throw new NotTriggerable("the runtime sent no progressToken with tools/call, so an MCP server cannot report progress");
+      throw new Error("the runtime sent no progressToken with tools/call, so an MCP server cannot report progress");
     }
     let params;
     try {
@@ -1199,12 +1350,13 @@ describeRuntime("mcp", () => {
 // 9. Account.
 // ---------------------------------------------------------------------------
 
-describeRuntime("account", () => {
+groupDescribe("account")("account", () => {
   // A ChatGPT-style login with placeholder tokens; the backend is the stub.
-  const chatGpt = useRuntime({ chatGptAccount: true });
+  const chatGpt = useRuntime("account", { chatGptAccount: true });
+  groupCompleted("account");
   let loginId = "";
 
-  beforeAll(() => {
+  setUp("account", chatGpt, () => {
     chatGpt.rt.backend = (request) => request.path.startsWith("/backend-api/wham/usage")
       ? { type: "json", httpStatus: 200, body: {
           plan_type: "plus",
@@ -1239,14 +1391,18 @@ describeRuntime("account", () => {
 
   contract("account/login/cancel", async () => {
     // providers.ts:361 via app-server-client.ts:2942-2944 sends { loginId }.
+    // The pending login then ends: providers.ts:80-100 clears the pending flow
+    // when account/login/completed names this loginId.
     await chatGpt.rt.client.cancelLogin(loginId);
+    const completed = await chatGpt.rt.waitForNotification("account/login/completed", (p) => p?.loginId === loginId);
+    expect(completed.success).toBe(false);
   });
 
   describe("api-key account", () => {
     // Workstation's opt-in API-key login runs inside connect
     // (app-server-client.ts:2977-2984): a client built with a key logs in
     // before its first request.
-    const apiKey = useRuntimeWithApiKey();
+    const apiKey = useRuntime("account", { apiKey: "contract-test-placeholder", provisionProvider: false });
 
     contract("account/login/completed", async () => {
       // providers.ts:80-100 reads loginId, success and error.
@@ -1277,24 +1433,13 @@ describeRuntime("account", () => {
   });
 });
 
-function useRuntimeWithApiKey() {
-  const handle = {} as { rt: ContractRuntime };
-  beforeAll(async () => {
-    handle.rt = new ContractRuntime(RUNTIME!, { apiKey: "contract-test-placeholder" });
-    await handle.rt.start();
-  }, 60_000);
-  afterAll(async () => {
-    await handle.rt?.stop();
-  }, 30_000);
-  return handle;
-}
-
 // ---------------------------------------------------------------------------
 // 10. Platform.
 // ---------------------------------------------------------------------------
 
-describeRuntime("platform", () => {
-  const ctx = useRuntime();
+groupDescribe("platform")("platform", () => {
+  const ctx = useRuntime("platform");
+  groupCompleted("platform");
 
   contract("windowsSandbox/setupStart", async () => {
     // server/routes/ipc.ts:1301 sends { mode } and reads started.

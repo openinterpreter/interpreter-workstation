@@ -145,7 +145,7 @@ function describe(file) {
 }
 
 function compare(reference, candidate) {
-  if (!reference && !candidate) return null;
+  if (!reference && !candidate) return ['missing in both the reference and the candidate (the application imports a type neither generates)'];
   if (!candidate) return ['missing in the candidate runtime'];
   if (!reference) return ['missing in the reference types (new in the candidate)'];
   if (reference.kind !== candidate.kind) return [`shape changed from ${reference.kind} to ${candidate.kind}`];
