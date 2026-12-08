@@ -409,7 +409,8 @@
       "zod@>=4 <4.6.6": "4.6.6",
       "eslint-plugin-react-compiler>zod": "4.6.6",
       "ws": "8.23.1",
-      "underscore@<1.13.8": "1.13.8"
+      "underscore@<1.13.8": "1.13.8",
+      "exceljs>unzipper": "0.12.5"
     },
     "onlyBuiltDependencies": [
       "@parcel/watcher",
