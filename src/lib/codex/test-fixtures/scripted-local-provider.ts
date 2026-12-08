@@ -24,10 +24,21 @@ export type ScenarioResponseBehavior =
       >;
     };
 
+export type ScriptedRouteResponse =
+  | { type: "sse"; body: string; delayMs?: number }
+  | { type: "json"; httpStatus: number; body: object };
+
 export interface ScriptedScenario {
   name: string;
   modelsResponse: object;
   responseBehavior: ScenarioResponseBehavior;
+  /**
+   * Optional request-aware responder, consulted before the fixed routes.
+   * Returning undefined falls through to `modelsResponse` and
+   * `responseBehavior`. `delayMs` holds an SSE body back so a turn stays
+   * active for a known time.
+   */
+  route?: (request: CapturedRequest) => ScriptedRouteResponse | undefined;
 }
 
 export interface CapturedRequest {
@@ -372,6 +383,12 @@ export class ScriptedLocalProvider {
       return;
     }
 
+    const routed = scenario.route?.(this._captured[this._captured.length - 1]!);
+    if (routed) {
+      await this.writeRouted(res, routed);
+      return;
+    }
+
     const path = (req.url ?? "/").replace(/\?.*$/, "");
 
     if (path === "/v1/models" || path === "/models") {
@@ -591,6 +608,28 @@ export class ScriptedLocalProvider {
         return;
       }
     }
+  }
+
+  private async writeRouted(
+    res: ServerResponse,
+    response: ScriptedRouteResponse,
+  ): Promise<void> {
+    if (response.type === "json") {
+      res.statusCode = response.httpStatus;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(response.body));
+      return;
+    }
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.setHeader("cache-control", "no-cache");
+    res.setHeader("connection", "keep-alive");
+    if (response.delayMs) {
+      res.flushHeaders();
+      await new Promise((resolve) => setTimeout(resolve, response.delayMs));
+    }
+    res.write(response.body);
+    res.end();
   }
 
   // -----------------------------------------------------------------------

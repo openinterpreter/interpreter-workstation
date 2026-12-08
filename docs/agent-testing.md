@@ -155,6 +155,34 @@ Rules:
 
 ---
 
+## Runtime Contract Test (opt-in)
+
+`src/lib/codex/runtime-contract/` checks every app-server name Workstation
+depends on (85 names, listed in `contract-methods.ts`) against one runtime
+binary. It starts the binary through Workstation's own transport, client and
+service code, with a fresh temporary home, a loopback stub model provider and
+account backend, a stdio stub MCP server, and no credentials. On Linux the
+runner removes network access with an unprivileged network namespace. It is not
+part of `test:unit` and does not run in CI.
+
+```bash
+# Whole suite; writes method -> pass/fail/skip to the result file.
+pnpm run test:runtime-contract -- --runtime /path/to/interpreter --result /tmp/candidate.json
+# Provider and model listing and selection only (the first group).
+pnpm run test:runtime-contract:providers -- --runtime /path/to/interpreter
+# Any group: --group <name>, repeatable (group names are in contract-methods.ts).
+# Regressions against a baseline result (exit 1 if a baseline pass no longer passes).
+pnpm run test:runtime-contract:compare -- src/lib/codex/runtime-contract/baseline-reference-runtime.json /tmp/candidate.json
+# Generated protocol type drift, limited to the types the app uses.
+pnpm run test:runtime-type-drift -- --runtime /path/to/interpreter
+```
+
+`baseline-reference-runtime.json` is the result for the runtime pinned when the
+suite was written; every fail and skip in it carries its reason. Set
+`INTERPRETER_CONTRACT_VERBOSE=1` to see the client's RPC log.
+
+---
+
 ## Opening Files in Tests
 
 Use `sel.fileEntryByName()` to find files/folders in the explorer:

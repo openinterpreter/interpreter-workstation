@@ -45,6 +45,9 @@ async function walk(dir) {
       && fullPath.endsWith('.test.ts')
       && !fullPath.endsWith('.live.test.ts')
       && !fullPath.endsWith('.vitest.test.ts')
+      // Runtime contract tests need a runtime binary; see
+      // `pnpm run test:runtime-contract`.
+      && !fullPath.endsWith('.contract.test.ts')
     ) {
       files.push(fullPath);
     }

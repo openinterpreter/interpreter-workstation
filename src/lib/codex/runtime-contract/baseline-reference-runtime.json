@@ -1,0 +1,366 @@
+{
+  "schema": 1,
+  "runtime": {
+    "version": "0.0.70",
+    "sha256": "00ad944ace2ddf8760804c15bfe0a7e8306b56ad8efcf68f864ec977a4e2785c"
+  },
+  "summary": {
+    "total": 85,
+    "pass": 74,
+    "fail": 4,
+    "skip": 7
+  },
+  "methods": {
+    "interpreter/provider/list": {
+      "group": "providers-and-models",
+      "status": "pass"
+    },
+    "interpreter/provider/set": {
+      "group": "providers-and-models",
+      "status": "pass"
+    },
+    "interpreter/model/list": {
+      "group": "providers-and-models",
+      "status": "pass"
+    },
+    "interpreter/model/set": {
+      "group": "providers-and-models",
+      "status": "pass"
+    },
+    "interpreter/harness/list": {
+      "group": "providers-and-models",
+      "status": "pass"
+    },
+    "interpreter/harness/set": {
+      "group": "providers-and-models",
+      "status": "pass"
+    },
+    "model/list": {
+      "group": "providers-and-models",
+      "status": "pass"
+    },
+    "thread/settings/update": {
+      "group": "providers-and-models",
+      "status": "pass"
+    },
+    "initialize": {
+      "group": "connection-and-config",
+      "status": "pass"
+    },
+    "initialized": {
+      "group": "connection-and-config",
+      "status": "pass"
+    },
+    "config/read": {
+      "group": "connection-and-config",
+      "status": "pass"
+    },
+    "config/value/write": {
+      "group": "connection-and-config",
+      "status": "pass"
+    },
+    "config/batchWrite": {
+      "group": "connection-and-config",
+      "status": "pass"
+    },
+    "skills/list": {
+      "group": "connection-and-config",
+      "status": "pass"
+    },
+    "skills/config/write": {
+      "group": "connection-and-config",
+      "status": "pass"
+    },
+    "skills/changed": {
+      "group": "connection-and-config",
+      "status": "pass"
+    },
+    "thread/start": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/started": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/resume": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/fork": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/name/set": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/name/updated": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/archive": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/unarchive": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/list": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/read": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/turns/list": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/loaded/list": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/queue/list": {
+      "group": "threads",
+      "status": "pass"
+    },
+    "thread/goal/set": {
+      "group": "goals-and-caller-policy",
+      "status": "pass"
+    },
+    "thread/goal/get": {
+      "group": "goals-and-caller-policy",
+      "status": "pass"
+    },
+    "thread/goal/clear": {
+      "group": "goals-and-caller-policy",
+      "status": "fail",
+      "reason": "code -32602: thread/goal/clear requires expectedGoalId, expectedStatus, expectedMissionRevision, and expectedLifecycleRevision for an existing Goal (runtime's thread/goal/clear answer: error -32602: thread/goal/clear requires expectedGoalId, expectedStatus, expectedMissionRevision, and expectedLifecycleRevision for an existing Goal)"
+    },
+    "thread/goal/document/get": {
+      "group": "goals-and-caller-policy",
+      "status": "pass"
+    },
+    "thread/goal/document/set": {
+      "group": "goals-and-caller-policy",
+      "status": "fail",
+      "reason": "category update_unconfirmed: Managed Goal document update unconfirmed; reread before retry. (runtime's thread/goal/document/set answer: result {\"goal\":{\"threadId\":\"<id>\",\"objective\":\"managed Goal document: managed-goals/<id>/mission-3-3ccd0842c1dfa85e79119f6a37e41f3cfd91f3ea7b33674ffe29a0f81d83979d.md (sha256=3ccd0842c1dfa85e79119f6a37e41f3cfd91f3ea7b33674ffe29a0f81d83979d, bytes=39, mission_revision=3)\",\"status\":\"active\",\"tokenBudget\":null,\"tokensUsed\":0,\"timeUsedSec)"
+    },
+    "thread/goal/document/create": {
+      "group": "goals-and-caller-policy",
+      "status": "pass"
+    },
+    "thread/goal/updated": {
+      "group": "goals-and-caller-policy",
+      "status": "pass"
+    },
+    "thread/goal/cleared": {
+      "group": "goals-and-caller-policy",
+      "status": "pass"
+    },
+    "agent/callerPolicy/read": {
+      "group": "goals-and-caller-policy",
+      "status": "pass"
+    },
+    "agent/callerPolicy/repair": {
+      "group": "goals-and-caller-policy",
+      "status": "pass"
+    },
+    "turn/start": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "turn/started": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "item/started": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "item/completed": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "item/agentMessage/delta": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "turn/completed": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "item/reasoning/summaryPartAdded": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "item/reasoning/summaryTextDelta": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "item/reasoning/textDelta": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "turn/steer": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "turn/interrupt": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "error": {
+      "group": "turns-and-streaming",
+      "status": "pass"
+    },
+    "thread/compacted": {
+      "group": "turns-and-streaming",
+      "status": "fail",
+      "reason": "thread/compacted: not sent by the runtime within 10000ms; the runtime compacted (a contextCompaction item was emitted) without sending thread/compacted"
+    },
+    "turn/plan/updated": {
+      "group": "turns-and-streaming",
+      "status": "skip",
+      "reason": "the runtime offered no update_plan tool to the model (offered: exec_command, write_stdin, request_user_input, view_image, multi_agent_v1, get_goal, create_goal, update_goal)"
+    },
+    "item/plan/delta": {
+      "group": "turns-and-streaming",
+      "status": "skip",
+      "reason": "only emitted in the Plan collaboration mode; Workstation's turn/start never sends collaborationMode (app-server-client.ts:2745-2765)"
+    },
+    "rawResponseItem/completed": {
+      "group": "turns-and-streaming",
+      "status": "skip",
+      "reason": "only emitted when thread/start sets experimentalRawEvents, which Workstation never sends (app-server-client.ts:2234-2251)"
+    },
+    "item/commandExecution/outputDelta": {
+      "group": "background-terminals",
+      "status": "pass"
+    },
+    "item/commandExecution/terminalInteraction": {
+      "group": "background-terminals",
+      "status": "pass"
+    },
+    "thread/backgroundTerminals/list": {
+      "group": "background-terminals",
+      "status": "pass"
+    },
+    "thread/backgroundTerminals/status": {
+      "group": "background-terminals",
+      "status": "pass"
+    },
+    "thread/backgroundTerminals/clean": {
+      "group": "background-terminals",
+      "status": "pass"
+    },
+    "item/commandExecution/requestApproval": {
+      "group": "server-requests",
+      "status": "pass"
+    },
+    "item/fileChange/requestApproval": {
+      "group": "server-requests",
+      "status": "skip",
+      "reason": "the runtime offered no apply_patch tool to the model (offered: exec_command, write_stdin, request_user_input, view_image, multi_agent_v1, get_goal, create_goal, update_goal)"
+    },
+    "item/fileChange/outputDelta": {
+      "group": "server-requests",
+      "status": "skip",
+      "reason": "produced only by apply_patch, which the runtime did not offer"
+    },
+    "item/tool/requestUserInput": {
+      "group": "server-requests",
+      "status": "pass"
+    },
+    "item/tool/call": {
+      "group": "server-requests",
+      "status": "pass"
+    },
+    "applyPatchApproval": {
+      "group": "server-requests",
+      "status": "skip",
+      "reason": "legacy v1 request; v2 threads, the only kind Workstation starts, use item/fileChange/requestApproval (handler kept at codexServerRequestApprovals.ts:1539)"
+    },
+    "execCommandApproval": {
+      "group": "server-requests",
+      "status": "skip",
+      "reason": "legacy v1 request; v2 threads, the only kind Workstation starts, use item/commandExecution/requestApproval (handler kept at codexServerRequestApprovals.ts:1792)"
+    },
+    "config/mcpServer/reload": {
+      "group": "mcp",
+      "status": "pass"
+    },
+    "mcpServer/startupStatus/updated": {
+      "group": "mcp",
+      "status": "pass"
+    },
+    "mcpServerStatus/list": {
+      "group": "mcp",
+      "status": "pass"
+    },
+    "mcpServer/tool/call": {
+      "group": "mcp",
+      "status": "pass"
+    },
+    "mcpServer/resource/read": {
+      "group": "mcp",
+      "status": "pass"
+    },
+    "mcpServer/elicitation/request": {
+      "group": "mcp",
+      "status": "pass"
+    },
+    "item/mcpToolCall/progress": {
+      "group": "mcp",
+      "status": "fail",
+      "reason": "item/mcpToolCall/progress: not sent by the runtime within 10000ms; the stub MCP server received a progressToken and sent notifications/progress before answering"
+    },
+    "mcpServer/oauth/login": {
+      "group": "mcp",
+      "status": "pass"
+    },
+    "mcpServer/oauthLogin/completed": {
+      "group": "mcp",
+      "status": "pass"
+    },
+    "account/rateLimits/read": {
+      "group": "account",
+      "status": "pass"
+    },
+    "account/login/start": {
+      "group": "account",
+      "status": "pass"
+    },
+    "account/login/cancel": {
+      "group": "account",
+      "status": "pass"
+    },
+    "account/login/completed": {
+      "group": "account",
+      "status": "pass"
+    },
+    "account/updated": {
+      "group": "account",
+      "status": "pass"
+    },
+    "account/read": {
+      "group": "account",
+      "status": "pass"
+    },
+    "account/logout": {
+      "group": "account",
+      "status": "pass"
+    },
+    "windowsSandbox/setupStart": {
+      "group": "platform",
+      "status": "pass"
+    },
+    "windowsSandbox/setupCompleted": {
+      "group": "platform",
+      "status": "pass"
+    }
+  }
+}
