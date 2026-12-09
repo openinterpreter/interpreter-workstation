@@ -9,6 +9,36 @@ import { outcomeRetryDelayMs } from './outcomeReturns';
 import { isSubagentDirectInputRefusal, SUBAGENT_DIRECT_INPUT_UNSUPPORTED, SubagentDirectInputError }
   from '../../src/lib/codex/subagent-input';
 
+export async function replaceWakeState(
+  file: string,
+  bytes: Buffer,
+  platform = process.platform,
+  fs: { mkdir: typeof mkdir; open: typeof open; readFile(file: string): Promise<Buffer>; rename: typeof rename }
+    = { mkdir, open, readFile, rename },
+): Promise<void> {
+  const parent = path.dirname(file);
+  await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  const handle = await fs.open(temp, 'wx', 0o600);
+  try { await handle.writeFile(bytes); await handle.sync(); }
+  finally { await handle.close(); }
+  await fs.rename(temp, file);
+  const directory = await fs.open(parent, 'r');
+  try {
+    try {
+      await directory.sync();
+    } catch (error) {
+      const failure = error as NodeJS.ErrnoException | undefined;
+      if (platform !== 'win32' || failure?.code !== 'EPERM' || failure.syscall !== 'fsync') throw error;
+      // Windows can refuse fsync on a directory handle even after the synced
+      // file was renamed. Verify the exact installed bytes while still under
+      // the writer lock. This supports cold process reopen, not a guarantee
+      // that Windows persisted the directory rename across sudden power loss.
+      if (!(await fs.readFile(file)).equals(bytes)) throw error;
+    }
+  } finally { await directory.close(); }
+}
+
 // A wake source belongs to an ordinary conversation. These records only keep
 // custody until the native transcript contains the input; they do not track
 // completion or outbound delivery. Only sender-attributed programmatic tasks
@@ -1319,14 +1349,7 @@ export class WakeSources {
   }
 
   private async writeState(): Promise<void> {
-    await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
-    const temp = `${this.file}.${randomUUID()}.tmp`;
-    const handle = await open(temp, 'wx', 0o600);
-    try { await handle.writeFile(JSON.stringify(this.state)); await handle.sync(); }
-    finally { await handle.close(); }
-    await rename(temp, this.file);
-    const directory = await open(path.dirname(this.file), 'r');
-    try { await directory.sync(); } finally { await directory.close(); }
+    await replaceWakeState(this.file, Buffer.from(JSON.stringify(this.state)));
   }
 
   private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
