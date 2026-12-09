@@ -1,9 +1,47 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { addedRanges, inspect } from './check.mjs';
+import { addedRanges, inspect, inspectDiff } from './check.mjs';
 
 test('isolates added sides, including single-line and deletion-only hunks', () => {
   assert.deepEqual(addedRanges('@@ -1,0 +2,2 @@\n+a\n+b\n@@ -7 +9,0 @@\n-a\n@@ -12 +13 @@ f'), [[2, 3], [13, 13]]);
+});
+
+test('a deletion-only hunk can turn an inline type import into a runtime import', () => {
+  const before = [
+    'import {',
+    '  type',
+    '    Host,',
+    '} from "../../electron/main";',
+  ].join('\n');
+  const after = before.replace('  type\n', '');
+  const diff = '@@ -2 +1,0 @@\n-  type';
+  assert.deepEqual(inspectDiff('src/components/Foo.tsx', after, diff, () => before), [
+    { line: 1, message: 'Do not import main implementation from renderer.' },
+  ]);
+});
+
+test('pure cleanup does not flag existing findings inside or outside a deletion', () => {
+  const before = [
+    '// outdated header',
+    'import {',
+    '  // obsolete comment',
+    '  Host,',
+    '} from "../../electron/main";',
+    'import fs from "node:fs";',
+  ].join('\n');
+  const after = before.replace('// outdated header\n', '').replace('  // obsolete comment\n', '');
+  const diff = '@@ -1 +0,0 @@\n-// outdated header\n@@ -3 +1,0 @@\n-  // obsolete comment';
+  assert.deepEqual(inspectDiff('src/components/Foo.tsx', after, diff, () => before), []);
+});
+
+test('mixed diffs retain added-line enforcement and compensate for shifted old findings', () => {
+  const before = '// old\n\nimport fs from "node:fs";\n';
+  const after = 'const one = 1;\nconst two = 2;\n\nimport fs from "node:fs";\nconst bad = one as any;\n';
+  const diff = '@@ -1 +0,0 @@\n-// old\n@@ -1,0 +1,2 @@\n+const one = 1;\n+const two = 2;'
+    + '\n@@ -3,0 +5 @@\n+const bad = one as any;';
+  assert.deepEqual(inspectDiff('src/components/Foo.tsx', after, diff, () => before), [
+    { line: 5, message: 'Do not add an as any cast.' },
+  ]);
 });
 
 test('runtime boundaries, including a split import and direct bridge calls', () => {

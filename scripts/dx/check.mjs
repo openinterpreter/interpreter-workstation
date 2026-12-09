@@ -5,17 +5,52 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
-const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 32 << 20 }).trimEnd();
+const gitRaw = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 32 << 20 });
+const git = (...args) => gitRaw(...args).trimEnd();
 const posix = path.posix;
 const isSource = /^(?:electron|preload|src)\/.*\.[cm]?[jt]sx?$/;
 const isTest = /(?:^|\/)(?:__tests__|test-fixtures)\/|\.(?:test|spec)\.[^.]+$/;
 const hostModules = new Set(['src/lib/codex/app-server-client.ts']);
 const hookModule = /^src\/hooks\/use[A-Z-][^/]*\.[jt]sx?$/;
 
+function diffHunks(diff) {
+  return [...diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)]
+    .map(([, oldStart, oldCount = '1', newStart, newCount = '1']) => ({
+      oldStart: Number(oldStart), oldCount: Number(oldCount),
+      newStart: Number(newStart), newCount: Number(newCount),
+    }));
+}
+
+function addedSides(hunks) {
+  return hunks.filter(({ newCount }) => newCount)
+    .map(({ newStart, newCount }) => [newStart, newStart + newCount - 1]);
+}
+
 export function addedRanges(diff) {
-  return [...diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)]
-    .map(([, start, count]) => [Number(start), Number(start) + Number(count ?? 1) - 1])
-    .filter(([start, end]) => start <= end);
+  return addedSides(diffHunks(diff));
+}
+
+// Project the surviving endpoints of an old finding onto the new file.
+function projectSpan(first, last, hunks) {
+  let projectedFirst;
+  let projectedLast;
+  let delta = 0;
+  let cursor = first;
+  for (const { oldStart, oldCount, newCount } of hunks) {
+    const before = oldStart - (oldCount ? 1 : 0);
+    if (before >= last) break;
+    if (cursor <= before) {
+      projectedFirst ??= cursor + delta;
+      projectedLast = before + delta;
+    }
+    cursor = Math.max(cursor, before + oldCount + 1);
+    delta += newCount - oldCount;
+  }
+  if (cursor <= last) {
+    projectedFirst ??= cursor + delta;
+    projectedLast = last + delta;
+  }
+  return [projectedFirst, projectedLast];
 }
 
 function layer(file) {
@@ -40,11 +75,10 @@ function importViolation(file, specifier) {
   }
 }
 
-export function inspect(file, source, changed) {
+function collect(file, source) {
   if (!isSource.test(file)) return [];
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const findings = [];
-  const seen = new Set();
   const namedEffects = new Set();
   const reactObjects = new Set();
   const boundary = !isTest.test(file);
@@ -65,12 +99,7 @@ export function inspect(file, source, changed) {
   function report(start, end, message) {
     const first = line(start);
     const last = line(Math.max(start, end - 1));
-    const range = changed.find(([lo, hi]) => lo <= last && hi >= first);
-    if (!range) return;
-    const at = Math.max(first, range[0]);
-    const key = `${at}:${message}`;
-    if (!seen.has(key)) findings.push({ line: at, message });
-    seen.add(key);
+    findings.push({ first, last, message });
   }
   const property = (node) => ts.isPropertyAccessExpression(node) ? node.name.text
     : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)
@@ -129,7 +158,33 @@ export function inspect(file, source, changed) {
     ts.forEachChild(node, visit);
   }
   visit(sf);
-  return findings.sort((a, b) => a.line - b.line);
+  return findings;
+}
+
+function selectFindings(findings, changed, existing) {
+  const selected = new Map();
+  for (const { first, last, message } of findings) {
+    const range = changed.find(([lo, hi]) => lo <= last && hi >= first);
+    if (!range && (!existing || existing.has(JSON.stringify([first, last, message])))) continue;
+    const line = range ? Math.max(first, range[0]) : first;
+    selected.set(JSON.stringify([line, message]), { line, message });
+  }
+  return [...selected.values()].sort((a, b) => a.line - b.line);
+}
+
+export function inspect(file, source, changed) {
+  return selectFindings(collect(file, source), changed);
+}
+
+export function inspectDiff(file, source, diff, readBefore) {
+  const hunks = diffHunks(diff);
+  // A removed line can alter surviving syntax, even with no added lines.
+  // Keep the ratchet narrow by excluding findings already present before.
+  const existing = hunks.some(({ newCount }) => !newCount)
+    ? new Set(collect(file, readBefore()).map(({ first, last, message }) =>
+      JSON.stringify([...projectSpan(first, last, hunks), message])))
+    : undefined;
+  return selectFindings(collect(file, source), addedSides(hunks), existing);
 }
 
 function run(base) {
@@ -141,8 +196,8 @@ function run(base) {
   const violations = [];
   for (const file of files) {
     const diff = git(...args, '--unified=0', fork, 'HEAD', '--', file);
-    const source = git('show', `HEAD:${file}`);
-    for (const { line, message } of inspect(file, source, addedRanges(diff))) {
+    const source = gitRaw('show', `HEAD:${file}`);
+    for (const { line, message } of inspectDiff(file, source, diff, () => gitRaw('show', `${fork}:${file}`))) {
       violations.push(`${file}:${line}: ${message}`);
     }
   }
