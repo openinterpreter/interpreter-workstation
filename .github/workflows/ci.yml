@@ -265,9 +265,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec bun test --test-name-pattern 'shutdown during mixed-ledger restore leaves both durable entries intact$' src/lib/codex/goal-auto-resume.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm exec bun test --preload ./scripts/ci/trace-wake-persistence.ts --test-name-pattern 'pause drains a running command, retains its event through restart and resumes exactly once$' server/utils/wakeSources.test.ts
+          pnpm exec bun test --test-name-pattern 'pause drains a running command, retains its event through restart and resumes exactly once$' server/utils/wakeSources.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm exec bun test --preload ./scripts/ci/trace-wake-persistence.ts --test-name-pattern 'native start timeout stays offered through restart, then reconciles a late client-ID receipt once$' server/utils/wakeSources.test.ts
+          pnpm exec bun test --test-name-pattern 'native start timeout stays offered through restart, then reconciles a late client-ID receipt once$' server/utils/wakeSources.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Exercise the distribution wrapper on every supported runner. This is
       # especially important on Windows, where package-manager shims require
