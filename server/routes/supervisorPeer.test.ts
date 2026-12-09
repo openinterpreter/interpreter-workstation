@@ -739,6 +739,9 @@ describe('enrolled supervisor peer route seam', () => {
       readThreadInput: async (_thread, clientId) => {
         reads.push(clientId);
         return clientId === 'queued-1' ? { status: 'admitted', turnId: 'turn-7' }
+          : clientId === 'unknown-1' ? { status: 'admitted', outcomeReturn: 'turn_unknown' }
+          : clientId === 'offered-1' ? { status: 'offered', outcomeReturn: 'turn_unknown' }
+          : clientId === 'contradictory-1' ? { status: 'admitted', turnId: 'turn-7', outcomeReturn: 'turn_unknown' }
           : clientId === 'refused-1' ? { status: 'refused', code: 'subagent_direct_input_unsupported',
             parentThreadId: '00000000-0000-4000-8000-000000000009' } : null;
       },
@@ -756,6 +759,19 @@ describe('enrolled supervisor peer route seam', () => {
     expect(queued.status).toBe(200);
     expect(await queued.json()).toEqual({ available: true, threadId, clientUserMessageId: 'queued-1',
       input: { status: 'admitted', turnId: 'turn-7' }, observation: 'thread-input-queue-record' });
+    const unknown = await fetch(`${base}/submissions/unknown-1`);
+    expect(unknown.status).toBe(200);
+    expect(unknown.headers.get('cache-control')).toBe('no-store');
+    expect(await unknown.json()).toEqual({ available: true, threadId, clientUserMessageId: 'unknown-1',
+      input: { status: 'admitted', outcomeReturn: 'turn_unknown' }, observation: 'thread-input-queue-record' });
+    for (const [id, input] of [
+      ['offered-1', { status: 'offered' }],
+      ['contradictory-1', { status: 'admitted', turnId: 'turn-7' }],
+    ] as const) {
+      expect(await (await fetch(`${base}/submissions/${id}`)).json()).toEqual({
+        available: true, threadId, clientUserMessageId: id, input, observation: 'thread-input-queue-record',
+      });
+    }
     expect(await (await fetch(`${base}/submissions/refused-1`)).json()).toMatchObject({ input: {
       status: 'refused', code: 'subagent_direct_input_unsupported',
       parentThreadId: '00000000-0000-4000-8000-000000000009' } });
@@ -765,7 +781,7 @@ describe('enrolled supervisor peer route seam', () => {
     expect(await other.json()).toMatchObject({ available: true, journal: null,
       native: { linkage: 'not_observed' } });
     expect(nativeReads).toBe(1);
-    expect(reads).toEqual(['queued-1', 'refused-1', 'steer-1']);
+    expect(reads).toEqual(['queued-1', 'unknown-1', 'offered-1', 'contradictory-1', 'refused-1', 'steer-1']);
     // Authorization is unchanged: without the task:read grant nothing is read.
     await new Promise<void>(resolve => server!.close(() => resolve()));
     server = undefined;
@@ -778,7 +794,7 @@ describe('enrolled supervisor peer route seam', () => {
     server = createServer(denied);
     await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
     const deniedBase = `http://127.0.0.1:${(server.address() as { port: number }).port}/peer/threads/${threadId}`;
-    expect((await fetch(`${deniedBase}/submissions/queued-1`)).status).toBe(403);
-    expect(reads).toHaveLength(3);
+    expect((await fetch(`${deniedBase}/submissions/unknown-1`)).status).toBe(403);
+    expect(reads).toHaveLength(6);
   });
 });

@@ -22,7 +22,7 @@ const MAX_SAVED_SUBMISSION_RESPONSE_BYTES = 24_576;
 type Capability = SupervisorPeerTarget['capability'];
 /** Content-free custody of one queued thread input (see wakeSources.threadInputCustody). */
 export type ThreadInputCustody = { status: string; turnId?: string; accepted?: true; code?: string;
-  parentThreadId?: string | null };
+  parentThreadId?: string | null; outcomeReturn?: 'turn_unknown' };
 type GoalState = { goal: v2.ThreadGoal | null; revision: ThreadGoalRevision | null;
   document: { content: string; sha256: string; byteLength: number; missionRevision: number } | null };
 
@@ -274,6 +274,8 @@ export function createSupervisorPeerRouter(options: Readonly<{
         return void res.json({ available: true, threadId: req.params.threadId, clientUserMessageId: clientId,
           input: { status: input.status, ...(input.turnId && { turnId: input.turnId }),
             ...(input.accepted && { accepted: true }),
+            ...(input.status === 'admitted' && !input.turnId && input.outcomeReturn === 'turn_unknown' &&
+              { outcomeReturn: 'turn_unknown' }),
             ...(input.code && { code: input.code, parentThreadId: input.parentThreadId ?? null }) },
           observation: 'thread-input-queue-record' });
       }
