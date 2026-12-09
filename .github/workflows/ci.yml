@@ -250,6 +250,18 @@ jobs:
       - name: Verify Windows PowerShell CLI launcher
         if: runner.os == 'Windows'
         run: pnpm exec bun test --test-name-pattern 'writes a Windows PowerShell fallback that safely interpolates toolName before query params' server/utils/interpreterCliRuntime.test.ts
+      - name: Verify Windows caller repair and wake custody
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pnpm exec bun test --test-name-pattern 'caller policy read and CAS repair|caller policy refuses a late version or repair receipt' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'cold caller bind is operator-only' server/routes/agent.global-custody.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'cold uncertainty survives turn starts|shutdown during mixed-ledger restore' src/lib/codex/goal-auto-resume.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'pause drains a running command|native start timeout stays offered' server/utils/wakeSources.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Exercise the distribution wrapper on every supported runner. This is
       # especially important on Windows, where package-manager shims require
       # platform-shell resolution.
