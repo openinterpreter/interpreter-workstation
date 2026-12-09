@@ -121,6 +121,26 @@ describe('Workstation consumer for OIX-owned managed Goal documents', () => {
     assert.equal(writes, 1);
   });
 
+  test('an omitted or null edit status preserves the last-read paused status on the wire', async () => {
+    const expected = { goalId: '00000000-0000-4000-8000-000000000088',
+      status: 'paused' as const, missionRevision: 1, lifecycleRevision: 4 };
+    let writes = 0;
+    const client = { subscribe: () => () => {}, threadGoalDocumentRevisionSet: async (params: unknown) => {
+      writes++;
+      assert.deepEqual(params, { threadId, document: documentText, status: 'paused',
+        expectedGoalId: expected.goalId, expectedStatus: 'paused',
+        expectedMissionRevision: 1, expectedLifecycleRevision: 4 });
+      return { goal: { ...goal, status: 'paused' }, document: metadata(documentText, 2),
+        revision: { ...expected, missionRevision: 2, lifecycleRevision: 5 } };
+    } } as unknown as CodexClient;
+    const service = new CodexService(client);
+    for (const input of [{ threadId, document: documentText }, { threadId, document: documentText, status: null }]) {
+      const result = await service.setThreadGoalDocumentWithRevision(input, expected);
+      assert.equal(result.revision.status, 'paused');
+    }
+    assert.equal(writes, 2);
+  });
+
   test('stale status and ambiguous document CAS never retry or manufacture a successful readback', async () => {
     const expected = { goalId: '00000000-0000-4000-8000-000000000088',
       status: 'active' as const, missionRevision: 1, lifecycleRevision: 4 };
