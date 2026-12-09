@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, mkdir, open, unlink } from 'node:fs/promises';
@@ -95,21 +96,28 @@ export class ThreadArtifactReceipts {
     try {
       const stat = await file.stat();
       if (!stat.isFile() || (stat.mode & 0o077) !== 0 ||
-          (process.getuid && stat.uid !== process.getuid()) || stat.size > MAX_THREAD_ARTIFACT_BYTES) {
+          (process.getuid && stat.uid !== process.getuid()) ||
+          stat.size < 1 || stat.size > MAX_THREAD_ARTIFACT_BYTES) {
         throw new ArtifactReceiptError('unavailable', 'Artifact receipt unavailable.');
       }
-      const bytes = await file.readFile();
-      if (bytes.length !== stat.size) {
+      // The extra byte detects growth without reading beyond the size bound.
+      const buffer = Buffer.alloc(stat.size + 1);
+      let read = 0;
+      while (read < buffer.length) {
+        const { bytesRead } = await file.read(buffer, read, buffer.length - read, read);
+        if (bytesRead === 0) break;
+        read += bytesRead;
+      }
+      if (read !== stat.size) {
         throw new ArtifactReceiptError('unavailable', 'Artifact receipt changed during read.');
       }
-      let content: string | undefined;
-      if (includeContent) {
-        try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-        catch { throw new ArtifactReceiptError('unavailable', 'Artifact text unavailable.'); }
+      const bytes = buffer.subarray(0, read);
+      if (includeContent && !isUtf8(bytes)) {
+        throw new ArtifactReceiptError('unavailable', 'Artifact text unavailable.');
       }
       return { threadId, receiptId, sha256: createHash('sha256').update(bytes).digest('hex'),
         size: bytes.length, path: path.join(this.root, threadId, receiptId),
-        ...(includeContent ? { content } : {}) };
+        ...(includeContent ? { contentBase64: bytes.toString('base64') } : {}) };
     } finally { await file.close(); }
   }
 }
