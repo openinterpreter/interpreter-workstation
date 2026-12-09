@@ -730,9 +730,9 @@ function validEntry(value: unknown): value is StoredEntry {
  */
 export class OutcomeReturns {
   private entries: StoredEntry[] = [];
-  /** A Goal admission whose replacement is visible but whose directory sync
-   * has not succeeded. Keep it out of reads and sends until confirmation. */
-  private replacedGoalEntries?: StoredEntry[];
+  /** Visible Goal admission with unconfirmed directory durability. A cold
+   * reopen can also see a replacement that did not finish syncing. */
+  private unconfirmedGoalState?: { entries: StoredEntry[]; startupAssigners?: GoalAssigner[] };
   private assigners: GoalAssigner[] = [];
   private chain = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
@@ -782,9 +782,16 @@ export class OutcomeReturns {
           !state.goalAssigners.every(validGoalAssigner)) {
         throw new Error('Invalid outcome return state');
       }
-      this.entries = state.entries;
-      this.assigners = state.goalAssigners;
-      if (this.repairGoalAssigners()) await this.save();
+      if (state.entries.some(entry => entry.kind === 'goal' && entry.status === 'pending')) {
+        // Seeing the file after a process restart does not establish that the
+        // last rename was durable. Fence startup repair, reconciliation and
+        // delivery just as for a replacement made in this process.
+        this.unconfirmedGoalState = { entries: state.entries, startupAssigners: state.goalAssigners };
+      } else {
+        this.entries = state.entries;
+        this.assigners = state.goalAssigners;
+        if (this.repairGoalAssigners()) await this.save();
+      }
     } else {
       // First start on this format: carry over the earlier file's entries. That
       // file is left as it is, so the release that wrote it can still read it.
@@ -813,7 +820,7 @@ export class OutcomeReturns {
     // notification) is read again on a bounded interval while it is watched.
     const recheckMs = this.options.recheckMs ?? RECHECK_MS;
     if (recheckMs > 0) {
-      this.recheckTimer = setInterval(() => { void this.reconcileWatching(); }, recheckMs);
+      this.recheckTimer = setInterval(() => { void this.reconcileWatching().catch(console.error); }, recheckMs);
       this.recheckTimer.unref?.();
     }
   }
@@ -1360,9 +1367,9 @@ export class OutcomeReturns {
           nextAttemptAt: at, createdAt: at, updatedAt: at }
         : { kind: 'goal', id, threadId, unrouted: (route as { unrouted: GoalUnroutedReason }).unrouted,
           goal: { ...goal }, status: 'unrouted', attempts: 0, createdAt: at, updatedAt: at });
-      await this.save(next, () => { this.replacedGoalEntries = next; });
+      await this.save(next, () => { this.unconfirmedGoalState = { entries: next }; });
       this.entries = next;
-      this.replacedGoalEntries = undefined;
+      this.unconfirmedGoalState = undefined;
       return true;
     });
   }
@@ -1437,10 +1444,7 @@ export class OutcomeReturns {
   private async deliverPass(): Promise<void> {
     const argv = this.argv;
     if (!argv || this.stopping) return;
-    if (this.replacedGoalEntries) {
-      try { await this.exclusive(async () => {}); }
-      catch { return; } // Still no proven custody; try on the next normal tick.
-    }
+    if (!(await this.goalCustodyReady())) return;
     const isDue = (at?: string) => !at || Date.parse(at) <= this.now();
     // A return is sent before its own unanswered notice.
     const due: Array<{ id: string; notice: boolean }> = [];
@@ -1554,6 +1558,7 @@ export class OutcomeReturns {
 
   /** Check every turn still watched once (at startup and on the re-check interval). */
   private async reconcileWatching(): Promise<void> {
+    if (!(await this.goalCustodyReady())) return;
     const turns = new Map<string, { threadId: string; turnId: string }>();
     for (const entry of this.entries) {
       if ((entry.kind === undefined || entry.kind === 'created_turn') && entry.status === 'watching' &&
@@ -1637,6 +1642,18 @@ export class OutcomeReturns {
     try { await directory.sync(); } finally { await directory.close(); }
   }
 
+  /** Retry through the ordinary delivery and reconciliation intervals. Do
+   * not give a custody refusal the meaning of an empty, writable store. */
+  private async goalCustodyReady(): Promise<boolean> {
+    if (!this.unconfirmedGoalState) return true;
+    try { await this.exclusive(async () => {}); }
+    catch (error) {
+      if (this.unconfirmedGoalState) return false;
+      throw error; // Confirmation succeeded, but a deferred repair failed.
+    }
+    return true;
+  }
+
   private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
     const previous = this.chain;
     let release!: () => void;
@@ -1645,10 +1662,15 @@ export class OutcomeReturns {
     try {
       // No subsequent writer may replace visible bytes until the earlier
       // admission has been confirmed. A failed check leaves it unsendable.
-      if (this.replacedGoalEntries) {
+      if (this.unconfirmedGoalState) {
+        const staged = this.unconfirmedGoalState;
         await this.syncDirectory();
-        this.entries = this.replacedGoalEntries;
-        this.replacedGoalEntries = undefined;
+        this.entries = staged.entries;
+        this.unconfirmedGoalState = undefined;
+        if (staged.startupAssigners) {
+          this.assigners = staged.startupAssigners;
+          if (this.repairGoalAssigners()) await this.save();
+        }
       }
       return await fn();
     } finally { release(); }
