@@ -244,7 +244,7 @@ export class GoalNotices {
             ? capacity?.state === 'exhausted' && capacity.outcome === 'unconfirmed'
               ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
             : 'unknown' }, null, () => !this.stopped && !this.threads.has(threadId),
-          terminalCapacity, true)); }
+          capacity?.state === 'exhausted' ? capacity.expected : undefined, true)); }
         catch (error) { this.deps.log(`[goal-notices] failed threadId=${threadId} error=${String(error)}`); }
       }
     };
@@ -334,16 +334,16 @@ export class GoalNotices {
       ? autoResume.outcome === 'unconfirmed' ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
       : goalChangeReason(goal.status, turnId, !!turnId && state.failedTurns.includes(turnId), autoResume);
     await this.decide(threadId, goal, { reason, from: pending.from }, turnId,
-      () => state.generation === generation, reason === 'model_capacity_exhausted');
+      () => state.generation === generation, autoResume?.state === 'exhausted' ? autoResume.expected : undefined);
   }
 
   private async decide(threadId: string, goal: ObservedGoal, cause: { reason: GoalNoticeReason;
     from?: GoalNoticeStatus }, turnId: string | null, current: () => boolean = () => true,
-    requireIdentity = false, startup = false): Promise<void> {
-    if (requireIdentity && !goal.goalId) {
-      const autoResume = this.deps.autoResumeState(threadId);
-      const expected = autoResume?.state === 'exhausted' ? autoResume.expected : undefined;
-      if (!expected) return;
+    expected?: ThreadGoalRevision, startup = false): Promise<void> {
+    const terminal = cause.reason === 'model_capacity_exhausted' || cause.reason === 'resume_result_unconfirmed';
+    if (terminal && (!expected || expected.status !== goal.status ||
+        (goal.goalId !== undefined && goal.goalId !== expected.goalId))) return;
+    if (expected && !goal.goalId) {
       try {
         const read = await this.deps.readRevision(threadId);
         if (!read || read.createdAt !== goal.createdAt || read.revision.goalId !== expected.goalId ||
@@ -372,7 +372,18 @@ export class GoalNotices {
     const notice: GoalNotice = { status: goal.status, reason: cause.reason, createdAt: goal.createdAt,
       updatedAt: goal.updatedAt, ...(cause.from && cause.from !== goal.status && { previousStatus: cause.from }),
       ...await this.identity(threadId, goal) };
-    if (requireIdentity && !notice.goalId) return;
+    if (expected) {
+      // Binding the assigner and checking deduplication both await. Never
+      // stamp a terminal episode with whatever revision is current afterward.
+      const episode = this.deps.autoResumeState(threadId);
+      if (episode?.state !== 'exhausted' || !episode.expected) return;
+      if (notice.goalId !== expected.goalId || notice.missionRevision !== expected.missionRevision ||
+          notice.lifecycleRevision !== expected.lifecycleRevision ||
+          episode.expected.goalId !== expected.goalId || episode.expected.status !== expected.status ||
+          episode.expected.missionRevision !== expected.missionRevision ||
+          episode.expected.lifecycleRevision !== expected.lifecycleRevision ||
+          (episode.outcome === 'unconfirmed') !== (cause.reason === 'resume_result_unconfirmed')) return;
+    }
     if (this.stopped || !current()) return;
     const refused = () => this.deps.log(`[goal-notices] not recorded threadId=${threadId} status=${goal.status} ` +
       `reason=${cause.reason} cause=store_full`);

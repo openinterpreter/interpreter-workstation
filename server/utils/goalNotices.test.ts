@@ -282,6 +282,40 @@ describe('goal notices', () => {
     expect(h.recorded[0]?.notice.goalId).toBe(GOAL_ID);
   });
 
+  test('startup never records an old capacity episode under a newer lifecycle revision', async () => {
+    let reads = 0;
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    const h = harness({ revisionRead: async () => ++reads < 3 ? expected : { ...expected, lifecycleRevision: 6 } });
+    h.goals.set(thread, { status: 'blocked', createdAt: CREATED, updatedAt: CREATED + 9 });
+    h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+    await h.notices.reconcile();
+    expect(reads).toBe(3);
+    expect(h.recorded).toEqual([]);
+  });
+
+  test('a live unconfirmed capacity notice cannot lose its exact native identity', async () => {
+    const h = harness({ revisionRead: async () => { throw Error('unavailable'); } });
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    h.goal('blocked', 'turn_1', thread, GOAL_ID);
+    h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+    await h.advance(GOAL_NOTICE_SETTLE_MS);
+    expect(h.recorded).toEqual([]);
+  });
+
+  test('a superseded capacity episode does not reach the assigner after exact readback', async () => {
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    const h = harness({ revisionRead: async () => {
+      h.autoResume.set(thread, { state: 'exhausted', reason: 'new episode',
+        expected: { ...expected, lifecycleRevision: 6 } });
+      return expected;
+    } });
+    h.goal('blocked', 'turn_1', thread, GOAL_ID);
+    h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+    await h.advance(GOAL_NOTICE_SETTLE_MS);
+    expect(h.binds.some(binding => binding.goalId === GOAL_ID)).toBe(true);
+    expect(h.recorded).toEqual([]);
+  });
+
   test('a terminal identity read failure retries after restart and then sends the exact-Goal notice', async () => {
     let reads = 0;
     const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
