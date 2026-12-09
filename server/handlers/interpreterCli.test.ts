@@ -200,7 +200,9 @@ describe('interpreterCli handlers', () => {
     const digest = createHash('sha256').update(document).digest('hex');
     const stored = { path: `managed-goals/${threadId}/mission-1-${digest}.md`,
       sha256: digest, byteLength: Buffer.byteLength(document), missionRevision: 1 };
-    const activeGoal = { threadId, status: 'active' as const, objective };
+    const activeGoal = { threadId, status: 'active' as const, objective,
+      tokenBudget: 8192, tokensUsed: 23, timeUsedSeconds: 4,
+      createdAt: 1794011817, updatedAt: 1794011821 };
     const revision = { goalId: '00000000-0000-4000-8000-000000000088',
       status: 'active' as const, missionRevision: 1, lifecycleRevision: 1 };
     const service = getCodexService();
@@ -247,10 +249,13 @@ describe('interpreterCli handlers', () => {
       const created = JSON.parse(success.content[0]!.text);
       expect(created).toMatchObject({ created: true, creationId, replayed: false,
         previousRevision: null, revision });
+      expect(created.goal).toEqual(activeGoal);
       expect(created.document).toEqual({ content: document, sha256: digest,
         byteLength: stored.byteLength, missionRevision: 1 });
       const full = await call('agtok_document-owner', 'interpreter_goal_document_get', {});
-      expect(JSON.parse(full.content[0]!.text).document.content).toBe(document);
+      expect(JSON.parse(full.content[0]!.text)).toEqual({
+        available: true, goal: activeGoal, revision, document: created.document,
+      });
       expect(writes).toBe(1);
       await expect(call('unbound-caller', 'interpreter_goal_document_get', {})).rejects.toThrow();
       expect(writes).toBe(1);

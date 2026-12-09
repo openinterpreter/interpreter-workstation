@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createSupervisorPeerRouter } from './supervisorPeer';
 import { createSupervisorGoal, SupervisorGoalCreateError } from '../utils/supervisorGoalCreate';
+import { readStableSupervisorGoal } from '../utils/supervisorGoalRead';
 import { GoalRevisionConflictError } from '../../src/lib/codex/goal-revision';
 import { ManagedGoalDocumentError } from '../../src/lib/codex/goal-document';
 import type { VerifiedSupervisorGrant } from '../utils/supervisorPeerScope';
@@ -304,7 +305,9 @@ describe('enrolled supervisor peer route seam', () => {
     const first = { creationId: 'peer-first-mission', objective: 'first mission pointer',
       document: full, precondition: { kind: 'absent' as const,
         admissionState: 'noGoal' as const } };
-    const goal = { threadId, status: 'active', objective: first.objective };
+    const expectedGoal = { threadId, status: 'active', objective: first.objective,
+      tokenBudget: 100, tokensUsed: 3, timeUsedSeconds: 1, createdAt: 10, updatedAt: 11 };
+    let goal = { ...expectedGoal, nativeExtra: 'not in receipt' };
     const revision = { goalId: '00000000-0000-4000-8000-000000000005',
       status: 'active', missionRevision: 1, lifecycleRevision: 1 };
     const document = { path: `managed-goals/${threadId}/mission-1-${sha}.md`,
@@ -323,7 +326,7 @@ describe('enrolled supervisor peer route seam', () => {
     app.use(express.json());
     app.use('/peer', createSupervisorPeerRouter({ targetComputer: 'target-1',
       verify: async () => grant,
-      readGoal: async () => ({ goal: null, revision: null, document: null }),
+      readGoal: id => readStableSupervisorGoal(native, id),
       createGoal: (id, input) => createSupervisorGoal(native, id, input),
       resumeGoal: async () => { throw Error('unused'); },
       readTerminal: async () => { throw Error('unused'); },
@@ -340,13 +343,25 @@ describe('enrolled supervisor peer route seam', () => {
     expect(writes).toBe(0);
     const created = await post(base, first);
     expect(created.status).toBe(200);
-    expect(await created.json()).toMatchObject({ available: true, creationId: first.creationId,
+    const receipt = await created.json();
+    expect(receipt.goal).toEqual(expectedGoal);
+    expect(receipt).toMatchObject({ available: true, creationId: first.creationId,
       previousRevision: null, replayed: false, document: { content: full } });
     const replay = await post(base, first);
     expect(replay.status).toBe(200);
     expect(await replay.json()).toMatchObject({ replayed: true, previousRevision: null });
     expect(writes).toBe(2); // Two explicit requests, one native effect under its creation ID.
     expect(effects).toBe(1);
+    const readUrl = base.replace(/\/create$/, '');
+    goal = { ...goal, tokensUsed: 4 };
+    const read = await fetch(readUrl);
+    expect(read.status).toBe(200);
+    expect((await read.json()).goal).toEqual({ ...expectedGoal, tokensUsed: 4 });
+    goal = { ...goal, timeUsedSeconds: -1 };
+    const malformed = await fetch(readUrl);
+    expect(malformed.status).toBe(503);
+    expect(await malformed.json()).toEqual({ available: false, category: 'read_unavailable' });
+    expect(writes).toBe(2);
   });
   it('accepts a large managed mission only on the scoped peer JSON transport', async () => {
     const app = express();
