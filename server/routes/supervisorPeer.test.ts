@@ -669,6 +669,29 @@ describe('enrolled supervisor peer route seam', () => {
     expect(await overflow.json()).toEqual({ available: false, category: 'observation_unavailable' });
     expect([calls.journal, calls.submission]).toEqual([2, 2]);
   });
+  it('refuses an oversized queued ID list without truncating saved submission custody', async () => {
+    const ids = Array.from({ length: 33 }, (_, index) => `queued-${index}`);
+    let count = 32;
+    const { base, calls } = await fixture(grant, false, undefined, 'loaded', undefined, undefined,
+      async (requestedThread, clientUserMessageId) => ({
+        threadId: requestedThread, clientUserMessageId, linkage: 'native_user_item',
+        nativeMatch: { turnId: 'turn-1', userItemId: 'item-1', status: 'completed', commandSessions: [] },
+        queuedSubmissionIds: ids.slice(0, count), custodyVerified: true,
+        commandSessionScope: 'saved-native-turn-only-not-live-process-custody',
+      }));
+    const complete = await fetch(`${base}/submissions/client-1`);
+    expect(complete.status).toBe(200);
+    expect(complete.headers.get('cache-control')).toBe('no-store');
+    expect((await complete.json()).native).toMatchObject({
+      threadId, clientUserMessageId: 'client-1', queuedSubmissionIds: ids.slice(0, 32),
+    });
+    count = 33;
+    const overflow = await fetch(`${base}/submissions/client-1`);
+    expect(overflow.status).toBe(503);
+    expect(overflow.headers.get('cache-control')).toBe('no-store');
+    expect(await overflow.json()).toEqual({ available: false, category: 'observation_unavailable' });
+    expect([calls.journal, calls.submission]).toEqual([2, 2]);
+  });
   it('measures and sends the same UTF-8 bytes for the entire saved submission receipt', async () => {
     // Inject padding at the wire seam to isolate the byte cap from native identifier limits.
     const native = { threadId, clientUserMessageId: 'client-1', linkage: 'native_user_item' as const,

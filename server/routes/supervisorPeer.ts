@@ -16,6 +16,7 @@ import { ManagedGoalDocumentError, type ThreadGoalDocument } from '../../src/lib
 import { projectSupervisorTurn } from '../utils/supervisorTurnObservation';
 
 const MAX_SAVED_SUBMISSION_COMMAND_SESSIONS = 32;
+const MAX_SAVED_SUBMISSION_QUEUED_IDS = 32;
 const MAX_SAVED_SUBMISSION_RESPONSE_BYTES = 24_576;
 
 type Capability = SupervisorPeerTarget['capability'];
@@ -282,6 +283,7 @@ export function createSupervisorPeerRouter(options: Readonly<{
         getCodexService().readNativeSubmissionCustody(threadId, id)))(req.params.threadId, clientId);
       if (native.threadId !== req.params.threadId || native.clientUserMessageId !== clientId ||
           native.custodyVerified !== true ||
+          native.queuedSubmissionIds.length > MAX_SAVED_SUBMISSION_QUEUED_IDS ||
           (native.nativeMatch?.commandSessions.length ?? 0) > MAX_SAVED_SUBMISSION_COMMAND_SESSIONS) {
         throw new Error('unavailable');
       }
