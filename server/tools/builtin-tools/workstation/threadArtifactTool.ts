@@ -41,8 +41,12 @@ export async function readThreadArtifactForCaller(
     return response({ available: false, category: 'invalid_artifact_request' }, true);
   }
   try {
-    const receipt = await store.get(threadId, args.receiptId, true);
-    return response({ available: true, ...receipt });
+    const { contentBase64, ...receipt } = await store.get(threadId, args.receiptId, true);
+    if (!contentBase64) throw new ArtifactReceiptError('unavailable', 'Artifact text unavailable.');
+    // Keep the local tool's text contract (including BOM handling). Only the
+    // peer endpoint exposes the exact-byte base64 representation.
+    const content = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(contentBase64, 'base64'));
+    return response({ available: true, ...receipt, content });
   } catch (error) {
     return response({ available: false, category: error instanceof ArtifactReceiptError
       ? `artifact_${error.code}` : 'artifact_unavailable' }, true);

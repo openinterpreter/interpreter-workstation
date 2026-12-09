@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { ArtifactReceiptError, ThreadArtifactReceipts } from './threadArtifactReceipts';
+import { MAX_THREAD_ARTIFACT_BYTES, ThreadArtifactReceipts } from './threadArtifactReceipts';
 
 const thread = '12345678-1234-1234-1234-123456789abc';
 const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex');
@@ -51,6 +51,10 @@ describe('exact-thread artifact receipts', () => {
       await expect(store.create(thread, 'partial', data, digest(data))).rejects.toMatchObject({ code: 'conflict' });
       expect(await readFile(path.join(root, 'other'), 'utf8')).toBe('untouched');
       await expect(store.get(thread, 'link')).rejects.toThrow();
+      for (const [receiptId, size] of [['empty', 0], ['oversize', MAX_THREAD_ARTIFACT_BYTES + 1]] as const) {
+        await writeFile(path.join(receipts, thread, receiptId), Buffer.alloc(size), { mode: 0o600 });
+        await expect(store.get(thread, receiptId, true)).rejects.toMatchObject({ code: 'unavailable' });
+      }
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 });
