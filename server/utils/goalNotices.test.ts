@@ -5,11 +5,13 @@ import path from 'node:path';
 import type { GoalAutoResumeState } from '../../src/lib/codex/goal-auto-resume';
 import type { ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import type { AppServerNotification } from '../../src/lib/codex/protocol';
+import { CodexAppServerClient } from '../../src/lib/codex/app-server-client';
 import {
   GOAL_NOTICE_RECONCILE_LIMIT,
   GOAL_NOTICE_SETTLE_MS,
   GoalNotices,
   goalNoticeDue,
+  readStartupGoalObservation,
   type ObservedGoal,
 } from './goalNotices';
 import type { SubmissionSender } from './nativeSubmissionJournal';
@@ -37,6 +39,7 @@ type Recorded = { threadId: string; sender?: SubmissionSender; unrouted?: GoalUn
 
 function harness(options: { sender?: SubmissionSender | null; settleMs?: number; store?: OutcomeReturns;
   refreshTerminal?: (threadId: string, autoResume: Map<string, GoalAutoResumeState>) => Promise<void>;
+  goalRead?: (goal: ObservedGoal | null) => Promise<ObservedGoal | null>;
   revisionRead?: (revision: ThreadGoalRevision | null) => Promise<ThreadGoalRevision | null> } = {}) {
   let now = Date.parse('2026-11-16T00:00:00.000Z');
   let updatedAt = CREATED;
@@ -92,7 +95,8 @@ function harness(options: { sender?: SubmissionSender | null; settleMs?: number;
     readGoal: async threadId => {
       reads.push(threadId);
       if (unreadable.has(threadId)) throw Error(`thread not loaded: ${OBJECTIVE}`);
-      return goals.get(threadId) ?? null;
+      const goal = goals.get(threadId) ?? null;
+      return options.goalRead ? options.goalRead(goal) : goal;
     },
     log: line => { logs.push(line); },
     settleMs: options.settleMs,
@@ -281,6 +285,201 @@ describe('goal notices', () => {
     expect(h.recorded[0]?.notice.reason).toBe('resume_result_unconfirmed');
     expect(h.recorded[0]?.notice.goalId).toBe(GOAL_ID);
   });
+
+  test('startup never records an old capacity episode under a newer lifecycle revision', async () => {
+    let reads = 0;
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    const h = harness({ revisionRead: async () => ++reads < 3 ? expected : { ...expected, lifecycleRevision: 6 } });
+    h.goals.set(thread, { status: 'blocked', createdAt: CREATED, updatedAt: CREATED + 9 });
+    h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+    await h.notices.reconcile();
+    await h.advance(5 * 60_000);
+    expect(reads).toBe(3);
+    expect(h.recorded).toEqual([]);
+  });
+
+  test('a live unconfirmed capacity notice retries the exact read once, to the same assigner', async () => {
+    let reads = 0;
+    const h = harness({ revisionRead: async revision => {
+      if (++reads === 1) throw Error('unavailable');
+      return revision;
+    } });
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    h.setRevision(expected);
+    h.goal('blocked', 'turn_1', thread, GOAL_ID);
+    h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+    await h.advance(GOAL_NOTICE_SETTLE_MS);
+    expect(h.recorded).toEqual([]);
+    await h.advance(5 * 60_000);
+    await h.advance(5 * 60_000);
+    expect(reads).toBe(2);
+    expect(h.recorded).toEqual([{ threadId: thread, sender, notice: {
+      ...expected, reason: 'resume_result_unconfirmed', createdAt: CREATED, updatedAt: h.updatedAt(),
+    } }]);
+  });
+
+  test('startup final read unavailability gets one bounded exact retry', async () => {
+    let reads = 0;
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    const h = harness({ revisionRead: async () => {
+      if (++reads === 3) throw Error('temporarily unavailable after bind');
+      return expected;
+    } });
+    h.goals.set(thread, { status: 'blocked', createdAt: CREATED, updatedAt: CREATED + 9 });
+    h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+    await h.notices.reconcile();
+    expect(reads).toBe(3);
+    expect(h.recorded).toEqual([]);
+    await h.advance(5 * 60_000);
+    await h.advance(5 * 60_000);
+    expect(reads).toBe(5);
+    expect(h.recorded).toEqual([{ threadId: thread, sender, notice: {
+      ...expected, reason: 'resume_result_unconfirmed', createdAt: CREATED, updatedAt: CREATED + 9,
+    } }]);
+  });
+
+  test('backoff does not follow a superseding episode or repeat an unavailable retry', async () => {
+    for (const superseded of [true, false]) {
+      let reads = 0;
+      const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+      const h = harness({ revisionRead: async () => { reads++; throw Error('unavailable'); } });
+      h.goal('blocked', 'turn_1', thread, GOAL_ID);
+      h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+      await h.advance(GOAL_NOTICE_SETTLE_MS);
+      if (superseded) h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity',
+        expected: { ...expected, lifecycleRevision: 6 } });
+      await h.advance(5 * 60_000);
+      await h.advance(5 * 60_000);
+      expect(reads).toBe(superseded ? 1 : 2);
+      expect(h.recorded).toEqual([]);
+    }
+  });
+
+  test('a superseded capacity episode does not reach the assigner after exact readback', async () => {
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    const h = harness({ revisionRead: async () => {
+      h.autoResume.set(thread, { state: 'exhausted', reason: 'new episode',
+        expected: { ...expected, lifecycleRevision: 6 } });
+      return expected;
+    } });
+    h.goal('blocked', 'turn_1', thread, GOAL_ID);
+    h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+    await h.advance(GOAL_NOTICE_SETTLE_MS);
+    expect(h.binds.some(binding => binding.goalId === GOAL_ID)).toBe(true);
+    expect(h.recorded).toEqual([]);
+  });
+
+  const startupExpected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+  const startupGoal = { status: 'blocked' as const, createdAt: CREATED, updatedAt: CREATED + 9, goalId: GOAL_ID };
+  function restoreTerminal(h: ReturnType<typeof harness>) {
+    h.setRevision(startupExpected);
+    h.goals.set(thread, startupGoal);
+    h.autoResume.set(thread, { state: 'exhausted', reason: 'capacity', expected: startupExpected, outcome: 'unconfirmed' });
+  }
+
+  test('startup and backoff never reconnect or send a CAS while disconnected', async () => {
+    let starts = 0;
+    let attempts = 0;
+    const sent: string[] = [];
+    const client = new CodexAppServerClient({
+      start: async () => { starts++; throw Error('unexpected native launch'); },
+      send: message => { sent.push(message); },
+      onMessage: () => {},
+      onClose: () => {},
+      stop: () => {},
+    });
+    const h = harness({ goalRead: async () => {
+      attempts++;
+      return readStartupGoalObservation(client, thread);
+    } });
+    restoreTerminal(h);
+    await h.notices.reconcile();
+    await h.advance(5 * 60_000);
+    await h.advance(5 * 60_000);
+    expect(attempts).toBe(2);
+    expect(starts).toBe(0);
+    expect(sent).toEqual([]);
+    expect(h.recorded).toEqual([]);
+    expect(h.timers.filter(timer => !timer.cleared)).toEqual([]);
+  });
+
+  test('startup read accepts only a valid exact or legacy result from the same connected RPC', async () => {
+    const { goalId: _id, ...legacy } = startupGoal;
+    const goal = { ...legacy, threadId: thread, objective: OBJECTIVE, tokenBudget: null,
+      tokensUsed: 1, timeUsedSeconds: 2 };
+    let calls = 0;
+    const read = (receipt: { goal: typeof goal | null; revision?: unknown }) =>
+      readStartupGoalObservation({ threadGoalRevisionGet: async (params) => {
+        expect(params).toEqual({ threadId: thread });
+        calls++;
+        return receipt;
+      } }, thread);
+    expect(await read({ goal })).toEqual(legacy);
+    expect(await read({ goal, revision: startupExpected })).toEqual(startupGoal);
+    expect(await read({ goal: null, revision: null })).toBeNull();
+    await expect(read({ goal, revision: null })).rejects.toMatchObject({ category: 'read_unavailable' });
+    await expect(read({ goal, revision: undefined })).rejects.toMatchObject({ category: 'read_unavailable' });
+    await expect(read({ goal: { ...goal, threadId: GOAL_ID } })).rejects.toMatchObject({ category: 'read_unavailable' });
+    expect(calls).toBe(6);
+    let failures = 0;
+    await expect(readStartupGoalObservation({ threadGoalRevisionGet: async () => {
+      failures++;
+      throw Error('transport disconnected');
+    } }, thread)).rejects.toMatchObject({ category: 'read_unavailable' });
+    expect(failures).toBe(1);
+  });
+
+  test.each(['before', 'during', 'clear'] as const)('startup lifecycle fence: %s', async when => {
+    let release!: () => void;
+    let entered!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    const h = harness({ goalRead: async goal => { entered(); await hold; return goal; } });
+    restoreTerminal(h);
+    if (when === 'before') h.failedTurn('failed-turn');
+    const startup = h.notices.reconcile();
+    await reading;
+    if (when === 'during') h.failedTurn('failed-turn');
+    if (when === 'clear') h.cleared();
+    release();
+    await startup;
+    expect(h.timers).toHaveLength(0);
+    if (when === 'clear') expect(h.recorded).toEqual([]);
+    else expect(h.recorded).toEqual([{ threadId: thread, sender, notice: {
+      ...startupGoal, reason: 'resume_result_unconfirmed', missionRevision: 2, lifecycleRevision: 5,
+    } }]);
+  });
+
+  test.each(['recover', 'unavailable', 'absent', 'drift', 'clear', 'update', 'superseded', 'stop',
+    'revision-unavailable'] as const)(
+    'startup full Goal read backoff: %s', async mode => {
+      let attempts = 0;
+      const h = harness({ goalRead: async goal => {
+        if (++attempts === 1 || mode === 'unavailable') throw Error('native unavailable');
+        if (mode === 'absent') return null;
+        if (mode === 'drift' && goal) return { ...goal, createdAt: goal.createdAt + 1 };
+        return goal;
+      }, revisionRead: async revision => {
+        if (mode === 'revision-unavailable') throw Error('revision unavailable');
+        return revision;
+      } });
+      restoreTerminal(h);
+      await h.notices.reconcile();
+      expect(h.recorded).toEqual([]);
+      expect(h.timers).toHaveLength(1);
+      if (mode === 'clear') h.cleared();
+      if (mode === 'update') h.goal('active', null, thread, GOAL_ID);
+      if (mode === 'superseded') h.autoResume.delete(thread);
+      if (mode === 'stop') h.notices.stop();
+      await h.advance(5 * 60_000);
+      await h.advance(5 * 60_000);
+      expect(attempts).toBe(['clear', 'update', 'superseded', 'stop'].includes(mode) ? 1 : 2);
+      expect(h.timers.filter(timer => !timer.cleared)).toEqual([]);
+      const terminal = h.recorded.filter(item => item.notice.reason === 'resume_result_unconfirmed');
+      expect(terminal).toEqual(mode === 'recover' ? [{ threadId: thread, sender, notice: {
+        ...startupGoal, reason: 'resume_result_unconfirmed', missionRevision: 2, lifecycleRevision: 5,
+      } }] : []);
+    });
 
   test('a terminal identity read failure retries after restart and then sends the exact-Goal notice', async () => {
     let reads = 0;
