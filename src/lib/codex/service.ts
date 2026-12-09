@@ -2548,7 +2548,10 @@ export class CodexService {
         maxWaitMs < 1 || maxWaitMs > 3_000) {
       throw new ManagedGoalDocumentError('update_unconfirmed');
     }
-    const params = { ...input, ...goalCasExpectedParams(expected) };
+    // Native can activate a paused Goal when status is omitted. Preserve the
+    // last-read status unless this write explicitly requests a transition.
+    const status = input.status ?? expected.status;
+    const params = { ...input, status, ...goalCasExpectedParams(expected) };
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
@@ -2564,7 +2567,7 @@ export class CodexService {
           revision.missionRevision !== expected.missionRevision + 1 ||
           revision.lifecycleRevision !== expected.lifecycleRevision + 1 ||
           result.document.missionRevision !== revision.missionRevision ||
-          result.goal.status !== (input.status ?? expected.status)) {
+          result.goal.status !== status) {
         throw new ManagedGoalDocumentError('update_unconfirmed');
       }
       return { goal: result.goal, document: result.document, revision };
