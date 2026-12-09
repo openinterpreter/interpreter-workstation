@@ -85,6 +85,12 @@ export function goalNoticeDue(current: Pick<ObservedGoal, 'status' | 'createdAt'
     current.reason !== CAPACITY_RETRY_PENDING;
 }
 
+function capacityOutcomeReason(episode: Extract<GoalAutoResumeState, { state: 'exhausted' }>): GoalNoticeReason {
+  if (episode.outcome === 'unconfirmed') return 'resume_result_unconfirmed';
+  if (episode.outcome === 'not_submitted') return 'capacity_resume_not_submitted';
+  return 'model_capacity_exhausted';
+}
+
 /** The fixed-vocabulary cause of a change, from what the notifications show. */
 export function goalChangeReason(status: GoalNoticeStatus, turnId: string | null, turnFailed: boolean,
   autoResume: GoalAutoResumeState | null): GoalNoticeReason {
@@ -92,7 +98,7 @@ export function goalChangeReason(status: GoalNoticeStatus, turnId: string | null
   if (status === 'budgetLimited') return 'budget_limit';
   if (status === 'blocked' && turnId && turnFailed) {
     return autoResume?.state === 'exhausted'
-      ? autoResume.outcome === 'unconfirmed' ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
+      ? capacityOutcomeReason(autoResume)
       : 'turn_error';
   }
   return turnId ? 'changed_during_turn' : 'changed_outside_turn';
@@ -142,6 +148,7 @@ type Pending = {
   timer?: unknown;
   /** Settle checks that found the automatic resume between attempts. */
   waitingChecks: number;
+  observedDispatch?: ThreadGoalRevision;
   capacityRetry?: CapacityNoticeRetry;
 };
 type ThreadState = { lastSeen?: GoalNoticeStatus; failedTurns: string[]; pending?: Pending; generation: number;
@@ -212,6 +219,7 @@ export class GoalNotices {
       state.pending.from ??= previous;
       state.pending.turnId = turnId;
       state.pending.waitingChecks = 0;
+      state.pending.observedDispatch = undefined;
       state.pending.capacityRetry = undefined;
       this.arm(threadId, state, this.settleMs);
       return;
@@ -246,7 +254,7 @@ export class GoalNotices {
     let goal: ObservedGoal | null;
     try { goal = await this.deps.readGoal(threadId); } catch {
       if (!retry && current() && prior?.state === 'exhausted' && prior.expected?.status === 'blocked') {
-        const reason = prior.outcome === 'unconfirmed' ? 'resume_result_unconfirmed' : 'model_capacity_exhausted';
+        const reason = capacityOutcomeReason(prior);
         if (!this.matchesCapacityEpisode(threadId, prior.expected, reason)) return;
         const timer: NonNullable<ThreadState['startupGoalReadTimer']> = {};
         const exact = { expected: { ...prior.expected }, reason, startup: true } as const;
@@ -265,6 +273,11 @@ export class GoalNotices {
     }
     if (!goal || !current() || (retry && goal.status !== 'blocked')) return;
     let capacity = goal.status === 'blocked' ? this.deps.autoResumeState(threadId) : null;
+    if (capacity?.state === 'in_flight') {
+      state.pending = { goal, turnId: null, waitingChecks: 0, observedDispatch: capacity.expected };
+      this.arm(threadId, state, this.settleMs);
+      return;
+    }
     const terminalCapacity = capacity?.state === 'exhausted';
     if (terminalCapacity && capacity?.state === 'exhausted' && !capacity.expected) {
       try { await this.deps.refreshAutoResumeIdentity?.(threadId); } catch { /* Keep the exact notice pending. */ }
@@ -277,10 +290,7 @@ export class GoalNotices {
       }
     }
     const expected = capacity?.state === 'exhausted' ? capacity.expected : undefined;
-    const reason = terminalCapacity
-      ? capacity?.state === 'exhausted' && capacity.outcome === 'unconfirmed'
-        ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
-      : 'unknown';
+    const reason = capacity?.state === 'exhausted' ? capacityOutcomeReason(capacity) : 'unknown';
     const backoff = () => {
       if (!retry && expected && current()) this.armCapacityRetry(threadId, state,
         { goal, turnId: null, waitingChecks: 0 }, { expected, reason, startup: true });
@@ -358,10 +368,10 @@ export class GoalNotices {
 
   private matchesCapacityEpisode(threadId: string, expected: ThreadGoalRevision, reason: GoalNoticeReason): boolean {
     const episode = this.deps.autoResumeState(threadId);
-    const live = episode?.state === 'exhausted' ? episode.expected : undefined;
+    if (episode?.state !== 'exhausted' || capacityOutcomeReason(episode) !== reason) return false;
+    const live = episode.expected;
     return !!live && live.goalId === expected.goalId && live.status === expected.status &&
-      live.missionRevision === expected.missionRevision && live.lifecycleRevision === expected.lifecycleRevision &&
-      (episode?.state === 'exhausted' && episode.outcome === 'unconfirmed') === (reason === 'resume_result_unconfirmed');
+      live.missionRevision === expected.missionRevision && live.lifecycleRevision === expected.lifecycleRevision;
   }
 
   private armCapacityRetry(threadId: string, state: ThreadState, pending: Pending, retry: CapacityNoticeRetry): void {
@@ -385,6 +395,25 @@ export class GoalNotices {
       return;
     }
     let autoResume = goal.status === 'blocked' ? this.deps.autoResumeState(threadId) : null;
+    if (autoResume?.state === 'in_flight') {
+      if (pending.observedDispatch && pending.observedDispatch !== autoResume.expected) {
+        state.pending = undefined;
+        return;
+      }
+      pending.observedDispatch = autoResume.expected;
+      // Wait outside the serialized notice path. A new Goal event or stop
+      // invalidates this wake; a slow dispatch does not need a polling timer.
+      void autoResume.settled.then(() => {
+        if (!this.stopped && current() && state.pending === pending) this.arm(threadId, state, 0);
+      }).catch(error => this.deps.log(`[goal-notices] failed threadId=${threadId} error=${String(error)}`));
+      return;
+    }
+    if (pending.observedDispatch &&
+        (autoResume?.state !== 'exhausted' || autoResume.expected !== pending.observedDispatch)) {
+      // A resolved or superseded dispatch is not a new blocked observation.
+      state.pending = undefined;
+      return;
+    }
     if (autoResume?.state === 'scheduled' || (autoResume?.state === 'waiting' && pending.waitingChecks < 1)) {
       // The automatic resume acts first. Report the block once as pending
       // that resume, then look again after its attempt settles.
@@ -414,7 +443,7 @@ export class GoalNotices {
     }
     state.pending = undefined;
     const reason = autoResume?.state === 'exhausted' && goal.status === 'blocked'
-      ? autoResume.outcome === 'unconfirmed' ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
+      ? capacityOutcomeReason(autoResume)
       : goalChangeReason(goal.status, turnId, !!turnId && state.failedTurns.includes(turnId), autoResume);
     const expected = autoResume?.state === 'exhausted' ? autoResume.expected : undefined;
     await this.decide(threadId, goal, { reason, from: pending.from }, turnId, current, expected, false, () => {
@@ -427,7 +456,8 @@ export class GoalNotices {
   private async decide(threadId: string, goal: ObservedGoal, cause: { reason: GoalNoticeReason;
     from?: GoalNoticeStatus }, turnId: string | null, current: () => boolean = () => true,
     expected?: ThreadGoalRevision, startup = false, onRevisionUnavailable?: () => void): Promise<void> {
-    const terminal = cause.reason === 'model_capacity_exhausted' || cause.reason === 'resume_result_unconfirmed';
+    const terminal = cause.reason === 'model_capacity_exhausted' || cause.reason === 'resume_result_unconfirmed' ||
+      cause.reason === 'capacity_resume_not_submitted';
     if (terminal && (!expected || expected.status !== goal.status ||
         (goal.goalId !== undefined && goal.goalId !== expected.goalId))) return;
     if (expected && !goal.goalId) {
@@ -457,7 +487,15 @@ export class GoalNotices {
     const renotice = startup && goal.status === 'blocked' && !!last?.unrouted && last.status === 'blocked' &&
       last.createdAt === goal.createdAt && last.goalId !== undefined && last.goalId === goal.goalId &&
       'sender' in assigner;
-    const due = renotice || goalNoticeDue({ ...goal, reason: cause.reason }, last);
+    // Capacity dispatch outcomes are different observations from an ordinary
+    // blocked notice, even when both describe the same Goal and timestamp.
+    const exactDispatchOutcome = cause.reason === 'capacity_resume_not_submitted' ||
+      cause.reason === 'resume_result_unconfirmed';
+    const due = renotice || (exactDispatchOutcome
+      ? !last || last.inputId !== undefined || last.reason !== cause.reason ||
+        last.goalId !== expected?.goalId || last.status !== expected?.status ||
+        last.missionRevision !== expected?.missionRevision || last.lifecycleRevision !== expected?.lifecycleRevision
+      : goalNoticeDue({ ...goal, reason: cause.reason }, last));
     if (!due || this.stopped || !current()) return;
     let identity: Pick<GoalNotice, 'goalId' | 'missionRevision' | 'lifecycleRevision'>;
     try { identity = await this.identity(threadId, goal); }
