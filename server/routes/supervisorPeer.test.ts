@@ -427,16 +427,19 @@ describe('enrolled supervisor peer route seam', () => {
     expect(await response.json()).toEqual({ available: false, category: 'stale_predecessor' });
     expect(calls).toBe(1);
   });
-  it('authorizes exact task scope before projecting a saved current turn and denies cross-thread reads', async () => {
+  it('requires exact task scope and a coherent bounded saved current turn', async () => {
     const app = express();
     let calls = 0;
+    let shell: 'active' | 'idle' | 'notLoaded' = 'active';
+    let latest: 'inProgress' | 'completed' = 'inProgress';
     app.use('/peer', createSupervisorPeerRouter({ targetComputer: 'target-1', verify: async () => grant,
       readGoal: async () => ({ goal: null, revision: null, document: null }),
       resumeGoal: async () => { throw Error('unused'); },
       readTerminal: async () => { throw Error('unused'); },
       readThread: async () => { calls++; return { id: threadId, preview: 'private obsolete wait',
-        turns: [{ id: 'current', status: 'inProgress', itemsView: 'full', items: [],
-          startedAt: 1, completedAt: null }] } as never; },
+        status: { type: shell },
+        turns: [{ id: 'current', status: latest, itemsView: 'full', items: [],
+          startedAt: 1, completedAt: latest === 'completed' ? 2 : null }] } as never; },
     }));
     server = createServer(app);
     await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
@@ -451,6 +454,27 @@ describe('enrolled supervisor peer route seam', () => {
     expect(result.turn).toEqual({ id: 'current', status: 'inProgress', startedAt: 1, completedAt: null });
     expect(JSON.stringify(result)).not.toContain('private obsolete wait');
     expect(calls).toBe(1);
+    for (const [threadStatus, turnStatus, expected] of [
+      ['active', 'completed', 503],
+      ['idle', 'inProgress', 503],
+      ['idle', 'completed', 200],
+      ['notLoaded', 'inProgress', 200],
+    ] as const) {
+      shell = threadStatus;
+      latest = turnStatus;
+      const before = calls;
+      const observed = await fetch(base);
+      expect(observed.status).toBe(expected);
+      const body = await observed.json();
+      if (expected === 503) {
+        expect(body).toEqual({ available: false, category: 'observation_unavailable' });
+      } else {
+        expect(body.turn?.status).toBe(turnStatus);
+        expect(body.observation).toBe('saved-native-thread-only');
+        expect(body.modelPhase).toEqual({ available: false, category: 'native_model_phase_unavailable' });
+      }
+      expect(calls).toBe(before + 1);
+    }
   });
   it('rejects a mismatched managed mission rather than returning partial Goal custody', async () => {
     const { base } = await fixture(grant, true);
