@@ -144,3 +144,31 @@ test('signing changes require the trusted verifier to approve exact platform, ar
   assert.notEqual(receipt[artifact.sha256].packagedInventorySha256,
     receipt[input.artifacts[1].sha256].packagedInventorySha256);
 });
+
+test('signing cannot change validated producer, archive or later package evidence', async () => {
+  const input = fixture();
+  const first = input.artifacts[0];
+  const last = input.artifacts.at(-1);
+  first.entries.find((entry) => entry.path === 'oix/bin/interpreter').sha256 = sha('signed fixture');
+  const proof = { signer: 'fixture signer', proofSha256: sha('fixture signing proof') };
+  const expected = await verifyOixPackageBindings({ ...input, verifySigning: () => proof });
+  let calls = 0;
+  const actual = await verifyOixPackageBindings({
+    ...input,
+    async verifySigning() {
+      calls++;
+      await Promise.resolve();
+      input.pin.version = 'other tag';
+      input.producer.commit = '2'.repeat(40);
+      input.producer.invocation = 'another run';
+      input.archives[0].sha256 = sha('other archive');
+      input.archives[0].target = 'other target';
+      last.sha256 = sha('other package');
+      last.entries.length = 0;
+      input.artifacts.length = 0;
+      return proof;
+    },
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(actual, expected);
+});

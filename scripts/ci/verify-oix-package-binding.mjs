@@ -111,6 +111,9 @@ export async function verifyOixPackageBindings({
     && typeof producer?.invocation === 'string' && producer.invocation.length > 0
     && hex(manifestSha256, 64) && producer.manifestSha256 === manifestSha256, 'unbound producer or manifest');
   requireEvidence(Array.isArray(archives) && archives.length === matrix.size, 'missing or unexpected consumer archives');
+  const producerBinding = {
+    manifestSha256, runtimeTag: pin.version, producerCommit: producer.commit, producerInvocation: producer.invocation,
+  };
 
   const expected = new Map();
   for (const archive of archives) {
@@ -135,7 +138,9 @@ export async function verifyOixPackageBindings({
         packaged.set(name, entry);
       }
     }
-    expected.set(key, { archive, packaged, archiveInventorySha256: inventoryHash(source) });
+    expected.set(key, {
+      target: archive.target, archiveSha256: archive.sha256, packaged, archiveInventorySha256: inventoryHash(source),
+    });
   }
 
   const pending = new Set([...matrix].flatMap(([key, formats]) => formats.map((format) => `${key}/${format}`)));
@@ -151,7 +156,7 @@ export async function verifyOixPackageBindings({
     'invalid or duplicate final artifact identity');
     names.add(name.toLowerCase());
     const actual = inventory(artifact.entries);
-    const { archive, packaged, archiveInventorySha256 } = expected.get(platform);
+    const { target, archiveSha256, packaged, archiveInventorySha256 } = expected.get(platform);
     requireEvidence(actual.size === packaged.size, `incomplete or unexpected resources in ${name}`);
     const transformations = [];
     for (const [path, before] of packaged) {
@@ -163,19 +168,28 @@ export async function verifyOixPackageBindings({
       if (before.kind !== 'file') continue;
       requireEvidence(after.executable === before.executable, `changed executable flag: ${name}:${path}`);
       if (before.sha256 === after.sha256) continue;
-      const evidence = { platform, format, artifactSha256: sha256, path, beforeSha256: before.sha256, afterSha256: after.sha256 };
-      const proof = isAllowedSigningPath(platform, path) && typeof verifySigning === 'function'
-        ? await verifySigning(Object.freeze(evidence)) : undefined;
-      requireEvidence(typeof proof?.signer === 'string' && proof.signer.trim().length > 0
-        && hex(proof.proofSha256, 64), `unverified changed bytes: ${name}:${path}`);
-      transformations.push({ ...evidence, signer: proof.signer, proofSha256: proof.proofSha256 });
+      requireEvidence(isAllowedSigningPath(platform, path) && typeof verifySigning === 'function',
+        `unverified changed bytes: ${name}:${path}`);
+      transformations.push(Object.freeze({
+        platform, format, artifactSha256: sha256, path, beforeSha256: before.sha256, afterSha256: after.sha256,
+      }));
     }
     bindings.set(sha256, {
-      name, platform, format, target: archive.target, archiveSha256: archive.sha256,
-      manifestSha256, runtimeTag: pin.version, producerCommit: producer.commit, producerInvocation: producer.invocation,
+      name, platform, format, target, archiveSha256, ...producerBinding,
       archiveInventorySha256, packagedInventorySha256: inventoryHash(actual),
       transformations: transformations.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
     });
+  }
+  // No caller-owned measurements are read after invoking the asynchronous verifier.
+  for (const binding of bindings.values()) {
+    const verified = [];
+    for (const evidence of binding.transformations) {
+      const { signer, proofSha256 } = (await verifySigning(evidence)) ?? {};
+      requireEvidence(typeof signer === 'string' && signer.trim().length > 0
+        && hex(proofSha256, 64), `unverified changed bytes: ${binding.name}:${evidence.path}`);
+      verified.push({ ...evidence, signer, proofSha256 });
+    }
+    binding.transformations = verified;
   }
   return Object.fromEntries([...bindings].sort(byKey));
 }
