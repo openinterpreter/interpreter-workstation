@@ -23,8 +23,10 @@ const nativeDocument = (threadId: string) => ({
   path: `managed-goals/${threadId}/mission-1-${digest}.md`, sha256: digest,
   byteLength: Buffer.byteLength(longMission), missionRevision: 1,
 });
+const accounting = { tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0,
+  createdAt: 10, updatedAt: 10 };
 const successfulService = (threadId: string, creation: (input: unknown) => void = () => {}) => {
-  const goal = { threadId, status: 'active', objective: createInput.objective };
+  const goal = { threadId, status: 'active', objective: createInput.objective, ...accounting };
   const document = nativeDocument(threadId);
   return {
     createThreadGoalDocument: async (input: unknown) => {
@@ -95,9 +97,9 @@ describe('same-thread managed Goal document caller', () => {
           revision: newRevision, previousRevision: null, replayed: false };
         },
         getThreadGoalWithRevision: async () => ({ goal: { threadId,
-          objective: input.objective, status: 'active' }, revision: newRevision }),
+          objective: input.objective, status: 'active', ...accounting }, revision: newRevision }),
         getThreadGoalDocument: async () => ({ goal: { threadId,
-          objective: input.objective, status: 'active' }, document: nativeDocument(threadId),
+          objective: input.objective, status: 'active', ...accounting }, document: nativeDocument(threadId),
           content: longMission }),
       } as never;
       const created = decode(await createGoalDocumentForCaller(context, input, service));
