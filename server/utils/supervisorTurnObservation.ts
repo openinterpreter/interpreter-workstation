@@ -5,6 +5,12 @@ export function projectSupervisorTurn(thread: v2.Thread, expectedThreadId: strin
   if (thread.id !== expectedThreadId || !Array.isArray(thread.turns)) throw new Error('thread unavailable');
   const turns = thread.turns;
   const current = turns[turns.length - 1];
+  // The shell and saved turn page can advance separately. A contradictory
+  // pair does not identify the thread's current turn.
+  if ((thread.status?.type === 'active' && current?.status !== 'inProgress') ||
+      (thread.status?.type === 'idle' && current?.status === 'inProgress')) {
+    throw new Error('Current native turn not yet observed');
+  }
   if (!current) return { threadId: expectedThreadId, turn: null,
     latestMessage: null, command: null,
     modelPhase: { available: false, category: 'native_model_phase_unavailable' },

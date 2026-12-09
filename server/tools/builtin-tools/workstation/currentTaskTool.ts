@@ -82,13 +82,6 @@ export async function readCurrentTaskForCaller(
     })]);
     if (timer) clearTimeout(timer);
     timer = undefined;
-    // Metadata can advance to an active turn before the bounded saved-turn
-    // page does. A completed page in that state is not a current-turn owner.
-    const latestTurnStatus = thread.turns?.[thread.turns.length - 1]?.status;
-    if ((thread.status?.type === 'active' && latestTurnStatus !== 'inProgress') ||
-        (thread.status?.type === 'idle' && latestTurnStatus === 'inProgress')) {
-      throw new Error('Current native turn not yet observed');
-    }
     const projection = projectSupervisorTurn(thread, threadId);
     const terminal = terminalReaders && projection.turn ?
       await observeCurrentTerminal(threadId, projection.turn.id, terminalReaders, maxWaitMs) :
