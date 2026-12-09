@@ -4331,6 +4331,24 @@ describe('accepted offers', () => {
       expect(stored).toMatchObject({ status: 'admitted', outcomeReturn: 'turn_unknown' });
       expect(threadInputCustody(stored)).toEqual({ status: 'admitted', outcomeReturn: 'turn_unknown' });
       expect(calls).toEqual([]);
+      await wake.stop();
+      const nativeCalls: string[] = [];
+      const unexpected = (kind: string) => async () => {
+        nativeCalls.push(kind);
+        throw new Error(`unexpected ${kind} after reopen`);
+      };
+      const reopened = new WakeSources({
+        inspect: unexpected('inspect'), steer: unexpected('steer'), start: unexpected('start'),
+        onAdmitted: unexpected('onAdmitted'),
+      }, root, 30_000, MANUAL);
+      try {
+        await reopened.initialize();
+        await reopened.tick(now + 61_000);
+        const recovered = reopened.find('thread-1', THREAD_INPUT_SOURCE, 'm1');
+        expect(recovered).toBeDefined();
+        expect(threadInputCustody(recovered!)).toEqual({ status: 'admitted', outcomeReturn: 'turn_unknown' });
+        expect(nativeCalls).toEqual([]);
+      } finally { await reopened.stop(); }
     } finally { await wake.stop(); await rm(root, { recursive: true, force: true }); }
   });
 });
