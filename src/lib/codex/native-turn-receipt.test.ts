@@ -40,6 +40,35 @@ describe('current native command observation', () => {
 });
 
 describe('exact native turn receipt', () => {
+  test('enforces one aggregate UTF-8 command-output bound for saved and current receipts', () => {
+    const output = 'é'.repeat(4_194_304);
+    const items = ['cmd_1', 'cmd_2'].map(id => ({
+      type: 'commandExecution', id, status: 'completed', aggregatedOutput: output, exitCode: 0,
+    }));
+    const turn = { id: 'turn_1', status: 'completed', items };
+    expect(nativeTurnReceipt(turn).commandSessions.map(item => item.outputBytes)).toEqual([8_388_608, 8_388_608]);
+    expect(nativeCommandSessionSnapshot(turn, false).sessions[1]?.outputSha256).toBe(sha(output));
+    const overBound = { ...turn, items: [...items, { ...items[0], id: 'cmd_3', aggregatedOutput: 'x' }] };
+    expect(() => nativeTurnReceipt(overBound)).toThrow('Native command output bound exceeded');
+    expect(() => nativeCommandSessionSnapshot(overBound, false)).toThrow('Native command output bound exceeded');
+  });
+
+  test('rejects corrupt native process and exit fields in both receipt projections', () => {
+    const command = { type: 'commandExecution', id: 'cmd_1', status: 'completed' };
+    for (const invalid of [{ processId: 17 }, { exitCode: '0' }, { exitCode: 0.5 },
+      { exitCode: NaN }, { exitCode: Number.MAX_SAFE_INTEGER + 1 }]) {
+      const input = { id: 'turn_1', status: 'completed', items: [{ ...command, ...invalid }] };
+      expect(() => nativeCommandSessionSnapshot(input, false)).toThrow();
+      expect(() => nativeTurnReceipt(input)).toThrow();
+    }
+    for (const optional of [{}, { processId: null, exitCode: null }, { processId: 'proc_1', exitCode: 0 }]) {
+      const input = { id: 'turn_1', status: 'completed', items: [{ ...command, ...optional }] };
+      expect(nativeTurnReceipt(input).commandSessions[0]).toMatchObject({
+        processId: optional.processId ?? null, exitCode: optional.exitCode ?? null,
+      });
+    }
+  });
+
   test('returns bounded user and supervised-command hashes, never message, output or error prose', () => {
     const input = { id: 'turn_1', status: 'failed', items: [
       { type: 'userMessage', id: 'item_1', content: [{ type: 'text', text: 'private task' }] },
@@ -78,12 +107,39 @@ describe('exact native turn receipt', () => {
     expect(result.error?.category).toBe('unclassified');
   });
 
+  test('rejects ambiguous saved command item IDs without picking an exit or a process', () => {
+    const command = { type: 'commandExecution', id: 'cmd_1', processId: 'process_1',
+      status: 'completed', exitCode: 0, aggregatedOutput: 'synthetic output' };
+    const turn = { id: 'turn_1', status: 'completed' };
+    for (const duplicate of [command, { ...command, exitCode: 7 }, { ...command, processId: 'process_2' }]) {
+      expect(() => nativeTurnReceipt({ ...turn, items: [command, duplicate] }))
+        .toThrow('Ambiguous native command item identifier');
+    }
+    const receipt = nativeTurnReceipt({
+      ...turn, items: [command, { ...command, id: 'cmd_2', exitCode: 7 }],
+    });
+    expect(receipt.commandSessions.map(({ itemId, exitCode }) => ({ itemId, exitCode })))
+      .toEqual([{ itemId: 'cmd_1', exitCode: 0 }, { itemId: 'cmd_2', exitCode: 7 }]);
+  });
+
   test('rejects malformed or unbounded native items instead of claiming complete custody', () => {
     expect(() => nativeTurnReceipt({ id: 'turn_3', status: 'completed', items: [{}] })).toThrow();
     expect(() => nativeTurnReceipt({ id: 'turn_3', status: 'completed', items: Array(2001).fill({ type: 'userMessage', id: 'x' }) })).toThrow();
     expect(() => nativeTurnReceipt({ id: 'turn_3', status: 'completed', items: [
       { type: 'commandExecution', id: 'cmd', aggregatedOutput: 'x'.repeat(16_777_217) },
     ] })).toThrow();
+  });
+
+  test('rejects oversized saved turns before reading command output', () => {
+    let outputRead = false;
+    const command = { type: 'commandExecution', id: 'cmd', status: 'completed',
+      get aggregatedOutput() { outputRead = true; return 'synthetic output'; } };
+    const items = [command, ...Array.from({ length: 200 }, (_, index) => ({
+      type: 'agentMessage', id: `item_${index}`, text: 'fixture',
+    }))];
+    expect(() => nativeTurnReceipt({ id: 'turn_3', status: 'completed', items }))
+      .toThrow('Native turn item bound exceeded');
+    expect(outputRead).toBe(false);
   });
   test('rejects excessive model output and malformed tool item rather than disclosing it', () => {
     expect(() => nativeTurnReceipt({ id: 'turn_3', status: 'completed', items: [
