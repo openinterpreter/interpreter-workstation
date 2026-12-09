@@ -54,12 +54,14 @@ process.stdin.on('end', () => {
 `);
   let now = Date.parse('2026-11-16T00:00:00.000Z');
   const instances: OutcomeReturns[] = [];
-  const make = async (exitCode: number | null, extra: Partial<OutcomeReturnsOptions> = {}) => {
+  const make = async (exitCode: number | null, extra: Partial<OutcomeReturnsOptions> = {},
+    setup?: (store: OutcomeReturns) => void) => {
     const store = new OutcomeReturns({ root, now: () => now,
       command: exitCode === null ? undefined : JSON.stringify([process.execPath, script, output, String(exitCode)]),
       ...extra });
-    await store.initialize();
     instances.push(store);
+    setup?.(store);
+    await store.initialize();
     return store;
   };
   const received = async (): Promise<unknown[]> => {
@@ -71,6 +73,148 @@ process.stdin.on('end', () => {
 }
 
 describe('outcome returns', () => {
+  test('Goal notice and capacity eviction remain invisible while persistence is pending or refused before rename', async () => {
+    const f = await fixture();
+    try {
+      const seed = await f.make(null);
+      const goal = { status: 'blocked' as const, reason: 'resume_result_unconfirmed' as const,
+        goalId: '11111111-2222-4333-8444-555555555555',
+        missionRevision: 2, lifecycleRevision: 5, createdAt: T0, updatedAt: T0 + 1 };
+      expect(await seed.noticeGoal(thread, { unrouted: 'no_assigner' }, { ...goal, lifecycleRevision: 4 })).toBe(true);
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const state = JSON.parse(await readFile(file, 'utf8'));
+      const initial = Array.from({ length: OUTCOME_RETURN_LIMIT }, (_, i) => {
+        const storedGoal = { ...goal, lifecycleRevision: 100 + i };
+        return { ...state.entries[0], goal: storedGoal, id: goalNoticeId(thread, storedGoal) };
+      });
+      await writeFile(file, JSON.stringify({ ...state, entries: initial }));
+      const store = await f.make(0);
+      const internals = store as unknown as { save(...args: unknown[]): Promise<void> };
+      const save = internals.save.bind(store);
+      let entered!: () => void;
+      let release!: () => void;
+      const writing = new Promise<void>(resolve => { entered = resolve; });
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let attempts = 0;
+      internals.save = async () => { attempts++; entered(); await gate; throw new Error('before rename'); };
+      const notice = store.noticeGoal(thread, { sender }, goal);
+      const fault = notice.then(() => undefined, (error: Error) => error.message);
+      await Promise.race([writing, fault]);
+      try {
+        expect(attempts).toBe(1);
+        expect(store.list().map(row => row.id)).toEqual(initial.map(row => row.id));
+        await store.deliverDue();
+        expect(await f.received()).toEqual([]);
+      } finally { release(); }
+      expect(await fault).toBe('before rename');
+      await expect(store.noticeGoal(thread, { sender }, { ...goal, updatedAt: T0 + 2 }))
+        .rejects.toThrow('before rename');
+      expect(attempts).toBe(2);
+      const cold = await f.make(null);
+      expect(cold.list().map(row => row.id)).toEqual(initial.map(row => row.id));
+      internals.save = save;
+      expect(await store.noticeGoal(thread, { sender }, goal)).toBe(true);
+      expect(store.list()).toHaveLength(OUTCOME_RETURN_LIMIT);
+      expect(store.list()[0]?.id).toBe(initial[1].id);
+      await store.deliverDue();
+      expect(await f.received()).toEqual([expect.objectContaining({ kind: 'goal', to: sender, goal })]);
+    } finally { await f.cleanup(); }
+  });
+
+  test.each(['duplicate', 'delivery tick'] as const)(
+    'Goal notice visible after rename waits for directory sync without replacing it again (%s)', async recovery => {
+    const f = await fixture();
+    try {
+      const store = await f.make(0);
+      const internals = store as unknown as { syncDirectory(): Promise<void> };
+      const sync = internals.syncDirectory.bind(store);
+      internals.syncDirectory = async () => { throw new Error('directory sync refused'); };
+      const goal = { status: 'blocked' as const, reason: 'resume_result_unconfirmed' as const,
+        goalId: '11111111-2222-4333-8444-555555555555',
+        missionRevision: 2, lifecycleRevision: 5, createdAt: T0, updatedAt: T0 + 1 };
+      await expect(store.noticeGoal(thread, { sender }, goal)).rejects.toThrow('directory sync refused');
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const bytes = await readFile(file, 'utf8');
+      const [{ id }] = JSON.parse(bytes).entries;
+      const cold = await f.make(null);
+      expect(cold.list().map(row => row.id)).toEqual([id]);
+      expect(store.list()).toEqual([]);
+      await store.deliverDue();
+      expect(await f.received()).toEqual([]);
+      const duplicate = { ...goal, updatedAt: T0 + 2 };
+      await expect(store.noticeGoal(thread, { sender }, duplicate)).rejects.toThrow('directory sync refused');
+      let confirmations = 0;
+      internals.syncDirectory = async () => {
+        if (confirmations++ === 0) expect(await readFile(file, 'utf8')).toBe(bytes);
+        await sync();
+      };
+      if (recovery === 'duplicate') {
+        expect(await store.noticeGoal(thread, { sender }, duplicate)).toBe(true);
+        expect(await readFile(file, 'utf8')).toBe(bytes);
+      }
+      await store.deliverDue();
+      await store.deliverDue();
+      expect(confirmations).toBe(2); // Confirmation and the ordinary delivery-result write.
+      expect(store.list().map(row => row.id)).toEqual([id]);
+      expect(await f.received()).toEqual([expect.objectContaining({ kind: 'goal', id, to: sender, goal })]);
+    } finally { await f.cleanup(); }
+  });
+
+  test('cold reopen fences startup writes and enabled Goal delivery until directory sync succeeds', async () => {
+    const f = await fixture();
+    try {
+      const original = await f.make(null, { recheckMs: 0 });
+      expect(await original.watchCreated(thread, 'still_watched', secondSender, 'watch_input')).toBe(true);
+      f.advance(CREATED_WATCH_MAX_AGE_MS + 1);
+      const goal = { status: 'blocked' as const, reason: 'resume_result_unconfirmed' as const,
+        goalId: '11111111-2222-4333-8444-555555555555',
+        missionRevision: 2, lifecycleRevision: 5, createdAt: T0, updatedAt: T0 + 1 };
+      const rejectSync = async () => { throw new Error('directory sync refused'); };
+      (original as unknown as { syncDirectory(): Promise<void> }).syncDirectory = rejectSync;
+      await expect(original.noticeGoal(thread, { sender }, goal)).rejects.toThrow('directory sync refused');
+      await original.stop();
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const bytes = await readFile(file, 'utf8');
+      const id = goalNoticeId(thread, goal);
+      expect(JSON.parse(bytes).entries).toContainEqual(expect.objectContaining({ id, status: 'pending' }));
+
+      let recovered = false;
+      let refused = 0;
+      const cold = await f.make(0, { recheckMs: 0 }, store => {
+        const internals = store as unknown as { syncDirectory(): Promise<void> };
+        const sync = internals.syncDirectory.bind(store);
+        internals.syncDirectory = async () => {
+          if (!recovered) { refused++; await rejectSync(); }
+          await sync();
+        };
+      });
+      expect(refused).toBe(1);
+      expect(await readFile(file, 'utf8')).toBe(bytes); // No startup expiry write.
+      expect(cold.lastGoalNotice(thread)).toBeNull();
+      await cold.deliverDue();
+      expect(await f.received()).toEqual([]);
+      await expect(cold.noticeGoal(thread, { sender }, { ...goal, updatedAt: T0 + 2 }))
+        .rejects.toThrow('directory sync refused');
+      await expect(cold.noticeGoal(thread, { sender }, { ...goal, lifecycleRevision: 6 }))
+        .rejects.toThrow('directory sync refused');
+      expect(refused).toBe(4);
+      expect(await readFile(file, 'utf8')).toBe(bytes);
+
+      recovered = true;
+      await cold.deliverDue();
+      await cold.deliverDue();
+      expect(await f.received()).toEqual([expect.objectContaining({ kind: 'goal', id, to: sender, goal })]);
+      expect(cold.lastGoalNotice(thread)).toEqual(goal);
+      await cold.stop();
+      const confirmed = await f.make(0, { recheckMs: 0 });
+      await confirmed.deliverDue();
+      expect(await f.received()).toEqual([
+        expect.objectContaining({ kind: 'goal', id, to: sender, goal }),
+        expect.objectContaining({ kind: 'created_turn', to: secondSender, outcome: 'unknown' }),
+      ]);
+    } finally { await f.cleanup(); }
+  });
+
   test('created first turn sends only IDs and status for all native terminal outcomes', async () => {
     const f = await fixture();
     try {
