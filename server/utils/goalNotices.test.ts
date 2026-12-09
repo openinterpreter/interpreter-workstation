@@ -5,11 +5,13 @@ import path from 'node:path';
 import type { GoalAutoResumeState } from '../../src/lib/codex/goal-auto-resume';
 import type { ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import type { AppServerNotification } from '../../src/lib/codex/protocol';
+import { CodexAppServerClient } from '../../src/lib/codex/app-server-client';
 import {
   GOAL_NOTICE_RECONCILE_LIMIT,
   GOAL_NOTICE_SETTLE_MS,
   GoalNotices,
   goalNoticeDue,
+  readStartupGoalObservation,
   type ObservedGoal,
 } from './goalNotices';
 import type { SubmissionSender } from './nativeSubmissionJournal';
@@ -374,6 +376,57 @@ describe('goal notices', () => {
     h.goals.set(thread, startupGoal);
     h.autoResume.set(thread, { state: 'exhausted', reason: 'capacity', expected: startupExpected, outcome: 'unconfirmed' });
   }
+
+  test('startup and backoff never reconnect or send a CAS while disconnected', async () => {
+    let starts = 0;
+    let attempts = 0;
+    const sent: string[] = [];
+    const client = new CodexAppServerClient({
+      start: async () => { starts++; throw Error('unexpected native launch'); },
+      send: message => { sent.push(message); },
+      onMessage: () => {},
+      onClose: () => {},
+      stop: () => {},
+    });
+    const h = harness({ goalRead: async () => {
+      attempts++;
+      return readStartupGoalObservation(client, thread);
+    } });
+    restoreTerminal(h);
+    await h.notices.reconcile();
+    await h.advance(5 * 60_000);
+    await h.advance(5 * 60_000);
+    expect(attempts).toBe(2);
+    expect(starts).toBe(0);
+    expect(sent).toEqual([]);
+    expect(h.recorded).toEqual([]);
+    expect(h.timers.filter(timer => !timer.cleared)).toEqual([]);
+  });
+
+  test('startup read accepts only a valid exact or legacy result from the same connected RPC', async () => {
+    const { goalId: _id, ...legacy } = startupGoal;
+    const goal = { ...legacy, threadId: thread, objective: OBJECTIVE, tokenBudget: null,
+      tokensUsed: 1, timeUsedSeconds: 2 };
+    let calls = 0;
+    const read = (receipt: { goal: typeof goal | null; revision?: unknown }) =>
+      readStartupGoalObservation({ threadGoalRevisionGet: async (params) => {
+        expect(params).toEqual({ threadId: thread });
+        calls++;
+        return receipt;
+      } }, thread);
+    expect(await read({ goal })).toEqual(legacy);
+    expect(await read({ goal, revision: startupExpected })).toEqual(startupGoal);
+    expect(await read({ goal: null, revision: null })).toBeNull();
+    await expect(read({ goal, revision: null })).rejects.toMatchObject({ category: 'read_unavailable' });
+    await expect(read({ goal: { ...goal, threadId: GOAL_ID } })).rejects.toMatchObject({ category: 'read_unavailable' });
+    expect(calls).toBe(5);
+    let failures = 0;
+    await expect(readStartupGoalObservation({ threadGoalRevisionGet: async () => {
+      failures++;
+      throw Error('transport disconnected');
+    } }, thread)).rejects.toMatchObject({ category: 'read_unavailable' });
+    expect(failures).toBe(1);
+  });
 
   test.each(['before', 'during', 'clear'] as const)('startup lifecycle fence: %s', async when => {
     let release!: () => void;

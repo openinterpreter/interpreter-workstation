@@ -1,5 +1,6 @@
 import type { GoalAutoResumeState } from '../../src/lib/codex/goal-auto-resume';
-import type { ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
+import { GoalRevisionUnavailableError, verifyThreadGoalRevision, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
+import type { CodexClient } from '../../src/lib/codex/service';
 import type { AppServerNotification } from '../../src/lib/codex/protocol';
 import { CAPACITY_RETRY_PENDING, GOAL_NOTICE_STATUSES, type GoalAssigner, type GoalNotice, type GoalNoticeReason,
   type GoalNoticeStatus, type GoalUnroutedReason } from './outcomeReturns';
@@ -102,6 +103,34 @@ function observedGoal(value: unknown): ObservedGoal | null {
   return goal && typeof goal === 'object' && GOAL_NOTICE_STATUSES.includes(goal.status as GoalNoticeStatus) &&
     Number.isFinite(goal.createdAt) && Number.isFinite(goal.updatedAt)
     ? { status: goal.status!, createdAt: goal.createdAt!, updatedAt: goal.updatedAt! } : null;
+}
+
+/** Startup notices may use a connected legacy result, but must not launch a runtime. */
+export async function readStartupGoalObservation(
+  client: Pick<CodexClient, 'threadGoalRevisionGet'>, threadId: string,
+): Promise<ObservedGoal | null> {
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (!client.threadGoalRevisionGet) throw new GoalRevisionUnavailableError();
+    const result = await Promise.race([
+      client.threadGoalRevisionGet({ threadId }),
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new GoalRevisionUnavailableError()), 5_000);
+      }),
+    ]);
+    const { goal } = result;
+    const legacy = !Object.hasOwn(result, 'revision');
+    const revision = legacy ? null : verifyThreadGoalRevision(goal,
+      (result as { revision?: unknown }).revision, threadId);
+    if (goal === null) return null;
+    const observation = observedGoal(goal);
+    if (!observation || goal.threadId !== threadId) throw new GoalRevisionUnavailableError();
+    return revision ? { ...observation, goalId: revision.goalId } : observation;
+  } catch {
+    throw new GoalRevisionUnavailableError();
+  } finally {
+    if (deadline !== undefined) clearTimeout(deadline);
+  }
 }
 
 type CapacityNoticeRetry = { expected: ThreadGoalRevision; reason: GoalNoticeReason; startup: boolean };

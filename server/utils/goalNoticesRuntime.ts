@@ -1,10 +1,9 @@
-import { getCodexService, subscribeCodexNotifications } from '../../src/lib/codex/service';
+import { getCodexClient, getCodexService, subscribeCodexNotifications } from '../../src/lib/codex/service';
 import { goalAutoResumeState, goalAutoResumeThreadIds,
   refreshGoalAutoResumeTerminalIdentity } from './goalAutoResumeRuntime';
-import { GoalNotices, type ObservedGoal } from './goalNotices';
+import { GoalNotices, readStartupGoalObservation } from './goalNotices';
 import { outcomeReturns, readyOutcomeReturns } from './outcomeReturnsRuntime';
 
-const READ_GOAL_TIMEOUT_MS = 5_000;
 const RECONCILE_START_DELAY_MS = 3 * 60_000;
 
 let notices: GoalNotices | undefined;
@@ -45,22 +44,8 @@ export function startGoalNotices(): void {
     refreshAutoResumeIdentity: refreshGoalAutoResumeTerminalIdentity,
     capacityThreads: goalAutoResumeThreadIds,
     recentSenderThreads: async limit => { await readyOutcomeReturns(); return outcomeReturns.recentSenderThreads(limit); },
-    // One bounded native Goal read per recently attributed thread, at startup only.
-    readGoal: async threadId => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const read = await Promise.race([
-          getCodexService().getThreadGoalWithRevision(threadId).catch(async () =>
-            ({ goal: await getCodexService().getThreadGoal(threadId), revision: null })),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Goal read timed out')), READ_GOAL_TIMEOUT_MS);
-          }),
-        ]);
-        const { goal, revision } = read;
-        return goal ? { status: goal.status, createdAt: goal.createdAt, updatedAt: goal.updatedAt,
-          ...(revision && { goalId: revision.goalId }) } as ObservedGoal : null;
-      } finally { if (timer) clearTimeout(timer); }
-    },
+    // Both startup attempts use only the no-reconnect native read.
+    readGoal: threadId => readStartupGoalObservation(getCodexClient(), threadId),
     log: line => console.info(line),
   });
   notices = instance;
