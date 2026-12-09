@@ -7,8 +7,8 @@ const turn = (name: string, status: v2.Turn['status'], items: v2.Turn['items']) 
   id: name, status, items, startedAt: 1, completedAt: status === 'inProgress' ? null : 2,
   durationMs: null, error: null, itemsView: 'full' as const,
 });
-const thread = (turns: v2.Turn[]) => ({ id, turns, preview: 'private obsolete foreground wait',
-  status: { type: 'active', activeFlags: [] } }) as v2.Thread;
+const thread = (turns: v2.Turn[], status: v2.Thread['status'] = { type: 'active', activeFlags: [] }) =>
+  ({ id, turns, status, preview: 'private obsolete foreground wait' }) as v2.Thread;
 
 describe('bounded saved native turn observation', () => {
   it('labels initial preview non-authoritative and last message historical during current turn', () => {
@@ -28,10 +28,27 @@ describe('bounded saved native turn observation', () => {
   });
   it('denies cross-thread reads and does not turn an empty saved history into command liveness', () => {
     expect(() => projectSupervisorTurn(thread([]), '00000000-0000-4000-8000-000000000002')).toThrow();
-    expect(projectSupervisorTurn(thread([]), id)).toEqual({ threadId: id, turn: null,
+    expect(projectSupervisorTurn(thread([], { type: 'notLoaded' }), id)).toEqual({ threadId: id, turn: null,
       latestMessage: null, command: null,
       modelPhase: { available: false, category: 'native_model_phase_unavailable' },
       observation: 'saved-native-thread-only' });
+  });
+  it('rejects contradictory shell and latest saved turn statuses before projection', () => {
+    expect(() => projectSupervisorTurn(thread([turn('older', 'inProgress', []),
+      turn('latest', 'completed', [])]), id)).toThrow();
+    expect(() => projectSupervisorTurn(thread([turn('latest', 'inProgress', [])],
+      { type: 'idle' }), id)).toThrow();
+    expect(() => projectSupervisorTurn(thread([]), id)).toThrow();
+  });
+  it('projects coherent active and idle shells and preserves a notLoaded saved observation', () => {
+    const running = turn('latest', 'inProgress', []);
+    const completed = turn('latest', 'completed', []);
+    expect(projectSupervisorTurn(thread([running]), id).turn?.status).toBe('inProgress');
+    expect(projectSupervisorTurn(thread([completed], { type: 'idle' }), id).turn?.status).toBe('completed');
+    const saved = projectSupervisorTurn(thread([running], { type: 'notLoaded' }), id);
+    expect(saved.turn?.status).toBe('inProgress');
+    expect(saved.observation).toBe('saved-native-thread-only');
+    expect(saved.modelPhase).toEqual({ available: false, category: 'native_model_phase_unavailable' });
   });
   it('returns typed unavailability when a native turn omits full items', () => {
     const partial = { ...turn('current', 'inProgress', []), itemsView: 'summary' as const };
