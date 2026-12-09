@@ -228,7 +228,9 @@ export function createSupervisorPeerRouter(options: Readonly<{
       const input = { ...req.body, threadId: req.params.threadId } as NativeTerminalStatusRequest;
       validateNativeTerminalRequest(input);
       const status = boundNativeTerminalStatus(await options.readTerminal(input), input.terminalGeneration);
-      return void res.json({ available: true, ...status });
+      // An unknown observation (including a generation mismatch) cannot attest custody.
+      if (status.phase === 'unknown') return void res.status(503).json(denied('observation_unavailable'));
+      return void res.json({ available: true, ...status, custodyVerified: true });
     } catch { return void res.status(503).json(denied('observation_unavailable')); }
   });
   router.get('/threads/:threadId/terminals', async (req, res) => {

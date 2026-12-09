@@ -10,6 +10,7 @@ import { createSupervisorGoal, SupervisorGoalCreateError } from '../utils/superv
 import { GoalRevisionConflictError } from '../../src/lib/codex/goal-revision';
 import { ManagedGoalDocumentError } from '../../src/lib/codex/goal-document';
 import type { VerifiedSupervisorGrant } from '../utils/supervisorPeerScope';
+import type { NativeTerminalStatusRequest, NativeTerminalStatusResponse } from '../../src/lib/codex/native-terminal-status';
 import { MAX_THREAD_ARTIFACT_BYTES, ThreadArtifactReceipts } from '../utils/threadArtifactReceipts';
 
 const threadId = '00000000-0000-4000-8000-000000000001';
@@ -29,7 +30,8 @@ afterEach(() => server?.close());
 
 async function fixture(verified: VerifiedSupervisorGrant | null = grant, alteredDocument = false,
   resumeError?: Error, continuation: 'loaded' | 'already_loaded' | 'already_running' |
-    'not_started' = 'loaded', readArtifact?: ThreadArtifactReceipts['get']) {
+    'not_started' = 'loaded', readArtifact?: ThreadArtifactReceipts['get'],
+    readTerminal?: (input: NativeTerminalStatusRequest) => Promise<NativeTerminalStatusResponse>) {
   const calls = { goal: 0, create: 0, resume: 0, update: 0, objective: 0, document: 0,
     terminal: 0, terminalList: 0,
     artifact: 0, submission: 0 };
@@ -62,7 +64,11 @@ async function fixture(verified: VerifiedSupervisorGrant | null = grant, altered
         lifecycleRevision: expected.lifecycleRevision + 1 }, document: {
         path: 'opaque-native-path', sha256: createHash('sha256').update(document).digest('hex'),
         byteLength: Buffer.byteLength(document), missionRevision: expected.missionRevision + 1 } }; },
-    readTerminal: async () => { calls.terminal++; throw new Error('private command text'); },
+    readTerminal: async input => {
+      calls.terminal++;
+      if (readTerminal) return readTerminal(input);
+      throw new Error('private command text');
+    },
     listTerminalOwners: async () => { calls.terminalList++; return { data: [{ threadId,
       turnId: '00000000-0000-4000-8000-000000000003', itemId: 'item-1',
       nativeProcessId: 'process-1', terminalGeneration: 1 }], nextCursor: null }; },
@@ -89,6 +95,43 @@ async function fixture(verified: VerifiedSupervisorGrant | null = grant, altered
 }
 
 describe('enrolled supervisor peer route seam', () => {
+  it('attests only exact-generation native terminal observations on the peer wire', async () => {
+    const owner = { threadId, turnId: 'turn-1', itemId: 'item-1',
+      nativeProcessId: 'process-1', terminalGeneration: 3 };
+    const running = { phase: 'running' as const, outputBytes: 4,
+      outputSha256: createHash('sha256').update('test').digest('hex'), outputCapReached: false,
+      exitCode: null, terminalGeneration: 3, observationTimedOut: false };
+    let native: NativeTerminalStatusResponse = running;
+    const { base, calls } = await fixture(grant, false, undefined, 'loaded', undefined, async input => {
+      expect(input).toEqual(owner);
+      return { ...native, stdout: 'not on the wire' };
+    });
+    const request = (url = base) => fetch(`${url}/terminals/status`, { method: 'POST',
+      headers: { Authorization: 'Bearer enrolled', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...owner, threadId: 'ignored-body-thread' }) });
+    const wrongThread = await request(base.replace(threadId, '00000000-0000-4000-8000-000000000002'));
+    expect(wrongThread.status).toBe(403);
+    expect((await wrongThread.json()).available).toBe(false);
+    expect(calls.terminal).toBe(0);
+    const exited = { ...running, phase: 'exited' as const, exitCode: 7 };
+    for (const observation of [running, exited]) {
+      native = observation;
+      const response = await request();
+      expect(response.status).toBe(200);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toEqual({ available: true, ...observation, custodyVerified: true });
+    }
+    for (const observation of [
+      { ...running, terminalGeneration: 4 },
+      { ...running, phase: 'unknown' as const },
+    ]) {
+      native = observation;
+      const response = await request();
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ available: false, category: 'observation_unavailable' });
+    }
+    expect(calls.terminal).toBe(4);
+  });
   it('reads a Goal without a document at any mission revision', async () => {
     const read = async (missionRevision: number) => {
       const app = express();
