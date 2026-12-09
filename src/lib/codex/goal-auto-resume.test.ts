@@ -79,7 +79,8 @@ type Timer = { at: number; callback: () => void; cleared: boolean };
 
 function harness(options: { revision?: () => ThreadGoalRevision | null;
   notificationGoalId?: string | null | (() => string | null);
-  verifyFailedTurn?: () => boolean;
+  persist?: (entries: ReturnType<GoalAutoResume['snapshot']>) => void;
+  verifyFailedTurn?: () => boolean | Promise<boolean>;
   resume?: (expected: ThreadGoalRevision) => Promise<void> } = {}) {
   let now = Date.parse('2026-11-16T00:00:00.000Z');
   let lifecycle = 7;
@@ -97,6 +98,7 @@ function harness(options: { revision?: () => ThreadGoalRevision | null;
     clearTimer: handle => { (handle as Timer).cleared = true; },
     readRevision: async () => (options.revision ?? blocked)(),
     verifyFailedTurn: async () => (options.verifyFailedTurn ?? (() => true))(),
+    persist: options.persist,
     resume: async (_threadId, expected) => {
       resumed.push(expected);
       if (options.resume) await options.resume(expected);
@@ -472,6 +474,94 @@ describe('GoalAutoResume', () => {
     await h.advance(60 * 60_000);
     expect(h.resumed.length).toBe(1);
     expect(h.pending()).toEqual([]);
+  });
+
+  test('cold uncertainty survives turn starts, thread-only clear, duplicate capacity and shutdown', async () => {
+    let disk: ReturnType<GoalAutoResume['snapshot']> = [];
+    const persist = (entries: typeof disk) => { disk = JSON.parse(JSON.stringify(entries)); };
+    const h = harness({ persist, resume: async () => { throw new GoalMutationUnconfirmedError('deadline'); } });
+    await h.failTurn('original', 1_000);
+    await h.advance(30_000);
+    const saved = disk;
+    expect(saved).toMatchObject([{ phase: 'uncertain', turnId: 'original', attempts: 1 }]);
+    h.auto.stop();
+    const cold = harness({ persist });
+    await cold.auto.restore(disk);
+    for (const turnId of ['original', 'different']) {
+      cold.send('turn/started', { threadId: thread, turn: { id: turnId } });
+      expect(disk).toEqual(saved);
+    }
+    cold.send('thread/goal/cleared', { threadId: thread });
+    expect(disk).toEqual(saved);
+    await cold.failTurn('original', 1_000);
+    await cold.advance(300_000);
+    expect(cold.resumed).toEqual([]);
+    expect(disk).toEqual(saved);
+    expect(cold.auto.state(thread)).toMatchObject({ outcome: 'unconfirmed' });
+    cold.auto.stop();
+    expect(disk).toEqual(saved);
+  });
+
+  test('only a newer blocked revision and independently verified fresh turn supersede uncertainty', async () => {
+    let lifecycleRevision = 8;
+    let verified = false;
+    const h = harness({
+      revision: () => ({ goalId, status: 'blocked', missionRevision: 1, lifecycleRevision }),
+      verifyFailedTurn: () => verified,
+    });
+    const expected: ThreadGoalRevision = { goalId, status: 'blocked', missionRevision: 1, lifecycleRevision };
+    await h.auto.restore([{ threadId: thread, turnId: 'old', goalId, missionRevision: 1, expected,
+      phase: 'uncertain', attempts: 1, episodeStartedAt: Date.parse('2026-11-16T00:00:00.000Z'),
+      retryAt: Date.parse('2026-11-16T00:00:30.000Z') }]);
+    lifecycleRevision = 9;
+    await h.failTurn('unverified', 1_000);
+    expect(h.auto.state(thread)).toMatchObject({ outcome: 'unconfirmed', expected });
+    lifecycleRevision = 8;
+    verified = true;
+    await h.failTurn('old-revision', 1_000);
+    expect(h.auto.state(thread)).toMatchObject({ outcome: 'unconfirmed', expected });
+    lifecycleRevision += 1;
+    await h.failTurn('fresh', 1_000, undefined, 'goal-first');
+    expect(h.auto.state(thread)).toMatchObject({ state: 'scheduled', attempt: 2 });
+    await h.advance(120_000);
+    expect(h.resumed).toEqual([{ ...expected, lifecycleRevision }]);
+  });
+
+  test('cancellation leaves the submitted tuple until its exact RPC settles', async () => {
+    let confirm!: () => void;
+    const h = harness({ resume: async () => new Promise<void>(resolve => { confirm = resolve; }) });
+    await h.failTurn('original', 1_000);
+    await h.advance(30_000);
+    const submitted = h.auto.snapshot();
+    expect(submitted).toMatchObject([{ phase: 'uncertain', turnId: 'original' }]);
+    h.send('turn/started', { threadId: thread, turn: { id: 'different' } });
+    h.send('turn/completed', { threadId: thread, turn: { id: 'different', status: 'completed' } });
+    h.send('thread/goal/cleared', { threadId: thread });
+    expect(h.auto.snapshot()).toEqual(submitted);
+    confirm();
+    await h.settle();
+    expect(h.auto.snapshot()).toEqual([]);
+    expect(h.resumed).toHaveLength(1);
+  });
+
+  test('a clear hint during fresh-turn verification cannot replace the submitted tuple', async () => {
+    let verify!: (value: boolean) => void;
+    const h = harness({
+      revision: () => ({ goalId, status: 'blocked', missionRevision: 1, lifecycleRevision: 9 }),
+      verifyFailedTurn: () => new Promise(resolve => { verify = resolve; }),
+    });
+    const expected: ThreadGoalRevision = { goalId, status: 'blocked', missionRevision: 1, lifecycleRevision: 8 };
+    await h.auto.restore([{ threadId: thread, turnId: 'old', goalId, missionRevision: 1, expected,
+      phase: 'uncertain', attempts: 1, episodeStartedAt: Date.parse('2026-11-16T00:00:00.000Z'),
+      retryAt: Date.parse('2026-11-16T00:00:30.000Z') }]);
+    const saved = h.auto.snapshot();
+    await h.failTurn('fresh', 1_000);
+    expect(verify).toBeDefined();
+    h.send('thread/goal/cleared', { threadId: thread });
+    verify(true);
+    await h.advance(120_000);
+    expect(h.auto.snapshot()).toEqual(saved);
+    expect(h.resumed).toEqual([]);
   });
 
   test('a late uncertain A resume does not exhaust a replacement B episode', async () => {

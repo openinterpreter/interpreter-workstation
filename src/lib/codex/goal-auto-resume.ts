@@ -152,7 +152,11 @@ export class GoalAutoResume {
 
   /** Startup only. Never reconstruct a CAS from a Goal status alone. */
   async restore(saved: GoalAutoResumeSnapshot[]): Promise<void> {
-    for (const item of saved.slice(0, 500)) {
+    const bounded = saved.slice(0, 500);
+    // Install unresolved submissions synchronously, before a scheduled or
+    // preflight entry can yield to notifications and persist a partial ledger.
+    for (const item of [...bounded.filter(item => item?.phase === 'uncertain'),
+      ...bounded.filter(item => item?.phase !== 'uncertain')]) {
       // Notifications that arrived while the startup read was pending win.
       if (this.threads.has(item.threadId)) continue;
       if (this.stopped || !item || !/^[0-9a-f-]{36}$/i.test(item.threadId) ||
@@ -279,8 +283,14 @@ export class GoalAutoResume {
     if (method === 'turn/started') {
       const turn = params?.turn as { id?: unknown } | undefined;
       // Any new turn (a message, a wake, or the runtime's own continuation)
-      // supersedes a pending automatic resume.
+      // supersedes a pending timer, but cannot settle a submitted CAS.
       this.cancel(threadId, 'turn started');
+      const entry = this.threads.get(threadId);
+      if (entry?.uncertain) {
+        entry.failedTurn = undefined;
+        entry.blockedTurnId = undefined;
+        entry.observedGoalId = undefined;
+      }
       if (typeof turn?.id === 'string') {
         this.entry(threadId).turnStartedAt = { turnId: turn.id, at: this.deps.now() };
       }
@@ -297,6 +307,8 @@ export class GoalAutoResume {
     }
 
     if (method === 'thread/goal/cleared') {
+      // The legacy event is thread-only (including resume snapshots). It
+      // cannot tell us which Goal was cleared or settle a pending CAS.
       this.forget(threadId, 'goal cleared');
       return;
     }
@@ -323,7 +335,8 @@ export class GoalAutoResume {
     const startedAt = entry.turnStartedAt?.turnId === turnId ? entry.turnStartedAt.at : null;
     entry.turnStartedAt = undefined;
     const ranMs = durationMs ?? (startedAt === null ? null : this.deps.now() - startedAt);
-    if (status === 'completed' || (ranMs !== null && ranMs >= GOAL_PROGRESS_TURN_MS)) {
+    if (!entry.uncertain &&
+        (status === 'completed' || (ranMs !== null && ranMs >= GOAL_PROGRESS_TURN_MS))) {
       // A turn that made progress ends the episode: a later capacity block
       // starts again from the shortest delay with a fresh time window.
       entry.attempts = 0;
@@ -334,7 +347,7 @@ export class GoalAutoResume {
     }
     if (status !== 'failed') {
       entry.failedTurn = undefined;
-      if (entry.episodeStartedAt === null && !entry.exhaustedReason && entry.timer === undefined) {
+      if (!entry.uncertain && entry.episodeStartedAt === null && !entry.exhaustedReason && entry.timer === undefined) {
         this.threads.delete(threadId);
       }
       return;
@@ -355,7 +368,7 @@ export class GoalAutoResume {
       this.cancel(threadId, 'goal blocked again');
       // A different immutable native Goal is a different retry episode, even
       // if A exhausted its budget. Never infer replacement from a missing ID.
-      if (nextGoalId && priorGoalId && nextGoalId !== priorGoalId) {
+      if (!entry.uncertain && nextGoalId && priorGoalId && nextGoalId !== priorGoalId) {
         entry.attempts = 0;
         entry.episodeStartedAt = null;
         entry.goalId = undefined;
@@ -363,7 +376,9 @@ export class GoalAutoResume {
         entry.exhaustedReason = undefined;
       }
       entry.blockedTurnId = turnId;
-      entry.goalCreatedAt = typeof createdAt === 'number' && Number.isFinite(createdAt) ? createdAt : undefined;
+      if (!entry.uncertain) {
+        entry.goalCreatedAt = typeof createdAt === 'number' && Number.isFinite(createdAt) ? createdAt : undefined;
+      }
       entry.observedGoalId = nextGoalId;
       this.maybeSchedule(threadId);
       return;
@@ -375,7 +390,7 @@ export class GoalAutoResume {
       const entry = this.threads.get(threadId);
       if (entry) {
         entry.blockedTurnId = undefined;
-        entry.exhaustedReason = undefined;
+        if (!entry.uncertain) entry.exhaustedReason = undefined;
       }
       return;
     }
@@ -390,6 +405,12 @@ export class GoalAutoResume {
     entry.failedTurn = undefined;
     entry.blockedTurnId = undefined;
     if (!failed.transient) return;
+    if (entry.uncertain) {
+      if (entry.observedGoalId && entry.expected && entry.sourceTurnId !== failed.turnId) {
+        void this.reconcileFreshCapacity(threadId, entry, failed.turnId, entry.observedGoalId);
+      }
+      return;
+    }
 
     const now = this.deps.now();
     entry.episodeStartedAt ??= now;
@@ -419,6 +440,40 @@ export class GoalAutoResume {
       return;
     }
     void this.resolvePreflight(threadId, entry, generation);
+  }
+
+  private async reconcileFreshCapacity(
+    threadId: string, entry: ThreadEntry, turnId: string, observedGoalId: string,
+  ): Promise<void> {
+    const expected = entry.expected;
+    const generation = ++entry.generation;
+    try {
+      const current = await this.deps.readRevision(threadId);
+      if (!expected || current?.status !== 'blocked' || current.goalId !== observedGoalId ||
+          (current.goalId === expected.goalId && (current.missionRevision !== expected.missionRevision ||
+            current.lifecycleRevision <= expected.lifecycleRevision)) ||
+          await this.deps.verifyFailedTurn?.(threadId, turnId) !== true ||
+          this.stopped || this.threads.get(threadId) !== entry || entry.generation !== generation) return;
+
+      // The newer native tuple prevents the old CAS from applying. This
+      // proves supersession, not whether the earlier submission succeeded.
+      const replacement = current.goalId !== expected.goalId;
+      const now = this.deps.now();
+      const episodeStartedAt = replacement ? now : entry.episodeStartedAt ?? now;
+      const attempts = replacement ? 0 : entry.attempts;
+      const retryAt = now + goalAutoResumeDelayMs(attempts);
+      if (retryAt - episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS) return;
+      const next: ThreadEntry = { attempts, episodeStartedAt, retryAt, generation: 0, expected: current,
+        sourceTurnId: turnId, goalId: current.goalId, missionRevision: current.missionRevision };
+      this.threads.set(threadId, next);
+      try { this.persist(); } catch (error) {
+        this.threads.set(threadId, entry);
+        throw error;
+      }
+      next.timer = this.deps.setTimer(() => { void this.fire(threadId, next, 0); }, retryAt - now);
+    } catch {
+      this.deps.log(`[goal-auto-resume] fresh capacity reconciliation unavailable threadId=${threadId}`);
+    }
   }
 
   private async resolvePreflight(threadId: string, entry: ThreadEntry, generation: number): Promise<void> {
@@ -512,12 +567,13 @@ export class GoalAutoResume {
   }
 
   private async fire(threadId: string, entry: ThreadEntry, generation: number): Promise<void> {
-    entry.timer = undefined;
     const expected = entry.expected;
-    if (this.stopped || entry.generation !== generation || !expected) return;
+    if (this.stopped || this.threads.get(threadId) !== entry || entry.generation !== generation || !expected) return;
+    entry.timer = undefined;
     entry.attempts += 1;
     const attempt = entry.attempts;
     entry.uncertain = true;
+    entry.exhaustedReason = 'model capacity resume outcome unconfirmed';
     try { this.persist(); } catch {
       entry.exhaustedReason = 'model capacity resume custody unavailable';
       this.deps.log(`[goal-auto-resume] not submitted threadId=${threadId} reason=custody-unavailable`);
@@ -525,12 +581,15 @@ export class GoalAutoResume {
     }
     try {
       await this.deps.resume(threadId, expected);
-      if (this.stopped || this.threads.get(threadId) !== entry || entry.generation !== generation) return;
+      if (this.stopped || this.threads.get(threadId) !== entry || entry.expected !== expected) return;
       this.deps.log(`[goal-auto-resume] resumed threadId=${threadId} attempt=${attempt}`);
+      entry.uncertain = undefined;
+      entry.exhaustedReason = undefined;
+      this.cancel(threadId, 'exact resume confirmed');
     } catch (error) {
       // A native update may replace this episode while the CAS is in flight.
       // Its late outcome belongs to A and must not exhaust or remove B.
-      if (this.stopped || this.threads.get(threadId) !== entry || entry.generation !== generation) {
+      if (this.stopped || this.threads.get(threadId) !== entry || entry.expected !== expected) {
         this.deps.log(`[goal-auto-resume] ignored stale outcome threadId=${threadId} attempt=${attempt}`);
         return;
       }
@@ -538,10 +597,8 @@ export class GoalAutoResume {
         // The Goal changed after the block (a person resumed, paused, edited
         // or replaced it). Never override that decision.
         this.deps.log(`[goal-auto-resume] skipped threadId=${threadId} attempt=${attempt} reason=goal-changed`);
-        if (this.threads.get(threadId) === entry && entry.generation === generation) {
-          this.threads.delete(threadId);
-          this.persist();
-        }
+        this.threads.delete(threadId);
+        this.persist();
         return;
       }
       // The outcome is unknown. Do not resubmit; a later native Goal
@@ -572,6 +629,10 @@ export class GoalAutoResume {
       this.deps.log(`[goal-auto-resume] cancelled threadId=${threadId} reason="${why}"`);
     }
     entry.timer = undefined;
+    if (entry.uncertain) {
+      if (!this.stopped && persist) this.persist();
+      return;
+    }
     entry.retryAt = undefined;
     entry.expected = undefined;
     entry.sourceTurnId = undefined;
@@ -584,6 +645,13 @@ export class GoalAutoResume {
 
   private forget(threadId: string, why: string): void {
     this.cancel(threadId, why);
+    const entry = this.threads.get(threadId);
+    if (entry?.uncertain) {
+      entry.failedTurn = undefined;
+      entry.blockedTurnId = undefined;
+      entry.observedGoalId = undefined;
+      return;
+    }
     this.threads.delete(threadId);
   }
 }
