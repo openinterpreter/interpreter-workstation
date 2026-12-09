@@ -730,6 +730,9 @@ function validEntry(value: unknown): value is StoredEntry {
  */
 export class OutcomeReturns {
   private entries: StoredEntry[] = [];
+  /** A Goal admission whose replacement is visible but whose directory sync
+   * has not succeeded. Keep it out of reads and sends until confirmation. */
+  private replacedGoalEntries?: StoredEntry[];
   private assigners: GoalAssigner[] = [];
   private chain = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
@@ -1349,14 +1352,17 @@ export class OutcomeReturns {
       if (this.entries.some(entry => entry.id === id ||
         entry.kind === 'goal' && entry.threadId === threadId && sameBoundRevision(entry.goal, goal) &&
         sameGoalRecipient(entry, checked ? { sender: checked } : route))) return true;
-      if (!this.makeRoom()) return false;
+      const next = [...this.entries];
+      if (!this.makeRoom(next)) return false;
       const at = new Date(this.now()).toISOString();
-      this.entries.push(checked
+      next.push(checked
         ? { kind: 'goal', id, threadId, sender: checked, goal: { ...goal }, status: 'pending', attempts: 0,
           nextAttemptAt: at, createdAt: at, updatedAt: at }
         : { kind: 'goal', id, threadId, unrouted: (route as { unrouted: GoalUnroutedReason }).unrouted,
           goal: { ...goal }, status: 'unrouted', attempts: 0, createdAt: at, updatedAt: at });
-      await this.save();
+      await this.save(next, () => { this.replacedGoalEntries = next; });
+      this.entries = next;
+      this.replacedGoalEntries = undefined;
       return true;
     });
   }
@@ -1391,25 +1397,25 @@ export class OutcomeReturns {
    * again), and pending until then. A carrier that is no longer stored (never
    * dropped before its coalesced entries, which are older) gives `failed`,
    * since no receipt can be shown. */
-  private effectiveStatus(entry: OutcomeReturn): OutcomeReturnStatus {
+  private effectiveStatus(entry: OutcomeReturn, entries = this.entries): OutcomeReturnStatus {
     if (entry.status !== 'coalesced') return entry.status;
-    const carrier = this.entries.find(item => item.id === entry.coalescedInto);
+    const carrier = entries.find(item => item.id === entry.coalescedInto);
     if (!carrier || carrier.kind !== undefined || carrier.status === 'failed') return 'failed';
     return carrier.status === 'delivered' ? 'delivered' : 'pending';
   }
 
   /** True while an entry still owes delivery of its return or its notice; a
    * coalesced entry while its carrier does. */
-  private owesDelivery(entry: StoredEntry): boolean {
-    if (entry.kind === undefined && entry.status === 'coalesced') return this.effectiveStatus(entry) === 'pending';
+  private owesDelivery(entry: StoredEntry, entries = this.entries): boolean {
+    if (entry.kind === undefined && entry.status === 'coalesced') return this.effectiveStatus(entry, entries) === 'pending';
     return owesDelivery(entry);
   }
 
   /** Drop the oldest delivered, failed or unrouted entry that owes no
    * unanswered notice while the store is full. */
-  private makeRoom(): boolean {
-    while (this.entries.length >= OUTCOME_RETURN_LIMIT) {
-      const index = this.entries.findIndex(entry => !this.owesDelivery(entry));
+  private makeRoom(entries = this.entries): boolean {
+    while (entries.length >= OUTCOME_RETURN_LIMIT) {
+      const index = entries.findIndex(entry => !this.owesDelivery(entry, entries));
       if (index < 0) {
         if (!this.refusalLogged) {
           console.error('[Outcome returns] Store is full of undelivered outcomes; new outcomes are not recorded.');
@@ -1417,7 +1423,7 @@ export class OutcomeReturns {
         }
         return false;
       }
-      this.entries.splice(index, 1);
+      entries.splice(index, 1);
     }
     return true;
   }
@@ -1431,6 +1437,10 @@ export class OutcomeReturns {
   private async deliverPass(): Promise<void> {
     const argv = this.argv;
     if (!argv || this.stopping) return;
+    if (this.replacedGoalEntries) {
+      try { await this.exclusive(async () => {}); }
+      catch { return; } // Still no proven custody; try on the next normal tick.
+    }
     const isDue = (at?: string) => !at || Date.parse(at) <= this.now();
     // A return is sent before its own unanswered notice.
     const due: Array<{ id: string; notice: boolean }> = [];
@@ -1610,14 +1620,19 @@ export class OutcomeReturns {
     } finally { if (timer) clearTimeout(timer); }
   }
 
-  private async save(): Promise<void> {
+  private async save(entries = this.entries, onReplaced?: () => void): Promise<void> {
     await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
     const temp = `${this.file}.${randomUUID()}.tmp`;
     const handle = await open(temp, 'wx', 0o600);
-    try { await handle.writeFile(JSON.stringify({ version: 2, entries: this.entries,
+    try { await handle.writeFile(JSON.stringify({ version: 2, entries,
       goalAssigners: this.assigners })); await handle.sync(); }
     finally { await handle.close(); }
     await rename(temp, this.file);
+    onReplaced?.();
+    await this.syncDirectory();
+  }
+
+  private async syncDirectory(): Promise<void> {
     const directory = await open(path.dirname(this.file), 'r');
     try { await directory.sync(); } finally { await directory.close(); }
   }
@@ -1627,6 +1642,15 @@ export class OutcomeReturns {
     let release!: () => void;
     this.chain = new Promise<void>(resolve => { release = resolve; });
     await previous;
-    try { return await fn(); } finally { release(); }
+    try {
+      // No subsequent writer may replace visible bytes until the earlier
+      // admission has been confirmed. A failed check leaves it unsendable.
+      if (this.replacedGoalEntries) {
+        await this.syncDirectory();
+        this.entries = this.replacedGoalEntries;
+        this.replacedGoalEntries = undefined;
+      }
+      return await fn();
+    } finally { release(); }
   }
 }
