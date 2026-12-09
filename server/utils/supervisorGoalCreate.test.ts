@@ -10,7 +10,8 @@ const old = { threadId, objective: 'completed unrelated mission', status: 'compl
 const previousRevision = { goalId: oldId, status: 'complete', missionRevision: 6, lifecycleRevision: 9 };
 const mission = '# New complete mission\n' + 'A retained requirement.\n'.repeat(300);
 const sha256 = createHash('sha256').update(mission).digest('hex');
-const goal = { threadId, objective: 'new mission pointer', status: 'active' };
+const goal = { threadId, objective: 'new mission pointer', status: 'active',
+  tokenBudget: null, tokensUsed: 3, timeUsedSeconds: 1, createdAt: 10, updatedAt: 11 };
 const revision = { goalId: newId, status: 'active', missionRevision: 1, lifecycleRevision: 1 };
 const document = { path: `managed-goals/${threadId}/mission-1-${sha256}.md`,
   sha256, byteLength: Buffer.byteLength(mission), missionRevision: 1 };
@@ -26,12 +27,14 @@ const initialRequest: SupervisorGoalCreateInput = {
 
 describe('native completed-predecessor managed Goal creation', () => {
   it('submits exactly one CAS, verifies the full >4000-character persisted mission and distinct new Goal', async () => {
-    let state = { goal: old, revision: previousRevision, document: null as null | typeof document };
+    const readbackGoal = { ...goal, tokensUsed: 4, updatedAt: 12, privateExtra: 'not exposed' };
+    let state = { goal: { ...readbackGoal, ...old }, revision: previousRevision,
+      document: null as null | typeof document };
     const requests: unknown[] = [];
     const service = {
       createThreadGoalDocument: async (params: unknown) => {
         requests.push(params);
-        state = { goal, revision, document };
+        state = { goal: readbackGoal, revision, document };
         return { goal, document, previousRevision, revision, creationId: request.creationId,
           replayed: false };
       },
@@ -47,6 +50,26 @@ describe('native completed-predecessor managed Goal creation', () => {
     expect(created.previousRevision).toEqual(previousRevision);
     expect(created.creationId).toBe(request.creationId);
     expect(created.replayed).toBe(false);
+    expect(created.goal).toEqual({ ...goal, tokensUsed: 4, updatedAt: 12 });
+  });
+
+  it('refuses a malformed or unbound readback after one create without retrying', async () => {
+    let writes = 0;
+    for (const readback of [{ ...goal, timeUsedSeconds: -1 },
+      { ...goal, objective: 'another objective' }]) {
+      const service = {
+        createThreadGoalDocument: async () => {
+          writes++;
+          return { goal, document, previousRevision, revision, creationId: request.creationId,
+            replayed: false };
+        },
+        getThreadGoalWithRevision: async () => ({ goal: readback, revision }),
+        getThreadGoalDocument: async () => ({ goal: readback, document, content: mission }),
+      } as never;
+      await expect(createSupervisorGoal(service, threadId, request))
+        .rejects.toMatchObject({ category: 'mutation_unconfirmed' });
+    }
+    expect(writes).toBe(2);
   });
 
   it('creates an explicit initial noGoal mission with null predecessor and durable replay', async () => {

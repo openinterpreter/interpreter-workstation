@@ -21,7 +21,8 @@ it.each(['headless', 'desktop'] as const)(
       expectedStatus: predecessor.status, expectedMissionRevision: predecessor.missionRevision,
       expectedLifecycleRevision: predecessor.lifecycleRevision },
   };
-  const goal = { threadId, status: 'active' as const, objective: input.objective };
+  const goal = { threadId, status: 'active' as const, objective: input.objective,
+    tokenBudget: null, tokensUsed: 3, timeUsedSeconds: 1, createdAt: 10, updatedAt: 11 };
   const revision = { goalId: '00000000-0000-4000-8000-000000000003',
     status: goal.status, missionRevision: 1, lifecycleRevision: 1 };
   const sha256 = createHash('sha256').update(input.document).digest('hex');

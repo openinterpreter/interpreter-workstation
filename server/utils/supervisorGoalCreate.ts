@@ -101,6 +101,7 @@ export async function createSupervisorGoal(service: Service, threadId: string,
     }
     const state = await readStableSupervisorGoal(service, threadId, maxWaitMs);
     if (!state.goal || !state.revision || !state.document ||
+        state.goal.objective !== objective ||
         state.revision.goalId !== result.revision.goalId ||
         state.revision.status !== result.revision.status ||
         state.revision.missionRevision !== result.revision.missionRevision ||
