@@ -1,0 +1,13 @@
+{
+  "name": "workstation-dx-checks",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test check.test.mjs",
+    "check": "node check.mjs"
+  },
+  "devDependencies": {
+    "oxlint": "1.32.0",
+    "typescript": "5.9.3"
+  }
+}

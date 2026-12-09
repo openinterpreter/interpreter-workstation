@@ -1,0 +1,29 @@
+name: Source boundaries
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Changed-code lint and boundaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --prefix scripts/dx
+      - run: npm --prefix scripts/dx test
+      - run: scripts/dx/node_modules/.bin/oxlint --config scripts/dx/oxlint.json scripts/dx/check.mjs
+      - name: Check proposed source changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: node scripts/dx/check.mjs "$BASE_SHA"
