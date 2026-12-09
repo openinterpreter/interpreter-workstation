@@ -254,13 +254,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          pnpm exec bun test --test-name-pattern 'caller policy read and CAS repair|caller policy refuses a late version or repair receipt' src/lib/codex/app-server-client.test.ts
+          # Run one case at a time so a renamed or removed case fails the job.
+          pnpm exec bun test --test-name-pattern 'caller policy read and CAS repair preserve exact owner, generation and presence-only response$' src/lib/codex/app-server-client.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm exec bun test --test-name-pattern 'cold caller bind is operator-only' server/routes/agent.global-custody.test.ts
+          pnpm exec bun test --test-name-pattern 'caller policy refuses a late version or repair receipt after disconnect without replay$' src/lib/codex/app-server-client.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm exec bun test --test-name-pattern 'cold uncertainty survives turn starts|shutdown during mixed-ledger restore' src/lib/codex/goal-auto-resume.test.ts
+          pnpm exec bun test --test-name-pattern 'cold caller bind is operator-only and requires exact thread/workspace$' server/routes/agent.global-custody.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm exec bun test --test-name-pattern 'pause drains a running command|native start timeout stays offered' server/utils/wakeSources.test.ts
+          pnpm exec bun test --test-name-pattern 'cold uncertainty survives turn starts, thread-only clear, duplicate capacity and shutdown$' src/lib/codex/goal-auto-resume.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'shutdown during mixed-ledger restore leaves both durable entries intact$' src/lib/codex/goal-auto-resume.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'pause drains a running command, retains its event through restart and resumes exactly once$' server/utils/wakeSources.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'native start timeout stays offered through restart, then reconciles a late client-ID receipt once$' server/utils/wakeSources.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Exercise the distribution wrapper on every supported runner. This is
       # especially important on Windows, where package-manager shims require
