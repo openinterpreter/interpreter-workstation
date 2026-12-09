@@ -123,6 +123,8 @@ type ThreadEntry = {
   preflightChecks?: number;
   sourceTurnId?: string;
   uncertain?: boolean;
+  /** In-memory CAS evidence only. The durable uncertain row is still a no-retry fence. */
+  settledCas?: 'goal-changed' | 'resume-confirmed';
   exhaustedReason?: string;
   /** Bumped on every cancellation so in-flight reads/resumes can tell they are stale. */
   generation: number;
@@ -242,7 +244,7 @@ export class GoalAutoResume {
 
   state(threadId: string): GoalAutoResumeState | null {
     const entry = this.threads.get(threadId);
-    if (!entry) return null;
+    if (!entry || entry.settledCas) return null;
     // No native Goal ID was observed. Leave ordinary turn-error notice
     // handling in place; do not call it a terminal notice for an unverified
     // Goal or leave its assigner waiting for an identity we cannot obtain.
@@ -600,7 +602,7 @@ export class GoalAutoResume {
         // The Goal changed after the block (a person resumed, paused, edited
         // or replaced it). Never override that decision.
         this.deps.log(`[goal-auto-resume] skipped threadId=${threadId} attempt=${attempt} reason=goal-changed`);
-        if (this.commitAttemptCleanup(threadId, attempt, 'goal-changed')) this.threads.delete(threadId);
+        if (this.commitAttemptCleanup(threadId, entry, attempt, 'goal-changed')) this.threads.delete(threadId);
         return;
       }
       // The outcome is unknown. Do not resubmit; a later native Goal
@@ -612,17 +614,20 @@ export class GoalAutoResume {
     }
     if (this.stopped || this.threads.get(threadId) !== entry || entry.expected !== expected) return;
     this.deps.log(`[goal-auto-resume] resume CAS confirmed threadId=${threadId} attempt=${attempt}`);
-    if (!this.commitAttemptCleanup(threadId, attempt, 'resume-confirmed')) return;
+    if (!this.commitAttemptCleanup(threadId, entry, attempt, 'resume-confirmed')) return;
     entry.uncertain = undefined;
     entry.exhaustedReason = undefined;
     this.cancel(threadId, 'exact resume confirmed', false);
   }
 
-  private commitAttemptCleanup(threadId: string, attempt: number, outcome: 'goal-changed' | 'resume-confirmed'): boolean {
+  private commitAttemptCleanup(threadId: string, entry: ThreadEntry, attempt: number,
+    outcome: NonNullable<ThreadEntry['settledCas']>): boolean {
     try {
       this.deps.persist?.(this.snapshot().filter(item => item.threadId !== threadId));
       return true;
     } catch {
+      // Suppress the unconfirmed notice while this resolved attempt is fenced.
+      entry.settledCas = outcome;
       // Keep the in-memory no-retry fence. The last acknowledged ledger is
       // unchanged; a failed replacement write is not proof of non-admission.
       this.deps.log(`[goal-auto-resume] cleanup custody unavailable threadId=${threadId} attempt=${attempt} outcome=${outcome}`);

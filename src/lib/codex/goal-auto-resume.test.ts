@@ -165,6 +165,7 @@ describe('GoalAutoResume', () => {
       expect(h.logs.some(line => line.includes('resume CAS confirmed'))).toBe(true);
       expect(h.logs.some(line => line.includes('cleanup custody unavailable') && line.includes('outcome=resume-confirmed'))).toBe(true);
       expect(h.logs.some(line => line.includes('ignored stale outcome'))).toBe(false);
+      expect(h.auto.state(thread)).toBeNull();
       expect(h.auto.snapshot().map(row => row.phase)).toEqual(['uncertain']);
       expect(disk.map(row => row.phase)).toEqual(phase === 'before rename' ? ['uncertain'] : []);
       await h.advance(900_000);
@@ -172,6 +173,11 @@ describe('GoalAutoResume', () => {
       h.auto.stop();
       const cold = harness();
       await cold.auto.restore(disk);
+      if (phase === 'before rename') {
+        expect(cold.auto.state(thread)).toMatchObject({ state: 'exhausted', outcome: 'unconfirmed' });
+      } else {
+        expect(cold.auto.state(thread)).toBeNull();
+      }
       await cold.advance(900_000);
       expect(cold.resumed).toHaveLength(0);
     });
@@ -193,6 +199,7 @@ describe('GoalAutoResume', () => {
     await h.advance(30_000);
     expect(h.resumed).toHaveLength(1);
     expect(redundantWrites).toBe(0);
+    expect(h.auto.state(thread)).toMatchObject({ state: 'exhausted', outcome: 'unconfirmed' });
     expect(h.auto.snapshot().map(row => row.phase)).toEqual(['uncertain']);
     await h.advance(900_000);
     expect(h.resumed).toHaveLength(1);
@@ -208,6 +215,7 @@ describe('GoalAutoResume', () => {
     await h.advance(30_000);
     expect(h.logs.some(line => line.includes('cleanup custody unavailable') && line.includes('outcome=goal-changed'))).toBe(true);
     expect(h.logs.some(line => line.includes('resume CAS confirmed'))).toBe(false);
+    expect(h.auto.state(thread)).toBeNull();
     expect(h.auto.snapshot().map(row => row.phase)).toEqual(['uncertain']);
     await h.advance(900_000);
     expect(h.resumed).toHaveLength(1);
