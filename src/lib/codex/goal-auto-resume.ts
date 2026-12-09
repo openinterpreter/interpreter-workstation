@@ -153,13 +153,13 @@ export class GoalAutoResume {
   /** Startup only. Never reconstruct a CAS from a Goal status alone. */
   async restore(saved: GoalAutoResumeSnapshot[]): Promise<void> {
     const bounded = saved.slice(0, 500);
-    // Install unresolved submissions synchronously, before a scheduled or
-    // preflight entry can yield to notifications and persist a partial ledger.
+    const pending: Array<{ item: GoalAutoResumeSnapshot; entry: ThreadEntry; generation: number }> = [];
+    // Install the full ledger before a native read can yield to notifications
+    // that persist a replacement snapshot. Uncertain entries win duplicates.
     for (const item of [...bounded.filter(item => item?.phase === 'uncertain'),
       ...bounded.filter(item => item?.phase !== 'uncertain')]) {
-      // Notifications that arrived while the startup read was pending win.
-      if (this.threads.has(item.threadId)) continue;
       if (this.stopped || !item || !/^[0-9a-f-]{36}$/i.test(item.threadId) ||
+          this.threads.has(item.threadId) ||
           typeof item.turnId !== 'string' || (item.phase === 'scheduled' && item.expected?.status !== 'blocked') ||
           (item.phase !== 'preflight' && (typeof item.goalId !== 'string' ||
             !/^[0-9a-f-]{36}$/i.test(item.goalId) || !Number.isSafeInteger(item.missionRevision))) ||
@@ -192,32 +192,37 @@ export class GoalAutoResume {
           entry.exhaustedReason = 'model capacity native Goal identity absent from block notification';
           continue;
         }
-        const generation = ++entry.generation;
-        await this.resolvePreflight(item.threadId, entry, generation);
-        continue;
-      }
-      if (item.phase !== 'scheduled') {
+      } else if (item.phase !== 'scheduled') {
         entry.exhaustedReason = item.phase === 'uncertain' ? 'model capacity resume outcome unconfirmed' :
           'model capacity retry bound reached';
         entry.uncertain = item.phase === 'uncertain';
-        if (item.phase === 'exhausted') {
-          // A preceding attempt's revision cannot identify the final failed
-          // turn. Recover the terminal notice identity from this turn only.
-          entry.expected = undefined;
-          ++entry.generation;
-          await this.refreshExhaustedIdentity(item.threadId);
-        }
+        if (entry.uncertain) continue;
+        // A preceding attempt's revision cannot identify the final failed
+        // turn. Recover the terminal notice identity from this turn only.
+        entry.expected = undefined;
+      }
+      pending.push({ item, entry, generation: ++entry.generation });
+    }
+    for (const { item, entry, generation } of pending) {
+      const superseded = () => this.stopped || entry.generation !== generation ||
+        this.threads.get(item.threadId) !== entry;
+      if (superseded()) continue;
+      if (item.phase === 'preflight') {
+        await this.resolvePreflight(item.threadId, entry, generation);
         continue;
       }
-      const generation = ++entry.generation;
+      if (item.phase === 'exhausted') {
+        await this.refreshExhaustedIdentity(item.threadId);
+        continue;
+      }
       try {
         const current = await this.deps.readRevision(item.threadId);
-        if (this.stopped) return;
+        if (superseded()) continue;
         const same = current && current.goalId === item.expected!.goalId &&
           current.missionRevision === item.expected!.missionRevision &&
           current.lifecycleRevision === item.expected!.lifecycleRevision && current.status === 'blocked';
         const turn = await this.deps.verifyFailedTurn?.(item.threadId, item.turnId);
-        if (this.stopped || entry.generation !== generation || this.threads.get(item.threadId) !== entry) continue;
+        if (superseded()) continue;
         if (!same || turn !== true || item.retryAt - item.episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS) {
           entry.exhaustedReason = 'model capacity retry identity could not be verified after restart';
           continue;
@@ -225,7 +230,7 @@ export class GoalAutoResume {
         entry.timer = this.deps.setTimer(() => { void this.fire(item.threadId, entry, generation); },
           Math.max(0, item.retryAt - this.deps.now()));
       } catch {
-        entry.exhaustedReason = 'model capacity retry identity unavailable after restart';
+        if (!superseded()) entry.exhaustedReason = 'model capacity retry identity unavailable after restart';
       }
     }
     // Shutdown cleared the in-memory entries, not the durable ledger.
