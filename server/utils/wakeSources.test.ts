@@ -3,11 +3,11 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { WakeSources, WakeAdmissionFailure, WakeContentConflictError, WakeSourceCancelledError, WakeUnsavedError,
-  wakeClientId, wakeInput, wakeTokenValid, scheduleDefinitionMetadata, type WakeEvent, type WakeNative } from './wakeSources';
+  wakeClientId, wakeInput, wakeTokenValid, scheduleDefinitionMetadata, replaceWakeState, type WakeEvent, type WakeNative } from './wakeSources';
 import { nextCivilDaily } from './civilSchedule';
 import { GOAL_INPUT_CUSTODY_MAX_ATTEMPTS, THREAD_INPUT_SOURCE, threadInputCustody,
   type WakeAdmission } from './wakeSources';
@@ -51,6 +51,64 @@ async function outputFile(root: string, name: string, lines: string[]): Promise<
 async function settle(done: () => boolean, attempts = 300): Promise<void> {
   for (let i = 0; i < attempts && !done(); i++) await new Promise(resolve => setTimeout(resolve, 10));
 }
+
+describe('wake ledger replacement', () => {
+  test.each([
+    ['win32', 'temporary-sync', false, false],
+    ['win32', 'rename', false, false],
+    ['win32', 'directory-open', false, true],
+    ['win32', 'directory-sync', true, true],
+    ['win32', 'other-directory-error', false, true],
+    ['win32', 'mismatched-readback', false, true],
+    ['linux', 'directory-sync', false, true],
+  ] as const)('%s %s preserves the exact replacement boundary', async (platform, stage, resolves, renamed) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-replace-test-'));
+    const file = path.join(root, 'wake-sources.json');
+    const prior = Buffer.from('{"sequence":1}');
+    const next = Buffer.from('{"sequence":2}');
+    const denied = Object.assign(new Error('fixture sync refusal'), { code: 'EPERM', syscall: 'fsync' });
+    const other = Object.assign(new Error('fixture I/O error'), { code: 'EIO', syscall: 'fsync' });
+    const calls: string[] = [];
+    try {
+      await writeFile(file, prior);
+      const result = replaceWakeState(file, next, platform, {
+        mkdir,
+        rename: async (from, to) => {
+          calls.push('rename');
+          if (stage === 'rename') throw denied;
+          await rename(from, to);
+        },
+        open: async (name, flags, mode) => {
+          if (flags === 'r' && stage === 'directory-open') throw denied;
+          // Real temporary file and atomic rename; substitute only the
+          // directory handle so the cases are portable across CI hosts.
+          const handle = await open(flags === 'r' ? file : name, flags, mode);
+          const sync = handle.sync.bind(handle);
+          handle.sync = async () => {
+            calls.push(flags === 'r' ? 'directory-sync' : 'temporary-sync');
+            if (flags === 'r') throw stage === 'other-directory-error' ? other : denied;
+            if (stage === 'temporary-sync') throw denied;
+            await sync();
+          };
+          return handle;
+        },
+        readFile: async (name) => {
+          calls.push('readback');
+          return stage === 'mismatched-readback' ? prior : await readFile(name);
+        },
+      });
+      if (resolves) await result;
+      else await expect(result).rejects.toBe(stage === 'other-directory-error' ? other : denied);
+      expect(await readFile(file)).toEqual(renamed ? next : prior);
+      if (stage === 'temporary-sync') expect(calls).toEqual(['temporary-sync']);
+      else if (stage === 'rename' || stage === 'directory-open') expect(calls).toEqual(['temporary-sync', 'rename']);
+      else expect(calls).toEqual(['temporary-sync', 'rename', 'directory-sync',
+        ...(resolves || stage === 'mismatched-readback' ? ['readback'] : [])]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('durable thread wake sources', () => {
   test('a live admitted input reserves at most three Goal resumes per rolling hour across restart', async () => {
