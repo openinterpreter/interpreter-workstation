@@ -97,7 +97,8 @@ export type GoalAutoResumeSnapshot = { threadId: string; turnId: string; expecte
 export type GoalAutoResumeState =
   | { state: 'scheduled'; attempt: number; retryAt: number }
   | { state: 'waiting'; attempt: number }
-  | { state: 'exhausted'; reason: string; outcome?: 'unconfirmed'; expected?: ThreadGoalRevision };
+  | { state: 'in_flight'; attempt: number; expected: ThreadGoalRevision; settled: Promise<void> }
+  | { state: 'exhausted'; reason: string; outcome?: 'unconfirmed' | 'not_submitted'; expected?: ThreadGoalRevision };
 
 type FailedTurn = { turnId: string; transient: boolean; durationMs: number | null };
 
@@ -123,6 +124,9 @@ type ThreadEntry = {
   preflightChecks?: number;
   sourceTurnId?: string;
   uncertain?: boolean;
+  /** Live observations only. A restart cannot infer these from the uncertain journal row. */
+  dispatchObservation?: { phase: 'in_flight'; expected: ThreadGoalRevision; settled: Promise<void> } |
+    { phase: 'not_submitted' };
   /** In-memory CAS evidence only. The durable uncertain row is still a no-retry fence. */
   settledCas?: 'goal-changed' | 'resume-confirmed';
   exhaustedReason?: string;
@@ -249,8 +253,11 @@ export class GoalAutoResume {
     // handling in place; do not call it a terminal notice for an unverified
     // Goal or leave its assigner waiting for an identity we cannot obtain.
     if (entry.preflight) return null;
+    if (entry.dispatchObservation?.phase === 'in_flight') return { state: 'in_flight',
+      attempt: entry.attempts, expected: entry.dispatchObservation.expected, settled: entry.dispatchObservation.settled };
     if (entry.exhaustedReason) return { state: 'exhausted', reason: entry.exhaustedReason,
-      ...(entry.uncertain && { outcome: 'unconfirmed' as const }), expected: entry.expected };
+      ...(entry.uncertain && { outcome: entry.dispatchObservation?.phase === 'not_submitted'
+        ? 'not_submitted' as const : 'unconfirmed' as const }), expected: entry.expected };
     if (entry.timer !== undefined && entry.retryAt !== undefined) {
       return { state: 'scheduled', attempt: entry.attempts + 1, retryAt: entry.retryAt };
     }
@@ -584,7 +591,20 @@ export class GoalAutoResume {
     const attempt = entry.attempts;
     entry.uncertain = true;
     entry.exhaustedReason = 'model capacity resume outcome unconfirmed';
+    let settled!: () => void;
+    const completion = new Promise<void>(resolve => { settled = resolve; });
+    entry.dispatchObservation = { phase: 'in_flight', expected, settled: completion };
+    try {
+      await this.dispatchResume(threadId, entry, attempt, expected);
+    } finally {
+      settled();
+    }
+  }
+
+  private async dispatchResume(threadId: string, entry: ThreadEntry, attempt: number,
+    expected: ThreadGoalRevision): Promise<void> {
     try { this.persist(); } catch {
+      entry.dispatchObservation = { phase: 'not_submitted' };
       entry.exhaustedReason = 'model capacity resume custody unavailable';
       this.deps.log(`[goal-auto-resume] not submitted threadId=${threadId} reason=custody-unavailable`);
       return;
@@ -598,6 +618,7 @@ export class GoalAutoResume {
         this.deps.log(`[goal-auto-resume] ignored stale outcome threadId=${threadId} attempt=${attempt}`);
         return;
       }
+      entry.dispatchObservation = undefined;
       if (error instanceof GoalRevisionConflictError) {
         // The Goal changed after the block (a person resumed, paused, edited
         // or replaced it). Never override that decision.
@@ -613,6 +634,7 @@ export class GoalAutoResume {
       return;
     }
     if (this.stopped || this.threads.get(threadId) !== entry || entry.expected !== expected) return;
+    entry.dispatchObservation = undefined;
     this.deps.log(`[goal-auto-resume] resume CAS confirmed threadId=${threadId} attempt=${attempt}`);
     if (!this.commitAttemptCleanup(threadId, entry, attempt, 'resume-confirmed')) return;
     entry.uncertain = undefined;

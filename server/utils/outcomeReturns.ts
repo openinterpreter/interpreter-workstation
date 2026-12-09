@@ -95,7 +95,8 @@ export type GoalNoticeStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' 
 /** Fixed vocabulary for why a Goal changed; never free text. */
 export type GoalNoticeReason = 'turn_error' | 'model_capacity_exhausted' | 'capacity_retry_pending' |
   'usage_limit' | 'budget_limit' | 'changed_during_turn' | 'changed_outside_turn' | 'unknown' |
-  'resumed_on_input' | 'resume_bound_reached' | 'resume_result_unconfirmed' | 'resume_custody_unknown';
+  'resumed_on_input' | 'resume_bound_reached' | 'resume_result_unconfirmed' | 'resume_custody_unknown' |
+  'capacity_resume_not_submitted';
 /** Why the native custody of an admitted input's turn stayed unknown. */
 export type GoalNoticeCustodyFailure = 'read_failed' | 'unreadable';
 /** Reason of the one transient notice for a block the automatic capacity
@@ -250,7 +251,8 @@ export const GOAL_NOTICE_STATUSES: readonly GoalNoticeStatus[] =
   ['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'];
 const GOAL_NOTICE_REASONS: readonly GoalNoticeReason[] = ['turn_error', 'model_capacity_exhausted',
   CAPACITY_RETRY_PENDING, 'usage_limit', 'budget_limit', 'changed_during_turn', 'changed_outside_turn',
-  'unknown', 'resumed_on_input', 'resume_bound_reached', 'resume_result_unconfirmed', 'resume_custody_unknown'];
+  'unknown', 'resumed_on_input', 'resume_bound_reached', 'resume_result_unconfirmed', 'resume_custody_unknown',
+  'capacity_resume_not_submitted'];
 const GOAL_NOTICE_CUSTODY_FAILURES: readonly GoalNoticeCustodyFailure[] = ['read_failed', 'unreadable'];
 const GOAL_UNROUTED_REASONS: readonly GoalUnroutedReason[] = ['no_assigner', 'ambiguous_assigner'];
 const GOAL_ASSIGNER_SOURCES: readonly string[] = ['turn', 'sole_sender'];
@@ -298,18 +300,30 @@ export function earlierOutcomeReturnId(threadId: string, turnId: string): string
 }
 const turnKey = (threadId: string, turnId: string) => JSON.stringify([threadId, turnId]);
 
+type GoalNoticeIdFields = Pick<GoalNotice, 'status' | 'createdAt' | 'updatedAt' | 'inputId' | 'goalId' |
+  'missionRevision' | 'lifecycleRevision'> & { reason?: GoalNoticeReason };
+
+function exactCapacityUnconfirmed(goal: GoalNoticeIdFields): boolean {
+  return goal.reason === 'resume_result_unconfirmed' && goal.inputId === undefined && goal.status === 'blocked' &&
+    goal.goalId !== undefined && Number.isSafeInteger(goal.missionRevision) && Number.isSafeInteger(goal.lifecycleRevision);
+}
+
 /** Stable delivery ID of one Goal change: the thread, the Goal (its creation
  * time), the new status and the Goal's update time of that change. The
  * transient notice of a pending automatic resume has its own ID, so the
  * block's later outcome is a separate notice even with the same times. */
-export function goalNoticeId(threadId: string,
-  goal: Pick<GoalNotice, 'status' | 'createdAt' | 'updatedAt' | 'inputId' | 'goalId' |
-    'missionRevision' | 'lifecycleRevision'> & { reason?: GoalNoticeReason }): string {
-  if (goal.reason === 'resume_bound_reached' && goal.goalId !== undefined &&
+export function goalNoticeId(threadId: string, goal: GoalNoticeIdFields): string {
+  if ((goal.reason === 'resume_bound_reached' || goal.reason === 'capacity_resume_not_submitted' ||
+      exactCapacityUnconfirmed(goal)) &&
+      goal.goalId !== undefined &&
       Number.isInteger(goal.missionRevision) && Number.isInteger(goal.lifecycleRevision)) {
     return createHash('sha256').update(JSON.stringify(['goal-bound-revision-v1', threadId, goal.goalId,
       goal.missionRevision, goal.lifecycleRevision, goal.status, goal.reason])).digest('hex');
   }
+  return timedGoalNoticeId(threadId, goal);
+}
+
+function timedGoalNoticeId(threadId: string, goal: GoalNoticeIdFields): string {
   const transient = goal.reason === CAPACITY_RETRY_PENDING ? `:${CAPACITY_RETRY_PENDING}` :
     goal.inputId ? `:${goal.reason}:${goal.inputId}` : '';
   const identity = goal.goalId ? `:${goal.goalId}` : '';
@@ -328,7 +342,8 @@ function legacyGoalNoticeId(threadId: string,
 }
 
 function sameBoundRevision(a: GoalNotice, b: GoalNotice): boolean {
-  return a.reason === 'resume_bound_reached' && b.reason === 'resume_bound_reached' &&
+  return ((a.reason === 'resume_bound_reached' && b.reason === 'resume_bound_reached') ||
+      (exactCapacityUnconfirmed(a) && exactCapacityUnconfirmed(b))) &&
     a.goalId !== undefined && a.goalId === b.goalId && a.status === b.status &&
     a.missionRevision !== undefined && a.missionRevision === b.missionRevision &&
     a.lifecycleRevision !== undefined && a.lifecycleRevision === b.lifecycleRevision;
@@ -367,6 +382,10 @@ export function goalNoticeSummary(threadId: string, goal: GoalNotice): string {
     return `Goal resume on thread ${threadId} has an unconfirmed result` +
       (goal.goalId ? ` (goal ${goal.goalId}).` : '.');
   }
+  if (goal.reason === 'capacity_resume_not_submitted') {
+    return `Automatic capacity resume on thread ${threadId} was not submitted because the recovery journal could not be saved` +
+      (goal.goalId ? ` (goal ${goal.goalId}).` : '.');
+  }
   const previous = goal.previousStatus ? `, previously ${goal.previousStatus}` : '';
   const identity = [goal.goalId !== undefined && `goal ${goal.goalId}`,
     goal.missionRevision !== undefined && `mission revision ${goal.missionRevision}`,
@@ -391,6 +410,9 @@ function validGoalNotice(value: unknown): value is GoalNotice {
     (goal.reason === 'resume_custody_unknown') === (goal.custodyFailure !== undefined) &&
     (goal.reason === 'resume_custody_unknown') === (goal.custodyAttempts !== undefined) &&
     (goal.reason !== 'resume_custody_unknown' || goal.inputId !== undefined) &&
+    (goal.reason !== 'capacity_resume_not_submitted' ||
+      (goal.status === 'blocked' && goal.goalId !== undefined && goal.inputId === undefined &&
+        goal.missionRevision !== undefined && goal.lifecycleRevision !== undefined)) &&
     Object.keys(goal).every(key => GOAL_NOTICE_KEYS.includes(key));
 }
 
@@ -652,8 +674,15 @@ function validEntry(value: unknown): value is StoredEntry {
         entry.nextAttemptAt === undefined
       : entry.unrouted === undefined && !!parseSubmissionSender(entry.sender) && STATUSES.includes(entry.status) &&
         entry.status !== ('watching' as OutcomeReturnStatus);
+    // Keep earlier exact capacity receipts readable under their already-issued IDs.
+    const hasPriorCapacityId = () => {
+      if (!exactCapacityUnconfirmed(entry.goal)) return false;
+      const timed = timedGoalNoticeId(entry.threadId, entry.goal);
+      return entry.id === timed || (entry.sender !== undefined && entry.id === recipientGoalNoticeId(timed, entry.sender));
+    };
     return typeof entry.threadId === 'string' && validGoalNotice(entry.goal) &&
       (entry.id === goalNoticeId(entry.threadId, entry.goal) ||
+        hasPriorCapacityId() ||
         entry.goal.goalId !== undefined &&
         entry.id === legacyGoalNoticeId(entry.threadId, entry.goal) ||
         entry.sender !== undefined && entry.id === recipientGoalNoticeId(

@@ -424,6 +424,53 @@ describe('outcome returns', () => {
     } finally { await f.cleanup(); }
   }, 30_000);
 
+  test('a pre-dispatch refusal requires exact durable identity and has its own notice ID', async () => {
+    const f = await fixture();
+    try {
+      const store = await f.make(null);
+      const goal = { status: 'blocked' as const, reason: 'capacity_resume_not_submitted' as const,
+        createdAt: 1_700_000_000, updatedAt: 1_700_000_500, goalId: '00000000-0000-4000-8000-000000000042',
+        missionRevision: 2, lifecycleRevision: 5 };
+      await expect(store.noticeGoal(thread, { sender }, { ...goal, lifecycleRevision: undefined })).rejects
+        .toThrow('Invalid Goal notice');
+      expect(await store.noticeGoal(thread, { sender }, goal)).toBe(true);
+      expect(await store.noticeGoal(thread, { sender }, { ...goal, updatedAt: goal.updatedAt + 1 })).toBe(true);
+      expect(goalNoticeId(thread, goal)).not.toBe(goalNoticeId(thread, { ...goal, reason: 'resume_result_unconfirmed' }));
+      await store.stop();
+      const restarted = await f.make(null);
+      expect(restarted.list()).toMatchObject([{ kind: 'goal', id: goalNoticeId(thread, goal), goal, sender }]);
+    } finally { await f.cleanup(); }
+  });
+
+  test.each([false, true])('exact capacity uncertainty keeps durable dedup across timestamp drift (prior ID: %s)', async prior => {
+    const f = await fixture();
+    try {
+      const store = await f.make(null);
+      const goal = { status: 'blocked' as const, reason: 'resume_result_unconfirmed' as const,
+        createdAt: 1_700_000_000, updatedAt: 1_700_000_500, goalId: '00000000-0000-4000-8000-000000000042',
+        missionRevision: 2, lifecycleRevision: 5 };
+      const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+      const timed = `goal:${thread}:${goal.createdAt}:${goal.status}:${goal.updatedAt}`;
+      const inputId = '5'.repeat(64);
+      expect(goalNoticeId(thread, { ...goal, inputId })).toBe(digest(`${timed}:${goal.reason}:${inputId}:${goal.goalId}`));
+      expect(await store.noticeGoal(thread, { sender }, goal)).toBe(true);
+      await store.stop();
+      const file = path.join(f.root, 'outcome-returns-2.json');
+      const id = prior ? digest(`${timed}:${goal.goalId}`) : goalNoticeId(thread, goal);
+      if (prior) {
+        const rows = JSON.parse(await readFile(file, 'utf8'));
+        rows.entries[0].id = id;
+        await writeFile(file, JSON.stringify(rows));
+      }
+      const cold = await f.make(null);
+      expect(cold.list()).toMatchObject([{ kind: 'goal', id, sender }]);
+      expect(await cold.noticeGoal(thread, { sender }, { ...goal, updatedAt: goal.updatedAt + 9 })).toBe(true);
+      expect(cold.list()).toHaveLength(1);
+      expect(await cold.noticeGoal(thread, { sender }, { ...goal, lifecycleRevision: 7 })).toBe(true);
+      expect(cold.list()).toHaveLength(2);
+    } finally { await f.cleanup(); }
+  });
+
   test('only attributed turns count as senders; most recent thread first', async () => {
     const f = await fixture();
     try {
