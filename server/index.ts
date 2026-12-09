@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import agentRouter from "./routes/agent";
 import { createSupervisorPeerRouter } from './routes/supervisorPeer';
+import { mountSupervisorGoalCreateParser } from './utils/supervisorGoalCreateTransport';
 import { createSupervisorPeerVerifier } from './utils/supervisorPeerVerifier';
 import { supervisorSignerSetting } from './utils/supervisorPeerSigner';
 import { getCodexService } from '../src/lib/codex/service';
@@ -52,17 +53,13 @@ app.use((req, res, next) => {
   next();
 });
 
-// Parse only managed-document creation before the global JSON limit. Escaping
-// can expand a valid 1 MiB UTF-8 document by six times; native validation
-// still bounds the decoded document to 1 MiB.
 // The request-signer setting is parsed once. A present but invalid value
 // mounts no peer route at all; it never falls back to the cloud instance identity.
 const SUPERVISOR_SIGNER = supervisorSignerSetting();
 if (process.env.INTERPRETER_SUPERVISOR_VERIFY_URL &&
     process.env.INTERPRETER_SUPERVISOR_VERIFY_AUDIENCE &&
     process.env.INTERPRETER_SUPERVISOR_TARGET_COMPUTER && SUPERVISOR_SIGNER !== 'invalid') {
-  app.use('/api/interpreter-peer/threads/:threadId/goal/create',
-    express.json({ limit: '6292000b' }));
+  mountSupervisorGoalCreateParser(app);
   app.use('/api/interpreter-peer/threads/:threadId/goal/document',
     express.json({ limit: '6292000b' }));
 }

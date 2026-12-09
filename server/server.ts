@@ -53,6 +53,7 @@ import { fileURLToPath } from 'node:url';
 import os from "node:os";
 import agentRouter from "./routes/agent";
 import { createSupervisorPeerRouter } from './routes/supervisorPeer';
+import { mountSupervisorGoalCreateParser } from './utils/supervisorGoalCreateTransport';
 import { createSupervisorPeerVerifier } from './utils/supervisorPeerVerifier';
 import { supervisorSignerSetting } from './utils/supervisorPeerSigner';
 import { getCodexService } from '../src/lib/codex/service';
@@ -148,6 +149,7 @@ const SUPERVISOR_SIGNER = supervisorSignerSetting();
 if (process.env.INTERPRETER_SUPERVISOR_VERIFY_URL &&
     process.env.INTERPRETER_SUPERVISOR_VERIFY_AUDIENCE &&
     process.env.INTERPRETER_SUPERVISOR_TARGET_COMPUTER && SUPERVISOR_SIGNER !== 'invalid') {
+  mountSupervisorGoalCreateParser(app);
   app.use('/api/interpreter-peer/threads/:threadId/goal/document',
     express.json({ limit: '6292000b' }));
 }
