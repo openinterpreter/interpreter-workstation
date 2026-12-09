@@ -532,6 +532,50 @@ describe('GoalAutoResume', () => {
     expect(cold.auto.state(scheduledThread)).toMatchObject({ state: 'scheduled' });
   });
 
+  test('startup cancellation preserves a later unchecked scheduled entry for cold restore', async () => {
+    const expected: ThreadGoalRevision = { goalId, status: 'blocked', missionRevision: 1, lifecycleRevision: 7 };
+    const other = '00000000-0000-4000-8000-000000000002';
+    const startedAt = Date.parse('2026-11-16T00:00:00.000Z');
+    const saved: ReturnType<GoalAutoResume['snapshot']> = [
+      { threadId: thread, turnId: 'first', goalId, missionRevision: 1, expected,
+        attempts: 1, episodeStartedAt: startedAt, retryAt: startedAt + 30_000, phase: 'scheduled' },
+      { threadId: other, turnId: 'second', goalId, missionRevision: 1, expected,
+        attempts: 2, episodeStartedAt: startedAt, retryAt: startedAt + 120_000, phase: 'scheduled' },
+    ];
+    let disk = saved;
+    let reads = 0;
+    let resolveRead!: (value: ThreadGoalRevision) => void;
+    const revision = new Promise<ThreadGoalRevision>(resolve => { resolveRead = resolve; });
+    const h = harness({ revision: () => { reads++; return revision; },
+      persist: entries => { disk = JSON.parse(JSON.stringify(entries)); } });
+    const restoring = h.auto.restore(disk);
+    expect(reads).toBe(1);
+    h.send('turn/started', { threadId: thread, turn: { id: 'fresh-first' } });
+    const checkpoint = disk;
+    h.auto.stop();
+    resolveRead(expected);
+    await restoring;
+    expect(checkpoint).toEqual([saved[1]]);
+    expect(disk).toEqual(checkpoint);
+    expect(h.pending()).toEqual([]);
+    expect(h.resumed).toEqual([]);
+    let finishVerification!: (sameTurn: boolean) => void;
+    const verification = new Promise<boolean>(resolve => { finishVerification = resolve; });
+    let verified = 0;
+    const cold = harness({ verifyFailedTurn: () => { verified++; return verification; } });
+    const coldRestoring = cold.auto.restore(checkpoint);
+    await cold.settle();
+    expect(verified).toBe(1);
+    expect(cold.pending()).toEqual([]);
+    expect(cold.resumed).toEqual([]);
+    finishVerification(true);
+    await coldRestoring;
+    expect(cold.auto.state(thread)).toBeNull();
+    expect(cold.auto.state(other)).toEqual({ state: 'scheduled', attempt: 3, retryAt: startedAt + 120_000 });
+    expect(cold.resumed).toEqual([]);
+    cold.auto.stop();
+  });
+
   test('only a newer blocked revision and independently verified fresh turn supersede uncertainty', async () => {
     let lifecycleRevision = 8;
     let verified = false;
