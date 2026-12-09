@@ -15,6 +15,9 @@ import { createSupervisorGoal, SupervisorGoalCreateError,
 import { ManagedGoalDocumentError, type ThreadGoalDocument } from '../../src/lib/codex/goal-document';
 import { projectSupervisorTurn } from '../utils/supervisorTurnObservation';
 
+const MAX_SAVED_SUBMISSION_COMMAND_SESSIONS = 32;
+const MAX_SAVED_SUBMISSION_RESPONSE_BYTES = 24_576;
+
 type Capability = SupervisorPeerTarget['capability'];
 /** Content-free custody of one queued thread input (see wakeSources.threadInputCustody). */
 export type ThreadInputCustody = { status: string; turnId?: string; accepted?: true; code?: string;
@@ -278,11 +281,16 @@ export function createSupervisorPeerRouter(options: Readonly<{
       const native = await (options.readSubmission ?? ((threadId, id) =>
         getCodexService().readNativeSubmissionCustody(threadId, id)))(req.params.threadId, clientId);
       if (native.threadId !== req.params.threadId || native.clientUserMessageId !== clientId ||
-          native.custodyVerified !== true) throw new Error('unavailable');
+          native.custodyVerified !== true ||
+          (native.nativeMatch?.commandSessions.length ?? 0) > MAX_SAVED_SUBMISSION_COMMAND_SESSIONS) {
+        throw new Error('unavailable');
+      }
       // A missing journal or native match remains an unknown admission outcome.
-      return void res.json({ available: true, journal: journal ? {
+      const body = Buffer.from(JSON.stringify({ available: true, journal: journal ? {
         requestId: journal.requestId, phase: journal.phase, turnId: journal.turnId,
-      } : null, native, observation: 'native-thread-read-not-live-process-custody' });
+      } : null, native, observation: 'native-thread-read-not-live-process-custody' }), 'utf8');
+      if (body.byteLength > MAX_SAVED_SUBMISSION_RESPONSE_BYTES) throw new Error('unavailable');
+      return void res.type('application/json; charset=utf-8').send(body);
     } catch { return void res.status(503).json(denied('observation_unavailable')); }
   });
   router.get('/threads/:threadId/artifacts/:receiptId', async (req, res) => {
