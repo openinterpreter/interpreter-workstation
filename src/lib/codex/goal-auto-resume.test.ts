@@ -77,7 +77,7 @@ describe('goalAutoResumeDelayMs', () => {
 
 type Timer = { at: number; callback: () => void; cleared: boolean };
 
-function harness(options: { revision?: () => ThreadGoalRevision | null;
+function harness(options: { revision?: () => ThreadGoalRevision | null | Promise<ThreadGoalRevision | null>;
   notificationGoalId?: string | null | (() => string | null);
   persist?: (entries: ReturnType<GoalAutoResume['snapshot']>) => void;
   verifyFailedTurn?: () => boolean | Promise<boolean>;
@@ -500,6 +500,36 @@ describe('GoalAutoResume', () => {
     expect(cold.auto.state(thread)).toMatchObject({ outcome: 'unconfirmed' });
     cold.auto.stop();
     expect(disk).toEqual(saved);
+  });
+
+  test('shutdown during mixed-ledger restore leaves both durable entries intact', async () => {
+    const expected: ThreadGoalRevision = { goalId, status: 'blocked', missionRevision: 1, lifecycleRevision: 7 };
+    const entry = { goalId, missionRevision: 1, expected, attempts: 1,
+      episodeStartedAt: Date.parse('2026-11-16T00:00:00.000Z'),
+      retryAt: Date.parse('2026-11-16T00:00:30.000Z') };
+    const scheduledThread = '00000000-0000-4000-8000-000000000002';
+    const saved: ReturnType<GoalAutoResume['snapshot']> = [
+      { ...entry, threadId: scheduledThread, turnId: 'pending', phase: 'scheduled' },
+      { ...entry, threadId: thread, turnId: 'original', phase: 'uncertain' },
+    ];
+    let disk = saved;
+    let reads = 0;
+    let finishRead!: (value: ThreadGoalRevision) => void;
+    const revision = new Promise<ThreadGoalRevision>(resolve => { finishRead = resolve; });
+    const h = harness({ revision: () => { reads++; return revision; }, persist: entries => { disk = entries; } });
+    const restoring = h.auto.restore(disk);
+    expect(reads).toBe(1);
+    expect(h.auto.state(thread)).toMatchObject({ outcome: 'unconfirmed', expected });
+    h.auto.stop();
+    finishRead(expected);
+    await restoring;
+    expect(disk).toEqual(saved);
+    expect(h.pending()).toEqual([]);
+    expect(h.resumed).toEqual([]);
+    const cold = harness();
+    await cold.auto.restore(disk);
+    expect(cold.auto.state(thread)).toMatchObject({ outcome: 'unconfirmed', expected });
+    expect(cold.auto.state(scheduledThread)).toMatchObject({ state: 'scheduled' });
   });
 
   test('only a newer blocked revision and independently verified fresh turn supersede uncertainty', async () => {

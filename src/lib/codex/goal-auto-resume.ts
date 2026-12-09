@@ -212,6 +212,7 @@ export class GoalAutoResume {
       const generation = ++entry.generation;
       try {
         const current = await this.deps.readRevision(item.threadId);
+        if (this.stopped) return;
         const same = current && current.goalId === item.expected!.goalId &&
           current.missionRevision === item.expected!.missionRevision &&
           current.lifecycleRevision === item.expected!.lifecycleRevision && current.status === 'blocked';
@@ -227,7 +228,9 @@ export class GoalAutoResume {
         entry.exhaustedReason = 'model capacity retry identity unavailable after restart';
       }
     }
-    this.persist();
+    // Shutdown cleared the in-memory entries, not the durable ledger.
+    // A restore that was awaiting a native read must not flush that empty map.
+    if (!this.stopped) this.persist();
   }
 
   private persist(): void { this.deps.persist?.(this.snapshot()); }
