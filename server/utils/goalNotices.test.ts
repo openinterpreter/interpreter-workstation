@@ -808,6 +808,83 @@ async function rewriteAssigners(root: string, goalAssigners: unknown[]) {
 const goalEntries = (store: OutcomeReturns) => store.list().flatMap(entry => 'kind' in entry ? [entry] : []);
 
 describe('goal notices with the outcome-return store', () => {
+  test('a lost capacity CAS response is noticed once despite a prior ordinary block and cold reopen', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'goal-capacity-notice-'));
+    const before = new OutcomeReturns({ root, recheckMs: 0 });
+    const after = new OutcomeReturns({ root, recheckMs: 0 });
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    const now = Date.now();
+    let calls = 0;
+    let dispatch: (() => void) | undefined;
+    let saved: ReturnType<GoalAutoResume['snapshot']> = [];
+    let reject!: (error: Error) => void;
+    const response = new Promise<void>((_, fail) => { reject = fail; });
+    const deps = {
+      now: () => now, readRevision: async () => expected,
+      setTimer: (callback: () => void) => { dispatch = callback; return callback; },
+      clearTimer: () => { dispatch = undefined; },
+      resume: async () => { calls++; await response; },
+      persist: (rows: typeof saved) => { saved = structuredClone(rows); },
+      log: () => {},
+    };
+    const auto = new GoalAutoResume(deps);
+    const cold = new GoalAutoResume(deps);
+    const live = harness({ store: before, capacityState: id => auto.state(id) });
+    const restarted = harness({ store: after, capacityState: id => cold.state(id) });
+    const ordinary = { ...expected, lifecycleRevision: 3, reason: 'turn_error' as const,
+      createdAt: CREATED, updatedAt: CREATED + 1 };
+    try {
+      await before.initialize();
+      await before.watch(thread, 'assigning-turn', sender, 'handoff_1');
+      expect(await before.bindGoalAssigner(thread, CREATED, 'assigning-turn', GOAL_ID)).toMatchObject({ sender });
+      expect(await before.noticeGoal(thread, { sender }, ordinary)).toBe(true);
+      const notify = (method: string, params: Record<string, unknown>) =>
+        auto.handleNotification({ method, params: { ...params, threadId: thread } } as unknown as AppServerNotification);
+      notify('turn/completed', { turn: { id: 'failed-turn', status: 'failed',
+        error: { codexErrorInfo: 'serverOverloaded' } } });
+      notify('thread/goal/updated', { turnId: 'failed-turn', goalId: GOAL_ID,
+        goal: { status: 'blocked', createdAt: CREATED } });
+      live.setRevision(expected);
+      live.goal('blocked', 'failed-turn', thread, GOAL_ID);
+      await live.flush();
+      expect(auto.state(thread)?.state).toBe('scheduled');
+      const fire = dispatch!;
+      dispatch = undefined;
+      fire();
+      await live.advance(GOAL_NOTICE_SETTLE_MS);
+      expect(calls).toBe(1);
+      expect(goalEntries(before)).toHaveLength(1);
+      reject(new Error('synthetic lost response'));
+      await live.flush();
+      await live.advance(GOAL_NOTICE_SETTLE_MS);
+      expect(saved.map(row => row.phase)).toEqual(['uncertain']);
+      live.notices.stop();
+      auto.stop();
+      await before.stop();
+      await after.initialize();
+      const entries = goalEntries(after);
+      expect(entries).toMatchObject([{ sender, goal: ordinary }, {
+        sender, goal: { ...expected, reason: 'resume_result_unconfirmed', updatedAt: ordinary.updatedAt },
+      }]);
+      expect(entries[0]?.id).not.toBe(entries[1]?.id);
+      await cold.restore(saved);
+      restarted.setRevision(expected);
+      restarted.goals.set(thread, { goalId: GOAL_ID, status: 'blocked', createdAt: CREATED, updatedAt: CREATED + 9 });
+      await restarted.notices.reconcile();
+      expect(goalEntries(after)).toEqual(entries);
+      expect(dispatch).toBeUndefined();
+      expect(calls).toBe(1);
+    } finally {
+      live.notices.stop();
+      restarted.notices.stop();
+      auto.stop();
+      cold.stop();
+      await before.stop();
+      await after.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('the agent that assigned a Goal alone is told of each change, whoever sends to the thread later', async () => {
     await withStore(async store => {
       const h = harness({ store });

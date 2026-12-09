@@ -487,10 +487,15 @@ export class GoalNotices {
     const renotice = startup && goal.status === 'blocked' && !!last?.unrouted && last.status === 'blocked' &&
       last.createdAt === goal.createdAt && last.goalId !== undefined && last.goalId === goal.goalId &&
       'sender' in assigner;
-    const due = renotice || goalNoticeDue({ ...goal, reason: cause.reason }, last) ||
-      (cause.reason === 'capacity_resume_not_submitted' &&
-        (last?.reason !== cause.reason || last.missionRevision !== expected?.missionRevision ||
-          last.lifecycleRevision !== expected?.lifecycleRevision));
+    // Capacity dispatch outcomes are different observations from an ordinary
+    // blocked notice, even when both describe the same Goal and timestamp.
+    const exactDispatchOutcome = cause.reason === 'capacity_resume_not_submitted' ||
+      cause.reason === 'resume_result_unconfirmed';
+    const due = renotice || (exactDispatchOutcome
+      ? !last || last.inputId !== undefined || last.reason !== cause.reason ||
+        last.goalId !== expected?.goalId || last.status !== expected?.status ||
+        last.missionRevision !== expected?.missionRevision || last.lifecycleRevision !== expected?.lifecycleRevision
+      : goalNoticeDue({ ...goal, reason: cause.reason }, last));
     if (!due || this.stopped || !current()) return;
     let identity: Pick<GoalNotice, 'goalId' | 'missionRevision' | 'lifecycleRevision'>;
     try { identity = await this.identity(threadId, goal); }
