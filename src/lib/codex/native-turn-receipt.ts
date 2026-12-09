@@ -10,6 +10,32 @@ type Turn = {
 
 const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
 
+// Bound hashing across the whole turn, not just a single command's output.
+const MAX_TURN_COMMAND_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+function commandOutputProjector() {
+  let remainingBytes = MAX_TURN_COMMAND_OUTPUT_BYTES;
+  return (output: unknown) => {
+    if (output == null) return { outputBytes: null, outputSha256: null };
+    if (typeof output !== 'string') throw new Error('Invalid native command output');
+    const outputBytes = Buffer.byteLength(output, 'utf8');
+    if (outputBytes > remainingBytes) throw new Error('Native command output bound exceeded');
+    remainingBytes -= outputBytes;
+    return { outputBytes, outputSha256: sha256(output) };
+  };
+}
+
+function commandCustodyFields(item: TurnItem) {
+  const { processId, exitCode } = item;
+  if (processId != null && (typeof processId !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(processId))) {
+    throw new Error('Invalid native process identifier');
+  }
+  if (exitCode != null && (typeof exitCode !== 'number' || !Number.isSafeInteger(exitCode))) {
+    throw new Error('Invalid native command exit code');
+  }
+  return { processId: processId ?? null, exitCode: exitCode ?? null };
+}
+
 /** A current native thread-read observation, not an OS process-liveness probe.
  * Never return command text, cwd, output, or private native error prose. */
 export function nativeCommandSessionSnapshot(input: unknown, threadActive: boolean) {
@@ -30,27 +56,18 @@ export function nativeCommandSessionSnapshot(input: unknown, threadActive: boole
   const commands = turn.items.filter((item) => item?.type === 'commandExecution');
   if (commands.length > 32) throw new Error('Native command session bound exceeded');
   const seenItemIds = new Set<string>();
+  const projectOutput = commandOutputProjector();
   const sessions = commands.map((item) => {
     if (typeof item.id !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(item.id) ||
-        (item.processId !== null && item.processId !== undefined &&
-          (typeof item.processId !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(item.processId))) ||
-        !['inProgress', 'completed', 'failed', 'declined'].includes(item.status as string) ||
-        (item.exitCode !== null && item.exitCode !== undefined &&
-          (!Number.isSafeInteger(item.exitCode) || typeof item.exitCode !== 'number'))) {
+        !['inProgress', 'completed', 'failed', 'declined'].includes(item.status as string)) {
       throw new Error('Invalid native command session');
     }
+    const custody = commandCustodyFields(item);
     if (seenItemIds.has(item.id)) throw new Error('Ambiguous native command item identifier');
     seenItemIds.add(item.id);
-    const output = item.aggregatedOutput;
-    if (output !== null && output !== undefined &&
-        (typeof output !== 'string' || Buffer.byteLength(output) > 16_777_216)) {
-      throw new Error('Native command output bound exceeded');
-    }
-    return { itemId: item.id, processId: item.processId ?? null, status: item.status,
+    return { itemId: item.id, ...custody, status: item.status,
       nativeTurnActiveAtRead: threadActive && turn.status === 'inProgress' && item.status === 'inProgress',
-      exitCode: item.exitCode ?? null,
-      outputBytes: typeof output === 'string' ? Buffer.byteLength(output) : null,
-      outputSha256: typeof output === 'string' ? sha256(output) : null };
+      ...projectOutput(item.aggregatedOutput) };
   });
   return { scope: 'native-thread-read-not-os-process-custody' as const,
     observation: 'last-native-turn-only' as const,
@@ -66,7 +83,7 @@ export function nativeTurnReceipt(input: unknown) {
       !['inProgress', 'completed', 'failed', 'interrupted'].includes(turn.status)) {
     throw new Error('Invalid native turn status');
   }
-  if (!Array.isArray(turn.items) || turn.items.length > 2000) throw new Error('Native turn item bound exceeded');
+  if (!Array.isArray(turn.items) || turn.items.length > 200) throw new Error('Native turn item bound exceeded');
   if (turn.items.some((item) => !item || typeof item.id !== 'string' ||
       !/^[A-Za-z0-9_-]{1,160}$/.test(item.id) || typeof item.type !== 'string')) {
     throw new Error('Invalid native turn item');
@@ -86,26 +103,20 @@ export function nativeTurnReceipt(input: unknown) {
     return { itemId: item.id, contentSha256: sha256(value), contentBytes: Buffer.byteLength(value),
       clientUserMessageId: typeof item.clientId === 'string' ? item.clientId : null };
   });
+  const seenCommandItemIds = new Set<string>();
+  const projectOutput = commandOutputProjector();
   const commandSessions = turn.items.filter((item) => item.type === 'commandExecution').map((item) => {
-    const output = item.aggregatedOutput;
-    if (output !== null && output !== undefined && typeof output !== 'string') throw new Error('Invalid native command output');
-    if (typeof item.processId === 'string' && !/^[A-Za-z0-9_-]{1,160}$/.test(item.processId)) {
-      throw new Error('Invalid native process identifier');
-    }
+    if (seenCommandItemIds.has(item.id)) throw new Error('Ambiguous native command item identifier');
+    seenCommandItemIds.add(item.id);
+    const custody = commandCustodyFields(item);
     if (typeof item.status !== 'string' || !['inProgress', 'completed', 'failed', 'declined'].includes(item.status)) {
       throw new Error('Invalid native command status');
     }
-    if (typeof output === 'string' && Buffer.byteLength(output) > 16_777_216) {
-      throw new Error('Native command output bound exceeded');
-    }
-    return { itemId: item.id, processId: typeof item.processId === 'string' ? item.processId : null,
-      status: item.status, exitCode: typeof item.exitCode === 'number' ? item.exitCode : null,
-      outputSha256: typeof output === 'string' ? sha256(output) : null,
-      outputBytes: typeof output === 'string' ? Buffer.byteLength(output) : null };
+    return { itemId: item.id, ...custody, status: item.status,
+      ...projectOutput(item.aggregatedOutput) };
   });
   // These are native item observations, not evidence of provider or device
   // delivery. In particular, command completion does not identify its target.
-  if (turn.items.length > 200) throw new Error('Native turn item bound exceeded');
   const agentItems = turn.items.filter((item) => item.type === 'agentMessage');
   const toolItems = turn.items.filter((item) =>
     ['mcpToolCall', 'dynamicToolCall', 'functionCallOutput'].includes(item.type));
