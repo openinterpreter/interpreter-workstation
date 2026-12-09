@@ -106,6 +106,7 @@ export async function createSupervisorGoal(service: Service, threadId: string,
         state.revision.status !== result.revision.status ||
         state.revision.missionRevision !== result.revision.missionRevision ||
         state.revision.lifecycleRevision !== result.revision.lifecycleRevision ||
+        state.document.missionRevision !== result.document.missionRevision ||
         state.document.content !== input.document ||
         state.document.sha256 !== result.document.sha256 ||
         state.document.byteLength !== result.document.byteLength) throw Error('readback mismatch');

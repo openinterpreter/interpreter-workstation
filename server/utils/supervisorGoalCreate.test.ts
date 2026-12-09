@@ -72,6 +72,25 @@ describe('native completed-predecessor managed Goal creation', () => {
     expect(writes).toBe(2);
   });
 
+  it('does not acknowledge creation from an older same-byte mission document', async () => {
+    const createdRevision = { ...revision, missionRevision: 2 };
+    const createdDocument = { ...document, missionRevision: 2,
+      path: document.path.replace('/mission-1-', '/mission-2-') };
+    let writes = 0;
+    const service = {
+      createThreadGoalDocument: async () => {
+        writes++;
+        return { goal, document: createdDocument, previousRevision, revision: createdRevision,
+          creationId: request.creationId, replayed: false };
+      },
+      getThreadGoalWithRevision: async () => ({ goal, revision: createdRevision }),
+      getThreadGoalDocument: async () => ({ goal, document, content: mission }),
+    } as never;
+    await expect(createSupervisorGoal(service, threadId, request))
+      .rejects.toMatchObject({ category: 'mutation_unconfirmed' });
+    expect(writes).toBe(1);
+  });
+
   it('creates an explicit initial noGoal mission with null predecessor and durable replay', async () => {
     let effects = 0;
     let calls = 0;
