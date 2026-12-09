@@ -292,11 +292,17 @@ export function createSupervisorPeerRouter(options: Readonly<{
         return void res.status(400).json(denied('invalid_request'));
       }
       const read = options.readArtifact ?? threadArtifactReceipts.get.bind(threadArtifactReceipts);
-      const result = await read(req.params.threadId, req.params.receiptId, req.query.content === 'true');
+      const { threadId, receiptId } = req.params;
+      const includeContent = req.query.content === 'true';
+      const result = await read(threadId, receiptId, includeContent);
+      if (result.threadId !== threadId || result.receiptId !== receiptId ||
+          (includeContent && !result.contentBase64)) {
+        return void res.status(503).json(denied('artifact_unavailable'));
+      }
       // The private storage path never crosses the supervisor transport.
-      return void res.json({ available: true, threadId: result.threadId,
-        receiptId: result.receiptId, sha256: result.sha256, size: result.size,
-        ...(req.query.content === 'true' ? { content: result.content } : {}) });
+      return void res.json({ available: true, threadId, receiptId,
+        sha256: result.sha256, size: result.size,
+        ...(includeContent ? { encoding: 'base64', contentBase64: result.contentBase64 } : {}) });
     } catch { return void res.status(503).json(denied('artifact_unavailable')); }
   });
   return router;

@@ -2,11 +2,15 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
 import express from 'express';
 import { createServer, type Server } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createSupervisorPeerRouter } from './supervisorPeer';
 import { createSupervisorGoal, SupervisorGoalCreateError } from '../utils/supervisorGoalCreate';
 import { GoalRevisionConflictError } from '../../src/lib/codex/goal-revision';
 import { ManagedGoalDocumentError } from '../../src/lib/codex/goal-document';
 import type { VerifiedSupervisorGrant } from '../utils/supervisorPeerScope';
+import { MAX_THREAD_ARTIFACT_BYTES, ThreadArtifactReceipts } from '../utils/threadArtifactReceipts';
 
 const threadId = '00000000-0000-4000-8000-000000000001';
 const createBody = { creationId: 'unique-supervisor-job', objective: 'managed',
@@ -25,7 +29,7 @@ afterEach(() => server?.close());
 
 async function fixture(verified: VerifiedSupervisorGrant | null = grant, alteredDocument = false,
   resumeError?: Error, continuation: 'loaded' | 'already_loaded' | 'already_running' |
-    'not_started' = 'loaded') {
+    'not_started' = 'loaded', readArtifact?: ThreadArtifactReceipts['get']) {
   const calls = { goal: 0, create: 0, resume: 0, update: 0, objective: 0, document: 0,
     terminal: 0, terminalList: 0,
     artifact: 0, submission: 0 };
@@ -71,9 +75,10 @@ async function fixture(verified: VerifiedSupervisorGrant | null = grant, altered
         commandSessionScope: 'saved-native-turn-only-not-live-process-custody' as const };
     },
     readArtifact: async (_thread, receipt, content) => { calls.artifact++;
-      return { threadId, receiptId: receipt, sha256: 'a'.repeat(64), size: 5,
+      if (readArtifact) return readArtifact(_thread, receipt, content);
+      return { threadId, receiptId: receipt, sha256: createHash('sha256').update('owned').digest('hex'), size: 5,
         path: '/private/storage/never-return-this',
-        ...(content ? { content: 'owned' } : {}) };
+        ...(content ? { contentBase64: Buffer.from('owned').toString('base64') } : {}) };
     },
   }));
   server = createServer(app);
@@ -420,12 +425,58 @@ describe('enrolled supervisor peer route seam', () => {
     expect(terminal.status).toBe(503);
     expect(JSON.stringify(await terminal.json())).not.toContain('private command text');
     const metadata = await (await fetch(`${base}/artifacts/receipt-1`)).json() as Record<string, unknown>;
-    expect(metadata.content).toBeUndefined();
-    expect(metadata.path).toBeUndefined();
+    expect(metadata).toEqual({ available: true, threadId, receiptId: 'receipt-1',
+      sha256: createHash('sha256').update('owned').digest('hex'), size: 5 });
     const content = await (await fetch(`${base}/artifacts/receipt-1?content=true`)).json() as Record<string, unknown>;
-    expect(content.content).toBe('owned');
-    expect(content.path).toBeUndefined();
+    expect(content).toEqual({ ...metadata, encoding: 'base64', contentBase64: 'b3duZWQ=' });
     expect(calls.artifact).toBe(2);
+  });
+  it('preserves exact UTF-8 artifact bytes in a bounded peer response', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'peer-artifact-'));
+    try {
+      const store = new ThreadArtifactReceipts(path.join(root, 'receipts'));
+      const { base, calls } = await fixture(grant, false, undefined, 'loaded', store.get.bind(store));
+      for (const [receiptId, bytes] of [
+        ['bom', Buffer.from([0xef, 0xbb, 0xbf, 0x41])],
+        ['r'.repeat(128), Buffer.alloc(MAX_THREAD_ARTIFACT_BYTES)],
+      ] as const) {
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        await store.create(threadId, receiptId, bytes, sha256);
+        const response = await fetch(`${base}/artifacts/${receiptId}?content=true`);
+        expect(response.status).toBe(200);
+        expect(response.headers.get('cache-control')).toBe('no-store');
+        const raw = await response.text();
+        const parsed = JSON.parse(raw);
+        const contentBase64 = bytes.toString('base64');
+        expect(parsed).toEqual({ available: true, threadId, receiptId, size: bytes.length,
+          sha256, encoding: 'base64', contentBase64 });
+        expect(parsed.contentBase64.length).toBeLessThanOrEqual(1_398_104);
+        const decoded = Buffer.from(parsed.contentBase64, 'base64');
+        expect(decoded.equals(bytes)).toBe(true);
+        expect(createHash('sha256').update(decoded).digest('hex')).toBe(sha256);
+        // Leave room for the full envelope of a forwarding client.
+        expect(Buffer.byteLength(raw) + 1024).toBeLessThan(1_500_000);
+      }
+      const wrongThread = base.replace(threadId, '00000000-0000-4000-8000-000000000002');
+      expect((await fetch(`${wrongThread}/artifacts/bom?content=true`)).status).toBe(403);
+      expect(calls.artifact).toBe(2);
+      const invalidUtf8 = Buffer.from([0xff]);
+      await store.create(threadId, 'invalid-utf8', invalidUtf8,
+        createHash('sha256').update(invalidUtf8).digest('hex'));
+      expect((await fetch(`${base}/artifacts/invalid-utf8`)).status).toBe(200);
+      const denied = await fetch(`${base}/artifacts/invalid-utf8?content=true`);
+      expect(denied.status).toBe(503);
+      expect(await denied.json()).toEqual({ available: false, category: 'artifact_unavailable' });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  it('does not expose a receipt returned for the wrong binding', async () => {
+    const { base } = await fixture(grant, false, undefined, 'loaded', async () => ({
+      threadId, receiptId: 'another-receipt', size: 1, sha256: 'a'.repeat(64),
+      path: '/private', contentBase64: 'QQ==',
+    }));
+    const response = await fetch(`${base}/artifacts/receipt-1?content=true`);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ available: false, category: 'artifact_unavailable' });
   });
   it('lists only scoped native terminal owner IDs, not process status or private output', async () => {
     const { base, calls } = await fixture();

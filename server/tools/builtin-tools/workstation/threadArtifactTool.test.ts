@@ -43,18 +43,22 @@ describe('normal native caller private artifact', () => {
       const store = new ThreadArtifactReceipts(receipts);
       const threadId = randomUUID();
       const context = { threadId, verifiedCallerThreadId: threadId, workspace: root };
-      const content = 'Mission revision — '+ 'long section\n'.repeat(500);
+      const content = '\uFEFFMission revision — '+ 'long section\n'.repeat(500);
       const receiptId = 'mission-revision-2';
       const sha256 = createHash('sha256').update(content).digest('hex');
       expect((await createThreadArtifactForCaller({ receiptId, sha256, content }, context, store)).isError).toBeUndefined();
       const restarted = new ThreadArtifactReceipts(receipts);
       const read = await readThreadArtifactForCaller({ receiptId }, context, restarted);
-      expect(JSON.parse(read.content[0].text)).toMatchObject({ available: true, content, sha256 });
+      const value = JSON.parse(read.content[0].text);
+      expect(value).toMatchObject({ available: true, content: content.slice(1), sha256,
+        size: Buffer.byteLength(content, 'utf8') });
+      expect(value).not.toHaveProperty('contentBase64');
+      expect(value).not.toHaveProperty('encoding');
       for (const denied of [{ ...context, verifiedCallerThreadId: randomUUID() },
         { ...context, isSubagent: true }, { ...context, toolCallPath: ['delegated'] }]) {
         const result = await readThreadArtifactForCaller({ receiptId }, denied, restarted);
         expect(result.isError).toBe(true);
-        expect(result.content[0].text).not.toContain(content);
+        expect(result.content[0].text).not.toContain('Mission revision');
       }
       expect((await readThreadArtifactForCaller({ receiptId: '../escape' }, context, restarted)).isError).toBe(true);
     } finally { await rm(root, { recursive: true, force: true }); }
