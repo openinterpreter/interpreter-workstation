@@ -119,7 +119,7 @@ export async function readStartupGoalObservation(
       }),
     ]);
     const { goal } = result;
-    const legacy = !Object.hasOwn(result, 'revision');
+    const legacy = !Object.prototype.hasOwnProperty.call(result, 'revision');
     const revision = legacy ? null : verifyThreadGoalRevision(goal,
       (result as { revision?: unknown }).revision, threadId);
     if (goal === null) return null;

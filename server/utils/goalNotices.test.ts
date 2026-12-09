@@ -418,8 +418,9 @@ describe('goal notices', () => {
     expect(await read({ goal, revision: startupExpected })).toEqual(startupGoal);
     expect(await read({ goal: null, revision: null })).toBeNull();
     await expect(read({ goal, revision: null })).rejects.toMatchObject({ category: 'read_unavailable' });
+    await expect(read({ goal, revision: undefined })).rejects.toMatchObject({ category: 'read_unavailable' });
     await expect(read({ goal: { ...goal, threadId: GOAL_ID } })).rejects.toMatchObject({ category: 'read_unavailable' });
-    expect(calls).toBe(5);
+    expect(calls).toBe(6);
     let failures = 0;
     await expect(readStartupGoalObservation({ threadGoalRevisionGet: async () => {
       failures++;
