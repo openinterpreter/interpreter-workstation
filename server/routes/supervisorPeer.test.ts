@@ -12,6 +12,7 @@ import { GoalRevisionConflictError } from '../../src/lib/codex/goal-revision';
 import { ManagedGoalDocumentError } from '../../src/lib/codex/goal-document';
 import type { VerifiedSupervisorGrant } from '../utils/supervisorPeerScope';
 import type { NativeTerminalStatusRequest, NativeTerminalStatusResponse } from '../../src/lib/codex/native-terminal-status';
+import { nativeTurnReceipt } from '../../src/lib/codex/native-turn-receipt';
 import { MAX_THREAD_ARTIFACT_BYTES, ThreadArtifactReceipts } from '../utils/threadArtifactReceipts';
 
 const threadId = '00000000-0000-4000-8000-000000000001';
@@ -32,10 +33,11 @@ afterEach(() => server?.close());
 async function fixture(verified: VerifiedSupervisorGrant | null = grant, alteredDocument = false,
   resumeError?: Error, continuation: 'loaded' | 'already_loaded' | 'already_running' |
     'not_started' = 'loaded', readArtifact?: ThreadArtifactReceipts['get'],
-    readTerminal?: (input: NativeTerminalStatusRequest) => Promise<NativeTerminalStatusResponse>) {
+    readTerminal?: (input: NativeTerminalStatusRequest) => Promise<NativeTerminalStatusResponse>,
+    readSubmission?: NonNullable<Parameters<typeof createSupervisorPeerRouter>[0]['readSubmission']>) {
   const calls = { goal: 0, create: 0, resume: 0, update: 0, objective: 0, document: 0,
     terminal: 0, terminalList: 0,
-    artifact: 0, submission: 0 };
+    artifact: 0, journal: 0, submission: 0 };
   const app = express();
   app.use(express.json({ limit: '2kb' }));
   app.use('/peer', createSupervisorPeerRouter({
@@ -73,9 +75,10 @@ async function fixture(verified: VerifiedSupervisorGrant | null = grant, altered
     listTerminalOwners: async () => { calls.terminalList++; return { data: [{ threadId,
       turnId: '00000000-0000-4000-8000-000000000003', itemId: 'item-1',
       nativeProcessId: 'process-1', terminalGeneration: 1 }], nextCursor: null }; },
-    readJournal: async () => ({ requestId: 'request-1', threadId,
-      clientUserMessageId: 'client-1', phase: 'turn_started', turnId: 'turn-1', at: 'now' }),
+    readJournal: async () => { calls.journal++; return { requestId: 'request-1', threadId,
+      clientUserMessageId: 'client-1', phase: 'turn_started', turnId: 'turn-1', at: 'now' }; },
     readSubmission: async (_thread, clientUserMessageId) => { calls.submission++;
+      if (readSubmission) return readSubmission(_thread, clientUserMessageId);
       return { threadId, clientUserMessageId, linkage: 'native_user_item',
         nativeMatch: { turnId: 'turn-1', userItemId: 'item-1', status: 'completed', commandSessions: [] },
         queuedSubmissionIds: [], custodyVerified: true,
@@ -285,7 +288,7 @@ describe('enrolled supervisor peer route seam', () => {
     expect((await fetch(`${base}/goal`)).status).toBe(403);
     expect((await fetch(`${base}/artifacts/receipt-1?content=true`)).status).toBe(403);
     expect(calls).toEqual({ goal: 0, create: 0, resume: 0, update: 0, objective: 0, document: 0, terminal: 0,
-      terminalList: 0, artifact: 0, submission: 0 });
+      terminalList: 0, artifact: 0, journal: 0, submission: 0 });
   });
   it('denies cross-thread creation before a native call and keeps uncertain creation typed', async () => {
     const { base, calls } = await fixture();
@@ -631,6 +634,88 @@ describe('enrolled supervisor peer route seam', () => {
     const unknown = await send(Error('PRIVATE transport outcome'));
     expect(unknown.status).toBe(503);
     expect(await unknown.json()).toEqual({ available: false, category: 'mutation_unconfirmed' });
+  });
+  it('bounds complete saved submission sessions and denies before looking up custody', async () => {
+    let count = 32;
+    const { base, calls } = await fixture(grant, false, undefined, 'loaded', undefined, undefined,
+      async (requestedThread, clientUserMessageId) => ({
+        threadId: requestedThread, clientUserMessageId, linkage: 'native_user_item',
+        nativeMatch: { turnId: 'turn-1', userItemId: 'item-1', status: 'completed',
+          commandSessions: nativeTurnReceipt({ id: 'turn-1', status: 'completed',
+            items: Array.from({ length: count }, (_, index) => ({
+              id: `command-${index}`, type: 'commandExecution', status: 'completed',
+              processId: `process-${index}`, exitCode: 0, aggregatedOutput: 'private fixture output',
+            })) }).commandSessions },
+        queuedSubmissionIds: [], custodyVerified: true,
+        commandSessionScope: 'saved-native-turn-only-not-live-process-custody',
+      }));
+    const otherThread = base.replace(threadId, '00000000-0000-4000-8000-000000000002');
+    expect((await fetch(`${otherThread}/submissions/client-1`)).status).toBe(403);
+    expect((await fetch(`${base}/submissions/bad.id`)).status).toBe(400);
+    expect([calls.journal, calls.submission]).toEqual([0, 0]);
+    const complete = await fetch(`${base}/submissions/client-1`);
+    expect(complete.status).toBe(200);
+    expect(complete.headers.get('cache-control')).toBe('no-store');
+    const wire = await complete.text();
+    const body = JSON.parse(wire);
+    expect(body.native.clientUserMessageId).toBe('client-1');
+    expect(body.native.nativeMatch.commandSessions.map((session: { itemId: string }) => session.itemId))
+      .toEqual(Array.from({ length: count }, (_, index) => `command-${index}`));
+    expect(wire).not.toContain('private fixture output');
+    count++;
+    const overflow = await fetch(`${base}/submissions/client-1`);
+    expect(overflow.status).toBe(503);
+    expect(overflow.headers.get('cache-control')).toBe('no-store');
+    expect(await overflow.json()).toEqual({ available: false, category: 'observation_unavailable' });
+    expect([calls.journal, calls.submission]).toEqual([2, 2]);
+  });
+  it('refuses an oversized queued ID list without truncating saved submission custody', async () => {
+    const ids = Array.from({ length: 33 }, (_, index) => `queued-${index}`);
+    let count = 32;
+    const { base, calls } = await fixture(grant, false, undefined, 'loaded', undefined, undefined,
+      async (requestedThread, clientUserMessageId) => ({
+        threadId: requestedThread, clientUserMessageId, linkage: 'native_user_item',
+        nativeMatch: { turnId: 'turn-1', userItemId: 'item-1', status: 'completed', commandSessions: [] },
+        queuedSubmissionIds: ids.slice(0, count), custodyVerified: true,
+        commandSessionScope: 'saved-native-turn-only-not-live-process-custody',
+      }));
+    const complete = await fetch(`${base}/submissions/client-1`);
+    expect(complete.status).toBe(200);
+    expect(complete.headers.get('cache-control')).toBe('no-store');
+    expect((await complete.json()).native).toMatchObject({
+      threadId, clientUserMessageId: 'client-1', queuedSubmissionIds: ids.slice(0, 32),
+    });
+    count = 33;
+    const overflow = await fetch(`${base}/submissions/client-1`);
+    expect(overflow.status).toBe(503);
+    expect(overflow.headers.get('cache-control')).toBe('no-store');
+    expect(await overflow.json()).toEqual({ available: false, category: 'observation_unavailable' });
+    expect([calls.journal, calls.submission]).toEqual([2, 2]);
+  });
+  it('measures and sends the same UTF-8 bytes for the entire saved submission receipt', async () => {
+    // Inject padding at the wire seam to isolate the byte cap from native identifier limits.
+    const native = { threadId, clientUserMessageId: 'client-1', linkage: 'native_user_item' as const,
+      nativeMatch: { turnId: 'turn-1', userItemId: 'é', status: 'completed', commandSessions: [] },
+      queuedSubmissionIds: [], custodyVerified: true,
+      commandSessionScope: 'saved-native-turn-only-not-live-process-custody' as const };
+    const encoded = () => JSON.stringify({ available: true,
+      journal: { requestId: 'request-1', phase: 'turn_started', turnId: 'turn-1' },
+      native, observation: 'native-thread-read-not-live-process-custody' });
+    native.nativeMatch.userItemId += 'x'.repeat(24_576 - Buffer.byteLength(encoded(), 'utf8'));
+    const { base } = await fixture(grant, false, undefined, 'loaded', undefined, undefined, async () => native);
+    const exact = await fetch(`${base}/submissions/client-1`);
+    expect(exact.status).toBe(200);
+    expect(exact.headers.get('content-type')).toBe('application/json; charset=utf-8');
+    expect(exact.headers.get('cache-control')).toBe('no-store');
+    const exactBytes = Buffer.from(await exact.arrayBuffer());
+    expect(exactBytes.byteLength).toBe(24_576);
+    expect(exactBytes.equals(Buffer.from(encoded(), 'utf8'))).toBe(true);
+    native.nativeMatch.userItemId += 'x';
+    expect(Buffer.byteLength(encoded(), 'utf8')).toBe(24_577);
+    const overflow = await fetch(`${base}/submissions/client-1`);
+    expect(overflow.status).toBe(503);
+    expect(overflow.headers.get('cache-control')).toBe('no-store');
+    expect(await overflow.json()).toEqual({ available: false, category: 'observation_unavailable' });
   });
   it('joins an exact client ID to content-free saved native custody, not live OS status', async () => {
     const { base, calls } = await fixture();
