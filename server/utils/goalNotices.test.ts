@@ -289,17 +289,66 @@ describe('goal notices', () => {
     h.goals.set(thread, { status: 'blocked', createdAt: CREATED, updatedAt: CREATED + 9 });
     h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
     await h.notices.reconcile();
+    await h.advance(5 * 60_000);
     expect(reads).toBe(3);
     expect(h.recorded).toEqual([]);
   });
 
-  test('a live unconfirmed capacity notice cannot lose its exact native identity', async () => {
-    const h = harness({ revisionRead: async () => { throw Error('unavailable'); } });
+  test('a live unconfirmed capacity notice retries the exact read once, to the same assigner', async () => {
+    let reads = 0;
+    const h = harness({ revisionRead: async revision => {
+      if (++reads === 1) throw Error('unavailable');
+      return revision;
+    } });
     const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    h.setRevision(expected);
     h.goal('blocked', 'turn_1', thread, GOAL_ID);
     h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
     await h.advance(GOAL_NOTICE_SETTLE_MS);
     expect(h.recorded).toEqual([]);
+    await h.advance(5 * 60_000);
+    await h.advance(5 * 60_000);
+    expect(reads).toBe(2);
+    expect(h.recorded).toEqual([{ threadId: thread, sender, notice: {
+      ...expected, reason: 'resume_result_unconfirmed', createdAt: CREATED, updatedAt: h.updatedAt(),
+    } }]);
+  });
+
+  test('startup final read unavailability gets one bounded exact retry', async () => {
+    let reads = 0;
+    const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+    const h = harness({ revisionRead: async () => {
+      if (++reads === 3) throw Error('temporarily unavailable after bind');
+      return expected;
+    } });
+    h.goals.set(thread, { status: 'blocked', createdAt: CREATED, updatedAt: CREATED + 9 });
+    h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+    await h.notices.reconcile();
+    expect(reads).toBe(3);
+    expect(h.recorded).toEqual([]);
+    await h.advance(5 * 60_000);
+    await h.advance(5 * 60_000);
+    expect(reads).toBe(5);
+    expect(h.recorded).toEqual([{ threadId: thread, sender, notice: {
+      ...expected, reason: 'resume_result_unconfirmed', createdAt: CREATED, updatedAt: CREATED + 9,
+    } }]);
+  });
+
+  test('backoff does not follow a superseding episode or repeat an unavailable retry', async () => {
+    for (const superseded of [true, false]) {
+      let reads = 0;
+      const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+      const h = harness({ revisionRead: async () => { reads++; throw Error('unavailable'); } });
+      h.goal('blocked', 'turn_1', thread, GOAL_ID);
+      h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity', expected });
+      await h.advance(GOAL_NOTICE_SETTLE_MS);
+      if (superseded) h.autoResume.set(thread, { state: 'exhausted', outcome: 'unconfirmed', reason: 'capacity',
+        expected: { ...expected, lifecycleRevision: 6 } });
+      await h.advance(5 * 60_000);
+      await h.advance(5 * 60_000);
+      expect(reads).toBe(superseded ? 1 : 2);
+      expect(h.recorded).toEqual([]);
+    }
   });
 
   test('a superseded capacity episode does not reach the assigner after exact readback', async () => {

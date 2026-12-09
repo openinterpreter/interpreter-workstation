@@ -32,6 +32,7 @@ export const GOAL_NOTICE_RECONCILE_LIMIT = 50;
 const RECONCILE_CONCURRENCY = 5;
 const TRACKED_THREAD_LIMIT = 1_000;
 const FAILED_TURNS_KEPT = 4;
+const CAPACITY_NOTICE_READ_BACKOFF_MS = 5 * 60_000;
 const STOPPED: ReadonlySet<GoalNoticeStatus> = new Set(['paused', 'blocked', 'usageLimited', 'budgetLimited']);
 
 /** The native Goal fields a notice uses. */
@@ -103,6 +104,7 @@ function observedGoal(value: unknown): ObservedGoal | null {
     ? { status: goal.status!, createdAt: goal.createdAt!, updatedAt: goal.updatedAt! } : null;
 }
 
+type CapacityNoticeRetry = { expected: ThreadGoalRevision; reason: GoalNoticeReason; startup: boolean };
 type Pending = {
   goal: ObservedGoal;
   turnId: string | null;
@@ -111,6 +113,7 @@ type Pending = {
   timer?: unknown;
   /** Settle checks that found the automatic resume between attempts. */
   waitingChecks: number;
+  capacityRetry?: CapacityNoticeRetry;
 };
 type ThreadState = { lastSeen?: GoalNoticeStatus; failedTurns: string[]; pending?: Pending; generation: number;
   /** Creation time of the Goal whose assigner record is known to exist. */
@@ -169,13 +172,14 @@ export class GoalNotices {
     state.lastSeen = goal.status;
     if (state.pending) {
       const statusChanged = state.pending.goal.status !== goal.status ||
-        state.pending.goal.goalId !== goal.goalId;
+        state.pending.goal.goalId !== goal.goalId || state.pending.goal.createdAt !== goal.createdAt;
       state.pending.goal = goal;
       // Usage accounting refreshes an unchanged status; only a real change restarts the settle delay.
       if (!statusChanged) return;
       state.pending.from ??= previous;
       state.pending.turnId = turnId;
       state.pending.waitingChecks = 0;
+      state.pending.capacityRetry = undefined;
       this.arm(threadId, state, this.settleMs);
       return;
     }
@@ -219,10 +223,12 @@ export class GoalNotices {
           }
           // A terminal capacity notice must carry the native identity, not
           // silently degrade into an unbound status when custody is down.
+          const expected = capacity?.state === 'exhausted' ? capacity.expected : undefined;
+          const reason = capacity?.state === 'exhausted' && capacity.outcome === 'unconfirmed'
+            ? 'resume_result_unconfirmed' : 'model_capacity_exhausted';
           try {
             const read = await this.deps.readRevision(threadId);
             if (this.stopped || this.threads.has(threadId)) continue;
-            const expected = capacity?.state === 'exhausted' ? capacity.expected : undefined;
             if (!read || !expected || read.createdAt !== goal.createdAt ||
                 read.revision.goalId !== expected.goalId ||
                 read.revision.missionRevision !== expected.missionRevision ||
@@ -230,21 +236,23 @@ export class GoalNotices {
                 read.revision.status !== 'blocked') continue;
           } catch {
             if (this.stopped || this.threads.has(threadId)) continue;
-            // A transient post-rebind custody failure must not discard the
-            // startup terminal notice. The next settled check revalidates it.
-            const state = this.state(threadId);
-            state.pending = { goal, turnId: null, waitingChecks: 0 };
-            this.arm(threadId, state, Math.max(this.settleMs, 5 * 60_000));
+            if (expected) this.armCapacityRetry(threadId, this.state(threadId),
+              { goal, turnId: null, waitingChecks: 0 }, { expected, reason, startup: true });
             continue;
           }
         }
         if (this.stopped || this.threads.has(threadId)) continue;
-        try { await this.serialize(() => this.decide(threadId, goal,
-          { reason: terminalCapacity
+        const reason = terminalCapacity
             ? capacity?.state === 'exhausted' && capacity.outcome === 'unconfirmed'
               ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
-            : 'unknown' }, null, () => !this.stopped && !this.threads.has(threadId),
-          capacity?.state === 'exhausted' ? capacity.expected : undefined, true)); }
+            : 'unknown';
+        const expected = capacity?.state === 'exhausted' ? capacity.expected : undefined;
+        const current = () => !this.stopped && !this.threads.has(threadId);
+        try { await this.serialize(() => this.decide(threadId, goal, { reason }, null, current, expected, true,
+          () => {
+            if (expected && current()) this.armCapacityRetry(threadId, this.state(threadId),
+              { goal, turnId: null, waitingChecks: 0 }, { expected, reason, startup: true });
+          })); }
         catch (error) { this.deps.log(`[goal-notices] failed threadId=${threadId} error=${String(error)}`); }
       }
     };
@@ -296,11 +304,34 @@ export class GoalNotices {
     state.pending = undefined;
   }
 
+  private matchesCapacityEpisode(threadId: string, expected: ThreadGoalRevision, reason: GoalNoticeReason): boolean {
+    const episode = this.deps.autoResumeState(threadId);
+    const live = episode?.state === 'exhausted' ? episode.expected : undefined;
+    return !!live && live.goalId === expected.goalId && live.status === expected.status &&
+      live.missionRevision === expected.missionRevision && live.lifecycleRevision === expected.lifecycleRevision &&
+      (episode?.state === 'exhausted' && episode.outcome === 'unconfirmed') === (reason === 'resume_result_unconfirmed');
+  }
+
+  private armCapacityRetry(threadId: string, state: ThreadState, pending: Pending, retry: CapacityNoticeRetry): void {
+    if (!this.matchesCapacityEpisode(threadId, retry.expected, retry.reason)) return;
+    state.pending = { ...pending, capacityRetry: retry };
+    this.arm(threadId, state, Math.max(this.settleMs, CAPACITY_NOTICE_READ_BACKOFF_MS));
+  }
+
   private async settle(threadId: string, state: ThreadState, generation: number): Promise<void> {
     const pending = state.pending;
-    if (this.stopped || state.generation !== generation || !pending) return;
+    const current = () => this.threads.get(threadId) === state && state.generation === generation;
+    if (this.stopped || !current() || !pending) return;
     pending.timer = undefined;
     const { goal, turnId } = pending;
+    if (pending.capacityRetry) {
+      const { expected, reason, startup } = pending.capacityRetry;
+      state.pending = undefined;
+      if (!this.matchesCapacityEpisode(threadId, expected, reason)) return;
+      await this.decide(threadId, goal, { reason, from: pending.from }, turnId,
+        current, expected, startup);
+      return;
+    }
     let autoResume = goal.status === 'blocked' ? this.deps.autoResumeState(threadId) : null;
     if (autoResume?.state === 'scheduled' || (autoResume?.state === 'waiting' && pending.waitingChecks < 1)) {
       // The automatic resume acts first. Report the block once as pending
@@ -333,13 +364,17 @@ export class GoalNotices {
     const reason = autoResume?.state === 'exhausted' && goal.status === 'blocked'
       ? autoResume.outcome === 'unconfirmed' ? 'resume_result_unconfirmed' : 'model_capacity_exhausted'
       : goalChangeReason(goal.status, turnId, !!turnId && state.failedTurns.includes(turnId), autoResume);
-    await this.decide(threadId, goal, { reason, from: pending.from }, turnId,
-      () => state.generation === generation, autoResume?.state === 'exhausted' ? autoResume.expected : undefined);
+    const expected = autoResume?.state === 'exhausted' ? autoResume.expected : undefined;
+    await this.decide(threadId, goal, { reason, from: pending.from }, turnId, current, expected, false, () => {
+      if (expected && !this.stopped && current()) {
+        this.armCapacityRetry(threadId, state, pending, { expected, reason, startup: false });
+      }
+    });
   }
 
   private async decide(threadId: string, goal: ObservedGoal, cause: { reason: GoalNoticeReason;
     from?: GoalNoticeStatus }, turnId: string | null, current: () => boolean = () => true,
-    expected?: ThreadGoalRevision, startup = false): Promise<void> {
+    expected?: ThreadGoalRevision, startup = false, onRevisionUnavailable?: () => void): Promise<void> {
     const terminal = cause.reason === 'model_capacity_exhausted' || cause.reason === 'resume_result_unconfirmed';
     if (terminal && (!expected || expected.status !== goal.status ||
         (goal.goalId !== undefined && goal.goalId !== expected.goalId))) return;
@@ -351,7 +386,10 @@ export class GoalNotices {
             read.revision.lifecycleRevision !== expected.lifecycleRevision ||
             read.revision.status !== goal.status) return;
         goal = { ...goal, goalId: expected.goalId };
-      } catch { return; }
+      } catch {
+        if (terminal) onRevisionUnavailable?.();
+        return;
+      }
     }
     const assigner = await this.deps.bindAssigner(threadId, goal.createdAt, turnId, goal.goalId);
     if (!assigner || this.stopped || !current()) return;
@@ -369,20 +407,24 @@ export class GoalNotices {
       'sender' in assigner;
     const due = renotice || goalNoticeDue({ ...goal, reason: cause.reason }, last);
     if (!due || this.stopped || !current()) return;
+    let identity: Pick<GoalNotice, 'goalId' | 'missionRevision' | 'lifecycleRevision'>;
+    try { identity = await this.identity(threadId, goal); }
+    catch {
+      if (terminal) {
+        onRevisionUnavailable?.();
+        return;
+      }
+      identity = {};
+    }
     const notice: GoalNotice = { status: goal.status, reason: cause.reason, createdAt: goal.createdAt,
       updatedAt: goal.updatedAt, ...(cause.from && cause.from !== goal.status && { previousStatus: cause.from }),
-      ...await this.identity(threadId, goal) };
+      ...identity };
     if (expected) {
       // Binding the assigner and checking deduplication both await. Never
       // stamp a terminal episode with whatever revision is current afterward.
-      const episode = this.deps.autoResumeState(threadId);
-      if (episode?.state !== 'exhausted' || !episode.expected) return;
       if (notice.goalId !== expected.goalId || notice.missionRevision !== expected.missionRevision ||
           notice.lifecycleRevision !== expected.lifecycleRevision ||
-          episode.expected.goalId !== expected.goalId || episode.expected.status !== expected.status ||
-          episode.expected.missionRevision !== expected.missionRevision ||
-          episode.expected.lifecycleRevision !== expected.lifecycleRevision ||
-          (episode.outcome === 'unconfirmed') !== (cause.reason === 'resume_result_unconfirmed')) return;
+          !this.matchesCapacityEpisode(threadId, expected, cause.reason)) return;
     }
     if (this.stopped || !current()) return;
     const refused = () => this.deps.log(`[goal-notices] not recorded threadId=${threadId} status=${goal.status} ` +
@@ -405,16 +447,11 @@ export class GoalNotices {
   private async identity(threadId: string, goal: ObservedGoal):
     Promise<Pick<GoalNotice, 'goalId' | 'missionRevision' | 'lifecycleRevision'>> {
     if (!goal.goalId) return {};
-    try {
-      const read = await this.deps.readRevision(threadId);
-      if (!read || read.createdAt !== goal.createdAt || read.revision.status !== goal.status ||
-          (goal.goalId && read.revision.goalId !== goal.goalId)) return {};
-      const { goalId, missionRevision, lifecycleRevision } = read.revision;
-      return { goalId, missionRevision, lifecycleRevision };
-    } catch {
-      // An old runtime or an unavailable read: the notice goes without them.
-      return {};
-    }
+    const read = await this.deps.readRevision(threadId);
+    if (!read || read.createdAt !== goal.createdAt || read.revision.status !== goal.status ||
+        read.revision.goalId !== goal.goalId) return {};
+    const { goalId, missionRevision, lifecycleRevision } = read.revision;
+    return { goalId, missionRevision, lifecycleRevision };
   }
 
   /** One decision at a time, so two changes never both see "no earlier notice". */
