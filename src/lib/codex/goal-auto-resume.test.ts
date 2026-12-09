@@ -143,6 +143,76 @@ function harness(options: { revision?: () => ThreadGoalRevision | null | Promise
 }
 
 describe('GoalAutoResume', () => {
+  for (const phase of ['before rename', 'after rename'] as const) {
+    test(`confirmed CAS retains its no-retry fence on cleanup failure ${phase}`, async () => {
+      let dispatched = false;
+      let cleanupFailures = 0;
+      let disk: ReturnType<GoalAutoResume['snapshot']> = [];
+      const h = harness({
+        resume: async () => { dispatched = true; },
+        persist: rows => {
+          if (!dispatched || phase === 'after rename') disk = structuredClone(rows);
+          if (dispatched) {
+            cleanupFailures++;
+            throw new Error('synthetic cleanup failure');
+          }
+        },
+      });
+      await h.failTurn('synthetic-capacity', 100);
+      await h.advance(30_000);
+      expect(h.resumed).toHaveLength(1);
+      expect(cleanupFailures).toBe(1);
+      expect(h.logs.some(line => line.includes('resume CAS confirmed'))).toBe(true);
+      expect(h.logs.some(line => line.includes('cleanup custody unavailable') && line.includes('outcome=resume-confirmed'))).toBe(true);
+      expect(h.logs.some(line => line.includes('ignored stale outcome'))).toBe(false);
+      expect(h.auto.snapshot().map(row => row.phase)).toEqual(['uncertain']);
+      expect(disk.map(row => row.phase)).toEqual(phase === 'before rename' ? ['uncertain'] : []);
+      await h.advance(900_000);
+      expect(h.resumed).toHaveLength(1);
+      h.auto.stop();
+      const cold = harness();
+      await cold.auto.restore(disk);
+      await cold.advance(900_000);
+      expect(cold.resumed).toHaveLength(0);
+    });
+  }
+
+  test('an unknown CAS result does not rewrite the durable dispatch fence', async () => {
+    let dispatched = false;
+    let redundantWrites = 0;
+    const h = harness({
+      resume: async () => { dispatched = true; throw new Error('synthetic lost response'); },
+      persist: () => {
+        if (dispatched) {
+          redundantWrites++;
+          throw new Error('synthetic write failure');
+        }
+      },
+    });
+    await h.failTurn('synthetic-capacity', 100);
+    await h.advance(30_000);
+    expect(h.resumed).toHaveLength(1);
+    expect(redundantWrites).toBe(0);
+    expect(h.auto.snapshot().map(row => row.phase)).toEqual(['uncertain']);
+    await h.advance(900_000);
+    expect(h.resumed).toHaveLength(1);
+  });
+
+  test('a stale CAS with failed cleanup does not reject the timer or resubmit', async () => {
+    let dispatched = false;
+    const h = harness({
+      resume: async () => { dispatched = true; throw new GoalRevisionConflictError(); },
+      persist: () => { if (dispatched) throw new Error('synthetic cleanup failure'); },
+    });
+    await h.failTurn('synthetic-capacity', 100);
+    await h.advance(30_000);
+    expect(h.logs.some(line => line.includes('cleanup custody unavailable') && line.includes('outcome=goal-changed'))).toBe(true);
+    expect(h.logs.some(line => line.includes('resume CAS confirmed'))).toBe(false);
+    expect(h.auto.snapshot().map(row => row.phase)).toEqual(['uncertain']);
+    await h.advance(900_000);
+    expect(h.resumed).toHaveLength(1);
+  });
+
   test('a new native Goal ID starts its own episode after A exhausted, never inheriting A bounds', async () => {
     const replacementId = '00000000-0000-4000-8000-0000000000bb';
     const original = harness();
@@ -390,7 +460,7 @@ describe('GoalAutoResume', () => {
       await h.advance(1);
       expect(h.resumed).toEqual([{ goalId, status: 'blocked', missionRevision: 1, lifecycleRevision: 8 }]);
       expect(h.logs.some(line => line.startsWith('[goal-auto-resume] scheduled') && line.includes('attempt=1'))).toBe(true);
-      expect(h.logs.some(line => line.startsWith('[goal-auto-resume] resumed') && line.includes('attempt=1'))).toBe(true);
+      expect(h.logs.some(line => line.startsWith('[goal-auto-resume] resume CAS confirmed') && line.includes('attempt=1'))).toBe(true);
     }
   });
 
