@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { GoalAutoResumeState } from '../../src/lib/codex/goal-auto-resume';
+import { GoalAutoResume, type GoalAutoResumeState } from '../../src/lib/codex/goal-auto-resume';
 import type { ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import type { AppServerNotification } from '../../src/lib/codex/protocol';
 import { CodexAppServerClient } from '../../src/lib/codex/app-server-client';
@@ -38,6 +38,7 @@ type Timer = { at: number; callback: () => void; cleared: boolean };
 type Recorded = { threadId: string; sender?: SubmissionSender; unrouted?: GoalUnroutedReason; notice: GoalNotice };
 
 function harness(options: { sender?: SubmissionSender | null; settleMs?: number; store?: OutcomeReturns;
+  capacityState?: (threadId: string) => GoalAutoResumeState | null;
   refreshTerminal?: (threadId: string, autoResume: Map<string, GoalAutoResumeState>) => Promise<void>;
   goalRead?: (goal: ObservedGoal | null) => Promise<ObservedGoal | null>;
   revisionRead?: (revision: ThreadGoalRevision | null) => Promise<ThreadGoalRevision | null> } = {}) {
@@ -89,7 +90,7 @@ function harness(options: { sender?: SubmissionSender | null; settleMs?: number;
       const read = options.revisionRead ? await options.revisionRead(revision) : revision;
       return read && { createdAt: goals.get(threadId)?.createdAt ?? CREATED, revision: read };
     },
-    autoResumeState: threadId => autoResume.get(threadId) ?? null,
+    autoResumeState: threadId => options.capacityState ? options.capacityState(threadId) : autoResume.get(threadId) ?? null,
     refreshAutoResumeIdentity: async threadId => { await options.refreshTerminal?.(threadId, autoResume); },
     recentSenderThreads: async limit => store ? store.recentSenderThreads(limit) : [...senders.keys()].slice(0, limit),
     readGoal: async threadId => {
@@ -285,6 +286,77 @@ describe('goal notices', () => {
     expect(h.recorded[0]?.notice.reason).toBe('resume_result_unconfirmed');
     expect(h.recorded[0]?.notice.goalId).toBe(GOAL_ID);
   });
+
+  for (const finish of ['journal-refused', 'confirmed', 'lost-response'] as const) {
+    test(`capacity dispatch evidence reaches the exact assigner: ${finish}`, async () => {
+      const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
+      let dispatch: (() => void) | undefined;
+      let calls = 0;
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
+      const completion = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+      let saved: ReturnType<GoalAutoResume['snapshot']> = [];
+      const now = Date.parse('2026-11-16T00:00:00.000Z');
+      const auto = new GoalAutoResume({
+        now: () => now,
+        setTimer: callback => { dispatch = callback; return callback; },
+        clearTimer: () => { dispatch = undefined; },
+        readRevision: async () => expected,
+        resume: async () => { calls++; await completion; },
+        persist: rows => {
+          if (finish === 'journal-refused' && rows.some(row => row.phase === 'uncertain')) {
+            throw new Error('synthetic refused fsync');
+          }
+          saved = structuredClone(rows);
+        },
+        log: () => {},
+      });
+      const h = harness({ capacityState: id => auto.state(id) });
+      h.setRevision(expected);
+      const notify = (method: string, params: Record<string, unknown>) =>
+        auto.handleNotification({ method, params: { ...params, threadId: thread } } as unknown as AppServerNotification);
+      notify('turn/completed', { turn: { id: 'turn_1', status: 'failed', error: { codexErrorInfo: 'serverOverloaded' } } });
+      notify('thread/goal/updated', { turnId: 'turn_1', goalId: GOAL_ID, goal: { status: 'blocked', createdAt: CREATED } });
+      h.goal('blocked', 'turn_1', thread, GOAL_ID);
+      await h.flush();
+      expect(auto.state(thread)?.state).toBe('scheduled');
+      const fire = dispatch!;
+      dispatch = undefined;
+      fire();
+      await h.advance(GOAL_NOTICE_SETTLE_MS);
+      if (finish === 'journal-refused') {
+        expect(saved.map(row => row.phase)).toEqual(['scheduled']);
+        expect(auto.snapshot().map(row => row.phase)).toEqual(['uncertain']);
+        expect(h.recorded).toHaveLength(1);
+        expect(h.recorded[0]).toMatchObject({ sender, notice: { ...expected, reason: 'capacity_resume_not_submitted' } });
+      } else {
+        expect(saved.map(row => row.phase)).toEqual(['uncertain']);
+        expect(calls).toBe(1);
+        expect(auto.state(thread)?.state).toBe('in_flight');
+        expect(h.recorded).toEqual([]);
+        expect(h.timers.filter(timer => !timer.cleared)).toHaveLength(0);
+        await h.advance(600_000);
+        expect(h.recorded).toEqual([]);
+        if (finish === 'confirmed') resolve();
+        else reject(new Error('synthetic lost response'));
+        await h.flush();
+        await h.advance(GOAL_NOTICE_SETTLE_MS);
+        if (finish === 'confirmed') {
+          expect(saved).toEqual([]);
+          expect(h.recorded).toEqual([]);
+        } else {
+          expect(h.recorded).toHaveLength(1);
+          expect(h.recorded[0]).toMatchObject({ sender, notice: { ...expected, reason: 'resume_result_unconfirmed' } });
+        }
+      }
+      await h.advance(600_000);
+      expect(dispatch).toBeUndefined();
+      expect(calls).toBe(finish === 'journal-refused' ? 0 : 1);
+      expect(h.recorded).toHaveLength(finish === 'confirmed' ? 0 : 1);
+      h.notices.stop();
+      auto.stop();
+    });
+  }
 
   test('startup never records an old capacity episode under a newer lifecycle revision', async () => {
     let reads = 0;
