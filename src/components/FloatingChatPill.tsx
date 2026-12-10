@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { ArrowUp, ChevronDown, ChevronUp, Settings, Square } from 'lucide-react';
+import { useFloatingPillResize } from '../hooks/useFloatingPillResize';
 
 export interface FloatingChatPillProps {
   placeholder?: string;
@@ -44,9 +45,7 @@ export function FloatingChatPill({
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 24), 140)}px`;
   }, []);
 
-  useEffect(() => {
-    resizeTextarea();
-  }, [draft, resizeTextarea]);
+  useFloatingPillResize(draft, resizeTextarea);
 
   const handleSubmit = useCallback(() => {
     const trimmed = draft.trim();

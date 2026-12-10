@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Minimize2, ArrowLeft } from 'lucide-react';
+import { useFullscreenArtifactEffects } from '../hooks/useFullscreenArtifactEffects';
 import { isAgentTab } from '../../shared/types/layout';
 import { useLayout, useLayoutActions } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
@@ -34,26 +35,11 @@ export function FullscreenArtifactOverlay() {
   const isRunning = Boolean(activeActivity?.isRunning);
   const messageCount = activeActivity?.messageCount ?? 0;
 
-  useEffect(() => {
-    if (!fullscreenTab) {
-      setDrawerOpen(false);
-    }
-  }, [fullscreenTab?.id]);
-
-  useEffect(() => {
-    if (!fullscreenTab) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      const target = event.target as HTMLElement | null;
-      const tag = target?.tagName?.toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) {
-        return;
-      }
-      setFullscreenArtifactTabId(null);
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [fullscreenTab, setFullscreenArtifactTabId]);
+  useFullscreenArtifactEffects({
+    fullscreenTabId: fullscreenTab?.id,
+    setDrawerOpen,
+    setFullscreenArtifactTabId,
+  });
 
   const handleSend = useCallback(
     (text: string) => {

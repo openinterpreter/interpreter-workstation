@@ -21,6 +21,7 @@
  */
 
 import React, { useMemo, useEffect, useLayoutEffect, useRef, useCallback, useState } from 'react';
+import { useViewportSize } from '../../hooks/useViewportSize';
 import type { Tab, Pane, TreeNode } from '../../../shared/types/layout';
 import { isAgentTab, STATEFUL_TAB_TYPES } from '../../../shared/types/layout';
 import { getAllPanes } from '../../utils/treeOperations';
@@ -851,17 +852,7 @@ export function PersistentLayer() {
   );
 
   // Track viewport bounds so fullscreen artifacts fill edge-to-edge on resize
-  const [viewportSize, setViewportSize] = useState(() => ({
-    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
-    height: typeof window !== 'undefined' ? window.innerHeight : 800,
-  }));
-  useEffect(() => {
-    const handleResize = () => {
-      setViewportSize({ width: window.innerWidth, height: window.innerHeight });
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
+  const viewportSize = useViewportSize();
 
   const fullscreenArtifactTabId = state.fullscreenArtifactTabId && state.tabs[state.fullscreenArtifactTabId]
     ? state.fullscreenArtifactTabId

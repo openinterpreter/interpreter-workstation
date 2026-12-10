@@ -1,19 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { ExternalLink, FileText, FolderOpen, Globe, LayoutGrid, Mail, Maximize2, Monitor, Plus, Terminal, X } from 'lucide-react';
 import { Explorer } from './Explorer';
-import type { FileTreeNode } from './explorer/types';
-import { getWorkspace, getWorkspaceFiles } from '../api';
 import { simpleInterfaceClient } from './simple/simpleInterfaceClient';
 import { useLayout } from '../hooks/useLayout';
-import {
-  getRuntimeSystemInfo,
-  openExternal,
-  pathJoin,
-  showContextMenu,
-  showItemInFolder,
-  workspace as workspaceIpc,
-  type ContextMenuItem,
-} from '@/ipc';
+import { getRuntimeSystemInfo, openExternal, showContextMenu, showItemInFolder, type ContextMenuItem } from '@/ipc';
+import { RIGHT_PANEL_SET_TAB_EVENT, useRightPanelState } from '../hooks/useRightPanelState';
 import { getRevealInFileManagerLabel } from '../utils/workspacePickerMenu';
 import { canUseHostNativeFileManager, isWorkstationReadOnly } from '../remote/workstationConnection';
 import {
@@ -26,7 +17,7 @@ import type { Tab } from '../../shared/types/layout';
 
 export type RightPanelTab = 'new-tab' | 'files' | 'viewer';
 
-export const RIGHT_PANEL_SET_TAB_EVENT = 'right-panel:set-tab';
+export { RIGHT_PANEL_SET_TAB_EVENT };
 
 export function dispatchRightPanelTab(tab: RightPanelTab | 'pinned'): void {
   if (typeof window === 'undefined') return;
@@ -126,63 +117,18 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
   const showNewTabPage = effectiveMode === 'new-tab';
   const showViewerSlot = state.rightSidebar.isOpen && effectiveMode === 'viewer' && Boolean(activeSidebarTabId);
 
-  useEffect(() => {
-    let alive = true;
-    const loadWorkspaceData = async () => {
-      try {
-        const { workspace } = await getWorkspace();
-        if (!alive) return;
-        setWorkspacePath(workspace);
-        if (!workspace) {
-          setQuickFiles([]);
-          return;
-        }
-        const tree = await getWorkspaceFiles() as { files?: FileTreeNode[] } | undefined;
-        if (!alive) return;
-        const topFiles = (tree?.files ?? [])
-          .filter((node) => node.type === 'file' && !node.name.startsWith('.'))
-          .slice(0, 5)
-          .map((node) => ({
-            name: node.name,
-            fullPath: pathJoin(workspace, node.path),
-          }));
-        setQuickFiles(topFiles);
-      } catch {
-        if (alive) setQuickFiles([]);
-      }
-    };
-
-    void loadWorkspaceData();
-    const unsub = workspaceIpc.onChanged(() => {
-      void loadWorkspaceData();
-    });
-    return () => {
-      alive = false;
-      unsub();
-    };
-  }, []);
-
-  useEffect(() => {
-    const handler = (event: Event) => {
-      const next = (event as CustomEvent<{ tab?: RightPanelTab | 'pinned' }>).detail?.tab;
-      if (next === 'files' || next === 'new-tab') {
-        setActiveMode(next);
-      } else if (next === 'viewer' || next === 'pinned') {
-        setActiveMode('viewer');
-      }
-    };
-    window.addEventListener(RIGHT_PANEL_SET_TAB_EVENT, handler);
-    return () => window.removeEventListener(RIGHT_PANEL_SET_TAB_EVENT, handler);
-  }, []);
-
-  useEffect(() => {
-    if (sidebarTabCount > previousCountRef.current) {
-      setActiveMode('viewer');
-    } else if (sidebarTabCount === 0 && previousCountRef.current > 0 && activeMode === 'viewer') {
-      setActiveMode('new-tab');
-    }
-    previousCountRef.current = sidebarTabCount;
-  }, [activeMode, sidebarTabCount]);
+  useRightPanelState({
+    activeMode,
+    setActiveMode,
+    sidebarTabCount,
+    previousCountRef,
+    showViewerSlot,
+    activeSidebarTabId,
+    viewerSlotRef,
+    updatePaneRect,
+    setWorkspacePath,
+    setQuickFiles,
+  });
 
   useLayoutEffect(() => {
     if (!showViewerSlot) {
@@ -196,48 +142,6 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
       updatePaneRect('sidebar', new DOMRect(rect.x, rect.y, rect.width, rect.height));
     }
   }, [showViewerSlot, activeSidebarTabId, state.rightSidebar.width, updatePaneRect]);
-
-  useEffect(() => {
-    if (!showViewerSlot) {
-      updatePaneRect('sidebar', null);
-      return;
-    }
-    const el = viewerSlotRef.current;
-    if (!el) return;
-
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      updatePaneRect('sidebar', new DOMRect(rect.x, rect.y, rect.width, rect.height));
-    };
-
-    let frameId: number | null = null;
-    const scheduleMeasure = () => {
-      if (frameId != null) return;
-      frameId = requestAnimationFrame(() => {
-        frameId = null;
-        measure();
-      });
-    };
-
-    const observer = new ResizeObserver(scheduleMeasure);
-    observer.observe(el);
-    measure();
-    window.addEventListener('layout:resize-end', measure);
-    window.addEventListener('layout:sidebar-settled', measure);
-    window.addEventListener('resize', scheduleMeasure);
-
-    return () => {
-      observer.disconnect();
-      window.removeEventListener('layout:resize-end', measure);
-      window.removeEventListener('layout:sidebar-settled', measure);
-      window.removeEventListener('resize', scheduleMeasure);
-      if (frameId != null) {
-        cancelAnimationFrame(frameId);
-      }
-      updatePaneRect('sidebar', null);
-    };
-  }, [showViewerSlot, activeSidebarTabId, updatePaneRect]);
 
   const handleSelectViewerTab = useCallback((tabId: string) => {
     setActiveMode('viewer');

@@ -6,6 +6,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { ArrowLeft, FileX } from 'lucide-react';
+import { useEscapeCloseTab } from '../../hooks/useEscapeCloseTab';
 import { isAgentTab, type Tab } from '../../../shared/types/layout';
 import { EditorArea } from '../EditorArea';
 import { BrowserView } from '../BrowserView';
@@ -290,29 +291,7 @@ function CenterUtilityTabSurface({
     closeTab(tabId);
   }, [closeTab, tabId]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl) {
-        const tag = activeEl.tagName.toLowerCase();
-        if (
-          tag === 'input'
-          || tag === 'textarea'
-          || tag === 'select'
-          || activeEl.isContentEditable
-          || activeEl.closest('[role="dialog"]')
-        ) {
-          return;
-        }
-      }
-      event.preventDefault();
-      handleClose();
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleClose]);
+  useEscapeCloseTab(handleClose);
 
   return (
     <div className="flex h-full flex-col bg-[var(--oa-surface-center)]">

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
+import { useScheduledTasksPolling } from '../hooks/useScheduledTasksPolling';
 import { CalendarClock, Clock, MessageSquare, Pause, Play, Plus, Trash2, X } from 'lucide-react';
 import { getApiUrl } from '@/ipc';
 import { Button } from './ui/button';
@@ -98,11 +99,7 @@ export function ScheduledTasksView({ onAfterOpenThread }: { onAfterOpenThread?: 
     }
   }, []);
 
-  useEffect(() => {
-    void loadSchedules(true);
-    const timer = window.setInterval(() => void loadSchedules(false), 10_000);
-    return () => window.clearInterval(timer);
-  }, [loadSchedules]);
+  useScheduledTasksPolling(loadSchedules);
 
   const counts = useMemo(() => {
     const active = schedules.filter((s) => !s.paused && s.status !== 'cancelled').length;

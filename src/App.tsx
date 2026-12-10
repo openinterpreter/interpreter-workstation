@@ -38,6 +38,15 @@ import { MarketingDemoSurfaceRenderer } from "./demo/MarketingDemoSurfaceRendere
 import { getOnboardingState } from "./api";
 import { shouldShowOnboarding } from "./lib/onboardingGate";
 import { appToasts, backgroundOpacity as backgroundOpacityIpc, theme as themeIpc, windowIpc, locale as localeIpc, profiles as profilesIpc, zoomFactor as zoomFactorIpc, openPath, getRuntimeSystemInfo } from "@/ipc";
+
+declare global {
+  interface Window {
+    __updatePaneRectImperative?: (
+      paneId: string,
+      rect: { top: number; left: number; width: number; height: number } | null,
+    ) => void;
+  }
+}
 import { getTabBarClosedPadding as computeTabBarClosedPadding, getTabBarRightPadding as computeTabBarRightPadding } from "./utils/titlebarLayout";
 import { I18nextProvider } from 'react-i18next';
 import i18n from './i18n';
@@ -529,7 +538,7 @@ function AppContent() {
     const rightStart = animatedRightWidth.current;
 
     const syncPaneRects = () => {
-      const syncFn = (window as any).__updatePaneRectImperative;
+      const syncFn = window.__updatePaneRectImperative;
       if (syncFn) {
         document.querySelectorAll('[data-pane-id]').forEach((el) => {
           const paneId = el.getAttribute('data-pane-id');
@@ -740,7 +749,7 @@ function AppContent() {
     const maxRightWidth = Math.max(800, Math.round(window.innerWidth * 0.72));
 
     const syncPaneRectsImmediate = () => {
-      const syncFn = (window as any).__updatePaneRectImperative;
+      const syncFn = window.__updatePaneRectImperative;
       if (!syncFn) return;
       document.querySelectorAll('[data-pane-id]').forEach((el) => {
         const paneId = el.getAttribute('data-pane-id');

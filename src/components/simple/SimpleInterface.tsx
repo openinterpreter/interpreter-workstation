@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { useSyncedProjectPathRef } from "../../hooks/useSyncedProjectPathRef";
 import { motion } from "motion/react";
 import { isWorkstationReadOnly } from "../../remote/workstationConnection";
 import { getPathForFile, showItemInFolder, simpleInterfaceAgents } from "../../ipc";
@@ -115,11 +116,7 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
   const [frameLoad, setFrameLoad] = useState({ url: null as string | null, attempt: 0 });
   const frameReadyRef = useRef(false);
 
-  useEffect(() => {
-    if (projectPath) {
-      projectPathRef.current = projectPath;
-    }
-  }, [projectPath]);
+  useSyncedProjectPathRef(projectPath, projectPathRef);
 
   const postHostEvent = useCallback((name: string, detail: unknown) => {
     iframeRef.current?.contentWindow?.postMessage({ protocol: PROTOCOL, type: "host-event", name, detail }, "*");

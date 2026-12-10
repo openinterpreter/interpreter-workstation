@@ -19,7 +19,7 @@ import { PANE_CONTENT_ID } from '../../../shared/element-ids';
 import { TabContent } from './TabContent';
 import { clearActivePaneTabDragData, resolvePaneTabDragData } from '../../utils/paneTabDrag';
 import type { PaneTabDragData } from '../../utils/paneTabDrag';
-import { pathBasename } from '@/ipc';
+import { getPathForFile, pathBasename } from '@/ipc';
 import {
   getComposerMentionDragLabel,
   isComposerMentionDrag,
@@ -244,7 +244,7 @@ export function PaneView({
       } else if (e.dataTransfer.files.length > 0) {
         for (const file of Array.from(e.dataTransfer.files)) {
           const nativeFile = file as File & { path?: string };
-          const filePath = window.electron?.getPathForFile?.(file) ?? nativeFile.path;
+          const filePath = getPathForFile(file) || nativeFile.path;
           if (filePath) {
             window.dispatchEvent(new CustomEvent('composer:file-drop', {
               detail: {

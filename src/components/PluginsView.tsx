@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
+import { usePluginsSkills } from '../hooks/usePluginsSkills';
 import {
   FileText,
   KeyRound,
@@ -90,9 +91,7 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
     }
   }, []);
 
-  useEffect(() => {
-    void loadSkills();
-  }, [loadSkills]);
+  usePluginsSkills(loadSkills);
 
   const mcpForm = useMcpServerForm({
     onError: (error, attempted) => {

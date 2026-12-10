@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, FolderOpen, Monitor, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import type { ComputerUseArtifactData, ComputerUseStep } from '../../shared/types/computerUseArtifact';
-import { getFileUrl, showItemInFolder } from '@/ipc';
+import { showItemInFolder } from '@/ipc';
+import { useComputerUseViewerState } from '../hooks/useComputerUseViewerState';
 import { canUseHostNativeFileManager } from '../remote/workstationConnection';
 import { EditorContentSurface, EditorShell, EditorToolbar } from './EditorShell';
 import { Button } from './ui/button';
@@ -65,52 +66,22 @@ export function ComputerUseViewer({ artifact }: ComputerUseViewerProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const lastStepCountRef = useRef(artifact.steps.length);
 
-  // Follow newly arriving live steps automatically when tailing.
-  useEffect(() => {
-    const prevCount = lastStepCountRef.current;
-    const nextCount = artifact.steps.length;
-    if (nextCount > prevCount) {
-      const wasAtTail = selectedStepIndex >= prevCount - 1;
-      if (wasAtTail) {
-        setSelectedStepIndex(Math.max(0, nextCount - 1));
-      }
-    } else if (selectedStepIndex >= nextCount) {
-      setSelectedStepIndex(Math.max(0, nextCount - 1));
-    }
-    lastStepCountRef.current = nextCount;
-  }, [artifact.steps.length, selectedStepIndex]);
-
   const activeStep = artifact.steps[selectedStepIndex] ?? artifact.steps[artifact.steps.length - 1];
   const screenshotSource = useMemo(
     () => findFallbackScreenshotForStep(artifact, selectedStepIndex),
     [artifact, selectedStepIndex],
   );
 
-  useEffect(() => {
-    const filePath = screenshotSource.screenshotPath;
-    if (!filePath) {
-      setResolvedFileUrl(null);
-      return;
-    }
-
-    let cancelled = false;
-    setImageLoadError(false);
-    getFileUrl(filePath)
-      .then((url) => {
-        if (!cancelled) {
-          setResolvedFileUrl(url);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setResolvedFileUrl(null);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [screenshotSource.screenshotPath]);
+  // Follow newly arriving live steps automatically and resolve screenshot URL.
+  useComputerUseViewerState({
+    stepCount: artifact.steps.length,
+    selectedStepIndex,
+    setSelectedStepIndex,
+    lastStepCountRef,
+    screenshotPath: screenshotSource.screenshotPath,
+    setResolvedFileUrl,
+    setImageLoadError,
+  });
 
   const displayImageSrc = resolvedFileUrl ?? screenshotSource.screenshotDataUrl ?? null;
   const effectiveWindowTitle = activeStep?.windowTitle ?? artifact.windowTitle;
