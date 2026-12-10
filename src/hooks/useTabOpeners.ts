@@ -47,12 +47,13 @@ import {
 } from '../utils/layoutHelpers';
 import {
   addTabToPane,
+  findPaneById,
   findPaneByTabId,
   removeTabFromPane,
   setActiveTabInPane,
   updatePane,
 } from '../utils/treeOperations';
-import { appendSidebarPaneTab } from '../utils/sidebarPane';
+import { appendSidebarPaneTab, removeSidebarPaneTab } from '../utils/sidebarPane';
 import { dispatchRightPanelTab } from '../components/RightPanel';
 import { getFileThumbnails } from '@/ipc';
 import type { AgentModelConfig } from '../../shared/types/model';
@@ -94,6 +95,37 @@ function openTabInRightSidebar(
       width: prev.rightSidebar.width < 360 ? DEFAULT_RIGHT_SIDEBAR_WIDTH : prev.rightSidebar.width,
     },
     activeTabRegion: 'sidebar',
+  };
+}
+
+function openTabInMainPane(
+  prev: LayoutState,
+  tabId: string,
+  paneId: string,
+  nextTabs: Record<string, LayoutState['tabs'][string]>,
+): LayoutState {
+  const sidebarPane = prev.sidebarPane?.tabIds.includes(tabId)
+    ? removeSidebarPaneTab(prev.sidebarPane, tabId)
+    : prev.sidebarPane;
+
+  let tree = prev.tree;
+  const existingPane = findPaneByTabId(tree, tabId);
+  if (existingPane?.id === paneId) {
+    tree = setActiveTabInPane(tree, paneId, tabId);
+  } else {
+    if (existingPane) {
+      tree = removeTabFromPane(tree, existingPane.id, tabId);
+    }
+    tree = addTabToPane(tree, paneId, tabId);
+  }
+
+  return {
+    ...prev,
+    tabs: nextTabs,
+    tree,
+    sidebarPane,
+    activePaneId: paneId,
+    activeTabRegion: 'main',
   };
 }
 
@@ -169,23 +201,35 @@ export function useTabOpeners({
     }
 
     let newTabId: string | null = null;
+    let openedInMainPane = false;
 
     updateState(prev => {
+      const targetMainPane = paneId ? findPaneById(prev.tree, paneId) : null;
+      const openTargetTab = (tabId: string, nextTabs: Record<string, LayoutState['tabs'][string]>) => {
+        if (targetMainPane) {
+          openedInMainPane = true;
+          return openTabInMainPane(prev, tabId, targetMainPane.id, nextTabs);
+        }
+        return openTabInRightSidebar(prev, tabId, nextTabs);
+      };
+
       const existingTab = findTabByPath(prev.tabs, path);
       if (existingTab) {
         const updatedTab = page != null ? { ...existingTab, pdfPage: page } : existingTab;
         const nextTabs = page != null ? { ...prev.tabs, [updatedTab.id]: updatedTab } : prev.tabs;
-        return openTabInRightSidebar(prev, existingTab.id, nextTabs);
+        return openTargetTab(existingTab.id, nextTabs);
       }
 
       const newTab = createFileTab(path);
       if (page != null) newTab.pdfPage = page;
       newTabId = newTab.id;
 
-      return openTabInRightSidebar(prev, newTab.id, { ...prev.tabs, [newTab.id]: newTab });
+      return openTargetTab(newTab.id, { ...prev.tabs, [newTab.id]: newTab });
     });
 
-    dispatchRightPanelTab('viewer');
+    if (!openedInMainPane) {
+      dispatchRightPanelTab('viewer');
+    }
     if (newTabId) fetchThumbnailForTab(newTabId, path);
   }, [fetchThumbnailForTab, updateState]);
 

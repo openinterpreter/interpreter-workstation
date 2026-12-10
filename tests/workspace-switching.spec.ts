@@ -26,7 +26,7 @@ async function apiRequest(
   }, { method, path: requestPath, body });
 }
 
-test('opens the workspace picker with an explicit note-workspace scan action', async ({ page }) => {
+test('opens the workspace picker with folder switching actions', async ({ page }) => {
   const workspacePath = await mkdtemp(path.join(tmpdir(), 'interpreter-workspace-picker-'));
   temporaryRoots.push(workspacePath);
 
@@ -34,15 +34,16 @@ test('opens the workspace picker with an explicit note-workspace scan action', a
   const initialSet = await apiRequest(page, 'POST', '/api/workspace', { path: workspacePath });
   expect(initialSet.ok).toBe(true);
 
-  await page.evaluate((selector) => {
-    const button = document.querySelector<HTMLButtonElement>(selector);
-    if (!button) {
-      throw new Error('Workspace picker button is not mounted.');
-    }
-    button.click();
-  }, sel('workspacePickerButton'));
+  await page.evaluate(() => {
+    const ctx = (window as any).__layoutContext;
+    ctx?.setRightSidebarOpen?.(true);
+    window.dispatchEvent(new CustomEvent('right-panel:set-tab', { detail: { tab: 'files' } }));
+  });
+  await expect(page.locator(sel('workspacePickerButton'))).toBeVisible();
+  await page.locator(sel('workspacePickerButton')).click();
 
-  await expect(page.getByRole('button', { name: /Scan for note workspaces/i })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Open folder/i })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Scan for note workspaces/i })).toHaveCount(0);
 });
 
 test('changes the window workspace while an existing agent remains bound to its original workspace', async ({ page }) => {

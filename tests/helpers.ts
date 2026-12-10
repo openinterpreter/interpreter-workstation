@@ -983,6 +983,14 @@ export async function waitForTreeItem(page: Page, name: string): Promise<Locator
   const treeSelector = sel('fileTree');
   const tree = page.locator(treeSelector);
 
+  if (!(await tree.isVisible().catch(() => false))) {
+    await page.evaluate(() => {
+      const ctx = (window as any).__layoutContext;
+      ctx?.setRightSidebarOpen?.(true);
+      window.dispatchEvent(new CustomEvent('right-panel:set-tab', { detail: { tab: 'files' } }));
+    });
+  }
+
   await tree.waitFor({ state: 'visible', timeout: 10000 });
   await tree.evaluate((element) => {
     const root = element as HTMLElement;
