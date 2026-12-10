@@ -1615,7 +1615,7 @@ export function ToolAddonsScreen({ onNext: _onNext, bucket }: ToolAddonsScreenPr
               {detailsState.kind === 'store' ? (
                 <>
                   {(storeAddedIds.has(detailsState.entry.id) || storeSetupStates[detailsState.entry.id]?.phase === 'connected') ? (
-                    <div className="flex items-center gap-2 text-sm text-emerald-500">
+                    <div className="flex items-center gap-2 text-sm text-[var(--oa-success)]">
                       <Check className="size-4" />
                       {t('onboarding.toolAddons.added')}
                     </div>
@@ -1645,7 +1645,7 @@ export function ToolAddonsScreen({ onNext: _onNext, bucket }: ToolAddonsScreenPr
               ) : (
                 <>
                   {(installedMcps.has(detailsState.entry.id) || discoveredSetupStates[detailsState.entry.id]?.phase === 'connected') ? (
-                    <div className="flex items-center gap-2 text-sm text-emerald-500">
+                    <div className="flex items-center gap-2 text-sm text-[var(--oa-success)]">
                       <Check className="size-4" />
                       {t('onboarding.toolAddons.added')}
                     </div>

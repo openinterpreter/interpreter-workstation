@@ -162,7 +162,7 @@ export function AppUpdateDialog() {
               {t(isWindows ? 'appUpdate.windowsSubtitle' : subtitleKey)}
             </span>
             {errorMessage && (
-              <span className="mt-1 block text-ui-xs leading-4 text-status-error">{errorMessage}</span>
+              <span className="mt-1 block text-ui-xs leading-4 text-destructive">{errorMessage}</span>
             )}
             {installHintMessage && (
               <span className="mt-1 block text-ui-xs leading-4 text-muted-foreground">{installHintMessage}</span>

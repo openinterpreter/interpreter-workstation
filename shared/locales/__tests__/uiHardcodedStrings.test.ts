@@ -6,14 +6,6 @@ const repoRoot = join(import.meta.dir, '..', '..', '..');
 
 const auditedFiles: Array<{ path: string; forbiddenSnippets: string[] }> = [
   {
-    path: 'src/components/layout/new-tab/SuggestionGrid.tsx',
-    forbiddenSnippets: [
-      "'Suggestions'",
-      "'Show less'",
-      "'Show all'",
-    ],
-  },
-  {
     path: 'src/components/Explorer.tsx',
     forbiddenSnippets: [
       "'No workspace selected'",
@@ -35,13 +27,6 @@ const auditedFiles: Array<{ path: string; forbiddenSnippets: string[] }> = [
       "'Open'",
       "'Files'",
       "'In files'",
-    ],
-  },
-  {
-    path: 'agent/components/SidebarTabStrip.tsx',
-    forbiddenSnippets: [
-      "'New Agent'",
-      "'Close '",
     ],
   },
   {
@@ -121,21 +106,6 @@ const auditedFiles: Array<{ path: string; forbiddenSnippets: string[] }> = [
     path: 'agent/components/composer/attachment/AttachmentChipBody.tsx',
     forbiddenSnippets: [
       "`Remove ${label}`",
-    ],
-  },
-  {
-    path: 'src/components/layout/new-tab/suggestionTree.ts',
-    forbiddenSnippets: [
-      "title: 'Create'",
-      "question: 'What are you making?'",
-      "title: 'Ask Folder'",
-      "title: 'Ask Wiki'",
-      "title: 'Research'",
-      "title: 'Maintain'",
-      "title: 'More'",
-      "title: 'Fill Forms'",
-      "title: 'Bootstrap Wiki'",
-      "subtitle: 'Insert as mention'",
     ],
   },
 ];

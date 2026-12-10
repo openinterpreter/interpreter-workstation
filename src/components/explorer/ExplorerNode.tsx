@@ -4,7 +4,6 @@ import { useNodesContext } from '../../lib/react-arborist/context';
 import { actions as dnd } from '../../lib/react-arborist/state/dnd-slice';
 import { ChevronRight, ChevronDown, Clapperboard, Loader2, Play, Square } from 'lucide-react';
 import { FileSystemProxy } from '../FileSystemProxy';
-import { getFileHelp } from '../../contexts/HelpContext';
 import { createFileDragData } from '../../../shared/types/drag';
 import type { FileTreeNode } from './types';
 import clsx from 'clsx';
@@ -237,7 +236,6 @@ export const ExplorerNode = React.memo(function ExplorerNode({
   }).env;
   const data = node.data;
   const fullPath = workspacePath ? pathJoin(workspacePath, data.path) : data.path;
-  const helpInfo = getFileHelp(data.name, data.type);
   const canUseNativeFileManager = canUseHostNativeFileManager();
   const storeActiveFilePath = useSyncExternalStore(
     subscribeActiveFilePath,
@@ -400,7 +398,6 @@ export const ExplorerNode = React.memo(function ExplorerNode({
       { label: 'New Note Here', action: 'new-note' },
       ...(isMovieAvailable ? [{ label: 'Create New Movie Here', action: 'new-movie' }] : []),
       ...(isRemotionAvailable ? [{ label: 'New Remotion Project Here', action: 'new-remotion' }] : []),
-      ...(isDevelopmentRenderer ? [{ label: 'New Automation Here', action: 'new-automation' }] : []),
       { label: 'New Folder Here', action: 'new-folder' },
     ];
 
@@ -439,16 +436,6 @@ export const ExplorerNode = React.memo(function ExplorerNode({
       const result = await files.create('movie', targetFolder);
       if (result.success && result.path) {
         onFileOpen(result.path);
-      }
-    } else if (action === 'new-automation') {
-      const targetFolder = data.type === 'directory' ? fullPath : pathDirname(fullPath);
-      const result = await files.create('automation', targetFolder);
-      if (result.success && result.path) {
-        if (onItemCreated) {
-          onItemCreated(result.path, 'file');
-        } else {
-          onFileOpen(result.path);
-        }
       }
     } else if (action === 'new-remotion') {
       const targetFolder = data.type === 'directory' ? fullPath : pathDirname(fullPath);
@@ -1100,9 +1087,6 @@ export const ExplorerNode = React.memo(function ExplorerNode({
       aria-selected={node.isSelected}
       data-path={fullPath}
       data-name={pathBasename(fullPath)}
-      data-help-title={helpInfo.title}
-      data-help-description={helpInfo.description}
-      data-help-item-type={helpInfo.itemType}
       draggable={!readOnly && node.isDraggable}
       onClickCapture={handleClickCapture}
       onContextMenu={handleContextMenu}

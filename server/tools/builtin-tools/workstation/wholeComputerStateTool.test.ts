@@ -6,6 +6,7 @@ import {
 } from '../../../utils/windowSessions';
 import { interpreterServerDefinition } from './index';
 import {
+  setWholeComputerStateAxElementsProviderForTest,
   setWholeComputerStateBrowserAccessPolicyProviderForTest,
   setWholeComputerStateBrowserPageElementProviderForTest,
   setWholeComputerStateBrowserStatusProviderForTest,
@@ -76,6 +77,7 @@ describe('whole computer state tool', () => {
     setWholeComputerStateBrowserStatusProviderForTest(null);
     setWholeComputerStateBrowserAccessPolicyProviderForTest(null);
     setWholeComputerStateBrowserPageElementProviderForTest(null);
+    setWholeComputerStateAxElementsProviderForTest(null);
   });
 
   test('is exposed through the Interpreter builtin server', () => {
@@ -680,5 +682,36 @@ describe('whole computer state tool', () => {
     expect(textFromResult(result)).toBe(
       'Failed to read Interpreter whole-computer state: max_windows must be a positive integer.',
     );
+  });
+
+  test('returns unified TryCUA ax_elements when app_for_ax_elements is requested', async () => {
+    setWholeComputerStateAxElementsProviderForTest(async (input) => ({
+      source: 'cua-driver',
+      target: { app: input.app, pid: 777, windowId: 888, title: 'Notes' },
+      coordinateSpace: 'screen_points',
+      region: null,
+      elements: [{
+        ref: 'element_index:4',
+        elementIndex: 4,
+        role: 'AXButton',
+        label: 'Submit',
+        actions: ['AXPress'],
+        bounds: { x: 100, y: 200, width: 80, height: 32 },
+        coordinateSpace: 'screen_points',
+        rawLine: '- [4] AXButton "Submit" bounds={x=100, y=200, width=80, height=32, coordinate_space=screen_points}',
+      }],
+    }));
+
+    const result = await wholeComputerStateGetTool.handler({
+      app_for_ax_elements: 'Notes',
+      ax_role: 'button',
+      max_ax_elements: 10,
+    });
+    const payload = JSON.parse(textFromResult(result));
+
+    expect(result.isError).toBe(false);
+    expect(payload.ax_elements?.source).toBe('cua-driver');
+    expect(payload.ax_elements?.elements[0]?.ref).toBe('element_index:4');
+    expect(payload.ax_elements?.elements[0]?.label).toBe('Submit');
   });
 });

@@ -99,7 +99,7 @@ export function Pill({
   inlineMarkerVariant = null,
   disableInitialContentAnimation = false,
   fixedShellSize = null,
-  primaryColor = '#2f7cff',
+  primaryColor = '#003bff',
 }: PillProps) {
   const contentKey = getContentKey(mode, inputState);
   const [acceptMenuOpen, setAcceptMenuOpen] = useState(false);

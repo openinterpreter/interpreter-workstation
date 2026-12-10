@@ -13,13 +13,6 @@ const apiMocks = vi.hoisted(() => ({
 
 const ipcMocks = vi.hoisted(() => ({
   showContextMenu: vi.fn(),
-  getNoteContext: vi.fn(async () => ({
-    workspacePath: '/workspace',
-    builtAt: 0,
-    noteCount: 0,
-    tagCount: 0,
-    note: null,
-  })),
   getReviewMarkdownEdits: vi.fn(async () => ({ enabled: true })),
   onReviewMarkdownEditsChanged: vi.fn(() => () => {}),
 }));
@@ -68,9 +61,6 @@ vi.mock('@/ipc', () => ({
     getReviewMarkdownEdits: ipcMocks.getReviewMarkdownEdits,
     onReviewMarkdownEditsChanged: ipcMocks.onReviewMarkdownEditsChanged,
   },
-  vault: {
-    getNoteContext: ipcMocks.getNoteContext,
-  },
 }));
 
 vi.mock('../remote/workstationConnection', () => ({
@@ -96,10 +86,6 @@ vi.mock('../hooks/useFileRefresh', () => ({
 
 vi.mock('../utils/feedback', () => ({
   openFeedbackPopover: vi.fn(),
-}));
-
-vi.mock('./MarkdownNoteContextCard', () => ({
-  MarkdownNoteContextCard: () => null,
 }));
 
 vi.mock('./TipTapViewer', () => ({
@@ -141,14 +127,12 @@ describe('MarkdownViewer', () => {
     connectionMocks.readOnly = false;
   });
 
-  test('renders markdown content without waiting for note context indexing', async () => {
+  test('renders markdown content immediately', async () => {
     apiMocks.readFile.mockResolvedValue({ content: '# Ready\n\nBody text' });
-    ipcMocks.getNoteContext.mockReturnValue(new Promise(() => {}));
 
     render(<MarkdownViewer filePath="/workspace/trunk.md" />);
 
     expect(await screen.findByTestId('markdown-content')).toHaveTextContent('Ready');
-    expect(ipcMocks.getNoteContext).toHaveBeenCalledWith({ filePath: '/workspace/trunk.md' });
   });
 
   test('opens very large markdown in raw mode before formatted parsing', async () => {
@@ -159,7 +143,6 @@ describe('MarkdownViewer', () => {
     const rawEditor = await screen.findByPlaceholderText('markdown.placeholder') as HTMLTextAreaElement;
     expect(rawEditor.value).toHaveLength(LARGE_MARKDOWN.length);
     expect(parserMocks.markdownToTiptap).not.toHaveBeenCalled();
-    expect(ipcMocks.getNoteContext).toHaveBeenCalledWith({ filePath: '/workspace/Full-Markdown.md' });
   });
 
   test('keeps unsaved large raw edits during a self-save refresh', async () => {
@@ -244,7 +227,7 @@ describe('MarkdownViewer', () => {
     expect(apiMocks.writeFile).not.toHaveBeenCalledWith('/workspace/second.md', editedMarkdown);
   });
 
-  test('renders markdown and frontmatter without editing controls in read-only mode', async () => {
+  test('renders markdown without editing controls or frontmatter cards in read-only mode', async () => {
     connectionMocks.readOnly = true;
     apiMocks.readFile.mockResolvedValue({
       content: '---\ntitle: Remote note\ntags:\n  - science\n---\n\n# Read only',
@@ -253,8 +236,7 @@ describe('MarkdownViewer', () => {
     render(<MarkdownViewer filePath="/workspace/remote-note.md" />);
 
     const document = await screen.findByTestId('markdown-content');
-    expect(screen.getByText('Remote note')).toBeInTheDocument();
-    expect(screen.getByText('science')).toBeInTheDocument();
+    expect(document).toHaveTextContent('Read only');
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /markdown\.bold/ })).not.toBeInTheDocument();
 

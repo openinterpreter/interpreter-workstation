@@ -54,7 +54,7 @@ function DropdownMenuContent({
           background:
             "color-mix(in srgb, var(--popover, var(--oa-bg-app, var(--background))) 92%, var(--muted, var(--oa-bg-subtle, var(--background))) 8%)",
           boxShadow:
-            "0 26px 56px -34px rgba(15, 23, 42, 0.24), 0 16px 28px -20px rgba(15, 23, 42, 0.16)",
+            "0 26px 56px -34px rgba(0, 0, 0, 0.24), 0 16px 28px -20px rgba(0, 0, 0, 0.16)",
           backdropFilter:
             "blur(18px) saturate(1.05)",
           ...style,
@@ -255,7 +255,7 @@ function DropdownMenuSubContent({
         background:
           "color-mix(in srgb, var(--popover, var(--oa-bg-app, var(--background))) 92%, var(--muted, var(--oa-bg-subtle, var(--background))) 8%)",
         boxShadow:
-          "0 26px 56px -34px rgba(15, 23, 42, 0.24), 0 16px 28px -20px rgba(15, 23, 42, 0.16)",
+          "0 26px 56px -34px rgba(0, 0, 0, 0.24), 0 16px 28px -20px rgba(0, 0, 0, 0.16)",
         backdropFilter:
           "blur(18px) saturate(1.05)",
         ...style,

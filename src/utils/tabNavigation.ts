@@ -121,6 +121,12 @@ export function resolveActiveTabTarget(
   };
 }
 
+export function getRightSidebarTabIds(
+  state: Pick<LayoutState, 'sidebarPane'>,
+): string[] {
+  return state.sidebarPane?.tabIds ?? [];
+}
+
 export function findTabNavigationEntry(
   state: Pick<LayoutState, 'tree' | 'sidebarPane'>,
   tabId: string,

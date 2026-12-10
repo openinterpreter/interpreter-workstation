@@ -14,7 +14,6 @@
  */
 
 import { useEffect } from 'react';
-import { tr } from '../i18n';
 import type {
   AgentTabCreateRequestedEvent,
   AgentTabGetPendingResponse,
@@ -25,7 +24,7 @@ import {
   findTabByPath,
   findTabByBrowserId,
 } from '../utils/layoutHelpers';
-import { findTabNavigationEntry, getOrderedTabEntries, resolveActiveTabTarget } from '../utils/tabNavigation';
+import { findTabNavigationEntry, getOrderedTabEntries, getRightSidebarTabIds, resolveActiveTabTarget } from '../utils/tabNavigation';
 import {
   files as filesIpc,
   browser as browserIpc,
@@ -38,6 +37,7 @@ import {
   signalRendererReady,
 } from '@/ipc';
 import { focusComposer } from '../../agent/utils/focusComposer';
+import { dispatchRightPanelTab } from '../components/RightPanel';
 import { trackShortcutInvoked } from '../utils/telemetry';
 
 interface UseLayoutIpcListenersArgs {
@@ -51,6 +51,8 @@ interface UseLayoutIpcListenersArgs {
   setActiveTab: (tabId: string) => void;
   openNewTab: (paneId?: string) => void;
   openSettings: () => void;
+  openInterface: (projectPath: string, label?: string) => string;
+  setFullscreenArtifactTabId: (tabId: string | null) => void;
   openAgentSessionTab: (options: {
     agentId?: string;
     label?: string;
@@ -106,8 +108,10 @@ export function useLayoutIpcListeners({
   setActiveTab,
   openNewTab,
   openSettings,
+  openInterface,
+  setFullscreenArtifactTabId,
   openAgentSessionTab,
-  splitPaneAction,
+  splitPaneAction: _splitPaneAction,
   openBrowserRef,
   closeTabByBrowserIdRef,
   toggleLeftSidebar,
@@ -157,22 +161,52 @@ export function useLayoutIpcListeners({
       setActiveTab(tabId);
     };
 
-    // CMD+W: Close active tab
+    const activateSidebarTabById = (tabId: string) => {
+      setRightSidebarOpen(true);
+      dispatchRightPanelTab('viewer');
+      setSidebarActiveTab(tabId);
+      setActiveTabRegion('sidebar');
+    };
+
+    // CMD+W: Close center utility views when active in main, otherwise close right-sidebar tab first
     unsubs.push(tabsIpc.onClose(() => {
       trackShortcutInvoked({ shortcut: 'CmdOrCtrl+W', action: 'close_tab', source: 'menu' });
-      const activeTarget = resolveActiveTabTarget(stateRef.current);
+      const s = stateRef.current;
+      const activeTarget = resolveActiveTabTarget(s);
+      const activeTab = activeTarget.activeTabId ? s.tabs[activeTarget.activeTabId] : undefined;
+      if (
+        s.activeTabRegion === 'main'
+        && activeTab
+        && (activeTab.type === 'settings' || activeTab.type === 'scheduled' || activeTab.type === 'plugins')
+      ) {
+        closeTab(activeTab.id);
+        return;
+      }
+      if (s.rightSidebar.isOpen && s.sidebarPane?.activeTabId) {
+        closeTab(s.sidebarPane.activeTabId);
+        return;
+      }
       if (activeTarget.activeTabId) closeTab(activeTarget.activeTabId);
     }));
 
-    // CMD+T: New tab
+    // CMD+T: New chat session
     unsubs.push(tabsIpc.onNew(() => {
       trackShortcutInvoked({ shortcut: 'CmdOrCtrl+T', action: 'new_tab', source: 'menu' });
       openNewTab();
     }));
 
-    // CMD+Shift+]: Next tab
+    // CMD+Shift+]: Next Right Sidebar tab when present, otherwise ordered fallback
     unsubs.push(tabsIpc.onNext(() => {
       trackShortcutInvoked({ shortcut: 'CmdOrCtrl+Shift+]', action: 'next_tab', source: 'menu' });
+      const sidebarTabIds = getRightSidebarTabIds(stateRef.current);
+      if (sidebarTabIds.length > 0) {
+        const activeId = stateRef.current.sidebarPane?.activeTabId ?? sidebarTabIds[0];
+        const currentIndex = sidebarTabIds.indexOf(activeId);
+        const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % sidebarTabIds.length;
+        activateSidebarTabById(sidebarTabIds[nextIndex]);
+        return;
+      }
+
       const orderedTabs = getOrderedTabEntries(stateRef.current);
       if (orderedTabs.length === 0) return;
 
@@ -182,9 +216,18 @@ export function useLayoutIpcListeners({
       activateTabById(orderedTabs[nextIndex].tabId);
     }));
 
-    // CMD+Shift+[: Previous tab
+    // CMD+Shift+[: Previous Right Sidebar tab when present, otherwise ordered fallback
     unsubs.push(tabsIpc.onPrevious(() => {
       trackShortcutInvoked({ shortcut: 'CmdOrCtrl+Shift+[', action: 'previous_tab', source: 'menu' });
+      const sidebarTabIds = getRightSidebarTabIds(stateRef.current);
+      if (sidebarTabIds.length > 0) {
+        const activeId = stateRef.current.sidebarPane?.activeTabId ?? sidebarTabIds[0];
+        const currentIndex = sidebarTabIds.indexOf(activeId);
+        const previousIndex = currentIndex <= 0 ? sidebarTabIds.length - 1 : currentIndex - 1;
+        activateSidebarTabById(sidebarTabIds[previousIndex]);
+        return;
+      }
+
       const orderedTabs = getOrderedTabEntries(stateRef.current);
       if (orderedTabs.length === 0) return;
 
@@ -194,9 +237,18 @@ export function useLayoutIpcListeners({
       activateTabById(orderedTabs[previousIndex].tabId);
     }));
 
-    // CMD+1-9: Go to specific tab across the combined main + sidebar tab order
+    // CMD+1-9: Go to specific Right Sidebar tab when present, otherwise ordered fallback
     unsubs.push(tabsIpc.onGoTo((index: number) => {
       trackShortcutInvoked({ shortcut: `CmdOrCtrl+${index + 1}`, action: 'go_to_tab', source: 'menu' });
+      const sidebarTabIds = getRightSidebarTabIds(stateRef.current);
+      if (sidebarTabIds.length > 0) {
+        const targetIndex = index === -1 ? sidebarTabIds.length - 1 : index;
+        if (targetIndex >= 0 && targetIndex < sidebarTabIds.length) {
+          activateSidebarTabById(sidebarTabIds[targetIndex]);
+        }
+        return;
+      }
+
       const orderedTabs = getOrderedTabEntries(stateRef.current);
       if (orderedTabs.length === 0) return;
 
@@ -217,7 +269,7 @@ export function useLayoutIpcListeners({
     setSidebarActiveTab,
   ]);
 
-  // Quick Actions: CMD+K (Quick Open), CMD+E (Toggle Explorer), CMD+L (Toggle Agent), CMD+N (New Agent), CMD+Shift+I (Open Inbox)
+  // Quick Actions: CMD+K (Quick Open), CMD+E (Toggle Files Panel), CMD+L (Toggle Right Panel), CMD+N (New Agent), CMD+Shift+I (Open Inbox)
   useEffect(() => {
     const unsubscribe = quickActionsIpc.onQuickOpen(() => {
       trackShortcutInvoked({ shortcut: 'CmdOrCtrl+K', action: 'quick_open', source: 'menu' });
@@ -225,38 +277,32 @@ export function useLayoutIpcListeners({
       const explorerSearch = document.querySelector('[data-explorer-search="true"]');
       const isSearchFocused = explorerSearch && document.activeElement === explorerSearch;
 
-      if (s.leftSidebar.isOpen && isSearchFocused) {
-        setLeftSidebarOpen(false);
-      } else if (s.leftSidebar.isOpen) {
-        setLeftSidebarTab('explorer');
-        window.dispatchEvent(new CustomEvent('focus-explorer-search'));
+      if (s.rightSidebar.isOpen && isSearchFocused) {
+        setRightSidebarOpen(false);
       } else {
-        setLeftSidebarOpen(true);
-        setLeftSidebarTab('explorer');
+        dispatchRightPanelTab('files');
+        setRightSidebarOpen(true);
         window.dispatchEvent(new CustomEvent('focus-explorer-search'));
       }
     });
     return unsubscribe;
-  }, [stateRef, setLeftSidebarOpen, setLeftSidebarTab]);
+  }, [stateRef, setRightSidebarOpen]);
 
-  // NOTE(victor): Only close if already showing the explorer tab. If the sidebar is open
-  // on a different tab (e.g. inbox), switch to explorer instead of closing -- closing would
-  // force a double-press to reach the intended view, which feels broken.
   useEffect(() => {
     const unsubscribe = quickActionsIpc.onToggleExplorer(() => {
       trackShortcutInvoked({ shortcut: 'CmdOrCtrl+E', action: 'toggle_explorer', source: 'menu' });
       const s = stateRef.current;
-      if (s.leftSidebar.isOpen && s.leftSidebar.activeTab === 'explorer') {
-        setLeftSidebarOpen(false);
+      if (s.rightSidebar.isOpen) {
+        setRightSidebarOpen(false);
       } else {
-        setLeftSidebarOpen(true);
-        setLeftSidebarTab('explorer');
+        dispatchRightPanelTab('files');
+        setRightSidebarOpen(true);
       }
     });
     return unsubscribe;
-  }, [stateRef, setLeftSidebarOpen, setLeftSidebarTab]);
+  }, [stateRef, setRightSidebarOpen]);
 
-  // The right sidebar only hosts pinned agents, so the shortcut is a plain toggle.
+  // Toggle Right Sidebar (CmdOrCtrl+L): show existing tabs or New Tab start page when opening.
   useEffect(() => {
     const unsubscribe = quickActionsIpc.onFocusAgent(() => {
       trackShortcutInvoked({ shortcut: 'CmdOrCtrl+L', action: 'focus_agent', source: 'menu' });
@@ -266,7 +312,10 @@ export function useLayoutIpcListeners({
       } else {
         setRightSidebarOpen(true);
         if ((s.sidebarPane?.tabIds.length ?? 0) > 0) {
+          dispatchRightPanelTab('viewer');
           setActiveTabRegion('sidebar');
+        } else {
+          dispatchRightPanelTab('new-tab');
         }
         focusComposer();
       }
@@ -317,32 +366,17 @@ export function useLayoutIpcListeners({
     return () => window.removeEventListener('pane:file-drop', handler as EventListener);
   }, [openFile]);
 
-  // Pane file split events (file dropped on edge of a pane → open in new split)
+  // Pane file split events (route dropped files directly into the Right Sidebar)
   useEffect(() => {
-    const directionMap: Record<string, 'horizontal' | 'vertical'> = {
-      left: 'horizontal', right: 'horizontal', top: 'vertical', bottom: 'vertical',
-    };
-    const positionMap: Record<string, 'before' | 'after'> = {
-      left: 'before', right: 'after', top: 'before', bottom: 'after',
-    };
-
     const handler = (e: CustomEvent) => {
-      const { filePath, paneId, zone } = e.detail;
-      if (!filePath || !paneId || !zone) return;
-
-      const direction = directionMap[zone];
-      const position = positionMap[zone];
-      if (!direction || !position) return;
-
-      // Split the pane first, then open the file in the new pane
-      const newPaneId = splitPaneAction(paneId, direction, position);
-      if (newPaneId) {
-        openFile(filePath, newPaneId);
+      const { filePath } = e.detail;
+      if (filePath) {
+        openFile(filePath);
       }
     };
     window.addEventListener('pane:file-split', handler as EventListener);
     return () => window.removeEventListener('pane:file-split', handler as EventListener);
-  }, [openFile, splitPaneAction]);
+  }, [openFile]);
 
   // Workstation control IPC
   useEffect(() => {
@@ -397,8 +431,24 @@ export function useLayoutIpcListeners({
       }
     }));
 
+    if (typeof workstationIpc.onOpenInterface === 'function') {
+      unsubs.push(workstationIpc.onOpenInterface((event: { projectPath: string; label?: string; fullscreen?: boolean }) => {
+        if (!event.projectPath) return;
+        const tabId = openInterface(event.projectPath, event.label);
+        if (event.fullscreen && tabId) {
+          setFullscreenArtifactTabId(tabId);
+        }
+      }));
+    }
+
+    if (typeof workstationIpc.onSetFullscreenArtifact === 'function') {
+      unsubs.push(workstationIpc.onSetFullscreenArtifact((event: { tabId: string | null }) => {
+        setFullscreenArtifactTabId(event.tabId ?? null);
+      }));
+    }
+
     return () => unsubs.forEach(u => u());
-  }, [stateRef, openFile, openNewTab, openBrowserRef, closeTab, setActiveTab, toggleLeftSidebar, toggleRightSidebar, setLeftSidebarOpen, setRightSidebarOpen]);
+  }, [stateRef, openFile, openNewTab, openInterface, setFullscreenArtifactTabId, openBrowserRef, closeTab, setActiveTab, toggleLeftSidebar, toggleRightSidebar, setLeftSidebarOpen, setRightSidebarOpen]);
 
   useEffect(() => {
     let disposed = false;
@@ -527,21 +577,10 @@ export function useLayoutIpcListeners({
       });
     };
 
-    const handleHelpPanelSend = (event: Event) => {
-      const { message } = (event as CustomEvent<{ message: string }>).detail;
-      openAgentSessionTab({
-        label: message.slice(0, 30) || tr('common.newAgent'),
-        requestId: `help-panel-${Date.now()}`,
-        initialMessage: message,
-      });
-    };
-
     window.addEventListener('conversation-history:open', handleOpenConversation as EventListener);
-    window.addEventListener('help-panel:send-to-agent', handleHelpPanelSend as EventListener);
 
     return () => {
       window.removeEventListener('conversation-history:open', handleOpenConversation as EventListener);
-      window.removeEventListener('help-panel:send-to-agent', handleHelpPanelSend as EventListener);
     };
   }, [openAgentSessionTab, setActiveTab, stateRef]);
 

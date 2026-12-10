@@ -9,7 +9,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { useTranslation } from 'react-i18next';
 import { LogOut, PanelLeft, PanelRight } from 'lucide-react';
 import { useLayout } from '../../hooks/useLayout';
-import { detectNoteWorkspaces, getDetectedNoteWorkspaces, getWorkspace, getRecentWorkspaces, type RecentWorkspaceFolder, type DetectedNoteWorkspace } from '../../api';
+import { getWorkspace, getRecentWorkspaces, type RecentWorkspaceFolder } from '../../api';
 import { TooltipButton } from '../ui/tooltip-button';
 import { KeyboardShortcutHint } from '../ui/keyboard-shortcut-hint';
 import { ContextMenu } from '../ContextMenu';
@@ -48,8 +48,6 @@ export function CustomTitleBar() {
   const [workspacePath, setWorkspacePath] = useState<string | null>(null);
   const [workspaceMenuPos, setWorkspaceMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [recentFolders, setRecentFolders] = useState<RecentWorkspaceFolder[]>([]);
-  const [noteWorkspaces, setNoteWorkspaces] = useState<DetectedNoteWorkspace[]>([]);
-  const [isScanningNoteWorkspaces, setIsScanningNoteWorkspaces] = useState(false);
   const [_isFullScreen, setIsFullScreen] = useState(false);
   const { isCommandHeld, activatedKey } = useCommandOverlay();
   const pendingApprovalsByAgent = usePendingApprovalsByAgent();
@@ -198,26 +196,9 @@ export function CustomTitleBar() {
   const handleWorkspaceContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     if (readOnlyWorkstation) return;
-    // Load persisted picker data only. Neither request probes the filesystem.
+    // Load persisted picker data only. Does not probe the filesystem.
     getRecentWorkspaces().then((data) => setRecentFolders(data.folders)).catch(() => {});
-    getDetectedNoteWorkspaces().then((data) => setNoteWorkspaces(data.workspaces)).catch(() => {});
     setWorkspaceMenuPos({ x: e.clientX, y: e.clientY });
-  };
-
-  const handleScanNoteWorkspaces = async () => {
-    const reopenAt = workspaceMenuPos;
-    setIsScanningNoteWorkspaces(true);
-    try {
-      const data = await detectNoteWorkspaces();
-      setNoteWorkspaces(data.workspaces);
-      if (reopenAt) {
-        setWorkspaceMenuPos(reopenAt);
-      }
-    } catch (err) {
-      console.error('[CustomTitleBar] Failed to scan for note workspaces:', err);
-    } finally {
-      setIsScanningNoteWorkspaces(false);
-    }
   };
 
   const switchWorkspaceTo = async (path: string) => {
@@ -338,7 +319,6 @@ export function CustomTitleBar() {
   const workspaceMenuItems = buildWorkspacePickerMenuItems({
     workspacePath,
     recentFolders,
-    noteWorkspaces,
     revealWorkspaceLabel,
     openFolderShortcut: openFolderShortcutLabel,
     onRevealWorkspace: (path) => {
@@ -350,10 +330,6 @@ export function CustomTitleBar() {
     onSelectWorkspace: (path) => {
       void switchWorkspaceTo(path);
     },
-    onScanNoteWorkspaces: () => {
-      void handleScanNoteWorkspaces();
-    },
-    isScanningNoteWorkspaces,
     includeNativeFileManagerActions: canUseNativeFileManager,
   });
 
@@ -376,11 +352,9 @@ export function CustomTitleBar() {
         : { paddingLeft: 'var(--unit-padding)', paddingRight: 'calc(var(--unit-padding) + 138px)' }
       : { paddingLeft: 'var(--unit-padding)', paddingRight: 'var(--unit-padding)' };
   const shellButtonClassName = cn(
-    'oa-hover-chip titlebar-button min-w-[34px] border border-transparent bg-transparent text-[#5f6673] shadow-none transition-colors duration-150',
-    'hover:text-[#202123]',
-    'data-[active=true]:text-[#202123]',
-    'dark:text-[#bdbdbd] dark:hover:text-[#f5f5f5]',
-    'dark:data-[active=true]:text-[#f5f5f5]',
+    'oa-hover-chip titlebar-button min-w-[34px] border border-transparent bg-transparent text-muted-foreground shadow-none transition-colors duration-150',
+    'hover:text-foreground',
+    'data-[active=true]:text-foreground',
   );
 
   return (
@@ -430,7 +404,7 @@ export function CustomTitleBar() {
               <button
                 key={menu.id}
                 type="button"
-                className="titlebar-button rounded-sm px-1 text-[#202123] hover:bg-hover dark:text-[#f5f5f5]"
+                className="titlebar-button rounded-sm px-1 text-foreground hover:bg-hover"
                 onClick={() => void handleWindowsTitleMenu(menu.id)}
               >
                 {menu.label}
@@ -455,8 +429,8 @@ export function CustomTitleBar() {
             onClick={handleRightSidebarClick}
             onContextMenu={handleAgentContextMenu}
             data-testid={CHAT_BUTTON_ID}
-            tooltip={rightSidebarOpen ? t('help.sidebar.agent.closeTitle') : t('help.sidebar.agent.openTitle')}
-            helpDescription={t('help.sidebar.agent.description')}
+            tooltip={rightSidebarOpen ? 'Hide workspace panel' : 'Workspace panel (Files & Browser)'}
+            helpDescription="Toggle the workspace panel (Files, opened documents & Browser)"
             shortcut={agentShortcutLabel}
             tooltipSide="bottom"
             className={cn('relative', shellButtonClassName)}

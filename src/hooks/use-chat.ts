@@ -1351,7 +1351,10 @@ export function useChat(
       return;
     }
 
-    if (messages.length > 0 && threadId === initialThreadId) {
+    if (
+      (messages.length > 0 || sendInFlightRef.current)
+      && (threadId === initialThreadId || stateRef.current.threadId === initialThreadId)
+    ) {
       setThreadId(initialThreadId);
       setHistoryLoaded(true);
       return;

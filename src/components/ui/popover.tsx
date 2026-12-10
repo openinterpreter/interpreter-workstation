@@ -45,7 +45,7 @@ function PopoverContent({
           background:
             "color-mix(in srgb, var(--popover, var(--oa-bg-app, var(--background))) 92%, var(--muted, var(--oa-bg-subtle, var(--background))) 8%)",
           boxShadow:
-            "0 30px 70px -38px rgba(15, 23, 42, 0.28), 0 18px 32px -24px rgba(15, 23, 42, 0.18)",
+            "0 30px 70px -38px rgba(0, 0, 0, 0.28), 0 18px 32px -24px rgba(0, 0, 0, 0.18)",
           backdropFilter:
             "blur(18px) saturate(1.05)",
           ...style,

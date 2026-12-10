@@ -11,7 +11,7 @@ import { workstationService } from '../../../../electron/services/workstation';
 export const getContextTool: BuiltinToolDefinition = {
   name: 'interpreter_get_context',
   description:
-    'Get the full Interpreter context including all open tabs (files, browsers, emails), current selection, workspace path, and sidebar states. Use this to understand what the user is currently working on.',
+    'Get the full Interpreter context including open tabs (files, browsers, emails, interactive interface artifacts, computer-use captures), current selection, workspace path, sidebar states, Right Panel state, and active fullscreen artifact state. Use this to understand what the user is currently viewing and interacting with.',
   inputSchema: {
     type: 'object',
     properties: {},

@@ -8,51 +8,37 @@ vi.mock('@/ipc', () => ({
 import { buildWorkspacePickerMenuItems } from './workspacePickerMenu';
 
 function buildMenu(options?: {
-  noteWorkspaces?: Array<{
+  recentFolders?: Array<{
     path: string;
     name: string;
-    source: 'obsidian';
+    lastOpened: number;
   }>;
-  onScanNoteWorkspaces?: () => void;
   includeNativeFileManagerActions?: boolean;
 }) {
   return buildWorkspacePickerMenuItems({
     workspacePath: '/Users/test/project',
-    recentFolders: [],
-    noteWorkspaces: options?.noteWorkspaces ?? [],
+    recentFolders: options?.recentFolders ?? [],
     revealWorkspaceLabel: 'Reveal in Finder',
     onRevealWorkspace: vi.fn(),
     onOpenFolder: vi.fn(),
     onSelectWorkspace: vi.fn(),
-    onScanNoteWorkspaces: options?.onScanNoteWorkspaces,
     includeNativeFileManagerActions: options?.includeNativeFileManagerActions,
   });
 }
 
 describe('workspace picker menu', () => {
-  test('offers an explicit scan without starting it while the menu is built', () => {
-    const onScanNoteWorkspaces = vi.fn();
-    const items = buildMenu({ onScanNoteWorkspaces });
-
-    expect(onScanNoteWorkspaces).not.toHaveBeenCalled();
-    const scanItem = items.find((item) => item.label === 'Scan for note workspaces…');
-    expect(scanItem).toBeDefined();
-
-    scanItem?.onClick?.();
-    expect(onScanNoteWorkspaces).toHaveBeenCalledTimes(1);
-  });
-
-  test('labels the explicit action as a rescan after saved results exist', () => {
+  test('lists recent workspace folders without note-workspace scanning items', () => {
     const items = buildMenu({
-      noteWorkspaces: [{
+      recentFolders: [{
         path: '/Users/test/Notes',
         name: 'Notes',
-        source: 'obsidian',
+        lastOpened: 100,
       }],
-      onScanNoteWorkspaces: vi.fn(),
     });
 
-    expect(items.some((item) => item.label === 'Rescan for note workspaces…')).toBe(true);
+    expect(items.some((item) => item.label === 'Notes')).toBe(true);
+    expect(items.some((item) => /note workspace/i.test(item.label))).toBe(false);
+    expect(items.some((item) => item.label === 'Open folder...')).toBe(true);
   });
 
   test('omits display-device file-manager actions for a remote browser host', () => {

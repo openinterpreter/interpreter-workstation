@@ -144,6 +144,7 @@ import {
 import {
   ensureOpenAIOAuthAccountReady,
   resolveCodexProfileForStreamRequest,
+  resolveCodexProfileFromModelConfig,
   resolveAgentModelConfigForStreamRequest,
   runCodexAgentTurn,
 } from '../utils/codexRuntime';
@@ -520,6 +521,80 @@ router.post('/threads/:threadId/wake-events/:sourceId/:eventId/hold-historical',
   } catch (error) {
     return res.status(409).json({ error: 'Historical native custody cannot support a no-replay hold.',
       code: error instanceof HistoricalHoldConflict ? error.code : 'INSPECTION_UNAVAILABLE' });
+  }
+});
+
+router.get('/wake-sources/schedules', async (req: Request, res: Response) => {
+  try {
+    await readyWakeSources();
+    res.json({
+      schedules: wakeSources.listAllSchedules({
+        includeCancelled: req.query.includeCancelled === '1',
+      }),
+    });
+  } catch {
+    res.status(503).json({ error: 'Wake sources unavailable.' });
+  }
+});
+
+router.post('/wake-sources/schedules', async (req: Request, res: Response) => {
+  if (!wakeMutationAllowed(req)) {
+    return res.status(403).json({ error: 'Local same-origin request required.' });
+  }
+  try {
+    await readyWakeSources();
+  } catch {
+    return res.status(503).json({ error: 'Wake sources unavailable.' });
+  }
+
+  const body = isRecord(req.body) ? req.body : {};
+  const rawThreadId = typeof body.threadId === 'string' && body.threadId.trim()
+    ? body.threadId.trim()
+    : undefined;
+  let threadId = rawThreadId;
+
+  if (threadId) {
+    const thread = await readInputThread(threadId);
+    if ('error' in thread) {
+      return res.status(thread.error.status).json({ error: thread.error.message });
+    }
+  } else {
+    try {
+      const modelConfig = await resolveAgentModelConfig();
+      const profile = resolveCodexProfileFromModelConfig(modelConfig);
+      const workspace = getCurrentWorkspace() ?? undefined;
+      threadId = await getCodexService().createThread({
+        model: modelConfig.modelId || profile.model || '',
+        modelProvider: profile.modelProvider ?? null,
+        cwd: workspace,
+      });
+    } catch (error) {
+      return res.status(503).json({
+        error: error instanceof Error ? error.message : 'Unable to start a thread for this schedule.',
+      });
+    }
+  }
+
+  try {
+    const scheduleId = typeof body.id === 'string' && isWakeId(body.id) ? body.id : randomUUID();
+    const source = await wakeSources.put({
+      id: scheduleId,
+      threadId,
+      kind: 'schedule',
+      message: typeof body.message === 'string' ? body.message : '',
+      ...(typeof body.dailyAt === 'string'
+        ? {
+            dailyAt: body.dailyAt,
+            ...(typeof body.timeZone === 'string' ? { timeZone: body.timeZone } : {}),
+          }
+        : {
+            ...(typeof body.at === 'string' ? { at: body.at } : {}),
+            ...(typeof body.everyMs === 'number' ? { everyMs: body.everyMs } : {}),
+          }),
+    });
+    res.status(201).json({ source, threadId });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid schedule.' });
   }
 });
 

@@ -12,10 +12,6 @@ const ipcMocks = vi.hoisted(() => ({
   pathBasename: vi.fn((inputPath: string) => inputPath.split(/[\\/]/).pop() ?? inputPath),
 }));
 
-const apiMocks = vi.hoisted(() => ({
-  detectNoteWorkspaces: vi.fn(),
-}));
-
 vi.mock('@/ipc', () => ({
   workspace: {
     createSample: ipcMocks.workspaceCreateSample,
@@ -23,10 +19,6 @@ vi.mock('@/ipc', () => ({
   },
   openFolderDialog: ipcMocks.openFolderDialog,
   pathBasename: ipcMocks.pathBasename,
-}));
-
-vi.mock('../../../api', () => ({
-  detectNoteWorkspaces: apiMocks.detectNoteWorkspaces,
 }));
 
 function createDeferred<T>() {
@@ -84,7 +76,6 @@ describe('WorkspaceChoiceScreen', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    apiMocks.detectNoteWorkspaces.mockResolvedValue({ workspaces: [] });
     ipcMocks.workspaceCreateSample.mockResolvedValue({ success: true, workspacePath: '/sample-workspace' });
     ipcMocks.workspaceSet.mockResolvedValue({ success: true });
     ipcMocks.openFolderDialog.mockResolvedValue({ canceled: true, filePaths: [] });
@@ -117,38 +108,20 @@ describe('WorkspaceChoiceScreen', () => {
     });
   });
 
-  test('only scans for detected workspaces after the user asks', async () => {
-    const user = userEvent.setup();
-    apiMocks.detectNoteWorkspaces.mockResolvedValue({
-      workspaces: [{ name: 'Personal Notes', path: '/notes', source: 'obsidian' }],
-    });
-
+  test('does not offer note-workspace or obsidian vault scanning', () => {
     renderWorkspaceChoiceScreen();
 
-    expect(apiMocks.detectNoteWorkspaces).not.toHaveBeenCalled();
-    expect(screen.queryByText('Personal Notes')).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: /scan computer/i }));
-
-    expect(apiMocks.detectNoteWorkspaces).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText('Personal Notes')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /scan/i })).not.toBeInTheDocument();
   });
 
   test('prevents duplicate workspace switches while activation is pending', async () => {
     const user = userEvent.setup();
     const setWorkspaceDeferred = createDeferred<{ success: boolean }>();
-    apiMocks.detectNoteWorkspaces.mockResolvedValue({
-      workspaces: [{ name: 'Personal Notes', path: '/notes', source: 'obsidian' }],
-    });
+    ipcMocks.openFolderDialog.mockResolvedValue({ canceled: false, filePaths: ['/notes'] });
     ipcMocks.workspaceSet.mockReturnValue(setWorkspaceDeferred.promise);
     const { onFinish } = renderWorkspaceChoiceScreen();
 
-    await user.click(screen.getByRole('button', { name: /scan computer/i }));
-
-    const detectedWorkspaceCard = (await screen.findByText('Personal Notes')).closest('button');
-    expect(detectedWorkspaceCard).not.toBeNull();
-
-    await user.click(detectedWorkspaceCard as HTMLButtonElement);
+    await user.click(screen.getByRole('radio', { name: /choose a folder/i }));
 
     const continueButton = await screen.findByTestId('workspace-choice-continue');
     await user.click(continueButton);

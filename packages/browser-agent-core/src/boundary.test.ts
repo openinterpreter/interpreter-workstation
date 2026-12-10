@@ -32,7 +32,7 @@ test('desktop root and external source do not import Pi or depend on browser age
         file.split('/').some(part => ['node_modules', 'dist', 'dist-electron', 'build', 'out', '.git'].includes(part)) ||
         !/\.[cm]?[jt]sx?$/.test(file)) continue;
     const filename = path.join(root, file);
-    if (!statSync(filename).isFile()) continue;
+    if (!statSync(filename, { throwIfNoEntry: false })?.isFile()) continue;
     if (forbiddenImport.test(readFileSync(filename, 'utf8'))) violations.push(file);
   }
   expect(violations).toEqual([]);

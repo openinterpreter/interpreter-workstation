@@ -191,26 +191,6 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     },
   },
 
-  // ========== Vault ==========
-  vault: {
-    getSnapshot: async () => {
-      const { getSnapshot } = await import('../handlers/vault');
-      return getSnapshot();
-    },
-    getNoteContext: async ([request]: [{ filePath: string }]) => {
-      const { getNoteContext } = await import('../handlers/vault');
-      return getNoteContext(request.filePath);
-    },
-    getTags: async ([request]: [{ limit?: number }?]) => {
-      const { getTags } = await import('../handlers/vault');
-      return getTags(request?.limit);
-    },
-    searchNotes: async ([request]: [{ query: string; limit?: number }]) => {
-      const { searchNotes } = await import('../handlers/vault');
-      return searchNotes(request.query, request.limit);
-    },
-  },
-
   // ========== Settings ==========
   settings: {
     get: async () => {
@@ -780,7 +760,7 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { copyPath } = await import('../handlers/files');
       return copyPath(filePath);
     },
-    create: async ([type, workspacePath]: ['note' | 'document' | 'spreadsheet' | 'slides' | 'automation' | 'remotion' | 'movie', string]) => {
+    create: async ([type, workspacePath]: ['note' | 'document' | 'spreadsheet' | 'slides' | 'remotion' | 'movie', string]) => {
       const { createWorkspaceFile } = await import('../handlers/workspaceFiles');
       return createWorkspaceFile(type, workspacePath);
     },

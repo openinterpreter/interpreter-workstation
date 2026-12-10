@@ -17,29 +17,26 @@ vi.mock('./FileSystemProxy', () => ({
 }));
 
 describe('FileSearchResults', () => {
-  test('renders note-first matches and deduplicates matching file entries', () => {
+  test('renders matching workspace files and content matches', () => {
     render(
       <FileSearchResults
         query="alpha"
         onSelect={() => {}}
-        noteMatches={[
+        contentMatches={[
           {
-            path: '/workspace/alpha.md',
-            title: 'Alpha Note',
-            relativePath: 'alpha.md',
-            aliases: ['Alpha'],
-            tags: ['research'],
-            score: 99,
+            path: '/workspace/notes.md',
+            line: 12,
+            column: 3,
+            text: 'See alpha details here',
           },
         ]}
-        onSelectNoteMatch={() => {}}
+        onSelectContentMatch={() => {}}
       />,
     );
 
-    expect(screen.getByText('Notes')).toBeVisible();
-    expect(screen.getByText('Alpha Note')).toBeVisible();
-    expect(screen.queryByText('file-proxy-Alpha.md')).not.toBeInTheDocument();
+    expect(screen.getByText('file-proxy-Alpha.md')).toBeVisible();
     expect(screen.getByText('file-proxy-Other.md')).toBeVisible();
+    expect(screen.getByText('notes.md')).toBeVisible();
   });
 
   test('marks the active result row with the rounded search selection treatment', () => {
@@ -47,20 +44,9 @@ describe('FileSearchResults', () => {
       <FileSearchResults
         query="alpha"
         onSelect={() => {}}
-        noteMatches={[
-          {
-            path: '/workspace/alpha.md',
-            title: 'Alpha Note',
-            relativePath: 'alpha.md',
-            aliases: ['Alpha'],
-            tags: ['research'],
-            score: 99,
-          },
-        ]}
-        onSelectNoteMatch={() => {}}
       />,
     );
 
-    expect(screen.getByText('Alpha Note').closest('[data-selected="true"]')).toHaveClass('file-search-result-row');
+    expect(screen.getByText('file-proxy-Alpha.md').closest('[data-selected="true"]')).toHaveClass('file-search-result-row');
   });
 });

@@ -13,12 +13,6 @@ import { thumbnailService, type ThumbnailResult } from '../thumbnailService';
 import { detectRunnableProject } from '../utils/runnableProjects';
 import { normalizeFileUrlPathname } from '../utils/fileUrlPathname';
 import { getCurrentWorkspace } from '../utils/workspace';
-import {
-  applyPreparedVaultRename,
-  invalidateVaultIndex,
-  type PreparedVaultRename,
-  prepareVaultRename,
-} from '../utils/vaultIndex';
 import type { FolderTreeNode } from '../../shared/types/folder';
 
 // Detect if we're running in Electron
@@ -50,11 +44,6 @@ function isWindowsDriveAbsolutePath(filePath: string): boolean {
 // File Operations
 // ============================================================================
 
-function isWithinWorkspace(workspacePath: string, candidatePath: string): boolean {
-  const relativePath = path.relative(workspacePath, candidatePath);
-  return relativePath !== '' && !relativePath.startsWith('..') && !path.isAbsolute(relativePath);
-}
-
 async function pathEntryExists(filePath: string): Promise<boolean> {
   return fs.lstat(filePath).then(() => true, () => false);
 }
@@ -62,30 +51,9 @@ async function pathEntryExists(filePath: string): Promise<boolean> {
 export async function moveFile(
   sourcePath: string,
   destPath: string,
-  options?: {
-    updateReferences?: boolean;
-    preparedRename?: PreparedVaultRename | null;
-  },
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const workspacePath = getCurrentWorkspace();
-    // lstat: a symlink source moves as the link itself.
-    const sourceStats = await fs.lstat(sourcePath);
-    const updateReferences = options?.updateReferences !== false;
-    const shouldPropagateVaultRename = Boolean(
-      updateReferences
-      && workspacePath
-      && sourceStats.isFile()
-      && isWithinWorkspace(workspacePath, sourcePath)
-      && isWithinWorkspace(workspacePath, destPath),
-    );
-    const preparedRename = shouldPropagateVaultRename
-      ? (options?.preparedRename ?? await prepareVaultRename(sourcePath, workspacePath))
-      : null;
-
     await fs.rename(sourcePath, destPath);
-    await applyPreparedVaultRename(preparedRename, destPath);
-    invalidateVaultIndex(workspacePath);
     return { success: true };
   } catch (error: any) {
     return { success: false, error: error.message };
@@ -95,22 +63,11 @@ export async function moveFile(
 export async function renameFile(
   filePath: string,
   newName: string,
-  options?: {
-    updateReferences?: boolean;
-    preparedRename?: PreparedVaultRename | null;
-  },
 ): Promise<{ success: boolean; newPath?: string; error?: string }> {
   try {
     const dir = path.dirname(filePath);
     const newPath = path.join(dir, newName);
-    const workspacePath = getCurrentWorkspace();
-    const updateReferences = options?.updateReferences !== false;
-    const preparedRename = updateReferences && workspacePath && isWithinWorkspace(workspacePath, filePath)
-      ? (options?.preparedRename ?? await prepareVaultRename(filePath, workspacePath))
-      : null;
     await fs.rename(filePath, newPath);
-    await applyPreparedVaultRename(preparedRename, newPath);
-    invalidateVaultIndex(workspacePath);
     return { success: true, newPath };
   } catch (error: any) {
     return { success: false, error: error.message };
@@ -131,7 +88,6 @@ export async function trashFile(
       // Just delete the file since we can't access system trash
       await fs.rm(trashPath, { recursive: true });
     }
-    invalidateVaultIndex(getCurrentWorkspace());
     return { success: true };
   } catch (error: any) {
     return { success: false, error: error.message };
@@ -188,7 +144,6 @@ export async function createFolder(
     }
 
     await fs.mkdir(folderPath, { recursive: true });
-    invalidateVaultIndex(getCurrentWorkspace());
     return { success: true, path: folderPath };
   } catch (error: any) {
     return { success: false, error: error.message };
@@ -251,8 +206,6 @@ export async function writeTextFile(
 ): Promise<{ success: boolean }> {
   // SECURITY: This helper is used by the Electron-only FILES_WRITE IPC handler.
   // Workspace-boundary enforcement for browser/HTTP writes still lives elsewhere.
-  // Let the workspace watcher invalidate vault metadata for on-disk edits.
-  // Eager invalidation here forces full vault rebuilds during normal editor save loops.
   await fs.writeFile(normalizeFileUrlPathname(filePath), content, 'utf-8');
   return { success: true };
 }
@@ -263,12 +216,11 @@ export async function writeBinaryFile(
 ): Promise<{ success: boolean }> {
   // SECURITY: This helper is used by the Electron-only FILES_WRITE_BINARY IPC handler.
   // Workspace-boundary enforcement for browser/HTTP writes still lives elsewhere.
-  // Binary writes do not need to eagerly invalidate the markdown vault cache here.
   await fs.writeFile(normalizeFileUrlPathname(filePath), content);
   return { success: true };
 }
 
-export type FileType = 'note' | 'document' | 'spreadsheet' | 'slides' | 'automation' | 'remotion' | 'movie';
+export type FileType = 'note' | 'document' | 'spreadsheet' | 'slides' | 'remotion' | 'movie';
 
 function isPackagedElectronApp(): boolean {
   if (!process.versions.electron) {
@@ -292,7 +244,6 @@ export async function createFile(
       document: { baseName: 'Document', ext: '.docx' },
       spreadsheet: { baseName: 'Spreadsheet', ext: '.xlsx' },
       slides: { baseName: 'Slides', ext: '.pptx' },
-      automation: { baseName: 'Automation', ext: '.automation' },
       remotion: { baseName: 'Remotion Project', ext: '.remotion' },
       movie: { baseName: 'Movie', ext: '.movie' },
     };
@@ -318,9 +269,7 @@ export async function createFile(
     }
 
     const { baseName, ext } = typeConfig[type];
-    const initialContent = type === 'automation'
-      ? JSON.stringify({ version: 1, name: baseName, blocks: [] }, null, 2)
-      : '';
+    const initialContent = '';
 
     // Find unique name: Note.md, Note (1).md, Note (2).md, etc. The file is
     // created exclusively ("wx"), which also fails on any existing symlink
@@ -333,7 +282,6 @@ export async function createFile(
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
         throw error;
       }
-      invalidateVaultIndex(getCurrentWorkspace());
       return { success: true, path: filePath };
     }
   } catch (error: any) {
@@ -356,7 +304,6 @@ export async function createBookmark(
     // through a symlink in its place.
     // destFolder is a validated real directory; protect the final component.
     await writeFileNoFollow(filePath, content, { workspace: null });
-    invalidateVaultIndex(getCurrentWorkspace());
     return { success: true, path: filePath };
   } catch (error: any) {
     return { success: false, error: error.message };

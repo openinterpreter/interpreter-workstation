@@ -22,7 +22,6 @@ const VIEWER_FILES: Record<string, string> = {
   HtmlViewer: 'HtmlViewer.tsx',
   PlainTextViewer: 'PlainTextViewer.tsx',
   OfficeExtensionViewer: 'OfficeExtensionViewer.tsx',
-  AutomationViewer: 'automation/AutomationViewer.tsx',
   RemotionViewer: 'RemotionViewer.tsx',
   MovieViewer: 'MovieViewer.tsx',
   CodeViewer: 'CodeViewer.tsx',
@@ -34,10 +33,9 @@ const FILESYSTEM_REFRESH = /workspace\.onFilesChanged|useFileRefresh/;
 const AGENT_REFRESH = /files\.onRefreshed|useFileRefresh/;
 const REFRESH_KEY_PROP = /refreshKey/;
 
-// NOTE(victor): Viewers excluded from filesystem refresh with justification:
-// - AutomationViewer: custom .automation format with its own readFile/writeFile API
-const FILESYSTEM_REFRESH_EXCEPTIONS = new Set(['AutomationViewer']);
-const AGENT_REFRESH_EXCEPTIONS = new Set(['AutomationViewer']);
+// NOTE(victor): Viewers excluded from filesystem refresh (none currently):
+const FILESYSTEM_REFRESH_EXCEPTIONS = new Set<string>();
+const AGENT_REFRESH_EXCEPTIONS = new Set<string>();
 
 describe('viewer refresh contracts', () => {
   describe('external filesystem changes', () => {

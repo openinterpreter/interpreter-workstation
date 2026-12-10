@@ -215,28 +215,28 @@ const DEVELOPER_FEATURES: FeatureCardDef[] = [
     title: 'onboarding.features.markdown.title',
     description: 'onboarding.features.markdown.description',
     placeholderIcon: <FileText className="size-12 opacity-30" />,
-    placeholderColor: 'bg-blue-500/10',
+    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
     videoUrl: ONBOARDING_TOUR_VIDEO_URLS[3],
   },
   {
     title: 'onboarding.features.pdf.title',
     description: 'onboarding.features.pdf.description',
     placeholderIcon: <FileDown className="size-12 opacity-30" />,
-    placeholderColor: 'bg-red-500/10',
+    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
     videoUrl: ONBOARDING_TOUR_VIDEO_URLS[1],
   },
   {
     title: 'onboarding.features.spreadsheets.title',
     description: 'onboarding.features.spreadsheets.description',
     placeholderIcon: <Table2 className="size-12 opacity-30" />,
-    placeholderColor: 'bg-green-500/10',
+    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
     videoUrl: ONBOARDING_TOUR_VIDEO_URLS[0],
   },
   {
     title: 'onboarding.features.word.title',
     description: 'onboarding.features.word.description',
     placeholderIcon: <FileEdit className="size-12 opacity-30" />,
-    placeholderColor: 'bg-indigo-500/10',
+    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
     videoUrl: ONBOARDING_TOUR_VIDEO_URLS[2],
   },
 ];
@@ -246,28 +246,28 @@ const NON_DEVELOPER_FEATURES: FeatureCardDef[] = [
     title: 'onboarding.features.markdown.title',
     description: 'onboarding.features.markdown.description',
     placeholderIcon: <FileText className="size-12 opacity-30" />,
-    placeholderColor: 'bg-blue-500/10',
+    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
     videoUrl: ONBOARDING_TOUR_VIDEO_URLS[3],
   },
   {
     title: 'onboarding.features.pdf.title',
     description: 'onboarding.features.pdf.description',
     placeholderIcon: <FileDown className="size-12 opacity-30" />,
-    placeholderColor: 'bg-red-500/10',
+    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
     videoUrl: ONBOARDING_TOUR_VIDEO_URLS[1],
   },
   {
     title: 'onboarding.features.spreadsheets.title',
     description: 'onboarding.features.spreadsheets.description',
     placeholderIcon: <Table2 className="size-12 opacity-30" />,
-    placeholderColor: 'bg-green-500/10',
+    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
     videoUrl: ONBOARDING_TOUR_VIDEO_URLS[0],
   },
   {
     title: 'onboarding.features.notes.title',
     description: 'onboarding.features.notes.description',
     placeholderIcon: <FileText className="size-12 opacity-30" />,
-    placeholderColor: 'bg-blue-500/10',
+    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
     videoUrl: ONBOARDING_TOUR_VIDEO_URLS[3],
   },
 ];
@@ -853,7 +853,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         style={{ paddingTop: 'calc(var(--unit-height) + 10px)' }}
       >
         <div
-          className="flex h-full w-full max-w-[920px] min-h-0 flex-col overflow-hidden rounded-[28px]"
+          className="flex h-full w-full max-w-[920px] min-h-0 flex-col overflow-hidden rounded-[var(--oa-radius-24)]"
           style={{
             height: 'min(640px, calc(100vh - var(--unit-height) - 30px))',
             border: 'var(--border-width) solid color-mix(in srgb, var(--oa-border) 82%, transparent)',

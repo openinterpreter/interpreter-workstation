@@ -188,6 +188,7 @@ import {
   executeOverlayTextControllerDirectCommand,
   OverlayTextDirectCommandExecutionError,
 } from './text-controller-direct-command.js';
+import { formatCuaAxElementsAsContextText } from '../../../server/tools/builtin-tools/cua-driver/axTree';
 import { loadCuaRegionSelectionElements } from './cua-region-selection.js';
 import {
   buildAttachedTargetContextSnapshot,
@@ -2986,6 +2987,55 @@ export class InterpreterOverlayService {
     }
 
     try {
+      const centerX = absoluteBounds.x + absoluteBounds.width / 2;
+      const centerY = absoluteBounds.y + absoluteBounds.height / 2;
+      const target = await windowAtPoint(centerX, centerY).catch(() => null);
+      if (target && await this.shouldAutoLoadNativeCuaRegionRefs(target)) {
+        try {
+          const cuaElements = await Promise.race([
+            this.loadNativeCuaRegionSelectionElements({
+              display,
+              absoluteBounds,
+              target,
+            }),
+            new Promise<never>((_resolve, reject) => {
+              setTimeout(() => reject(new Error('native CUA preview load timed out')), 4000);
+            }),
+          ]);
+          if (
+            requestId !== this.selectionRequestId
+            || !this.interactionDisplay
+            || this.interactionDisplay.id !== display.id
+            || this.overlayState.mode !== 'input'
+            || !boundsApproximatelyEqual(this.scopeBounds, absoluteBounds)
+          ) {
+            return;
+          }
+          const cuaScreenElements: ScreenElement[] = cuaElements.map((element) => ({
+            id: element.id,
+            role: element.role,
+            label: element.label,
+            bbox: {
+              x: element.bounds.x + display.boundsDIP.x,
+              y: element.bounds.y + display.boundsDIP.y,
+              width: element.bounds.width,
+              height: element.bounds.height,
+            },
+          }));
+          this.selectionElements = filterOverlayScopeSheenElements(cuaScreenElements);
+          this.scopedStructuredContext = {
+            displayId: display.id,
+            scopeBounds: { ...absoluteBounds },
+            formattedText: formatCuaAxElementsAsContextText(cuaScreenElements),
+            elements: cuaScreenElements,
+          };
+          this.send({ selectableElements: cuaElements });
+          return;
+        } catch (cuaError) {
+          console.warn('[InterpreterOverlay] CUA preview ref load failed; falling back to accessibility parser:', getErrorMessage(cuaError));
+        }
+      }
+
       const segmentedResult = await performSegmentedOCR(
         Buffer.alloc(0),
         display.scaleFactor,
@@ -3120,6 +3170,7 @@ export class InterpreterOverlayService {
       },
       regionBounds: params.absoluteBounds,
       display: params.display,
+      overlayUserSelectedRegion: true,
     });
     this.pendingNativeCuaRegionSelectionPromise = promise;
     try {
@@ -3134,8 +3185,8 @@ export class InterpreterOverlayService {
   private async shouldAutoLoadNativeCuaRegionRefs(target: WindowInfo): Promise<boolean> {
     const appName = target.ownerName.trim() || target.title.trim();
     const mode = resolveCuaAccessPolicyMode(await getCuaAccessPolicy(), appName, 'inspect');
-    if (mode !== 'all') {
-      console.log('[InterpreterOverlay] native CUA region refs not auto-loaded', {
+    if (mode === 'deny') {
+      console.log('[InterpreterOverlay] native CUA region refs blocked by policy', {
         appName,
         inspectPolicy: mode,
       });
@@ -3160,46 +3211,7 @@ export class InterpreterOverlayService {
       if (!target) {
         throw new Error('No target window under selected scope.');
       }
-      const segmentedResult = await performSegmentedOCR(
-        Buffer.alloc(0),
-        display.scaleFactor,
-        {
-          scopeBounds: absoluteBounds,
-          targetPid: process.platform === 'win32' ? null : target.pid,
-          targetWindowId: null,
-        },
-      );
-      const normalizedContext = normalizeStructuredContext(
-        segmentedResult.formattedText,
-        segmentedResult.elements,
-      );
-      const sheenElements = filterOverlayScopeSheenElements(normalizedContext.elements);
 
-      if (
-        requestId !== this.selectionRequestId
-        || !this.interactionDisplay
-        || this.interactionDisplay.id !== display.id
-        // 'working' stays eligible: a submit can flip the overlay to working
-        // while the initial target hydration is still in flight, and the run
-        // startup awaits that same hydration result. Advanced voice stays
-        // eligible too: a live voice session keeps mode 'idle', and its
-        // hydration and voice-time context rereads must still commit refs.
-        || (this.overlayState.mode !== 'input' && this.overlayState.mode !== 'working' && this.overlayState.advancedVoiceActive !== true)
-        || !boundsApproximatelyEqual(this.scopeBounds, absoluteBounds)
-      ) {
-        return;
-      }
-
-      this.selectionElements = sheenElements;
-      this.scopedStructuredContext = {
-        displayId: display.id,
-        scopeBounds: { ...absoluteBounds },
-        formattedText: normalizedContext.formattedText,
-        elements: normalizedContext.elements,
-      };
-      const axSelectableElements = this.selectionElements
-        .map((element) => toSelectableElement(element, display, absoluteBounds))
-        .filter((element): element is OverlaySelectionElement => element !== null);
       let browserSelection: {
         selectableElements: OverlaySelectionElement[];
         browser: OverlayTargetIdentity['browser'];
@@ -3224,23 +3236,21 @@ export class InterpreterOverlayService {
       ) {
         return;
       }
+
       const targetRegionContext = this.overlayState.contextItems.find((item): item is OverlayRegionContextItem => (
         item.kind === 'region'
         && item.role === 'target'
         && boundsApproximatelyEqual(item.bounds, absoluteBounds)
       ));
       const shouldLoadNativeCuaRefs = !browserSelection.browser
-        && (targetRegionContext?.scopeKind === 'screen-region' || targetRegionContext?.scopeKind === 'active-app')
+        && (targetRegionContext?.scopeKind === 'screen-region' || targetRegionContext?.scopeKind === 'active-app' || !targetRegionContext)
         && await this.shouldAutoLoadNativeCuaRegionRefs(target);
-      let nativeSelectableElements = axSelectableElements;
+
+      let nativeSelectableElements: OverlaySelectionElement[] = [];
+      let axObservedCount = 0;
+      let formattedPreviewText = '';
+
       if (!browserSelection.browser && shouldLoadNativeCuaRefs) {
-        const preliminaryElements = [
-          ...browserSelection.selectableElements,
-          ...axSelectableElements,
-        ];
-        if (preliminaryElements.length > 0) {
-          this.send({ selectableElements: preliminaryElements });
-        }
         const nativeRefTimeoutMs = 15000;
         console.log('[InterpreterOverlay] native CUA region ref load started', {
           appName: target.ownerName,
@@ -3260,15 +3270,77 @@ export class InterpreterOverlayService {
               }, nativeRefTimeoutMs);
             }),
           ]);
+          const cuaScreenElements: ScreenElement[] = nativeSelectableElements.map((element) => ({
+            id: element.id,
+            role: element.role,
+            label: element.label,
+            bbox: {
+              x: element.bounds.x + display.boundsDIP.x,
+              y: element.bounds.y + display.boundsDIP.y,
+              width: element.bounds.width,
+              height: element.bounds.height,
+            },
+          }));
+          const sheenElements = filterOverlayScopeSheenElements(cuaScreenElements);
+          this.selectionElements = sheenElements;
+          formattedPreviewText = formatCuaAxElementsAsContextText(cuaScreenElements);
+          this.scopedStructuredContext = {
+            displayId: display.id,
+            scopeBounds: { ...absoluteBounds },
+            formattedText: formattedPreviewText,
+            elements: cuaScreenElements,
+          };
+          axObservedCount = cuaScreenElements.length;
         } catch (error) {
           console.error('[InterpreterOverlay] native CUA region ref load failed; using overlay accessibility refs', {
             appName: target.ownerName,
             pid: target.pid,
             error: getErrorMessage(error),
           });
+        }
+      }
+
+      if (this.scopedStructuredContext?.displayId !== display.id || !boundsApproximatelyEqual(this.scopedStructuredContext?.scopeBounds, absoluteBounds) || browserSelection.browser) {
+        const segmentedResult = await performSegmentedOCR(
+          Buffer.alloc(0),
+          display.scaleFactor,
+          {
+            scopeBounds: absoluteBounds,
+            targetPid: process.platform === 'win32' ? null : target.pid,
+            targetWindowId: null,
+          },
+        );
+        const normalizedContext = normalizeStructuredContext(
+          segmentedResult.formattedText,
+          segmentedResult.elements,
+        );
+        const sheenElements = filterOverlayScopeSheenElements(normalizedContext.elements);
+        if (
+          requestId !== this.selectionRequestId
+          || !this.interactionDisplay
+          || this.interactionDisplay.id !== display.id
+          || (this.overlayState.mode !== 'input' && this.overlayState.mode !== 'working' && this.overlayState.advancedVoiceActive !== true)
+          || !boundsApproximatelyEqual(this.scopeBounds, absoluteBounds)
+        ) {
+          return;
+        }
+        this.selectionElements = sheenElements;
+        formattedPreviewText = normalizedContext.formattedText;
+        this.scopedStructuredContext = {
+          displayId: display.id,
+          scopeBounds: { ...absoluteBounds },
+          formattedText: formattedPreviewText,
+          elements: normalizedContext.elements,
+        };
+        const axSelectableElements = this.selectionElements
+          .map((element) => toSelectableElement(element, display, absoluteBounds))
+          .filter((element): element is OverlaySelectionElement => element !== null);
+        axObservedCount = axSelectableElements.length;
+        if (nativeSelectableElements.length === 0) {
           nativeSelectableElements = axSelectableElements;
         }
       }
+
       if (
         requestId !== this.selectionRequestId
         || !this.interactionDisplay
@@ -3287,8 +3359,8 @@ export class InterpreterOverlayService {
         selectableCount: selectableElements.length,
         browserSelectableCount: browserSelection.selectableElements.length,
         nativeCuaSelectableCount: shouldLoadNativeCuaRefs ? nativeSelectableElements.length : 0,
-        nativeAxObservedCount: axSelectableElements.length,
-        nativeRefSource: shouldLoadNativeCuaRefs ? 'cua-get_ui_elements' : 'overlay-accessibility',
+        nativeAxObservedCount: axObservedCount,
+        nativeRefSource: shouldLoadNativeCuaRefs && !browserSelection.browser ? 'cua-get_ui_elements' : 'overlay-accessibility',
         sample: this.selectionElements.slice(0, 3).map((element) => ({
           id: element.id,
           role: element.role,
@@ -3306,7 +3378,7 @@ export class InterpreterOverlayService {
         absoluteBounds,
         browser: browserSelection.browser,
         selectableElements,
-        previewText: trimInputContextPreviewText(normalizedContext.formattedText),
+        previewText: trimInputContextPreviewText(formattedPreviewText),
       });
       this.send({ selectableElements, contextItems });
       // Ref hydration (native CUA/browser loads) can steal OS focus from the
@@ -5074,7 +5146,7 @@ ${promptBody}
       nativeRefresh.appName,
       'inspect',
     );
-    if (mode !== 'all') {
+    if (mode === 'deny') {
       throw new Error(`Cannot refresh selected native CUA target refs for ${nativeRefresh.appName}: inspect policy is ${mode}`);
     }
     return await loadCuaRegionSelectionElements({
@@ -5085,6 +5157,7 @@ ${promptBody}
       targetIdentity: nativeRefresh.targetIdentity,
       regionBounds: input.targetBounds,
       display: input.display,
+      overlayUserSelectedRegion: true,
     });
   }
 

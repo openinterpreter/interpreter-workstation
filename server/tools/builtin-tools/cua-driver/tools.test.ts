@@ -11,6 +11,7 @@ import {
   ensureCuaDriverDaemonForTest,
   enrichListWindowsResponseWithTargetIdentityForTest,
   filterProtectedDesktopTargetsFromTextForTest,
+  focusedElementIndexFromTreeMarkdownForTest,
   formatComputerUseTreeMarkdownForModelForTest,
   isProtectedDesktopAutomationTarget,
   macAgentActivityForTool,
@@ -23,6 +24,7 @@ import {
   nativeLaunchAppArgsForTest,
   parseComputerUseUiElementsForTest,
   parseNativeWindowStateResponseForTest,
+  resolveMacElementTokenForTest,
   resolveMacSelectOptionFromElementsForTest,
   requireWindowTargetIdentityForBoundsForTest,
   requestApprovalForTest,
@@ -2039,5 +2041,60 @@ describe('Computer Use calls never wait without bound', () => {
       release();
       await first.catch(() => undefined);
     }
+  });
+
+  test('resolves macOS 0.74.7 element_token values from snapshot_id or bare row index', () => {
+    clearComputerUseTargetCacheForTest();
+    expect(resolveMacElementTokenForTest(
+      { app: 'Finder', pid: 100, windowId: 200, snapshotId: 's0000002a' },
+      11,
+    )).toBe('s0000002a:11');
+    expect(resolveMacElementTokenForTest(
+      { app: 'Finder', pid: 100, windowId: 200, snapshotId: 's0000002a' },
+      's0000000f:4',
+    )).toBe('s0000000f:4');
+    expect(resolveMacElementTokenForTest(
+      { app: 'Finder', pid: 100, windowId: 200, snapshotId: null },
+      '7',
+    )).toBe('7');
+    expect(() => resolveMacElementTokenForTest(
+      { app: 'Finder', pid: 100, windowId: 200, snapshotId: 's0000002a' },
+      -1,
+    )).toThrow('Invalid element_index');
+  });
+
+  test('extracts focused element index from both Rust and legacy tree_markdown rows', () => {
+    expect(focusedElementIndexFromTreeMarkdownForTest([
+      '- [0] AXWindow "Demo"',
+      '  - [12] AXTextField "Search" [focused]',
+    ].join('\n'))).toBe(12);
+    expect(focusedElementIndexFromTreeMarkdownForTest([
+      '0 AXWindow "Legacy"',
+      '  9 AXTextField FOCUSED',
+    ].join('\n'))).toBe(9);
+    expect(focusedElementIndexFromTreeMarkdownForTest([
+      '- [0] AXWindow "Demo"',
+      '  - [3] AXStaticText "No focused element here"',
+    ].join('\n'))).toBeNull();
+  });
+
+  test('protects own pid for set_window_frame just like set_window_bounds', () => {
+    const protectedPids = new Set([1234]);
+    expect(isProtectedDesktopAutomationTarget('set_window_frame', {
+      pid: 1234,
+      window_id: 99,
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+    }, protectedPids)).toBe(true);
+    expect(isProtectedDesktopAutomationTarget('set_window_frame', {
+      pid: 5678,
+      window_id: 99,
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+    }, protectedPids)).toBe(false);
   });
 });

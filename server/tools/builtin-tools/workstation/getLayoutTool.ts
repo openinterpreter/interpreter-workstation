@@ -11,15 +11,13 @@ import { workstationService } from '../../../../electron/services/workstation';
 export const getLayoutTool: BuiltinToolDefinition = {
   name: 'interpreter_get',
   description:
-    'Read the Interpreter layout. Returns the full layout tree with panes, tabs, sidebars, and workspace path. ' +
-    'Use the `path` parameter with lodash-style syntax to read a specific part (e.g. "tree", "tree.children[0].tabs", "sidebars.left", "active_pane_id"). ' +
+    'Read the Interpreter layout. Returns the center session pane tree (`tree`, `active_session`), Right Panel artifacts (`sidebar_tabs`, `right_panel`), `fullscreen_artifact_tab_id`, left/right sidebar visibility (`sidebars`), and `workspace`. ' +
+    'Use the `path` parameter with lodash-style syntax to read a specific part (e.g. "tree", "sidebar_tabs", "right_panel", "fullscreen_artifact_tab_id", "sidebars.left", "active_pane_id"). ' +
     'Empty path returns the entire layout object. The response includes a `you_are` field with your own tab_id so you can identify yourself in the tree.\n\n' +
-    'Spatial layout of the tree:\n' +
-    '- direction="horizontal" → children are side by side: children[0] is LEFT, children[1] is RIGHT\n' +
-    '- direction="vertical" → children are stacked: children[0] is TOP, children[1] is BOTTOM\n' +
-    '- "side by side" = horizontal. "stacked" or "top/bottom" = vertical.\n' +
-    '- ratio controls the divider position (0.5 = equal halves, 0.3 = 30%/70%).\n' +
-    '- Splits can nest: a horizontal split with a vertical split as children[1] gives a left pane + top-right/bottom-right layout.',
+    'Spatial layout:\n' +
+    '- `tree` holds center chat panes (direction="horizontal" → side by side, direction="vertical" → stacked).\n' +
+    '- `sidebar_tabs` + `sidebars.right` hold the Right Panel artifact tabs (files, browsers, folders, emails, interactive interfaces, computer-use).\n' +
+    '- `fullscreen_artifact_tab_id` identifies an artifact currently expanded full-bleed over the center workspace with the bottom FloatingChatPill.',
   inputSchema: {
     type: 'object',
     properties: {

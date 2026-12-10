@@ -1,6 +1,5 @@
 import { isBrowserDevMode, apiRequest as ipcApiRequest, getApiUrl, getAppServerOrigin, servers, files, settings as settingsIpc } from './ipc';
 import {
-  getMarketingDemoDetectedNoteWorkspaces,
   getMarketingDemoWorkspacePath,
   getMarketingDemoFolderChildren,
   getMarketingDemoWorkspace,
@@ -220,11 +219,6 @@ export async function getFolderChildren(folderPath: string) {
   return apiRequest('GET', `/api/workspace/folder-children?path=${encodedPath}`);
 }
 
-export async function resolveWikilink(target: string): Promise<{ path: string | null }> {
-  const encoded = encodeURIComponent(target);
-  return apiRequest('GET', `/api/workspace/resolve-wikilink?target=${encoded}`);
-}
-
 export interface WorkspaceContentMatch {
   path: string;
   line: number;
@@ -250,32 +244,9 @@ export async function getRecentWorkspaces(): Promise<{ folders: RecentWorkspaceF
   return apiRequest('GET', '/api/workspace/recent');
 }
 
-export type DetectedNoteWorkspaceSource = 'obsidian' | 'logseq' | 'dendron' | 'foam';
-
-export interface DetectedNoteWorkspace {
-  path: string;
-  name: string;
-  source: DetectedNoteWorkspaceSource;
-}
-
-export async function detectNoteWorkspaces(): Promise<{ workspaces: DetectedNoteWorkspace[] }> {
-  if (isMarketingDemoMode()) {
-    return { workspaces: getMarketingDemoDetectedNoteWorkspaces() };
-  }
-  return apiRequest('POST', '/api/workspace/detect-note-workspaces');
-}
-
-export async function getDetectedNoteWorkspaces(): Promise<{ workspaces: DetectedNoteWorkspace[] }> {
-  if (isMarketingDemoMode()) {
-    return { workspaces: getMarketingDemoDetectedNoteWorkspaces() };
-  }
-  return apiRequest('GET', '/api/workspace/detect-note-workspaces');
-}
-
 export interface WorkspaceTypeInfo {
   path: string;
-  kind: 'obsidian-vault' | 'wiki' | 'markdown-heavy' | 'general';
-  hasObsidianFolder: boolean;
+  kind: 'wiki' | 'markdown-heavy' | 'general';
   hasWikiStructure: boolean;
   hasIndexMd: boolean;
   hasLogMd: boolean;
@@ -290,7 +261,6 @@ export async function getWorkspaceType(): Promise<WorkspaceTypeInfo> {
     return {
       path: getMarketingDemoWorkspacePath(),
       kind: 'wiki',
-      hasObsidianFolder: false,
       hasWikiStructure: true,
       hasIndexMd: true,
       hasLogMd: false,

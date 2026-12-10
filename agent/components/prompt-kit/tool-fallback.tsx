@@ -21,6 +21,9 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import React, { useCallback, useEffect, useMemo, useRef, useState, type FC, type ReactNode } from 'react';
 import { COLLAPSE_TRANSITION, FAST_TWEEN } from '@/lib/animationConfig';
 import { useLiveToolCall } from '@/hooks/useLiveToolCall';
+import { getLiveToolCall, subscribeLiveToolCall } from '@/stores/liveItemsStore';
+import { buildCuaArtifactsForToolCalls, isCuaToolCall } from './cuaArtifact';
+import { CuaScreenArtifact } from './CuaScreenArtifact';
 import { TOOL_CALL_ID } from '../../../shared/element-ids';
 import { SUBAGENT_TOOLS } from '../../../shared/toolMetadata';
 import type { QuestionRequest } from '../../../shared/types/approval';
@@ -3184,6 +3187,51 @@ export function getExpandedToolGroupBodyStyle() {
   };
 }
 
+const CuaArtifactTray: FC<{ toolCalls: ToolCallInfo[] }> = ({ toolCalls }) => {
+  const [, setRevision] = useState(0);
+  const relevantToolCalls = useMemo(
+    () => toolCalls.filter((tc) => isCuaToolCall(tc) || tc.item?.type === 'imageView' || tc.type === 'imageView'),
+    [toolCalls],
+  );
+  const hasCuaCall = useMemo(
+    () => relevantToolCalls.some(isCuaToolCall),
+    [relevantToolCalls],
+  );
+  const idsKey = useMemo(
+    () => relevantToolCalls.map((tc) => tc.id).join('\0'),
+    [relevantToolCalls],
+  );
+
+  useEffect(() => {
+    if (!hasCuaCall) return;
+    const unsubs = relevantToolCalls.map((tc) =>
+      subscribeLiveToolCall(tc.id, () => setRevision((value) => value + 1)),
+    );
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [hasCuaCall, relevantToolCalls, idsKey]);
+
+  if (!hasCuaCall) {
+    return null;
+  }
+
+  const resolvedToolCalls = relevantToolCalls.map((tc) => getLiveToolCall(tc.id) ?? tc);
+  const artifacts = buildCuaArtifactsForToolCalls(resolvedToolCalls);
+
+  if (artifacts.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="flex flex-wrap gap-2.5" data-testid="cua-artifact-tray">
+      {artifacts.map((artifact) => (
+        <CuaScreenArtifact key={artifact.id} artifact={artifact} />
+      ))}
+    </div>
+  );
+};
+
 export const ToolCallGroup: FC<ToolCallGroupProps> = ({
   toolCalls,
   allowOrphanApprovals = false,
@@ -3301,6 +3349,11 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     setOpen(true);
   }, [groupPendingApproval?.id]);
 
+  const hasCua = useMemo(
+    () => visible.some(isCuaToolCall),
+    [visible],
+  );
+
   if (visible.length === 0) {
     return null;
   }
@@ -3308,6 +3361,19 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
   if (visible.length === 1) {
     const first = visible[0];
     if (!first) return null;
+    if (hasCua) {
+      return (
+        <div className="space-y-2">
+          <CuaArtifactTray toolCalls={visible} />
+          <ToolCallCard
+            tc={first}
+            activeDetachedToolCallIds={activeDetachedToolCallIds}
+            hoveredDetachedToolCallId={hoveredDetachedToolCallId}
+            onHoverDetachedToolCallId={onHoverDetachedToolCallId}
+          />
+        </div>
+      );
+    }
     return (
       <ToolCallCard
         tc={first}
@@ -3318,7 +3384,7 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     );
   }
 
-  return (
+  const activityGroupNode = (
     <div
       ref={ref}
       className="oa-activity-group"
@@ -3402,6 +3468,17 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
           </div>
         </div>
       </ExpandableToolSection>
+    </div>
+  );
+
+  if (!hasCua) {
+    return activityGroupNode;
+  }
+
+  return (
+    <div className="space-y-2">
+      {activityGroupNode}
+      <CuaArtifactTray toolCalls={visible} />
     </div>
   );
 };

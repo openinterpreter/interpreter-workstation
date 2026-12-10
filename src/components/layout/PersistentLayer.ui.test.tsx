@@ -437,38 +437,10 @@ describe('PersistentLayer editor empty state layout', () => {
     expect(stack?.children).toHaveLength(3);
   });
 
-  test('waits_for_conversation_history_before_revealing_the_empty_agent_surface', async () => {
+  test('reveals_empty_agent_surface_immediately_without_duplicate_history_below_composer', () => {
     renderPersistentLayer();
 
-    expect(screen.getByTestId('mock-conversation-history')).toBeInTheDocument();
-    expect(getLatestSettledRevealCall()?.blockersReady).toBe(false);
-
-    act(() => {
-      conversationHistoryControls.onLoadingChange?.(false);
-    });
-
-    await waitFor(() => {
-      expect(getLatestSettledRevealCall()?.blockersReady).toBe(true);
-    });
-  });
-
-  test('keeps_the_empty_agent_surface_revealed_during_background_history_refreshes', async () => {
-    renderPersistentLayer();
-
-    act(() => {
-      conversationHistoryControls.onLoadingChange?.(false);
-    });
-
-    await waitFor(() => {
-      expect(getLatestSettledRevealCall()?.blockersReady).toBe(true);
-    });
-
-    act(() => {
-      conversationHistoryControls.onLoadingChange?.(true);
-    });
-
-    await waitFor(() => {
-      expect(getLatestSettledRevealCall()?.blockersReady).toBe(true);
-    });
+    expect(screen.queryByTestId('mock-conversation-history')).toBeNull();
+    expect(getLatestSettledRevealCall()?.blockersReady).toBe(true);
   });
 });

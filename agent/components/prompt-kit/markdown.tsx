@@ -1,13 +1,12 @@
-import { marked } from 'marked';
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown, { type Components, type Options as ReactMarkdownOptions } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import { FileText, Folder } from 'lucide-react';
+import { parseMarkdownIntoBlocks, splitMarkdownBlocksIncremental } from './markdownBlocks';
 import { cn } from '../../../src/lib/utils';
 import { remarkFileLinks } from '../composer/remarkFileLinks';
 import { remarkSkillLinks } from '../composer/remarkSkillLinks';
-import { remarkWikilinks } from '../composer/remarkWikilinks';
 import { FileSystemProxy } from '../../../src/components/FileSystemProxy';
 import { MENTION_PREVIEW_DELAY_MS, MENTION_PREVIEW_END_EVENT, MENTION_PREVIEW_START_EVENT } from '../../../shared/types/mentionPreview';
 import { remarkStandaloneFileLinkGrids, type StandaloneFileLinkItem } from '../../../src/utils/remarkStandaloneFileLinkGrids';
@@ -27,7 +26,6 @@ import { tokenizePastedContent } from '../composer/attachment/pastedContent';
 import type { ComposerAttachmentRecord } from '../composer/attachment/types';
 import { useAttachmentPreviewTrigger } from '../composer/attachment/useAttachmentPreviewTrigger';
 import { remarkPastedContentTokens } from './remarkPastedContentTokens';
-import { useResolvedWikilink } from '../../../src/hooks/useResolvedWikilink';
 import { showFileReferenceContextMenu } from '../../../src/utils/fileReferenceContextMenu';
 
 const GRID_CARD_WIDTH = 184;
@@ -39,15 +37,8 @@ const GRID_CARD_MIN_WIDTH_COMPACT = 104;
 type RemarkPlugins = NonNullable<ReactMarkdownOptions['remarkPlugins']>;
 const AUTO_DIRECTION = 'auto' as const;
 const LTR_DIRECTION = 'ltr' as const;
-
-function parseMarkdownIntoBlocks(markdown: string): string[] {
-  try {
-    const tokens = marked.lexer(markdown);
-    return tokens.map((token) => token.raw);
-  } catch {
-    return [markdown];
-  }
-}
+const EMPTY_RECORDS_BY_ID: Record<string, ComposerAttachmentRecord> = {};
+const EMPTY_TOKEN_TO_RECORD_ID: Record<string, string> = {};
 
 function healStreamingMarkdown(markdown: string): string {
   const fences = Array.from(markdown.matchAll(/(?:^|\n)[ \t]{0,3}(`{3,}|~{3,})[^\n]*/g));
@@ -529,53 +520,6 @@ const FileLink = (props: FileLinkProps) => {
   );
 };
 
-type WikiLinkProps = {
-  'data-target': string;
-  'data-display'?: string;
-  'data-fragment'?: string;
-};
-
-const WikiLink = (props: WikiLinkProps) => {
-  const target = props['data-target'];
-  const displayAttr = props['data-display'];
-  const fragment = props['data-fragment'];
-  const resolved = useResolvedWikilink(target || '');
-  const rawVisibleLabel = (displayAttr && displayAttr.trim()) ? displayAttr : resolved.label;
-  const displayLabel = getLocalReferenceDisplayLabel({
-    label: rawVisibleLabel,
-    path: resolved.path,
-    itemType: 'file',
-  });
-
-  const handleClick = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    window.dispatchEvent(new CustomEvent('wikilink:open', {
-      detail: {
-        target,
-        display: displayAttr,
-        fragment,
-        resolvedPath: resolved.found ? resolved.path : undefined,
-      },
-    }));
-  }, [displayAttr, fragment, resolved.found, resolved.path, target]);
-
-  if (!target) return null;
-
-  return (
-    <InlineLocalReferenceMention
-      path={resolved.path}
-      type="file"
-      displayLabel={displayLabel}
-      dragContext={`wikilink-${target}`}
-      onClick={handleClick}
-      fragment={fragment}
-      hoverEnabled={resolved.found}
-      dangling={!resolved.found && !resolved.isPending}
-      resolveHoverPath={resolved.resolvePath}
-    />
-  );
-};
-
 const SkillLink = (props: SkillLinkProps) => {
   const id = props['data-id'];
   const name = props['data-name'];
@@ -893,6 +837,17 @@ const BASE_COMPONENTS: Partial<Components> & Record<string, unknown> = {
         }
 
         if (action.type === 'open-external') {
+          const windowingApi = (window as { windowingAPI?: { openBrowser?: (url: string) => void } }).windowingAPI;
+          if (
+            !e.metaKey
+            && !e.ctrlKey
+            && !e.shiftKey
+            && /^https?:\/\//i.test(action.url)
+            && typeof windowingApi?.openBrowser === 'function'
+          ) {
+            windowingApi.openBrowser(action.url);
+            return;
+          }
           void openExternal(action.url);
         }
       }}
@@ -974,7 +929,16 @@ const BASE_COMPONENTS: Partial<Components> & Record<string, unknown> = {
       <img
         src={src}
         alt={alt || ''}
-        className={cn('my-3 max-w-full rounded-control', className)}
+        title={localPath ? (pathBasename(localPath) || localPath) : undefined}
+        onClick={localPath ? (event) => {
+          event.preventDefault();
+          openMentionTarget({ path: localPath, itemType: 'file' });
+        } : undefined}
+        className={cn(
+          'my-3 max-w-full rounded-control',
+          localPath && 'cursor-pointer transition-opacity hover:opacity-90',
+          className,
+        )}
         onContextMenu={localPath ? (event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -986,7 +950,6 @@ const BASE_COMPONENTS: Partial<Components> & Record<string, unknown> = {
   },
   'file-link': FileLink,
   'skill-link': SkillLink,
-  wikilink: WikiLink,
   'file-link-grid': FileLinkGrid,
   'file-link-list': FileLinkList,
   pre: function PreComponent({ children }) {
@@ -1042,6 +1005,28 @@ const BASE_COMPONENTS: Partial<Components> & Record<string, unknown> = {
   },
 };
 
+const MemoizedMarkdownBlock = memo(
+  function MemoizedMarkdownBlock({
+    block,
+    remarkPlugins,
+    components,
+  }: {
+    block: string;
+    remarkPlugins: RemarkPlugins;
+    components: Components;
+  }) {
+    return (
+      <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
+        {block}
+      </ReactMarkdown>
+    );
+  },
+  (prev, next) =>
+    prev.block === next.block
+    && prev.remarkPlugins === next.remarkPlugins
+    && prev.components === next.components,
+);
+
 function MarkdownComponent({
   children,
   className,
@@ -1054,6 +1039,10 @@ function MarkdownComponent({
   renderFileCollections?: boolean;
 }) {
   const generatedId = useId();
+  const blockCacheRef = useRef<{ markdown: string; blocks: string[] }>({
+    markdown: '',
+    blocks: [],
+  });
   const content = useMemo(
     () => streaming ? healStreamingMarkdown(children) : children,
     [children, streaming],
@@ -1062,13 +1051,25 @@ function MarkdownComponent({
     () => tokenizePastedContent(content, generatedId),
     [content, generatedId],
   );
-  const blocks = useMemo(
-    () => parseMarkdownIntoBlocks(tokenizedContent.content),
-    [tokenizedContent.content],
-  );
+  const hasPastedContent = Object.keys(tokenizedContent.recordsById).length > 0;
+  const stableRecordsById = hasPastedContent ? tokenizedContent.recordsById : EMPTY_RECORDS_BY_ID;
+  const stableTokenToRecordId = hasPastedContent ? tokenizedContent.tokenToRecordId : EMPTY_TOKEN_TO_RECORD_ID;
+
+  const blocks = useMemo(() => {
+    const nextBlocks = streaming
+      ? splitMarkdownBlocksIncremental(
+          tokenizedContent.content,
+          blockCacheRef.current.markdown,
+          blockCacheRef.current.blocks,
+        )
+      : parseMarkdownIntoBlocks(tokenizedContent.content);
+    blockCacheRef.current = { markdown: tokenizedContent.content, blocks: nextBlocks };
+    return nextBlocks;
+  }, [streaming, tokenizedContent.content]);
+
   const resolvePastedContentRecord = useCallback(
-    (attachmentId: string) => tokenizedContent.recordsById[attachmentId],
-    [tokenizedContent.recordsById],
+    (attachmentId: string) => stableRecordsById[attachmentId],
+    [stableRecordsById],
   );
   const components = useMemo(
     () => ({
@@ -1076,24 +1077,23 @@ function MarkdownComponent({
       'pasted-content': (props: PastedContentProps) => {
         const attachmentId = props['data-attachment-id'];
         if (!attachmentId) return null;
-        const record = tokenizedContent.recordsById[attachmentId];
+        const record = stableRecordsById[attachmentId];
         if (!record) return null;
         return <PastedContentChip record={record} />;
       },
     }),
-    [tokenizedContent.recordsById],
+    [stableRecordsById],
   );
   const pastedContentPlugin = useMemo<RemarkPlugins[number]>(
-    () => [remarkPastedContentTokens, tokenizedContent.tokenToRecordId],
-    [tokenizedContent.tokenToRecordId],
+    () => [remarkPastedContentTokens, stableTokenToRecordId],
+    [stableTokenToRecordId],
   );
   const remarkPlugins = useMemo<RemarkPlugins>(
     () => renderFileCollections
-      ? [remarkGfm, remarkBreaks, pastedContentPlugin, remarkSkillLinks, remarkFileLinks, remarkWikilinks, remarkStandaloneFileLinkGrids]
-      : [remarkGfm, remarkBreaks, pastedContentPlugin, remarkSkillLinks, remarkFileLinks, remarkWikilinks],
+      ? [remarkGfm, remarkBreaks, pastedContentPlugin, remarkSkillLinks, remarkFileLinks, remarkStandaloneFileLinkGrids]
+      : [remarkGfm, remarkBreaks, pastedContentPlugin, remarkSkillLinks, remarkFileLinks],
     [pastedContentPlugin, renderFileCollections],
   );
-  const hasPastedContent = Object.keys(tokenizedContent.recordsById).length > 0;
 
   return (
     <div
@@ -1101,9 +1101,12 @@ function MarkdownComponent({
       style={{ '--mention-inline-margin-x': '0.3em' }}
     >
       {blocks.map((block, index) => (
-        <ReactMarkdown key={`${generatedId}-${index}`} remarkPlugins={remarkPlugins} components={components}>
-          {block}
-        </ReactMarkdown>
+        <MemoizedMarkdownBlock
+          key={`${generatedId}-${index}`}
+          block={block}
+          remarkPlugins={remarkPlugins}
+          components={components}
+        />
       ))}
       {hasPastedContent ? (
         <AttachmentPreviewPopover resolveRecord={resolvePastedContentRecord} />

@@ -606,7 +606,7 @@ export function SimpleShell({
               }
               void live.start();
             }}
-            className="simple-live-button flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-foreground text-background transition-[scale,filter] duration-150 hover:brightness-110 active:scale-[0.95]"
+            className="simple-live-button flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--brand-accent)] text-[var(--brand-accent-foreground)] transition-[scale,filter] duration-150 hover:brightness-110 active:scale-[0.95]"
           >
             {live.state === "connecting" ? (
               <Loader2 className="size-[18px] animate-spin" />
@@ -651,7 +651,7 @@ export function SimpleShell({
           <button
             type="button"
             onClick={openSettings}
-            className="shrink-0 rounded-full bg-foreground px-3 py-1.5 font-medium text-background"
+            className="shrink-0 rounded-full bg-[var(--brand-accent)] px-3 py-1.5 font-medium text-[var(--brand-accent-foreground)]"
           >
             Open settings
           </button>
@@ -704,7 +704,7 @@ export function SimpleShell({
                   y: dragY,
                   ["--simple-live-position" as string]: `${20 + live.level * 25}%`,
                   ["--simple-surface-fill" as string]:
-                    "color-mix(in srgb, var(--oa-composer-surface, var(--background)) 82%, transparent)",
+                    "var(--oa-pill-surface, color-mix(in srgb, var(--oa-composer-surface, var(--background)) 82%, transparent))",
                 }}
                 onDragEnd={(event) =>
                   snapSurface(event.currentTarget as HTMLElement)
@@ -741,8 +741,8 @@ export function SimpleShell({
               }
               [data-simple-conversation][data-live-state="active"] .simple-composer-capsule {
                 background:
-                  radial-gradient(circle at var(--simple-live-position) 35%, color-mix(in srgb, #7c5cff 34%, transparent), transparent 36%),
-                  radial-gradient(circle at 78% 70%, color-mix(in srgb, #2f8cff 26%, transparent), transparent 40%),
+                  radial-gradient(circle at var(--simple-live-position) 35%, color-mix(in srgb, var(--oa-primary) 32%, transparent), transparent 36%),
+                  radial-gradient(circle at 78% 70%, rgba(255, 255, 255, 0.14), transparent 40%),
                   color-mix(in srgb, var(--oa-composer-surface, var(--background)) 70%, transparent);
                 background-size: 125% 125%;
                 animation: simple-live-grain 2.8s ease-in-out infinite;
@@ -837,7 +837,7 @@ export function SimpleShell({
                 <div
                   data-simple-drawer-surface="true"
                   className="simple-drawer absolute bottom-[calc(100%-1px)] left-5 right-5 z-0 flex flex-col overflow-hidden rounded-t-[14px]"
-                  style={{ boxShadow: "0 0 0 var(--border-width) var(--border), 0 18px 48px rgba(0,0,0,.18)" }}
+                  style={{ boxShadow: "0 0 0 var(--border-width) var(--border), var(--oa-shadow-md)" }}
                 >
                 <motion.div
                   data-simple-activity-tab="true"
@@ -985,7 +985,7 @@ export function SimpleShell({
                         }
                       >
                         <AgentThread
-                          key={`${selectedProfileId ?? "none"}:${threadId ?? "new"}`}
+                          key={selectedProfileId ?? "none"}
                           agentId={SIMPLE_PRIMARY_AGENT_ID}
                           codexThreadId={threadId ?? undefined}
                           callerToken={callerToken}
@@ -1025,6 +1025,14 @@ export function SimpleShell({
                       className="min-h-0 flex-1 overflow-y-auto border-t border-foreground/[0.06] px-6 py-5"
                       aria-label="Settings"
                     >
+                      <div className="mb-6 flex items-baseline justify-between gap-4 border-b border-foreground/[0.06] pb-3.5">
+                        <h1 className="text-[18px] font-medium tracking-[-0.01em] text-foreground">
+                          Settings
+                        </h1>
+                        <span className="text-[12px] text-muted-foreground">
+                          Simple Workspace
+                        </span>
+                      </div>
                       <section
                         className="mb-7"
                         aria-labelledby="simple-interface-heading"
@@ -1056,7 +1064,7 @@ export function SimpleShell({
                             type="button"
                             disabled={projectPending || readOnly}
                             onClick={() => void chooseProjectFolder("new")}
-                            className="rounded-full bg-foreground px-3 py-1.5 text-ui-sm font-medium text-background disabled:opacity-50"
+                            className="rounded-full bg-[var(--brand-accent)] px-3 py-1.5 text-ui-sm font-medium text-[var(--brand-accent-foreground)] disabled:opacity-50"
                           >
                             New interface
                           </button>
@@ -1067,7 +1075,7 @@ export function SimpleShell({
                             className="rounded-full px-3 py-1.5 text-ui-sm font-medium hover:bg-foreground/[0.06] disabled:opacity-50"
                             style={{
                               border:
-                                "1px solid color-mix(in srgb, var(--foreground) 10%, transparent)",
+                                "var(--border-width) solid color-mix(in srgb, var(--foreground) 10%, transparent)",
                             }}
                           >
                             Open folder
@@ -1221,6 +1229,20 @@ export function SimpleShell({
                       className="min-h-0 flex-1 overflow-y-auto border-t border-foreground/[0.06] px-6 py-5"
                       aria-label="Models"
                     >
+                      <div className="mb-5 flex items-center gap-2 border-b border-foreground/[0.06] pb-3">
+                        <button
+                          type="button"
+                          onClick={() => setSettingsView("main")}
+                          className="inline-flex items-center gap-1.5 rounded-[8px] px-2 py-1 text-ui-sm font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+                        >
+                          <ArrowLeft className="size-3.5" />
+                          <span>Settings</span>
+                        </button>
+                        <span className="text-muted-foreground/40">/</span>
+                        <h1 className="text-[15px] font-medium tracking-[-0.01em] text-foreground">
+                          Models
+                        </h1>
+                      </div>
                       {voiceSetupRequired && <div role="status" className="mb-4 rounded-xl border border-foreground/[0.12] p-3 text-ui-sm leading-5 text-foreground">
                         GPT Live needs an OpenAI API key with Realtime access. Add an API-key model below, then return to the microphone button. ChatGPT sign-in may support text responses but does not establish Realtime access.
                       </div>}
@@ -1248,10 +1270,9 @@ export function SimpleShell({
                   className="simple-composer-capsule relative z-10 min-w-0 shrink-0 overflow-hidden rounded-full"
                   style={{
                     background: "var(--simple-surface-fill)",
-                    backdropFilter: "blur(28px) saturate(1.18)",
-                    WebkitBackdropFilter: "blur(28px) saturate(1.18)",
-                    boxShadow:
-                      "0 0 0 1px color-mix(in srgb, var(--foreground) 9%, transparent), 0 14px 38px rgba(0,0,0,.18)",
+                    backdropFilter: "var(--oa-pill-backdrop, blur(28px) saturate(1.18))",
+                    WebkitBackdropFilter: "var(--oa-pill-backdrop, blur(28px) saturate(1.18))",
+                    boxShadow: "var(--oa-pill-shadow)",
                   }}
                 >
                   {persistenceError && (

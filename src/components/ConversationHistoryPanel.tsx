@@ -30,6 +30,7 @@ import {
 } from './ui/alert-dialog';
  
 const DEFAULT_VISIBLE_HISTORICAL_COUNT = 3;
+const DEFAULT_SIDEBAR_VISIBLE_COUNT = 30;
 const HISTORICAL_PAGE_SIZE = 10;
 const TITLE_LINK_REGEX = /[*_~]*@?\[([^\]]+)\]\((<[^>\n]+>|[^)\n]+)\)[*_~]*/g;
 
@@ -48,6 +49,17 @@ function tokenizeSearchQuery(query: string): string[] {
 function timestampFromIso(value: string): number {
   const parsed = Date.parse(value);
   return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+export function compareConversationsChronologically(
+  a: Pick<ConversationPreview, 'conversationId' | 'createdAt' | 'updatedAt'>,
+  b: Pick<ConversationPreview, 'conversationId' | 'createdAt' | 'updatedAt'>,
+): number {
+  const updatedDiff = timestampFromIso(b.updatedAt) - timestampFromIso(a.updatedAt);
+  if (updatedDiff !== 0) return updatedDiff;
+  const createdDiff = timestampFromIso(b.createdAt) - timestampFromIso(a.createdAt);
+  if (createdDiff !== 0) return createdDiff;
+  return a.conversationId.localeCompare(b.conversationId);
 }
 
 function getConversationRemovalKey(
@@ -291,6 +303,8 @@ function HistoryItem({
   onRenameSubmit,
   onRenameCancel,
   cardStyle = false,
+  sidebarStyle = false,
+  isActive = false,
   indicatorTone,
 }: {
   conv: ConversationPreview;
@@ -303,6 +317,8 @@ function HistoryItem({
   onRenameSubmit?: () => void;
   onRenameCancel?: () => void;
   cardStyle?: boolean;
+  sidebarStyle?: boolean;
+  isActive?: boolean;
   indicatorTone?: AgentIndicatorTone;
 }) {
   const { t } = useTranslation();
@@ -380,6 +396,42 @@ function HistoryItem({
             {formatRelativeTime(conv.updatedAt, t)}
           </span>
         </div>
+      </div>
+    );
+  }
+
+  if (sidebarStyle) {
+    const needsAttention = tone !== 'idle';
+    return (
+      <div
+        data-testid={CONVERSATION_ITEM_ID(conv.conversationId)}
+        onClick={onSelect}
+        onContextMenu={onContextMenu}
+        className={`group flex cursor-default select-none items-center gap-2 rounded-[8px] px-2.5 py-1.5 transition-colors duration-100 ${
+          isActive
+            ? 'bg-[var(--oa-bg-active)] font-medium text-foreground'
+            : needsAttention
+              ? 'text-foreground/95 hover:bg-foreground/[0.05] hover:text-foreground'
+              : 'text-muted-foreground/85 hover:bg-foreground/[0.05] hover:text-foreground'
+        }`}
+      >
+        {showIndicator ? (
+          <AgentAttentionIndicator tone={tone} className="size-1.5 shrink-0" />
+        ) : null}
+        <div
+          className="min-w-0 flex-1 overflow-hidden"
+          style={{
+            maskImage: 'linear-gradient(to right, black 86%, transparent 100%)',
+            WebkitMaskImage: 'linear-gradient(to right, black 86%, transparent 100%)',
+          }}
+        >
+          <div className={isRenaming ? 'text-[13px] leading-5 text-inherit' : 'whitespace-nowrap text-[13px] leading-5 text-inherit'}>
+            {titleContent}
+          </div>
+        </div>
+        <span className="shrink-0 whitespace-nowrap text-[11px] font-normal text-muted-foreground/55">
+          {formatRelativeTime(conv.updatedAt, t)}
+        </span>
       </div>
     );
   }
@@ -697,6 +749,10 @@ function formatRelativeTime(dateStr: string, t: (key: string) => string): string
 interface ConversationHistoryPanelProps {
   showHeader?: boolean;
   fillHeight?: boolean;
+  variant?: 'default' | 'sidebar';
+  searchOpen?: boolean;
+  activeThreadId?: string | null;
+  activeAgentId?: string | null;
   onSelect?: () => void;
   onClose?: () => void;
   onOpenConversation?: (conversation: ConversationPreview) => void;
@@ -709,6 +765,10 @@ interface ConversationHistoryPanelProps {
 export function ConversationHistoryPanel({
   showHeader = false,
   fillHeight = true,
+  variant = 'default',
+  searchOpen = false,
+  activeThreadId = null,
+  activeAgentId = null,
   onSelect,
   onClose,
   onOpenConversation,
@@ -735,8 +795,11 @@ export function ConversationHistoryPanel({
     () => externalConversations ? [...externalConversations] : [],
   );
   const [loading, setLoading] = useState(externalConversations === undefined);
+  const defaultVisibleCount = variant === 'sidebar'
+    ? DEFAULT_SIDEBAR_VISIBLE_COUNT
+    : DEFAULT_VISIBLE_HISTORICAL_COUNT;
   const [searchQuery, setSearchQuery] = useState('');
-  const [visibleHistoricalLimit, setVisibleHistoricalLimit] = useState<number>(DEFAULT_VISIBLE_HISTORICAL_COUNT);
+  const [visibleHistoricalLimit, setVisibleHistoricalLimit] = useState<number>(defaultVisibleCount);
   const [keyboardSelectedIndex, setKeyboardSelectedIndex] = useState<number>(-1);
   const [isDeleteAllDialogOpen, setIsDeleteAllDialogOpen] = useState(false);
   const [isDeletingConversationId, setIsDeletingConversationId] = useState<string | null>(null);
@@ -828,16 +891,22 @@ export function ConversationHistoryPanel({
       void loadConversations({ showLoading: false });
     };
 
+    const handleThreadAssigned = () => {
+      void loadConversations({ showLoading: false });
+    };
+
     window.addEventListener('conversation-history:refresh', handleRefresh);
+    window.addEventListener('persistent-layer:thread-id-assigned', handleThreadAssigned);
     return () => {
       window.removeEventListener('conversation-history:refresh', handleRefresh);
+      window.removeEventListener('persistent-layer:thread-id-assigned', handleThreadAssigned);
     };
   }, [loadConversations]);
 
   useEffect(() => {
     // Reset pagination whenever the search term changes.
-    setVisibleHistoricalLimit(DEFAULT_VISIBLE_HISTORICAL_COUNT);
-  }, [deferredSearchQuery]);
+    setVisibleHistoricalLimit(defaultVisibleCount);
+  }, [defaultVisibleCount, deferredSearchQuery]);
 
   const searchTerms = useMemo(() => tokenizeSearchQuery(deferredSearchQuery), [deferredSearchQuery]);
 
@@ -868,6 +937,8 @@ export function ConversationHistoryPanel({
       );
       if (!hasRenderableContent) continue;
 
+      const fallbackIso = tab.createdAt ? new Date(tab.createdAt).toISOString() : '';
+
       previews.push({
         conversationId: tab.agent.session.codexThreadId ?? tab.agent.session.conversationId ?? tab.id,
         threadId: tab.agent.session.codexThreadId ?? null,
@@ -879,8 +950,8 @@ export function ConversationHistoryPanel({
           : (lastMessagePreview || defaultAgentLabel),
         lastMessagePreview,
         messageCount: activity?.messageCount ?? 0,
-        createdAt: new Date(tab.createdAt ?? Date.now()).toISOString(),
-        updatedAt: activity?.updatedAt ?? new Date(tab.createdAt ?? Date.now()).toISOString(),
+        createdAt: fallbackIso,
+        updatedAt: activity?.updatedAt ?? '',
         source: 'active',
         isArchived: false,
         isOpen: true,
@@ -890,7 +961,7 @@ export function ConversationHistoryPanel({
       });
     }
 
-    return previews.sort((a, b) => timestampFromIso(b.updatedAt) - timestampFromIso(a.updatedAt));
+    return previews.sort(compareConversationsChronologically);
   }, [activityMap, externalConversations, state.sidebarPane, state.tabs, state.tree, t]);
 
   const mergedConversations = useMemo(() => {
@@ -907,6 +978,12 @@ export function ConversationHistoryPanel({
         historicalByThreadId.delete(conversation.threadId);
       }
 
+      const historicalUpdatedMs = historical?.updatedAt ? timestampFromIso(historical.updatedAt) : 0;
+      const liveUpdatedMs = conversation.updatedAt ? timestampFromIso(conversation.updatedAt) : 0;
+      const resolvedUpdatedAt = liveUpdatedMs > historicalUpdatedMs
+        ? conversation.updatedAt
+        : (historical?.updatedAt || conversation.updatedAt || conversation.createdAt);
+
       return {
         ...(historical ?? {}),
         ...conversation,
@@ -915,18 +992,14 @@ export function ConversationHistoryPanel({
           : (historical?.title ?? conversation.title),
         lastMessagePreview: conversation.lastMessagePreview || historical?.lastMessagePreview || '',
         workspacePath: conversation.workspacePath || historical?.workspacePath || '',
-        createdAt: historical?.createdAt ?? conversation.createdAt,
-        updatedAt: timestampFromIso(conversation.updatedAt) >= timestampFromIso(historical?.updatedAt ?? '')
-          ? conversation.updatedAt
-          : historical!.updatedAt,
+        createdAt: historical?.createdAt || conversation.createdAt,
+        updatedAt: resolvedUpdatedAt,
       };
     });
 
-    const remainingHistorical = Array.from(historicalByThreadId.values()).sort(
-      (a, b) => timestampFromIso(b.updatedAt) - timestampFromIso(a.updatedAt),
-    );
+    const remainingHistorical = Array.from(historicalByThreadId.values());
 
-    return [...mergedActive, ...remainingHistorical];
+    return [...mergedActive, ...remainingHistorical].sort(compareConversationsChronologically);
   }, [activeConversations, conversationList, t]);
 
   const visibleConversations = useMemo(
@@ -952,13 +1025,15 @@ export function ConversationHistoryPanel({
     });
   }, [searchTerms, visibleConversations]);
 
+  const isSidebarVariant = variant === 'sidebar';
+
   const activeResults = useMemo(
-    () => filteredConversations.filter((conversation) => conversation.isOpen),
-    [filteredConversations],
+    () => (isSidebarVariant ? [] : filteredConversations.filter((conversation) => conversation.isOpen)),
+    [filteredConversations, isSidebarVariant],
   );
   const historicalResults = useMemo(
-    () => filteredConversations.filter((conversation) => !conversation.isOpen),
-    [filteredConversations],
+    () => (isSidebarVariant ? filteredConversations : filteredConversations.filter((conversation) => !conversation.isOpen)),
+    [filteredConversations, isSidebarVariant],
   );
 
   const visibleHistoricalResults = useMemo(() => {
@@ -970,13 +1045,13 @@ export function ConversationHistoryPanel({
     historicalResults.length - visibleHistoricalResults.length,
   );
   const nextPageSize = Math.min(HISTORICAL_PAGE_SIZE, hiddenHistoricalCount);
-  const canCollapseHistorical = visibleHistoricalLimit > DEFAULT_VISIBLE_HISTORICAL_COUNT;
+  const canCollapseHistorical = visibleHistoricalLimit > defaultVisibleCount;
   const handleShowMoreHistorical = useCallback(() => {
     setVisibleHistoricalLimit((prev) => prev + HISTORICAL_PAGE_SIZE);
   }, []);
   const handleCollapseHistorical = useCallback(() => {
-    setVisibleHistoricalLimit(DEFAULT_VISIBLE_HISTORICAL_COUNT);
-  }, []);
+    setVisibleHistoricalLimit(defaultVisibleCount);
+  }, [defaultVisibleCount]);
 
   const displayedConversations = useMemo(
     () => [...activeResults, ...visibleHistoricalResults],
@@ -1391,7 +1466,8 @@ export function ConversationHistoryPanel({
     }
   }, [displayedConversations.length, keyboardSelectedIndex]);
 
-  const useCardStyle = !fillHeight;
+  const useCardStyle = !fillHeight && variant !== 'sidebar';
+  const showSidebarSearch = variant === 'sidebar' && (searchOpen || searchQuery.trim().length > 0 || showArchived);
 
   const getConvIndicatorTone = useCallback((conv: ConversationPreview): AgentIndicatorTone => {
     if (indicatorToneOverride) return indicatorToneOverride;
@@ -1530,6 +1606,81 @@ export function ConversationHistoryPanel({
 
                 {canCollapseHistorical ? (
                   <div className="flex justify-center pt-5">
+                    <HistoryDisclosureButton onClick={handleCollapseHistorical}>
+                      Show less
+                    </HistoryDisclosureButton>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </>
+      ) : variant === 'sidebar' ? (
+        /* Clean flat session list for the left navigation sidebar */
+        <>
+          {showSidebarSearch ? (
+            <div className="mb-1.5 flex-shrink-0 px-1">
+              <ArchivedHistoryFilter
+                showArchived={showArchived}
+                onHide={() => setShowArchived(false)}
+              />
+              <HistorySearchField
+                value={searchQuery}
+                onChange={setSearchQuery}
+              />
+            </div>
+          ) : null}
+
+          <div className="min-h-0 flex-1 overflow-y-auto px-0.5">
+            {loading ? (
+              <div className="px-2.5 py-2 text-[12px] text-muted-foreground">{t('panel.history.loading')}</div>
+            ) : displayedConversations.length === 0 ? (
+              <div className="px-2.5 py-2 text-[12px] text-muted-foreground/75">
+                {t('panel.history.noConversations')}
+              </div>
+            ) : (
+              <div
+                className="flex flex-col gap-0.5"
+                data-testid={CONVERSATION_HISTORY_LIST_ID}
+                onContextMenu={readOnly ? undefined : (event) => {
+                  void openConversationContextMenu(event);
+                }}
+              >
+                {displayedConversations.map(conv => (
+                  <HistoryItem
+                    key={`${conv.source}-${conv.agentId}-${conv.threadId ?? conv.conversationId}`}
+                    conv={conv}
+                    searchTerms={searchTerms}
+                    onSelect={() => handleSelect(conv)}
+                    onContextMenu={readOnly ? undefined : (event) => {
+                      void openConversationContextMenu(event, conv);
+                    }}
+                    isRenaming={renamingConversationId === conv.conversationId}
+                    renameValue={renameDraft}
+                    onRenameChange={setRenameDraft}
+                    onRenameSubmit={() => {
+                      void handleSubmitRenameConversation(conv);
+                    }}
+                    onRenameCancel={handleCancelRenameConversation}
+                    sidebarStyle
+                    isActive={Boolean(
+                      (activeThreadId && conv.threadId === activeThreadId)
+                      || (activeAgentId && conv.agentId === activeAgentId),
+                    )}
+                    indicatorTone={getConvIndicatorTone(conv)}
+                  />
+                ))}
+
+                {hiddenHistoricalCount > 0 ? (
+                  <div className="flex justify-center pt-2 pb-1">
+                    <HistoryDisclosureButton onClick={handleShowMoreHistorical}>
+                      Show {nextPageSize} more
+                    </HistoryDisclosureButton>
+                  </div>
+                ) : null}
+
+                {canCollapseHistorical ? (
+                  <div className="flex justify-center pt-1 pb-2">
                     <HistoryDisclosureButton onClick={handleCollapseHistorical}>
                       Show less
                     </HistoryDisclosureButton>

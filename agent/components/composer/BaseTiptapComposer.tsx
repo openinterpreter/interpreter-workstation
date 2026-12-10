@@ -31,7 +31,7 @@ import { useToast } from '@/contexts/ToastContext';
 import { Tooltip, TooltipTrigger, TooltipContent } from '../../../src/components/ui/tooltip';
 import { LayoutContext } from '../../../src/contexts/LayoutContext';
 import { resolvePaneTabDragData } from '../../../src/utils/paneTabDrag';
-import { getComposerTabMentionData } from '../../../src/utils/composerDrop';
+import { getComposerTabMentionData, type ComposerTabMentionData } from '../../../src/utils/composerDrop';
 import { resolveProfileShortcutSlot } from './profileShortcut';
 import type { FocusComposerDetail } from '../../utils/focusComposer';
 import { AttachmentChip } from './attachment/AttachmentChipExtension';
@@ -416,6 +416,28 @@ function insertFileMention(editor: Editor, filePath: string, fileName: string, i
   return true;
 }
 
+function insertTabMention(editor: Editor, mentionData: ComposerTabMentionData) {
+  const { state, dispatch } = editor.view;
+  const { schema } = state;
+
+  if (!schema.nodes.fileMention) {
+    return false;
+  }
+
+  const mention = schema.nodes.fileMention.create({
+    id: mentionData.id,
+    label: mentionData.label,
+    itemType: mentionData.itemType,
+    ...(mentionData.url ? { url: mentionData.url } : {}),
+    ...(mentionData.faviconUrl ? { faviconUrl: mentionData.faviconUrl } : {}),
+  });
+
+  const tr = state.tr.replaceSelectionWith(mention);
+  dispatch(tr);
+  editor.commands.focus();
+  return true;
+}
+
 export interface BaseTiptapComposerRef {
   focus: () => void;
   insertText: (text: string) => void;
@@ -726,11 +748,14 @@ export const BaseTiptapComposer = forwardRef<BaseTiptapComposerRef, BaseTiptapCo
             ? resolvePaneTabDragData(dragEvent.dataTransfer)
             : null;
 
-          if (
-            paneTabDrag
-            && !getComposerTabMentionData(tabsRef.current[paneTabDrag.tabId])
-          ) {
-            return false;
+          if (paneTabDrag) {
+            const mentionData = getComposerTabMentionData(tabsRef.current[paneTabDrag.tabId] ?? paneTabDrag.tab);
+            if (!mentionData) {
+              return false;
+            }
+            event.preventDefault();
+            dragEvent.dataTransfer!.dropEffect = 'copy';
+            return true;
           }
 
           const types = dragEvent.dataTransfer?.types || [];
@@ -757,7 +782,7 @@ export const BaseTiptapComposer = forwardRef<BaseTiptapComposerRef, BaseTiptapCo
             : null;
           if (
             paneTabDrag
-            && !getComposerTabMentionData(tabsRef.current[paneTabDrag.tabId])
+            && !getComposerTabMentionData(tabsRef.current[paneTabDrag.tabId] ?? paneTabDrag.tab)
           ) {
             return false;
           }
@@ -854,7 +879,7 @@ export const BaseTiptapComposer = forwardRef<BaseTiptapComposerRef, BaseTiptapCo
           }
 
           if (paneTabDrag) {
-            const mentionData = getComposerTabMentionData(tabsRef.current[paneTabDrag.tabId]);
+            const mentionData = getComposerTabMentionData(tabsRef.current[paneTabDrag.tabId] ?? paneTabDrag.tab);
             if (mentionData) {
               const mention = schema.nodes.fileMention.create(mentionData);
               view.dispatch(view.state.tr.insert(pos.pos, mention));
@@ -1344,13 +1369,24 @@ export const BaseTiptapComposer = forwardRef<BaseTiptapComposerRef, BaseTiptapCo
       }
     };
 
-    // Listen for both event types
+    const handleTabMentionDrop = (event: CustomEvent) => {
+      const { mention, agentId: eventAgentId } = event.detail || {};
+      if (eventAgentId !== agentId || !mention || !editorInstance) {
+        return;
+      }
+      insertTabMention(editorInstance, mention as ComposerTabMentionData);
+      editorInstance.commands.focus('end');
+    };
+
+    // Listen for file & tab mention drop events
     window.addEventListener('agent-sidebar:file-drop', handleFileDrop as EventListener);
     window.addEventListener('composer:file-drop', handleFileDrop as EventListener);
+    window.addEventListener('composer:tab-mention-drop', handleTabMentionDrop as EventListener);
 
     return () => {
       window.removeEventListener('agent-sidebar:file-drop', handleFileDrop as EventListener);
       window.removeEventListener('composer:file-drop', handleFileDrop as EventListener);
+      window.removeEventListener('composer:tab-mention-drop', handleTabMentionDrop as EventListener);
     };
   }, [isMainComposer, editorInstance, agentId]);
 

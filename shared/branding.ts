@@ -1,7 +1,8 @@
 export const ACTIVE_BRAND = {
   id: 'interpreter',
   appName: 'Interpreter',
-  accent: '#111111',
+  accent: '#0022ff',
+  accentDark: '#003bff',
   accentForeground: '#ffffff',
-  logoColor: '#202123',
+  logoColor: '#202020',
 } as const;

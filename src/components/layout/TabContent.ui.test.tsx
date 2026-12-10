@@ -2,7 +2,7 @@ import path from 'node:path';
 import { render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, test, vi } from 'vitest';
 import type { Tab } from '../../../shared/types/layout';
-import { TabContent } from './TabContent';
+import { TabContent, isInternalCaptureFilePath } from './TabContent';
 
 const layoutMocks = vi.hoisted(() => ({
   closeTab: vi.fn(),
@@ -121,5 +121,25 @@ describe('TabContent', () => {
     });
 
     expect(screen.queryByTestId('mock-editor-area')).not.toBeInTheDocument();
+  });
+
+  test('suppresses outside-workspace banner for internal overlay and CUA capture files', async () => {
+    expect(isInternalCaptureFilePath('/tmp/interpreter-overlay/overlay-scope-1.png')).toBe(true);
+    expect(isInternalCaptureFilePath('C:\\Users\\user\\AppData\\Local\\sandbox\\computer-use-calc.png')).toBe(true);
+    expect(isInternalCaptureFilePath('/outside/regular.md')).toBe(false);
+
+    render(
+      <TabContent
+        activeTab={createFileTab({
+          label: 'Screen region',
+          path: '/tmp/interpreter-overlay/overlay-scope-1.png',
+        })}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mock-editor-area')).toHaveTextContent('/tmp/interpreter-overlay/overlay-scope-1.png');
+    });
+    expect(screen.queryByText('This file is not in the workspace.')).not.toBeInTheDocument();
   });
 });

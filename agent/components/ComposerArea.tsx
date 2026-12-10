@@ -80,7 +80,7 @@ import type { QwenStreamingCaptureSession } from '../utils/voiceCapture';
 import type { QwenVoiceStreamBridge } from '../utils/qwenVoiceStreamBridge';
 import type { MoonshineMicrophoneTranscriber } from '../utils/moonshine';
 import type { ComposerVoiceAdapter } from './composerVoiceAdapter';
-import { isComposerFileDrag, resolveComposerFileDropData } from '../../src/utils/composerDrop';
+import { isComposerMentionDrag, resolveComposerMentionDropData } from '../../src/utils/composerDrop';
 import { markActiveFileDragHandled } from '../../src/utils/fileDragData';
 import {
   extractAmbientCommandText,
@@ -3328,7 +3328,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
 
   // Drag handlers
   const handleDragOver = useCallback((e: React.DragEvent) => {
-    if (!isComposerFileDrag(e.dataTransfer, layout?.state.tabs ?? {})) {
+    if (!isComposerMentionDrag(e.dataTransfer, layout?.state.tabs ?? {})) {
       return;
     }
     e.preventDefault();
@@ -3347,22 +3347,32 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     e.stopPropagation();
     setIsOver(false);
 
-    const composerDrop = resolveComposerFileDropData(e.dataTransfer, layout?.state.tabs ?? {});
-    if (!composerDrop) {
+    const mentionDrop = resolveComposerMentionDropData(e.dataTransfer, layout?.state.tabs ?? {});
+    if (!mentionDrop) {
+      return;
+    }
+
+    if (mentionDrop.kind === 'tab-mention') {
+      window.dispatchEvent(new CustomEvent('composer:tab-mention-drop', {
+        detail: {
+          mention: mentionDrop.mention,
+          agentId,
+        },
+      }));
       return;
     }
 
     markActiveFileDragHandled('composer-area-drop', {
       agentId,
-      filePath: composerDrop.filePath,
+      filePath: mentionDrop.filePath,
     });
     window.dispatchEvent(new CustomEvent('composer:file-drop', {
       detail: {
-        filePath: composerDrop.filePath,
-        fileName: composerDrop.fileName,
-        isDirectory: composerDrop.isDirectory,
+        filePath: mentionDrop.filePath,
+        fileName: mentionDrop.fileName,
+        isDirectory: mentionDrop.isDirectory,
         agentId,
-      }
+      },
     }));
   }, [agentId, layout]);
 
@@ -3504,8 +3514,8 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
                   : 'color-mix(in srgb, var(--oa-bg-subtle, var(--hover-bg)) 74%, var(--oa-bg-app, var(--background)) 26%)',
                 color: 'var(--oa-text-strong, var(--foreground))',
                 boxShadow: isVoiceWorking
-                  ? '0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 1px color-mix(in srgb, var(--oa-text, var(--foreground)) 10%, transparent)'
-                  : '0 1px 2px rgba(15, 23, 42, 0.06), 0 6px 16px rgba(15, 23, 42, 0.05)',
+                  ? '0 1px 2px rgba(0, 0, 0, 0.08), 0 0 0 1px color-mix(in srgb, var(--oa-text, var(--foreground)) 10%, transparent)'
+                  : '0 1px 2px rgba(0, 0, 0, 0.06), 0 6px 16px rgba(0, 0, 0, 0.05)',
               }}
               onMouseDown={(e) => {
                 e.stopPropagation();
@@ -3739,7 +3749,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
               onClick={handleOpenSandboxSettings}
               className={`h-7 px-2.5 text-ui-xs ${
                 sandboxNotice.tone === 'warning'
-                  ? 'text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200'
+                  ? 'text-[var(--oa-warning-text)] hover:opacity-90'
                   : ''
               }`}
               aria-label={`Open Interpreter access settings. ${sandboxNotice.description}`}
@@ -3841,12 +3851,12 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
             ? 'color-mix(in srgb, var(--oa-border, var(--border)) 78%, transparent)'
           : undefined,
         '--oa-surface-shadow-current': isOver
-          ? '0 14px 32px rgba(15, 23, 42, 0.10)'
+          ? '0 14px 32px rgba(0, 0, 0, 0.10)'
           : isVoiceModeActive && isVoiceWorking
-            ? '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px color-mix(in srgb, var(--oa-text, var(--foreground)) 10%, transparent), 0 12px 28px rgba(15, 23, 42, 0.10)'
+            ? '0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 1px color-mix(in srgb, var(--oa-text, var(--foreground)) 10%, transparent), 0 12px 28px rgba(0, 0, 0, 0.10)'
             : isVoiceModeActive
-              ? '0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 20px rgba(15, 23, 42, 0.06)'
-            : 'var(--oa-composer-shadow, 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 22px rgba(15, 23, 42, 0.04))',
+              ? '0 1px 2px rgba(0, 0, 0, 0.05), 0 8px 20px rgba(0, 0, 0, 0.06)'
+            : 'var(--oa-composer-shadow, 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 22px rgba(0, 0, 0, 0.04))',
         borderRadius: 'var(--oa-radius-22)',
         transform: isOver ? 'translateY(-1px)' : undefined,
       }}

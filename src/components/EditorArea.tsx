@@ -7,7 +7,6 @@ import { MarkdownViewer } from './MarkdownViewer';
 import { HtmlViewer } from './HtmlViewer';
 import { PlainTextViewer } from './PlainTextViewer';
 import { CodeViewer } from './CodeViewer';
-import { AutomationViewer } from './automation/AutomationViewer';
 import { EDITOR_AREA_ID } from '../../shared/element-ids';
 import { OFFICE_EDITOR_EXTENSIONS } from '../../shared/utils/converterFormats';
 import { Suspense, lazy, useEffect } from 'react';
@@ -49,7 +48,6 @@ export function EditorArea({ filePath, refreshKey, pdfPage }: EditorAreaProps) {
   const htmlExtensions = ['html', 'htm'];
   // Plain text files use TipTap-based editor for real-time selection tracking
   const plainTextExtensions = ['txt'];
-  const automationExtensions = ['automation'];
   const movieExtensions = ['movie'];
   const remotionExtensions = ['remotion'];
   // Code files with syntax highlighting
@@ -82,8 +80,6 @@ export function EditorArea({ filePath, refreshKey, pdfPage }: EditorAreaProps) {
     type = 'code';
   } else if (OFFICE_EDITOR_EXTENSIONS.has(extension || '')) {
     type = 'office';
-  } else if (automationExtensions.includes(extension || '')) {
-    type = 'automation';
   } else if (movieExtensions.includes(extension || '')) {
     type = 'movie';
   } else if (remotionExtensions.includes(extension || '')) {
@@ -116,8 +112,6 @@ export function EditorArea({ filePath, refreshKey, pdfPage }: EditorAreaProps) {
         <PlainTextViewer filePath={filePath} />
       ) : type === 'office' ? (
         <OfficeExtensionViewer filePath={filePath} refreshKey={refreshKey} />
-      ) : type === 'automation' ? (
-        <AutomationViewer filePath={filePath} />
       ) : type === 'movie' ? (
         <Suspense fallback={<div className="flex h-full items-center justify-center text-muted-foreground">Loading movie editor...</div>}>
           <LazyMovieViewer filePath={filePath} refreshKey={refreshKey} />

@@ -45,6 +45,7 @@ export type WorkstationSelection = Selection;
 export interface WorkstationContext {
   tabs: WorkstationTab[];
   activeTabId: string | null;
+  workspace?: string | null;
   workspacePath: string | null;
   selection: WorkstationSelection | null;
   leftSidebarOpen: boolean;
@@ -136,7 +137,7 @@ export class WorkstationService {
   }
 
   private getWindowById(windowId: number | null | undefined): BrowserWindow | null {
-    if (!windowId) {
+    if (!windowId || typeof BrowserWindow?.fromId !== 'function') {
       return null;
     }
 
@@ -166,7 +167,9 @@ export class WorkstationService {
       }
     }
 
-    const focusedWindow = BrowserWindow.getFocusedWindow();
+    const focusedWindow = typeof BrowserWindow?.getFocusedWindow === 'function'
+      ? BrowserWindow.getFocusedWindow()
+      : null;
     if (focusedWindow && !focusedWindow.isDestroyed() && this.isRegisteredWindowId(focusedWindow.id)) {
       return focusedWindow;
     }
@@ -405,6 +408,34 @@ export class WorkstationService {
       return;
     }
     this.sendWhenReadyToWindow(targetWindow.id, IPC_CHANNELS.WORKSTATION_TOGGLE_SIDEBAR, { side, open });
+  }
+
+  /**
+   * Open an interactive Simple-mode Interface project as an artifact tab in the Right Panel.
+   */
+  openInterface(projectPath: string, options?: { label?: string; fullscreen?: boolean }): void {
+    console.log(`[WorkstationService] Opening interface artifact: ${projectPath}`);
+    const targetWindow = this.resolveTargetWindow();
+    if (!targetWindow) {
+      return;
+    }
+    this.sendWhenReadyToWindow(targetWindow.id, IPC_CHANNELS.WORKSTATION_OPEN_INTERFACE, {
+      projectPath,
+      label: options?.label,
+      fullscreen: options?.fullscreen,
+    });
+  }
+
+  /**
+   * Enter or exit Fullscreen Artifact mode for a given tab ID (or null to exit).
+   */
+  setFullscreenArtifact(tabId: string | null): void {
+    console.log(`[WorkstationService] Setting fullscreen artifact tab: ${tabId ?? 'none'}`);
+    const targetWindow = this.resolveTargetWindow();
+    if (!targetWindow) {
+      return;
+    }
+    this.sendWhenReadyToWindow(targetWindow.id, IPC_CHANNELS.WORKSTATION_SET_FULLSCREEN_ARTIFACT, { tabId });
   }
 }
 

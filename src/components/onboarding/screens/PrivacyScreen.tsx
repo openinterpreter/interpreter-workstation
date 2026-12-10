@@ -224,7 +224,7 @@ export function PrivacyScreen({ onNext }: PrivacyScreenProps) {
               <button
                 type="button"
                 onClick={() => openExternal('https://www.openinterpreter.com/legal/privacy')}
-                className="inline-flex items-center gap-1 rounded-full border-solid border-black bg-black px-4 py-2 text-[13px] text-white shadow-none transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:opacity-95 dark:border-white dark:bg-white dark:text-black"
+                className="inline-flex items-center gap-1 rounded-full border-solid border-transparent bg-[var(--brand-accent)] px-4 py-2 text-ui-sm font-medium text-[var(--brand-accent-foreground)] shadow-none transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:opacity-95"
                 style={{ borderWidth: 'var(--border-width)' }}
               >
                 {t('onboarding.privacy.readPolicy')}

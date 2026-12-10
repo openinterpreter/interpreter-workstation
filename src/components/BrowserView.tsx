@@ -7,11 +7,11 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, RotateCw, X, Globe } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ExternalLink, RotateCw, X, Globe } from 'lucide-react';
 import { useLayoutActions } from '../hooks/useLayout';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
-import { browser as browserIpc, getWindowId } from '@/ipc';
+import { browser as browserIpc, getWindowId, openExternal } from '@/ipc';
 import { BROWSER_VIEW_CONTAINER_ID } from '../../shared/element-ids';
 import { clearNativeDropTargetBounds, setNativeDropTargetBounds } from '../utils/nativeDropTargets';
 
@@ -51,6 +51,7 @@ export function BrowserView({ tabId, initialUrl, browserId, faviconUrl, isVisibl
     if (!containerRef.current || !isVisible) return;
 
     const rect = containerRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     setNativeDropTargetBounds(tabId, rect);
 
     browserIpc.setBounds(tabId, {
@@ -140,6 +141,9 @@ export function BrowserView({ tabId, initialUrl, browserId, faviconUrl, isVisibl
     });
 
     resizeObserver.observe(containerRef.current);
+    window.addEventListener('resize', updateBounds);
+    window.addEventListener('layout:resize-end', updateBounds);
+    window.addEventListener('layout:sidebar-settled', updateBounds);
     if (isVisible) {
       updateBounds();
     } else {
@@ -148,6 +152,9 @@ export function BrowserView({ tabId, initialUrl, browserId, faviconUrl, isVisibl
 
     return () => {
       resizeObserver.disconnect();
+      window.removeEventListener('resize', updateBounds);
+      window.removeEventListener('layout:resize-end', updateBounds);
+      window.removeEventListener('layout:sidebar-settled', updateBounds);
       clearNativeDropTargetBounds(tabId);
     };
   }, [updateBounds, tabId, isVisible]);
@@ -245,6 +252,15 @@ export function BrowserView({ tabId, initialUrl, browserId, faviconUrl, isVisibl
             data-help-title={t('help.browser.address.title')}
             data-help-description={t('help.browser.address.description')}
           />
+          <Button
+            onClick={() => void openExternal(browserState.url || addressValue)}
+            variant="ghost"
+            size="icon-sm"
+            title="Open in external browser"
+            aria-label="Open in external browser"
+          >
+            <ExternalLink />
+          </Button>
         </div>
       </div>
 

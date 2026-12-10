@@ -9,6 +9,7 @@ import { pathBasename, pathNormalize } from '@/ipc';
 import { tr } from '../i18n';
 import type { AgentModelConfig } from '../../shared/types/model';
 import type { MessagingChannel } from '../../shared/types/messaging';
+import type { ComputerUseArtifactData } from '../../shared/types/computerUseArtifact';
 import { getDefaultModelConfig } from '../../shared/types/profile';
 import type {
   LayoutState,
@@ -17,8 +18,8 @@ import type {
   Pane,
   TreeNode,
 } from '../../shared/types/layout';
-import { isPane } from '../../shared/types/layout';
 import { createPane, getAllPanes, getFirstPane } from './treeOperations';
+import { appendSidebarPaneTab } from './sidebarPane';
 
 // Re-export for convenience
 export type { LayoutState, Tab, Pane, TreeNode, TabType };
@@ -165,6 +166,22 @@ export function createSettingsTab(section?: string): Tab {
   };
 }
 
+export function createScheduledTab(): Tab {
+  return {
+    id: nanoid(),
+    type: 'scheduled',
+    label: 'Scheduled',
+  };
+}
+
+export function createPluginsTab(): Tab {
+  return {
+    id: nanoid(),
+    type: 'plugins',
+    label: 'Plugins',
+  };
+}
+
 export function createTerminalEditorTab(
   agentTabId: string,
   label: string,
@@ -178,6 +195,27 @@ export function createTerminalEditorTab(
     terminalAgent: extra?.terminalAgent,
     modelConfig: extra?.modelConfig,
     cwd: extra?.cwd,
+  };
+}
+
+export function createComputerUseTab(artifact: ComputerUseArtifactData): Tab {
+  return {
+    id: nanoid(),
+    type: 'computer-use',
+    label: artifact.appName,
+    computerUse: artifact,
+  };
+}
+
+export function createInterfaceTab(projectPath: string, label?: string): Tab {
+  const normalizedPath = projectPath.trim();
+  const base = normalizedPath.split(/[\\/]/).filter(Boolean).pop() || 'Interface';
+  return {
+    id: nanoid(),
+    type: 'interface',
+    label: label?.trim() || base,
+    path: normalizedPath,
+    interfaceProjectPath: normalizedPath,
   };
 }
 
@@ -244,6 +282,37 @@ export function findSettingsTab(tabs: Record<string, Tab>): Tab | null {
   return null;
 }
 
+export function findScheduledTab(tabs: Record<string, Tab>): Tab | null {
+  for (const tab of Object.values(tabs)) {
+    if (tab.type === 'scheduled') return tab;
+  }
+  return null;
+}
+
+export function findPluginsTab(tabs: Record<string, Tab>): Tab | null {
+  for (const tab of Object.values(tabs)) {
+    if (tab.type === 'plugins') return tab;
+  }
+  return null;
+}
+
+export function findComputerUseTabByArtifactId(tabs: Record<string, Tab>, artifactId: string): Tab | null {
+  for (const tab of Object.values(tabs)) {
+    if (tab.type === 'computer-use' && tab.computerUse?.id === artifactId) return tab;
+  }
+  return null;
+}
+
+export function findInterfaceTabByPath(tabs: Record<string, Tab>, projectPath: string): Tab | null {
+  const normalized = projectPath.trim().replace(/[\\/]+$/, '');
+  for (const tab of Object.values(tabs)) {
+    if (tab.type !== 'interface') continue;
+    const candidate = (tab.interfaceProjectPath ?? tab.path ?? '').trim().replace(/[\\/]+$/, '');
+    if (candidate === normalized) return tab;
+  }
+  return null;
+}
+
 // ============================================================================
 // Default State
 // ============================================================================
@@ -259,16 +328,16 @@ export function createDefaultLayoutState(): LayoutState {
     activePaneId: defaultPane.id,
     activeTabRegion: 'main',
     sidebarPane: null,
-    sidebarWidth: 320,
+    sidebarWidth: 540,
     sidebarOpen: false,
     leftSidebar: {
-      isOpen: false,
-      width: 320,
+      isOpen: true,
+      width: 260,
       activeTab: 'explorer',
     },
     rightSidebar: {
       isOpen: false,
-      width: 320,
+      width: 540,
     },
   };
 }
@@ -299,8 +368,12 @@ export function isValidLayoutState(state: any): state is LayoutState {
     'email',
     'chat',
     'settings',
+    'scheduled',
+    'plugins',
     'terminal',
     'agent',
+    'computer-use',
+    'interface',
   ]);
 
   return Object.values(state.tabs).every((tab) => {
@@ -336,44 +409,93 @@ export function ensureMinimumLayout(state: LayoutState): LayoutState {
   const tabs = { ...state.tabs };
   const ephemeralIds = new Set<string>();
   for (const [id, tab] of Object.entries(tabs)) {
-    if (tab.type === 'terminal') {
+    if (tab.type === 'terminal' || tab.type === 'computer-use') {
       ephemeralIds.add(id);
       delete tabs[id];
     }
   }
 
-  function cleanNode(node: TreeNode): TreeNode {
-    if (isPane(node)) {
-      const tabIds = node.tabIds.filter(id => !ephemeralIds.has(id));
-      const activeTabId = (node.activeTabId && ephemeralIds.has(node.activeTabId))
-        ? (tabIds[0] ?? null)
-        : node.activeTabId;
-      return { ...node, tabIds, activeTabId };
-    }
-    return { ...node, children: [cleanNode(node.children[0]), cleanNode(node.children[1])] as [TreeNode, TreeNode] };
-  }
-
-  let tree = cleanNode(state.tree);
-  const allPanes = getAllPanes(tree);
-
-  if (!allPanes.some(p => p.tabIds.length > 0)) {
-    const agentTab = createEmptyAgentTab(getDefaultModelConfig());
-    tabs[agentTab.id] = agentTab;
-    tree = { kind: 'pane', id: getFirstPane(tree).id, tabIds: [agentTab.id], activeTabId: agentTab.id };
-  }
-
   let sidebarPane = state.sidebarPane;
   if (sidebarPane) {
-    const sTabIds = sidebarPane.tabIds.filter(id => !ephemeralIds.has(id));
-    sidebarPane = sTabIds.length === 0 ? null : { ...sidebarPane, id: 'sidebar', tabIds: sTabIds, activeTabId: sTabIds.includes(sidebarPane.activeTabId!) ? sidebarPane.activeTabId : sTabIds[0] ?? null };
+    const sTabIds = sidebarPane.tabIds.filter(id => !ephemeralIds.has(id) && Boolean(tabs[id]));
+    sidebarPane = sTabIds.length === 0
+      ? null
+      : {
+          ...sidebarPane,
+          id: 'sidebar',
+          tabIds: sTabIds,
+          activeTabId: sTabIds.includes(sidebarPane.activeTabId!) ? sidebarPane.activeTabId : (sTabIds[0] ?? null),
+        };
   }
 
+  // Collapse any legacy center split panes and migrate non-chat/settings tabs
+  // (files, folders, browser, email, chat) into the Right Sidebar tab pane.
+  const centerTabIds: string[] = [];
+  let preferredCenterActiveId: string | null = null;
+  const activeCenterPane = state.activePaneId
+    ? getAllPanes(state.tree).find((p) => p.id === state.activePaneId)
+    : undefined;
+  const preferredRawActiveId = activeCenterPane?.activeTabId ?? getFirstPane(state.tree).activeTabId;
+
+  for (const pane of getAllPanes(state.tree)) {
+    for (const id of pane.tabIds) {
+      if (ephemeralIds.has(id)) continue;
+      const tab = tabs[id];
+      if (!tab) continue;
+      if (tab.type === 'agent' || tab.type === 'settings' || tab.type === 'scheduled' || tab.type === 'plugins') {
+        if (!centerTabIds.includes(id)) {
+          centerTabIds.push(id);
+        }
+        if (id === preferredRawActiveId) {
+          preferredCenterActiveId = id;
+        }
+      } else {
+        const previousSidebarActive = sidebarPane?.activeTabId ?? null;
+        sidebarPane = appendSidebarPaneTab(sidebarPane, id);
+        if (id !== preferredRawActiveId && previousSidebarActive) {
+          sidebarPane = { ...sidebarPane, activeTabId: previousSidebarActive };
+        }
+      }
+    }
+  }
+
+  if (centerTabIds.length === 0) {
+    const agentTab = createEmptyAgentTab(getDefaultModelConfig());
+    tabs[agentTab.id] = agentTab;
+    centerTabIds.push(agentTab.id);
+    preferredCenterActiveId = agentTab.id;
+  }
+
+  const rootPaneId = getFirstPane(state.tree).id;
+  const resolvedCenterActiveId = (preferredCenterActiveId && centerTabIds.includes(preferredCenterActiveId))
+    ? preferredCenterActiveId
+    : centerTabIds[0];
+  const tree: Pane = {
+    kind: 'pane',
+    id: rootPaneId,
+    tabIds: centerTabIds,
+    activeTabId: resolvedCenterActiveId,
+  };
+
+  const rightSidebarWidth = state.rightSidebar.width < 320 ? 540 : state.rightSidebar.width;
+  const fullscreenArtifactTabId =
+    state.fullscreenArtifactTabId && tabs[state.fullscreenArtifactTabId]
+      ? state.fullscreenArtifactTabId
+      : null;
+
   return {
-    ...state, tree, tabs, sidebarPane,
-    activePaneId: (state.activePaneId && allPanes.some(p => p.id === state.activePaneId))
-      ? state.activePaneId : getFirstPane(tree).id,
+    ...state,
+    tree,
+    tabs,
+    sidebarPane,
+    activePaneId: rootPaneId,
+    rightSidebar: {
+      ...state.rightSidebar,
+      width: rightSidebarWidth,
+    },
     activeTabRegion: state.activeTabRegion === 'sidebar' && state.rightSidebar.isOpen && sidebarPane
       ? 'sidebar'
       : 'main',
+    fullscreenArtifactTabId,
   };
 }

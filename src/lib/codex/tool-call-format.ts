@@ -776,15 +776,68 @@ function appToolFileMentions(args: Record<string, unknown> | null, cwd: string |
   return mention(resolvePath(path, cwd), "file");
 }
 
-function builtinAppToolVerb(toolName: string): Pick<BuiltinAppToolCall, "label" | "active" | "past" | "kind"> {
+const CUA_TOOL_VERBS: Record<string, { active: string; past: string; label: string; kind: ShellCommandAction["kind"] }> = {
+  list_apps: { label: "List apps", active: "Listing apps...", past: "Listed apps", kind: "list" },
+  list_windows: { label: "List windows", active: "Listing windows...", past: "Listed windows", kind: "list" },
+  launch_app: { label: "Launch app", active: "Launching app...", past: "Launched app", kind: "run" },
+  get_app_state: { label: "Inspect app", active: "Reading app state...", past: "Read app state", kind: "read" },
+  get_ui_elements: { label: "Inspect UI", active: "Reading UI elements...", past: "Read UI elements", kind: "read" },
+  click: { label: "Click", active: "Clicking in app...", past: "Clicked in app", kind: "run" },
+  drag: { label: "Drag", active: "Dragging in app...", past: "Dragged in app", kind: "run" },
+  press_key: { label: "Press key", active: "Pressing key...", past: "Pressed key", kind: "run" },
+  type_text: { label: "Type text", active: "Typing text...", past: "Typed text", kind: "run" },
+  scroll: { label: "Scroll", active: "Scrolling...", past: "Scrolled", kind: "run" },
+  set_value: { label: "Set value", active: "Setting value...", past: "Set value", kind: "write" },
+  select_option: { label: "Select option", active: "Selecting option...", past: "Selected option", kind: "write" },
+  close_window: { label: "Close window", active: "Closing window...", past: "Closed window", kind: "run" },
+  focus_window: { label: "Focus window", active: "Focusing window...", past: "Focused window", kind: "run" },
+  maximize_window: { label: "Maximize window", active: "Maximizing window...", past: "Maximized window", kind: "run" },
+  minimize_window: { label: "Minimize window", active: "Minimizing window...", past: "Minimized window", kind: "run" },
+  restore_window: { label: "Restore window", active: "Restoring window...", past: "Restored window", kind: "run" },
+  set_window_bounds: { label: "Resize window", active: "Resizing window...", past: "Resized window", kind: "run" },
+  perform_secondary_action: { label: "Secondary action", active: "Running action...", past: "Ran action", kind: "run" },
+};
+
+const OVERLAY_TOOL_VERBS: Record<string, { active: string; past: string; label: string; kind: ShellCommandAction["kind"] }> = {
+  overlay_read_context: { label: "Read selection", active: "Reading selected elements...", past: "Read selected elements", kind: "read" },
+  overlay_screenshot: { label: "Capture screen", active: "Capturing screen region...", past: "Captured screen region", kind: "read" },
+  computer_batch: { label: "Computer actions", active: "Running computer actions...", past: "Ran computer actions", kind: "run" },
+  overlay_show_drawings: { label: "Highlight elements", active: "Highlighting elements...", past: "Highlighted elements", kind: "run" },
+  overlay_clear_drawings: { label: "Clear highlights", active: "Clearing highlights...", past: "Cleared highlights", kind: "run" },
+  overlay_detach: { label: "Detach overlay", active: "Detaching overlay...", past: "Detached overlay", kind: "run" },
+  overlay_complete: { label: "Complete overlay", active: "Completing overlay...", past: "Completed overlay", kind: "run" },
+  call_hidden_agent: { label: "Background agent", active: "Running background agent...", past: "Ran background agent", kind: "run" },
+};
+
+function builtinAppToolVerb(toolName: string, serverId?: string): Pick<BuiltinAppToolCall, "label" | "active" | "past" | "kind"> {
   if (toolName === "interpreter_refresh_file") {
     return { label: "Refresh file view", active: "Refreshing file view...", past: "Refreshed file view", kind: "run" };
+  }
+
+  if (serverId === "builtin-cua-driver" && CUA_TOOL_VERBS[toolName]) {
+    return CUA_TOOL_VERBS[toolName];
+  }
+
+  if (serverId === "builtin-interpreter-overlay" && OVERLAY_TOOL_VERBS[toolName]) {
+    return OVERLAY_TOOL_VERBS[toolName];
   }
 
   return { label: humanizeIdentifier(toolName), active: "Using app tool...", past: "Used app tool", kind: "run" };
 }
 
-function parseInterpreterAppBuiltinToolCommand(command: string, cwd: string | undefined): BuiltinAppToolCall | null {
+function isInterpreterCliExecutable(token: string | undefined): boolean {
+  if (!token) return false;
+  const base = commandBase(token).toLowerCase();
+  return base === "interpreter-app"
+    || base === "interpreter-app.exe"
+    || base === "%interpreter_cli_path%"
+    || base === "$interpreter_cli_path"
+    || base === "${interpreter_cli_path}";
+}
+
+export function parseBuiltinToolCallCommand(
+  command: string,
+): { serverId: string; toolName: string; args: Record<string, unknown> | null } | null {
   const raw = unwrapShellCommand(command);
   const firstSegment = splitCommandSegments(raw)[0] ?? raw;
   const parts = skipAssignments(splitShell(firstSegment));
@@ -793,18 +846,30 @@ function parseInterpreterAppBuiltinToolCommand(command: string, cwd: string | un
     return null;
   }
 
-  const args = parseJsonFlag(parts, target.flagStartIndex);
-  const verb = builtinAppToolVerb(target.toolName);
   return {
     serverId: target.serverId,
     toolName: target.toolName,
+    args: parseJsonFlag(parts, target.flagStartIndex),
+  };
+}
+
+function parseInterpreterAppBuiltinToolCommand(command: string, cwd: string | undefined): BuiltinAppToolCall | null {
+  const parsed = parseBuiltinToolCallCommand(command);
+  if (!parsed) {
+    return null;
+  }
+
+  const verb = builtinAppToolVerb(parsed.toolName, parsed.serverId);
+  return {
+    serverId: parsed.serverId,
+    toolName: parsed.toolName,
     ...verb,
-    mentions: appToolFileMentions(args, cwd),
+    mentions: appToolFileMentions(parsed.args, cwd),
   };
 }
 
 function parseInterpreterToolTarget(parts: string[]): { serverId: string; toolName: string; flagStartIndex: number } | null {
-  if (!parts[0] || commandBase(parts[0]) !== "interpreter-app") return null;
+  if (!isInterpreterCliExecutable(parts[0])) return null;
   const namespace = parts[1];
   if (namespace !== "mcp" && namespace !== "tools") return null;
   const target = parts[2];
@@ -2310,6 +2375,17 @@ export function unwrapShellCommand(command: string): string {
       const script = parts[commandFlagIndex + 1];
       if (typeof script !== "string") return command;
       return unwrapShellCommand(script);
+    }
+  }
+
+  const programLower = program.toLowerCase();
+  if ((programLower === "cmd" || programLower === "cmd.exe") && parts[1]?.toLowerCase() === "/c" && typeof parts[2] === "string") {
+    if (parts.length === 3) {
+      return unwrapShellCommand(parts[2]);
+    }
+    const stripped = command.replace(/^\s*(?:"[^"]*cmd(?:\.exe)?"|cmd(?:\.exe)?)\s+\/c\s+/i, "");
+    if (stripped !== command) {
+      return unwrapShellCommand(stripped);
     }
   }
 

@@ -4,27 +4,41 @@
  * Content area that shows active tab's content
  */
 
-import React, { useState, useEffect } from 'react';
-import { FileX } from 'lucide-react';
-import type { Tab } from '../../../shared/types/layout';
+import React, { useState, useEffect, useCallback } from 'react';
+import { ArrowLeft, FileX } from 'lucide-react';
+import { isAgentTab, type Tab } from '../../../shared/types/layout';
 import { EditorArea } from '../EditorArea';
 import { BrowserView } from '../BrowserView';
 import { EmailView } from '../EmailView';
 import { ChatView } from '../ChatView';
 import { FolderTabView } from '../FolderTabView';
-import { GlobalSettings } from '../GlobalSettings';
+import { ComputerUseViewer } from '../ComputerUseViewer';
+import { SimpleInterface } from '../simple/SimpleInterface';
 import { useLayoutActions } from '../../hooks/useLayout';
+import { findPaneById } from '../../utils/treeOperations';
+import { GlobalSettings } from '../GlobalSettings';
+import { ScheduledTasksView } from '../ScheduledTasksView';
+import { PluginsView } from '../PluginsView';
 import { getWorkspace } from '../../api';
 import { Button } from '../ui/button';
 import { workspace as workspaceIpc, pathDirname, pathStartsWith, files } from '@/ipc';
 import { WorkspaceSwitchBanner } from './WorkspaceSwitchBanner';
+
+export function isInternalCaptureFilePath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+  const baseName = normalized.split('/').pop() ?? '';
+  return normalized.includes('/interpreter-overlay/')
+    || normalized.includes('/sandbox/computer-use-')
+    || baseName.startsWith('overlay-scope-')
+    || baseName.startsWith('computer-use-');
+}
 
 interface TabContentProps {
   activeTab: Tab | null;
 }
 
 export const TabContent = React.memo(function TabContent({ activeTab }: TabContentProps) {
-  const { closeTab } = useLayoutActions();
+  const { closeTab, openSeededAgentTab, getState } = useLayoutActions();
   const [workspacePath, setWorkspacePath] = useState<string | null>(null);
   const [dismissedPaths, setDismissedPaths] = useState<Set<string>>(new Set());
   const [activePathIsDirectory, setActivePathIsDirectory] = useState<boolean | null>(null);
@@ -104,7 +118,9 @@ export const TabContent = React.memo(function TabContent({ activeTab }: TabConte
     const isOutsideWorkspace = workspacePath &&
       !pathStartsWith(activeTab.path, workspacePath) &&
       activeTab.path !== workspacePath;
-    const showBanner = isOutsideWorkspace && !dismissedPaths.has(activeTab.path);
+    const showBanner = isOutsideWorkspace
+      && !isInternalCaptureFilePath(activeTab.path)
+      && !dismissedPaths.has(activeTab.path);
     const isDirectory = activePathIsDirectory === true;
     const targetWorkspacePath = isDirectory ? activeTab.path : pathDirname(activeTab.path);
     const bannerMessage = isDirectory
@@ -198,9 +214,53 @@ export const TabContent = React.memo(function TabContent({ activeTab }: TabConte
 
   // Settings tab type
   if (activeTab.type === 'settings') {
+    return <SettingsTabSurface tabId={activeTab.id} settingsSection={activeTab.settingsSection} />;
+  }
+
+  if (activeTab.type === 'scheduled') {
+    return <CenterUtilityTabSurface tabId={activeTab.id} testId="scheduled-back-to-chat"><ScheduledTasksView /></CenterUtilityTabSurface>;
+  }
+
+  if (activeTab.type === 'plugins') {
+    return <CenterUtilityTabSurface tabId={activeTab.id} testId="plugins-back-to-chat"><PluginsView /></CenterUtilityTabSurface>;
+  }
+
+  // Computer Use artifact viewer tab
+  if (activeTab.type === 'computer-use' && activeTab.computerUse) {
     return (
-      <div className="h-full overflow-auto">
-        <GlobalSettings initialSection={activeTab.settingsSection} />
+      <div className="h-full">
+        <ComputerUseViewer key={activeTab.id} artifact={activeTab.computerUse} />
+      </div>
+    );
+  }
+
+  // Interactive Interface artifact tab (powered by Simple Interface Next.js runtime)
+  if (activeTab.type === 'interface') {
+    const projectPath = activeTab.interfaceProjectPath ?? activeTab.path;
+    return (
+      <div className="relative h-full w-full overflow-hidden">
+        <SimpleInterface
+          key={projectPath || activeTab.id}
+          projectPath={projectPath}
+          onMessage={(message, source) => {
+            const currentLayout = getState();
+            const activePane = currentLayout.activePaneId ? findPaneById(currentLayout.tree, currentLayout.activePaneId) : null;
+            const activeCenterTab = activePane?.activeTabId ? currentLayout.tabs[activePane.activeTabId] : null;
+            if (activeCenterTab && isAgentTab(activeCenterTab)) {
+              const attributed = source?.trim() ? `[From ${source.trim()}]\n${message}` : message;
+              window.dispatchEvent(new CustomEvent('agent-runtime:send', {
+                detail: {
+                  tabId: activeCenterTab.id,
+                  text: attributed,
+                  workspacePath: activeCenterTab.agent.runtime.workspacePath ?? workspacePath ?? undefined,
+                },
+              }));
+              return;
+            }
+            const attributed = source?.trim() ? `[From ${source.trim()}]\n${message}` : message;
+            openSeededAgentTab(attributed);
+          }}
+        />
       </div>
     );
   }
@@ -214,3 +274,83 @@ export const TabContent = React.memo(function TabContent({ activeTab }: TabConte
   // Fallback
   return null;
 });
+
+function CenterUtilityTabSurface({
+  tabId,
+  testId,
+  children,
+}: {
+  tabId: string;
+  testId: string;
+  children: React.ReactNode;
+}) {
+  const { closeTab } = useLayoutActions();
+
+  const handleClose = useCallback(() => {
+    closeTab(tabId);
+  }, [closeTab, tabId]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName.toLowerCase();
+        if (
+          tag === 'input'
+          || tag === 'textarea'
+          || tag === 'select'
+          || activeEl.isContentEditable
+          || activeEl.closest('[role="dialog"]')
+        ) {
+          return;
+        }
+      }
+      event.preventDefault();
+      handleClose();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleClose]);
+
+  return (
+    <div className="flex h-full flex-col bg-[var(--oa-surface-center)]">
+      <div
+        className="flex shrink-0 items-center justify-between px-4"
+        style={{
+          height: 'var(--unit-height)',
+          paddingLeft: 'calc(var(--tab-bar-left-spacer, 0px) + 12px)',
+          borderBottom: 'var(--border-width) solid color-mix(in srgb, var(--border) 65%, transparent)',
+        }}
+      >
+        <button
+          type="button"
+          onClick={handleClose}
+          data-testid={testId}
+          className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+        >
+          <ArrowLeft className="size-3.5" />
+          <span>Back to chat</span>
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function SettingsTabSurface({
+  tabId,
+  settingsSection,
+}: {
+  tabId: string;
+  settingsSection?: string;
+}) {
+  return (
+    <CenterUtilityTabSurface tabId={tabId} testId="settings-back-to-chat">
+      <GlobalSettings initialSection={settingsSection} />
+    </CenterUtilityTabSurface>
+  );
+}

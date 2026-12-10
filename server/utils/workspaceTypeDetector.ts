@@ -1,11 +1,10 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join as pathJoin } from 'node:path';
 
-export type WorkspaceKind = 'obsidian-vault' | 'wiki' | 'markdown-heavy' | 'general';
+export type WorkspaceKind = 'wiki' | 'markdown-heavy' | 'general';
 
 export interface WorkspaceTypeReport {
   kind: WorkspaceKind;
-  hasObsidianFolder: boolean;
   hasWikiStructure: boolean;       // has `wiki/` or `raw/` subdirectories
   hasIndexMd: boolean;              // has index.md at root
   hasLogMd: boolean;                // has log.md at root
@@ -18,15 +17,13 @@ export interface WorkspaceTypeReport {
 const MAX_SCAN_DEPTH = 3;
 const MAX_FILES_SCANNED = 1000;
 const IGNORED_DIRS = new Set([
-  'node_modules', '.git', '.obsidian', '.trash', '.Trash',
+  'node_modules', '.git', '.trash', '.Trash',
   'dist', 'build', '.cache', '.venv', 'venv', '.next',
 ]);
 
 /**
- * Inspect a workspace path and classify it. Used by the UI to decide what
- * suggestion pills / onboarding hints to show.
+ * Inspect a workspace path and classify it.
  *
- *   obsidian-vault  -> directory contains `.obsidian/`
  *   wiki            -> has `wiki/` + (`raw/` or `index.md` or `log.md`)
  *   markdown-heavy  -> >= 50% of sampled files are .md and there are >= 5 .md files
  *   general         -> anything else
@@ -36,7 +33,6 @@ const IGNORED_DIRS = new Set([
 export function detectWorkspaceType(workspacePath: string): WorkspaceTypeReport {
   const report: WorkspaceTypeReport = {
     kind: 'general',
-    hasObsidianFolder: false,
     hasWikiStructure: false,
     hasIndexMd: false,
     hasLogMd: false,
@@ -47,12 +43,6 @@ export function detectWorkspaceType(workspacePath: string): WorkspaceTypeReport 
   };
 
   if (!existsSync(workspacePath)) return report;
-
-  // Cheap top-level signals first.
-  try {
-    const obsidian = pathJoin(workspacePath, '.obsidian');
-    report.hasObsidianFolder = existsSync(obsidian) && statSync(obsidian).isDirectory();
-  } catch { /* ignore */ }
 
   try {
     const wikiDir = pathJoin(workspacePath, 'wiki');
@@ -77,7 +67,7 @@ export function detectWorkspaceType(workspacePath: string): WorkspaceTypeReport 
     }
     for (const entry of entries) {
       if (scanned >= MAX_FILES_SCANNED) { report.sampled = true; return; }
-      if (entry.name.startsWith('.') && entry.name !== '.obsidian') continue;
+      if (entry.name.startsWith('.')) continue;
       if (IGNORED_DIRS.has(entry.name)) continue;
       if (entry.isDirectory()) {
         walk(pathJoin(dir, entry.name), depth + 1);
@@ -96,10 +86,7 @@ export function detectWorkspaceType(workspacePath: string): WorkspaceTypeReport 
   }
   walk(workspacePath, 0);
 
-  // Classify.
-  if (report.hasObsidianFolder) {
-    report.kind = 'obsidian-vault';
-  } else if (report.hasWikiStructure) {
+  if (report.hasWikiStructure) {
     report.kind = 'wiki';
   } else {
     const totalFiles = report.markdownFileCount + report.nonMarkdownFileCount;

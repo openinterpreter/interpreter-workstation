@@ -2697,6 +2697,15 @@ export class CodexService {
     return true;
   }
 
+  async createThread(options: {
+    model?: string;
+    modelProvider?: string | null;
+    cwd?: string;
+  } = {}): Promise<string> {
+    await this.client.ensureConnected();
+    return this.resolveThread(options.model ?? '', options.modelProvider ?? null, options.cwd);
+  }
+
   private async resolveThread(
     model: string,
     modelProvider?: string | null,

@@ -20,7 +20,7 @@ describe('settings snapshot helpers', () => {
       zoomFactor: 1,
       theme: 'system',
       language: 'en',
-      primaryColor: 'gray',
+      primaryColor: 'blue',
       maxSteps: 1000,
       maxSubagentDepth: 5,
       autoContinuationLimit: 10,

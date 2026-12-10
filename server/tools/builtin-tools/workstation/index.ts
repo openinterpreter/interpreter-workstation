@@ -23,7 +23,6 @@ import { threadArtifactCreateTool, threadArtifactReadTool } from './threadArtifa
 import { settingsGetTool } from './settingsGetTool';
 import { settingsSetTool } from './settingsSetTool';
 import { usageGetTool } from './usageGetTool';
-import { vaultTool } from './vaultTool';
 import { showInFolderTool } from './showInFolderTool';
 import {
   customInstructionsGetTool,
@@ -39,6 +38,7 @@ import { browserPageSelectTool } from './browserPageSelectTool';
 import { browserPageScrollTool } from './browserPageScrollTool';
 import { readImageTool } from './readImageTool';
 import { displayInSimpleModeTool } from './displayInSimpleModeTool';
+import { createInterfaceTool, openInterfaceTool } from './interfaceTools';
 import {
   deviceConnectionCreateTool,
   deviceConnectionRevokeTool,
@@ -71,7 +71,6 @@ export const interpreterServerDefinition: BuiltinServerDefinition = {
     threadArtifactReadTool,
     nativeTerminalListTool,
     showInFolderTool,
-    vaultTool,
     settingsGetTool,
     settingsSetTool,
     customInstructionsGetTool,
@@ -79,6 +78,8 @@ export const interpreterServerDefinition: BuiltinServerDefinition = {
     wholeComputerStateGetTool,
     readImageTool,
     displayInSimpleModeTool,
+    createInterfaceTool,
+    openInterfaceTool,
     browserTabActivateTool,
     browserPageInspectTool,
     browserPageTraceTool,

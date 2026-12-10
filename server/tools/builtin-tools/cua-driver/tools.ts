@@ -16,6 +16,15 @@ import {
 import { getSandboxDir } from '../../../utils/sandboxManager';
 import type { BuiltinToolContext, BuiltinToolDefinition } from '../../builtinTools';
 import type { ToolCallResponse } from '../../toolTypes';
+import {
+  formatCuaUiElementsResponse,
+  parseCuaTreeMarkdownElements,
+} from './axTree';
+import type {
+  AxBounds,
+  AxElementFilter,
+  AxElementListResult,
+} from '../../../../shared/types/axElements';
 import { linuxFocusedKeyboardArgs, linuxPixelClickArgs } from './linuxPointer';
 import { callWindowsCuaDriverTool } from './windowsUia';
 import { cuaDriverProcessEnvironment } from './driverEnvironment';
@@ -81,6 +90,7 @@ type ComputerUseTarget = {
   pid: number;
   windowId: number | string;
   focusedElementIndex: number | null;
+  snapshotId?: string | null;
   onCurrentSpace?: boolean;
   isOnScreen?: boolean;
   bounds?: {
@@ -92,6 +102,43 @@ type ComputerUseTarget = {
 };
 const computerUseAppStateCache = new Map<string, ComputerUseTarget>();
 const macExplicitlyFocusedTargets = new Set<string>();
+const macWindowSnapshotIds = new Map<string, string>();
+const CUA_ELEMENT_TOKEN_RE = /^s[0-9a-f]{8}:\d+$/i;
+
+function macWindowTargetKey(target: Pick<ComputerUseTarget, 'pid' | 'windowId'>): string {
+  return `${target.pid}:${String(target.windowId)}`;
+}
+
+function recordMacWindowSnapshotId(
+  target: Pick<ComputerUseTarget, 'pid' | 'windowId'>,
+  snapshotId: unknown,
+): string | null {
+  if (typeof snapshotId !== 'string') return null;
+  const trimmed = snapshotId.trim();
+  if (!trimmed) return null;
+  macWindowSnapshotIds.set(macWindowTargetKey(target), trimmed);
+  return trimmed;
+}
+
+function macPostActionWaitArgs(args: Record<string, unknown>): { post_action_wait?: 'none' } {
+  return args.skip_change_detection === true ? { post_action_wait: 'none' } : {};
+}
+
+function resolveMacElementToken(
+  target: Pick<ComputerUseTarget, 'pid' | 'windowId' | 'snapshotId' | 'app'>,
+  elementIndex: number | string,
+): string {
+  const raw = String(elementIndex).trim();
+  if (CUA_ELEMENT_TOKEN_RE.test(raw)) {
+    return raw;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`Invalid element_index "${String(elementIndex)}".`);
+  }
+  const snapshotId = target.snapshotId ?? macWindowSnapshotIds.get(macWindowTargetKey(target)) ?? null;
+  return snapshotId ? `${snapshotId}:${parsed}` : String(parsed);
+}
 
 function automationBackendName(): string {
   return process.platform === 'win32' ? 'Windows UI Automation' : 'native desktop driver';
@@ -162,6 +209,7 @@ const TARGETED_GUI_TOOLS = new Set([
   'minimize_window',
   'restore_window',
   'set_window_bounds',
+  'set_window_frame',
   'type_text',
   'type_text_chars',
   'zoom',
@@ -1046,8 +1094,6 @@ type ComputerUseUiElementRef = {
   rawLine: string;
 };
 
-const UI_ELEMENT_BOUNDS_RE = /bounds=\{x=(-?\d+(?:\.\d+)?), y=(-?\d+(?:\.\d+)?), width=(\d+(?:\.\d+)?), height=(\d+(?:\.\d+)?), coordinate_space=screen_points\}/;
-
 function requireOptionalUiRegion(args: Record<string, unknown>): ComputerUseUiRegion | null {
   const provided = ['x', 'y', 'width', 'height'].filter((key) => args[key] !== undefined);
   if (provided.length === 0) return null;
@@ -1065,76 +1111,101 @@ function requireOptionalUiRegion(args: Record<string, unknown>): ComputerUseUiRe
   return { x, y, width, height };
 }
 
-function regionsIntersect(left: ComputerUseUiRegion, right: ComputerUseUiRegion): boolean {
-  return left.x < right.x + right.width
-    && left.x + left.width > right.x
-    && left.y < right.y + right.height
-    && left.y + left.height > right.y;
+function parseComputerUseUiElements(
+  markdown: string | undefined,
+  region: ComputerUseUiRegion | null,
+  filter?: Omit<AxElementFilter, 'region'>,
+): ComputerUseUiElementRef[] {
+  return parseCuaTreeMarkdownElements(markdown, {
+    region,
+    ...filter,
+  }).map((el) => ({
+    elementIndex: el.elementIndex,
+    role: el.role,
+    bounds: el.bounds,
+    rawLine: el.rawLine,
+  }));
 }
 
-function parseComputerUseUiElements(markdown: string | undefined, region: ComputerUseUiRegion | null): ComputerUseUiElementRef[] {
-  if (!markdown) return [];
-  const elements: ComputerUseUiElementRef[] = [];
-  for (const line of markdown.split('\n')) {
-    const boundsMatch = UI_ELEMENT_BOUNDS_RE.exec(line);
-    if (!boundsMatch) continue;
-    const indexMatch = /(?:^|\s)-\s*\[(\d+)\]\s+([^\s]+)/.exec(line)
-      ?? /^\s*(\d+)\s+([^\s]+)/.exec(line);
-    if (!indexMatch) continue;
-    const bounds = {
-      x: Number(boundsMatch[1]),
-      y: Number(boundsMatch[2]),
-      width: Number(boundsMatch[3]),
-      height: Number(boundsMatch[4]),
-    };
-    if (region && !regionsIntersect(bounds, region)) continue;
-    elements.push({
-      elementIndex: Number(indexMatch[1]),
-      role: indexMatch[2],
-      bounds,
-      rawLine: compactComputerUseTreeLine(line),
-    });
-  }
-  return elements.slice(0, INTERACTIVE_TREE_LINE_LIMIT);
+function extractGetUiElementsFilter(args: Record<string, unknown>): {
+  role?: string;
+  query?: string;
+  interactiveOnly?: boolean;
+  maxElements?: number;
+  format: 'text' | 'json';
+} {
+  const role = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : undefined;
+  const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+  const interactiveOnly = args.interactive_only === true ? true : undefined;
+  const maxElementsRaw = numberArg(args, 'max_elements');
+  const maxElements = maxElementsRaw !== null && Number.isFinite(maxElementsRaw)
+    ? Math.max(1, Math.min(Math.round(maxElementsRaw), 500))
+    : undefined;
+  const format = args.format === 'json' ? 'json' : 'text';
+  return { role, query, interactiveOnly, maxElements, format };
+}
+
+function buildAxElementListResult(
+  target: ComputerUseTarget,
+  parsed: {
+    tree_markdown?: string;
+    element_count?: number;
+    turn_id?: number;
+    snapshot_id?: unknown;
+    bounds?: unknown;
+  },
+  region: ComputerUseUiRegion | null,
+  filter: Omit<AxElementFilter, 'region'>,
+  explicitTargetIdentity?: Record<string, unknown>,
+): AxElementListResult {
+  const axTarget = {
+    app: target.app,
+    pid: target.pid,
+    windowId: target.windowId,
+    title: target.title || target.app,
+    snapshotId: target.snapshotId ?? null,
+    bounds: normalizedWindowBounds(
+      parsed.bounds as { x?: number; y?: number; width?: number; height?: number } | undefined,
+    ) ?? target.bounds ?? null,
+    ...(explicitTargetIdentity ? { targetIdentity: explicitTargetIdentity } : {}),
+  };
+  const elements = parseCuaTreeMarkdownElements(parsed.tree_markdown, {
+    region,
+    ...filter,
+    target: axTarget,
+  });
+  return {
+    source: 'cua-driver',
+    target: axTarget,
+    coordinateSpace: 'screen_points',
+    ...(typeof parsed.turn_id === 'number' ? { snapshotTurnId: parsed.turn_id } : {}),
+    ...(typeof parsed.element_count === 'number' ? { snapshotElementCount: parsed.element_count } : {}),
+    region,
+    ...(filter.role || filter.query || filter.interactiveOnly || filter.maxElements ? { filter } : {}),
+    elements,
+  };
 }
 
 function formatComputerUseUiElements(
   target: ComputerUseTarget,
-  parsed: { tree_markdown?: string; element_count?: number; turn_id?: number },
+  parsed: {
+    tree_markdown?: string;
+    element_count?: number;
+    turn_id?: number;
+    snapshot_id?: unknown;
+    bounds?: unknown;
+  },
   region: ComputerUseUiRegion | null,
+  filter: Omit<AxElementFilter, 'region'> & { format?: 'text' | 'json' } = {},
+  explicitTargetIdentity?: Record<string, unknown>,
 ): ToolCallResponse {
-  const elements = parseComputerUseUiElements(parsed.tree_markdown, region);
-  const lines = ['CUA UI elements (coordinate_space=screen_points)'];
-  lines.push(`Target: app="${target.app}" pid=${target.pid} window_id=${target.windowId}`);
-  lines.push(`Window: "${target.title || target.app}"`);
-  lines.push('Coordinate metadata: coordinate_space=screen_points display_id=unreported_by_cua_driver scale_factor=unreported_by_cua_driver');
-  if (typeof parsed.turn_id === 'number') {
-    lines.push(`Snapshot: turn_id=${parsed.turn_id}`);
+  const result = buildAxElementListResult(target, parsed, region, filter, explicitTargetIdentity);
+  if (filter.format === 'json') {
+    return {
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
   }
-  if (typeof parsed.element_count === 'number') {
-    lines.push(`Snapshot element_count=${parsed.element_count}`);
-  }
-  if (region) {
-    lines.push(`Region filter: x=${region.x} y=${region.y} width=${region.width} height=${region.height}`);
-  }
-  lines.push('Refs are snapshot-scoped element_index values. Call get_ui_elements or get_app_state again after the UI changes.');
-  lines.push('<ui_elements>');
-  for (const element of elements) {
-    lines.push([
-      `ref=element_index:${element.elementIndex}`,
-      `element_index=${element.elementIndex}`,
-      `role=${element.role}`,
-      `bounds={x=${element.bounds.x}, y=${element.bounds.y}, width=${element.bounds.width}, height=${element.bounds.height}, coordinate_space=screen_points}`,
-      `raw=${JSON.stringify(element.rawLine)}`,
-    ].join(' '));
-  }
-  if (elements.length === 0) {
-    lines.push('No bounded actionable UI elements observed.');
-  }
-  lines.push('</ui_elements>');
-  return {
-    content: [{ type: 'text', text: lines.join('\n') }],
-  };
+  return formatCuaUiElementsResponse(result);
 }
 
 export function parseComputerUseUiElementsForTest(
@@ -1244,31 +1315,36 @@ export function resolveMacSelectOptionFromElementsForTest(
 }
 
 async function waitForMacSelectOptionResolution(
-  target: { pid: number; windowId: string | number | null },
+  target: { pid: number; windowId: string | number },
   elementIndex: number,
   value: string,
   context: BuiltinToolContext | undefined,
   appApprovalArgs: Record<string, unknown>,
-): Promise<{ menuState: ToolCallResponse | null; optionText: string | null; options: string[] }> {
+): Promise<{ menuState: ToolCallResponse | null; snapshotId: string | null; optionText: string | null; options: string[] }> {
   const startedAt = Date.now();
   let menuState: ToolCallResponse | null = null;
+  let snapshotId: string | null = null;
   let options: string[] = [];
   while (Date.now() - startedAt <= MAC_SELECT_OPTION_MENU_WAIT_MS) {
     menuState = await callCuaDriverCli('get_window_state', {
       pid: target.pid,
       window_id: target.windowId,
+      tree_format: 'elements',
+      include_screenshot: false,
+      max_elements: 2000,
     }, context, undefined, appApprovalArgs);
     if (!menuState.isError) {
       const parsed = parseJsonText(toolText(menuState)) as MacCuaWindowState;
+      snapshotId = recordMacWindowSnapshotId(target, parsed.snapshot_id) ?? snapshotId;
       const resolved = resolveMacSelectOptionFromElements(parsed.elements ?? [], elementIndex, value);
       options = resolved.options;
       if (resolved.optionText !== null) {
-        return { menuState, optionText: resolved.optionText, options };
+        return { menuState, snapshotId, optionText: resolved.optionText, options };
       }
     }
     await new Promise(resolve => setTimeout(resolve, MAC_SELECT_OPTION_MENU_POLL_MS));
   }
-  return { menuState, optionText: null, options };
+  return { menuState, snapshotId, optionText: null, options };
 }
 
 function requireAppArg(args: Record<string, unknown>): string {
@@ -1408,6 +1484,7 @@ type MacCuaWindowState = {
   elements?: MacCuaWindowStateElement[];
   name?: string;
   pid?: number;
+  snapshot_id?: string;
   screenshot_file_path?: string;
   screenshot_height?: number;
   screenshot_original_height?: number;
@@ -1417,17 +1494,22 @@ type MacCuaWindowState = {
   tree_markdown?: string;
 };
 
-function macComputerUseScreenshotPath(app: string): string {
+function computerUseScreenshotPath(app: string, extension: 'jpg' | 'png' = 'jpg'): string {
   const safeApp = app.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'app';
-  const filename = `computer-use-${safeApp}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.jpg`;
+  const filename = `computer-use-${safeApp}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`;
   return path.join(getSandboxDir(), filename);
+}
+
+function macComputerUseScreenshotPath(app: string): string {
+  return computerUseScreenshotPath(app, 'jpg');
 }
 
 function focusedElementIndexFromTreeMarkdown(markdown: string | undefined): number | null {
   if (!markdown) return null;
-  const match = markdown.match(/(?:^|\n)\s*(\d+)\s+.*\bFOCUSED\b/);
-  if (!match) return null;
-  const index = Number(match[1]);
+  const match = markdown.match(/(?:^|\n)\s*(?:-\s*)?(?:\[(\d+)\]|(\d+))\s+.*(?:\bFOCUSED\b|\[focused\])/);
+  const rawIndex = match?.[1] ?? match?.[2];
+  if (!rawIndex) return null;
+  const index = Number(rawIndex);
   return Number.isInteger(index) ? index : null;
 }
 
@@ -1626,6 +1708,7 @@ function formatWindowsComputerUseState(
   const content: ToolCallResponse['content'] = [
     { type: 'text', text: lines.join('\n') },
   ];
+  let savedScreenshotPath: string | undefined;
   if (screenshotBase64) {
     content.push({
       type: 'image',
@@ -1634,10 +1717,19 @@ function formatWindowsComputerUseState(
         mimeType: 'image/png',
       },
     });
+    try {
+      const candidatePath = computerUseScreenshotPath(appName, 'png');
+      fs.mkdirSync(path.dirname(candidatePath), { recursive: true });
+      fs.writeFileSync(candidatePath, Buffer.from(screenshotBase64, 'base64'));
+      savedScreenshotPath = candidatePath;
+    } catch {
+      // Best effort only: structured base64 image content remains intact.
+    }
   }
   return {
     ...response,
     content,
+    ...(savedScreenshotPath ? { imagePaths: [savedScreenshotPath] } : {}),
   };
 }
 
@@ -1741,7 +1833,7 @@ async function callMacComputerUseTool(
     if (width === null) throw new Error('Missing required number field width.');
     if (height === null) throw new Error('Missing required number field height.');
     assertNotProtectedDesktopPid(pid);
-    return callCuaDriverCli('set_window_bounds', {
+    return callCuaDriverCli('set_window_frame', {
       pid,
       window_id: windowId,
       x,
@@ -1817,6 +1909,8 @@ async function callMacComputerUseTool(
       const response = await callCuaDriverCli('get_window_state', {
         pid: target.pid,
         window_id: target.windowId,
+        screenshot_format: 'jpeg',
+        max_elements: 2000,
       }, context, screenshotPath, appApprovalArgs);
       if (response.isError) {
         lastResponse = response;
@@ -1826,12 +1920,14 @@ async function callMacComputerUseTool(
       const decoded = parseNativeWindowStateResponse(response);
       if (decoded.error) return decoded.error;
       const parsed = decoded.state;
+      const snapshotId = recordMacWindowSnapshotId(target, parsed.snapshot_id);
       lastResponse = response;
       lastTarget = target;
       lastParsed = parsed;
       if (macComputerUseTreeHasWindowContent(parsed.tree_markdown)) {
         const observedTarget = {
           ...target,
+          snapshotId,
           focusedElementIndex: focusedElementIndexFromTreeMarkdown(parsed.tree_markdown),
         };
         cacheComputerUseTarget(app, observedTarget, context);
@@ -1844,6 +1940,7 @@ async function callMacComputerUseTool(
     if (lastResponse && lastTarget && lastParsed) {
       const observedTarget = {
         ...lastTarget,
+        snapshotId: recordMacWindowSnapshotId(lastTarget, lastParsed.snapshot_id),
         focusedElementIndex: focusedElementIndexFromTreeMarkdown(lastParsed.tree_markdown),
       };
       cacheComputerUseTarget(app, observedTarget, context);
@@ -1856,6 +1953,10 @@ async function callMacComputerUseTool(
 
   if (toolName === 'get_ui_elements') {
     const region = requireOptionalUiRegion(args);
+    const filter = extractGetUiElementsFilter(args);
+    const explicitTargetIdentity = args.target_identity && typeof args.target_identity === 'object' && !Array.isArray(args.target_identity)
+      ? args.target_identity as Record<string, unknown>
+      : undefined;
     const explicitTarget = optionalComputerUseTargetFromIdentity(app, args);
     const targets = explicitTarget ? [explicitTarget] : await resolveMacComputerUseTarget(app, context);
     await assertNativeBrowserReadAllowed([app, ...targets.map((target) => target.app)].join(' '));
@@ -1868,6 +1969,8 @@ async function callMacComputerUseTool(
       const response = await callCuaDriverCli('get_window_state', {
         pid: target.pid,
         window_id: target.windowId,
+        include_screenshot: false,
+        max_elements: 2000,
       }, context, undefined, appApprovalArgs);
       if (response.isError) {
         lastResponse = response;
@@ -1877,16 +1980,18 @@ async function callMacComputerUseTool(
       const decoded = parseNativeWindowStateResponse(response);
       if (decoded.error) return decoded.error;
       const parsed = decoded.state;
+      const snapshotId = recordMacWindowSnapshotId(target, parsed.snapshot_id);
       lastResponse = response;
       lastTarget = target;
       lastParsed = parsed;
       if (macComputerUseTreeHasWindowContent(parsed.tree_markdown)) {
         const observedTarget = {
           ...target,
+          snapshotId,
           focusedElementIndex: focusedElementIndexFromTreeMarkdown(parsed.tree_markdown),
         };
         cacheComputerUseTarget(app, observedTarget, context);
-        return formatComputerUseUiElements(observedTarget, parsed, region);
+        return formatComputerUseUiElements(observedTarget, parsed, region, filter, explicitTargetIdentity);
       }
     }
 
@@ -1894,33 +1999,50 @@ async function callMacComputerUseTool(
     if (lastResponse && lastTarget && lastParsed) {
       const observedTarget = {
         ...lastTarget,
+        snapshotId: recordMacWindowSnapshotId(lastTarget, lastParsed.snapshot_id),
         focusedElementIndex: focusedElementIndexFromTreeMarkdown(lastParsed.tree_markdown),
       };
       cacheComputerUseTarget(app, observedTarget, context);
-      return formatComputerUseUiElements(observedTarget, lastParsed, region);
+      return formatComputerUseUiElements(observedTarget, lastParsed, region, filter, explicitTargetIdentity);
     }
 
     throw new Error(`No inspectable windows found for "${app}".`);
   }
 
-  const target = optionalComputerUseTargetFromIdentity(app, args) ?? requireCachedComputerUseTarget(app, context);
+  const rawTarget = optionalComputerUseTargetFromIdentity(app, args) ?? requireCachedComputerUseTarget(app, context);
+  const target: ComputerUseTarget = rawTarget.snapshotId
+    ? rawTarget
+    : {
+        ...rawTarget,
+        snapshotId: macWindowSnapshotIds.get(macWindowTargetKey(rawTarget)) ?? null,
+      };
   if (toolName === 'click') {
     if (args.mouse_button === 'middle') throw new Error('middle mouse button is not supported.');
     const elementIndex = args.element_index;
     if (typeof elementIndex === 'string' || typeof elementIndex === 'number') {
       const count = typeof args.click_count === 'number' ? Math.max(1, Math.round(args.click_count)) : 1;
+      const elementToken = resolveMacElementToken(target, elementIndex);
       if (args.mouse_button === 'right') {
         return callCuaDriverCli('right_click', {
           pid: target.pid,
           window_id: target.windowId,
-          element_index: Number(elementIndex),
+          element_token: elementToken,
+          ...macPostActionWaitArgs(args),
         }, context, undefined, appApprovalArgs);
       }
-      return callCuaDriverCli(count > 1 ? 'double_click' : 'click', {
+      if (count > 1) {
+        return callCuaDriverCli('double_click', {
+          pid: target.pid,
+          window_id: target.windowId,
+          element_token: elementToken,
+          ...macPostActionWaitArgs(args),
+        }, context, undefined, appApprovalArgs);
+      }
+      return callCuaDriverCli('click', {
         pid: target.pid,
         window_id: target.windowId,
-        element_index: Number(elementIndex),
-        ...(args.skip_change_detection === true ? { skip_change_detection: true } : {}),
+        element_token: elementToken,
+        ...macPostActionWaitArgs(args),
         ...(typeof args.action === 'string' ? { action: args.action } : {}),
       }, context, undefined, appApprovalArgs);
     }
@@ -1954,15 +2076,16 @@ async function callMacComputerUseTool(
       return callCuaDriverCli('hotkey', linuxFocusedKeyboardArgs({
         ...macWindowScopedInputArgsForTest(target, wasExplicitlyFocusedByAgent(target, context)),
         keys: [...key.modifiers, key.key],
+        ...macPostActionWaitArgs(args),
       }), context, undefined, appApprovalArgs);
     }
     const pressArgs: Record<string, unknown> = {
       ...macWindowScopedInputArgsForTest(target, wasExplicitlyFocusedByAgent(target, context)),
       ...key,
-      ...(args.skip_change_detection === true ? { skip_change_detection: true } : {}),
+      ...macPostActionWaitArgs(args),
     };
     if (target.focusedElementIndex !== null) {
-      pressArgs.element_index = target.focusedElementIndex;
+      pressArgs.element_token = resolveMacElementToken(target, target.focusedElementIndex);
     }
     return callCuaDriverCli('press_key', linuxFocusedKeyboardArgs(pressArgs), context, undefined, appApprovalArgs);
   }
@@ -1973,12 +2096,12 @@ async function callMacComputerUseTool(
     const typeArgs: Record<string, unknown> = {
       ...macWindowScopedInputArgsForTest(target, wasExplicitlyFocusedByAgent(target, context)),
       text: args.text,
-      ...(args.skip_change_detection === true ? { skip_change_detection: true } : {}),
+      ...macPostActionWaitArgs(args),
     };
     if (elementIndex !== null) {
-      typeArgs.element_index = elementIndex;
+      typeArgs.element_token = resolveMacElementToken(target, elementIndex);
     } else if (target.focusedElementIndex !== null) {
-      typeArgs.element_index = target.focusedElementIndex;
+      typeArgs.element_token = resolveMacElementToken(target, target.focusedElementIndex);
     }
     return callCuaDriverCli('type_text', linuxFocusedKeyboardArgs(typeArgs), context, undefined, appApprovalArgs);
   }
@@ -1989,9 +2112,9 @@ async function callMacComputerUseTool(
     return callCuaDriverCli('set_value', {
       pid: target.pid,
       window_id: target.windowId,
-      element_index: Number(args.element_index),
+      element_token: resolveMacElementToken(target, args.element_index as number | string),
       value: args.value,
-      ...(args.skip_change_detection === true ? { skip_change_detection: true } : {}),
+      ...macPostActionWaitArgs(args),
     }, context, undefined, appApprovalArgs);
   }
 
@@ -1999,16 +2122,15 @@ async function callMacComputerUseTool(
     if (args.element_index === undefined) throw new Error('Missing required field element_index.');
     if (typeof args.option !== 'string' || !args.option.trim()) throw new Error('Missing required string field option.');
     const elementIndex = Number(args.element_index);
+    const elementToken = resolveMacElementToken(target, elementIndex);
     const value = args.option.trim();
-    const skipChangeDetection = args.skip_change_detection === true
-      ? { skip_change_detection: true }
-      : {};
+    const postActionWait = macPostActionWaitArgs(args);
     const direct = await callCuaDriverCli('set_value', {
       pid: target.pid,
       window_id: target.windowId,
-      element_index: elementIndex,
+      element_token: elementToken,
       value,
-      ...skipChangeDetection,
+      ...postActionWait,
     }, context, undefined, appApprovalArgs);
     if (!direct.isError) {
       return direct;
@@ -2017,8 +2139,8 @@ async function callMacComputerUseTool(
     const click = await callCuaDriverCli('click', {
       pid: target.pid,
       window_id: target.windowId,
-      element_index: elementIndex,
-      ...skipChangeDetection,
+      element_token: elementToken,
+      ...postActionWait,
     }, context, undefined, appApprovalArgs);
     if (click.isError) {
       return {
@@ -2073,9 +2195,12 @@ async function callMacComputerUseTool(
     const resolved = await callCuaDriverCli('set_value', {
       pid: target.pid,
       window_id: target.windowId,
-      element_index: elementIndex,
+      element_token: resolveMacElementToken({
+        ...target,
+        snapshotId: menu.snapshotId ?? target.snapshotId,
+      }, elementIndex),
       value: menu.optionText,
-      ...skipChangeDetection,
+      ...postActionWait,
     }, context, undefined, appApprovalArgs);
     return {
       content: [{
@@ -2099,10 +2224,12 @@ async function callMacComputerUseTool(
     return callCuaDriverCli('scroll', {
       pid: target.pid,
       window_id: target.windowId,
-      element_index: args.element_index === undefined ? undefined : Number(args.element_index),
+      ...(args.element_index !== undefined
+        ? { element_token: resolveMacElementToken(target, args.element_index as number | string) }
+        : {}),
       direction: args.direction,
       amount: typeof args.pages === 'number' ? Math.min(COMPUTER_USE_SCROLL_MAX_PAGES, Math.max(1, Math.round(args.pages))) : 1,
-      ...(args.skip_change_detection === true ? { skip_change_detection: true } : {}),
+      ...macPostActionWaitArgs(args),
     }, context, undefined, appApprovalArgs);
   }
 
@@ -2113,7 +2240,7 @@ async function callMacComputerUseTool(
     return callCuaDriverCli('click', {
       pid: target.pid,
       window_id: target.windowId,
-      element_index: Number(args.element_index),
+      element_token: resolveMacElementToken(target, args.element_index as number | string),
       action: mapped,
     }, context, undefined, appApprovalArgs);
   }
@@ -2227,6 +2354,10 @@ async function callWindowsComputerUseTool(
 
   if (toolName === 'get_ui_elements') {
     const region = requireOptionalUiRegion(args);
+    const filter = extractGetUiElementsFilter(args);
+    const explicitTargetIdentity = args.target_identity && typeof args.target_identity === 'object' && !Array.isArray(args.target_identity)
+      ? args.target_identity as Record<string, unknown>
+      : undefined;
     const target = optionalComputerUseTargetFromIdentity(app, args) ?? await resolveWindowsComputerUseTarget(app, context);
     assertNotProtectedDesktopPid(target.pid);
     await assertNativeBrowserReadAllowed(`${app} ${target.app}`);
@@ -2243,7 +2374,7 @@ async function callWindowsComputerUseTool(
       bounds: normalizedWindowBounds(parsed.bounds) ?? target.bounds,
     };
     cacheComputerUseTarget(app, observedTarget, context);
-    return formatComputerUseUiElements(observedTarget, parsed, region);
+    return formatComputerUseUiElements(observedTarget, parsed, region, filter, explicitTargetIdentity);
   }
 
   const target = optionalComputerUseTargetFromIdentity(app, args) ?? requireCachedComputerUseTarget(app, context);
@@ -3234,12 +3365,14 @@ async function getMacComputerUsePermissionStatus(): Promise<MacComputerUsePermis
   }
 
   if (!isElectronMainProcess()) {
-    const binary = resolveCuaDriverBinary();
+    const binary = cuaDriverBinaryResolver();
+    await ensureCuaDriverDaemon(binary);
     const { stdout } = await execFileAsync(binary, [
       'call',
       'check_permissions',
       JSON.stringify({ prompt: false }),
-      '--no-daemon',
+      '--socket',
+      macCuaDriverSocketPath,
     ], {
       maxBuffer: 1024 * 1024,
     });
@@ -3321,7 +3454,7 @@ async function ensureCuaDriverDaemon(binary: string): Promise<void> {
     // inherits the app's TCC grants, and never disclaims, relaunches through
     // a CuaDriver.app bundle, or prompts on its own. Apps it launches inherit
     // its environment, so Interpreter's own internal variables are left out.
-    const child = spawn(binary, ['serve', '--embedded', '--socket', macCuaDriverSocketPath], {
+    const child = spawn(binary, ['serve', '--embedded', '--no-overlay', '--socket', macCuaDriverSocketPath], {
       env: cuaDriverProcessEnvironment(process.env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -3399,21 +3532,10 @@ async function waitForCuaDriverDaemon(
   throw new Error(`Computer Use daemon did not become reachable within ${Math.round(overallTimeoutMs / 1000)}s.${lastError ? ` Last status: ${lastError}` : ''}`);
 }
 
-async function configureCuaDriverDaemon(binary: string): Promise<void> {
+async function configureCuaDriverDaemon(_binary: string): Promise<void> {
   if (daemonCursorConfigured) return;
-  // The agent cursor and the mac activity pill are off by default, always.
-  // Explicitly disable on daemon startup so stale daemon state or a leftover
-  // overlay process from an earlier run cannot keep fake visuals on screen.
-  // Only an explicit set_agent_cursor_enabled tool call may turn them on.
-  await execFileAsync(binary, [
-    'call',
-    'set_agent_cursor_enabled',
-    JSON.stringify({ enabled: false }),
-    '--socket',
-    macCuaDriverSocketPath,
-  ], {
-    maxBuffer: 1024 * 1024,
-  });
+  // The daemon starts with --no-overlay so the agent cursor overlay stays off
+  // by default; also tear down any leftover macOS activity pill process.
   disableMacAgentActivityOverlay();
   daemonCursorConfigured = true;
 }
@@ -3502,6 +3624,9 @@ async function requestApproval(
   if (autoApproveOrdinaryHeadlessToolsSync() && context?.threadId &&
       context.verifiedCallerThreadId === context.threadId) return;
   if (kind === 'control' && context?.overlayReviewedAction === true) {
+    return;
+  }
+  if (kind === 'inspect' && toolName === 'get_ui_elements' && context?.overlayUserSelectedRegion === true) {
     return;
   }
   if (failClosedOnHeadlessToolApprovalSync()) {
@@ -3731,6 +3856,11 @@ function computerUseToolSchema(name: string): BuiltinToolDefinition['inputSchema
         y: { type: 'number' },
         width: { type: 'number' },
         height: { type: 'number' },
+        role: { type: 'string', description: 'Optional case-insensitive role filter (e.g. "AXButton", "button", "AXTextField").' },
+        query: { type: 'string', description: 'Optional case-insensitive text query matching label, value, or role.' },
+        interactive_only: { type: 'boolean', description: 'When true, return only actionable/interactive AX controls.' },
+        max_elements: { type: 'number', description: 'Maximum number of elements to return (default 120, max 500).' },
+        format: { type: 'string', enum: ['text', 'json'], description: 'Output format: "text" (default <ui_elements> refs) or "json" (structured AxElementListResult).' },
         target_identity: { type: 'object' },
       },
       required: ['app'],
@@ -4069,10 +4199,53 @@ export function ensureCuaDriverDaemonForTest(binary: string): Promise<void> {
 export function clearComputerUseTargetCacheForTest(): void {
   computerUseAppStateCache.clear();
   macExplicitlyFocusedTargets.clear();
+  macWindowSnapshotIds.clear();
 }
 
+export const resolveMacElementTokenForTest = resolveMacElementToken;
+export const focusedElementIndexFromTreeMarkdownForTest = focusedElementIndexFromTreeMarkdown;
 export const callComputerUseToolForTest = callComputerUseTool;
 export const requestApprovalForTest = requestApproval;
+
+/**
+ * Unified programmatic API to query snapshot-scoped accessibility elements from TryCUA
+ * (`builtin-cua-driver`) using the exact same `element_index` refs used across Computer Use and Overlay.
+ */
+export async function queryCuaAxElements(input: {
+  app: string;
+  region?: AxBounds | null;
+  targetIdentity?: Record<string, unknown>;
+  role?: string;
+  query?: string;
+  interactiveOnly?: boolean;
+  maxElements?: number;
+  context?: BuiltinToolContext;
+}): Promise<AxElementListResult> {
+  const response = await callComputerUseTool(
+    'get_ui_elements',
+    {
+      app: input.app,
+      ...(input.region ? {
+        x: input.region.x,
+        y: input.region.y,
+        width: input.region.width,
+        height: input.region.height,
+      } : {}),
+      ...(input.targetIdentity ? { target_identity: input.targetIdentity } : {}),
+      ...(input.role ? { role: input.role } : {}),
+      ...(input.query ? { query: input.query } : {}),
+      ...(input.interactiveOnly !== undefined ? { interactive_only: input.interactiveOnly } : {}),
+      ...(input.maxElements !== undefined ? { max_elements: input.maxElements } : {}),
+      format: 'json',
+    },
+    input.context,
+  );
+  const text = toolText(response);
+  if (response.isError) {
+    throw new Error(text || `Failed to query AX elements for "${input.app}".`);
+  }
+  return JSON.parse(text) as AxElementListResult;
+}
 
 function buildComputerUseTools(): BuiltinToolDefinition[] {
   return [...COMPUTER_USE_TOOL_NAMES].map((name) => ({

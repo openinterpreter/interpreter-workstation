@@ -77,15 +77,17 @@ export function ExperienceSectionContent({ compact = false }: { compact?: boolea
           onClick={() => void selectMode(true)} className={`rounded-md px-3 py-1.5 text-ui-sm ${advanced === true ? 'bg-background shadow-sm' : ''}`}>Advanced</button>
       </div>
     </SettingsRow>
-    <SettingsRow label="Simple control folder" description="Durable guidance and shared context live here. Each interface remains a separate project folder beside it, never nested inside it."
-      className={compact ? '!flex-col !items-stretch !gap-2' : undefined}
-      contentClassName={compact ? '!w-full !min-w-0' : undefined}>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <span className="max-w-[320px] truncate text-ui-sm" title={workspacePath ?? undefined}>{workspacePath ?? 'Loading…'}</span>
-        <button type="button" disabled={readOnly || pending || !workspacePath} onClick={() => void chooseWorkspace()}
-          className="rounded-md px-2 py-1 text-ui-sm hover:bg-hover" style={{ border: 'var(--border-width) solid var(--border)' }}>Choose folder</button>
-      </div>
-    </SettingsRow>
+    {advanced !== true && (
+      <SettingsRow label="Simple control folder" description="Durable guidance and shared context live here. Each interface remains a separate project folder beside it, never nested inside it."
+        className={compact ? '!flex-col !items-stretch !gap-2' : undefined}
+        contentClassName={compact ? '!w-full !min-w-0' : undefined}>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="max-w-[320px] truncate text-ui-sm" title={workspacePath ?? undefined}>{workspacePath ?? 'Loading…'}</span>
+          <button type="button" disabled={readOnly || pending || !workspacePath} onClick={() => void chooseWorkspace()}
+            className="rounded-md px-2 py-1 text-ui-sm hover:bg-hover" style={{ border: 'var(--border-width) solid var(--border)' }}>Choose folder</button>
+        </div>
+      </SettingsRow>
+    )}
     {error && <p role="alert" className="py-2 text-ui-sm text-destructive">{error}</p>}
   </>;
 }

@@ -8,18 +8,29 @@
 
 import type { AgentModelConfig } from './model';
 import type { MessagingChannel } from './messaging';
+import type { ComputerUseArtifactData } from './computerUseArtifact';
 
 // ============================================================================
 // Tab Types
 // ============================================================================
 
-export type TabType = 'file' | 'folder' | 'browser' | 'email' | 'chat' | 'settings' | 'terminal' | 'agent';
+export type TabType = 'file' | 'folder' | 'browser' | 'email' | 'chat' | 'settings' | 'scheduled' | 'plugins' | 'terminal' | 'agent' | 'computer-use' | 'interface';
 
 /** Stateful tabs render in the PersistentLayer and never unmount */
-export const STATEFUL_TAB_TYPES: Set<TabType> = new Set(['file', 'folder', 'browser', 'email', 'chat', 'settings', 'terminal', 'agent']);
+export const STATEFUL_TAB_TYPES: Set<TabType> = new Set(['file', 'folder', 'browser', 'email', 'chat', 'settings', 'scheduled', 'plugins', 'terminal', 'agent', 'computer-use', 'interface']);
 
 /** Tabs allowed in the sidebar pane */
-export const SIDEBAR_TAB_TYPES: Set<TabType> = new Set(['terminal', 'agent']);
+export const SIDEBAR_TAB_TYPES: Set<TabType> = new Set([
+  'file',
+  'folder',
+  'browser',
+  'email',
+  'chat',
+  'terminal',
+  'agent',
+  'computer-use',
+  'interface',
+]);
 
 export interface AgentTabRuntimeConfig {
   modelConfig: AgentModelConfig;
@@ -81,6 +92,12 @@ export interface Tab {
   // Agent tab fields
   agent?: AgentTabState;
 
+  // Computer Use tab fields (ephemeral — not persisted across restarts)
+  computerUse?: ComputerUseArtifactData;
+
+  // Interface artifact tab fields
+  interfaceProjectPath?: string;
+
   // Morph transition (ephemeral — cleared after animation)
   morphTransition?: boolean;  // Signals fade-in for tabs created via morph
 
@@ -140,7 +157,10 @@ export interface LayoutState {
     activeTab: 'explorer' | 'browser' | 'inbox';
   };
 
-  // Right sidebar (pinned agents only)
+  // Active fullscreen artifact overlay (Advanced Mode)
+  fullscreenArtifactTabId?: string | null;
+
+  // Right sidebar (pinned agents / artifact tabs)
   rightSidebar: {
     isOpen: boolean;
     width: number;

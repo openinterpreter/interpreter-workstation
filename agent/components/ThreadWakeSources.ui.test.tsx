@@ -37,7 +37,15 @@ test('a thread-shaped response cannot crash the wake rows', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ thread: { id: 'thread-one' } }) })));
   render(<ThreadWakeSources threadId="thread-one" />);
   expect(await screen.findByRole('alert')).toHaveTextContent('Invalid wake source response');
-  expect(screen.getByText(/Automations · 0/)).toBeInTheDocument();
+  expect(screen.getByText(/Scheduled · 0/)).toBeInTheDocument();
+});
+
+test('renders hidden zero-footprint container when a thread has no schedules', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ sources: [], events: [] }) })));
+  render(<ThreadWakeSources threadId="thread-one" />);
+  await waitFor(() => {
+    expect(screen.getByTestId('thread-wake-sources')).toHaveClass('hidden');
+  });
 });
 
 test('daily civil-time row edits without converting its clock into a fixed UTC interval', async () => {

@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 
 import {
   getComposerFileDropData,
+  getComposerMentionDragLabel,
   getComposerTabMentionData,
   isComposerFileDrag,
+  isComposerMentionDrag,
   resolveComposerFileDropData,
+  resolveComposerMentionDropData,
 } from './composerDrop';
 import { clearActiveFileDragData, setActiveFileDragData } from './fileDragData';
 import { clearActivePaneTabDragData, setActivePaneTabDragData } from './paneTabDrag';
@@ -257,5 +260,103 @@ describe('getComposerTabMentionData', () => {
     });
 
     clearActiveFileDragData();
+  });
+
+  test('maps browser tabs without browserId using tab.id and computer-use tabs using screenshot path', () => {
+    assert.deepEqual(
+      getComposerTabMentionData({
+        id: 'right-browser-1',
+        type: 'browser',
+        label: 'Example',
+        url: 'https://example.com',
+      }),
+      {
+        id: 'right-browser-1',
+        label: 'Example',
+        itemType: 'browser-tab',
+        url: 'https://example.com',
+        faviconUrl: undefined,
+      },
+    );
+
+    assert.deepEqual(
+      getComposerTabMentionData({
+        id: 'cua-tab-1',
+        type: 'computer-use',
+        label: 'Calculator',
+        computerUse: {
+          id: 'cua-1',
+          appName: 'Calculator',
+          steps: [],
+          latestScreenshotPath: '/tmp/calculator.png',
+          activeStepIndex: 0,
+        },
+      }),
+      {
+        id: '/tmp/calculator.png',
+        label: 'Calculator',
+        itemType: 'file',
+      },
+    );
+  });
+
+  test('resolves mentionable right-sidebar tabs and rejects non-mentionable tabs', () => {
+    const tabs = {
+      'file-tab': {
+        id: 'file-tab',
+        type: 'file' as const,
+        label: 'live-check.md',
+        path: '/workspace/live-check.md',
+      },
+      'browser-tab': {
+        id: 'browser-tab',
+        type: 'browser' as const,
+        label: 'Docs',
+        url: 'https://example.com/docs',
+      },
+      'settings-tab': {
+        id: 'settings-tab',
+        type: 'settings' as const,
+        label: 'Settings',
+      },
+    };
+
+    const fileTransfer = makeDataTransfer({
+      json: JSON.stringify({ type: 'pane-tab', tabId: 'file-tab' }),
+      types: ['application/json', 'text/right-sidebar-tab'],
+    });
+    assert.equal(isComposerMentionDrag(fileTransfer, tabs), true);
+    assert.equal(getComposerMentionDragLabel(fileTransfer, tabs), 'live-check.md');
+    assert.deepEqual(resolveComposerMentionDropData(fileTransfer, tabs), {
+      kind: 'file',
+      filePath: '/workspace/live-check.md',
+      fileName: 'live-check.md',
+      isDirectory: false,
+    });
+
+    const browserTransfer = makeDataTransfer({
+      json: JSON.stringify({ type: 'pane-tab', tabId: 'browser-tab' }),
+      types: ['application/json', 'text/right-sidebar-tab'],
+    });
+    assert.equal(isComposerMentionDrag(browserTransfer, tabs), true);
+    assert.equal(getComposerMentionDragLabel(browserTransfer, tabs), 'Docs');
+    assert.deepEqual(resolveComposerMentionDropData(browserTransfer, tabs), {
+      kind: 'tab-mention',
+      mention: {
+        id: 'browser-tab',
+        label: 'Docs',
+        itemType: 'browser-tab',
+        url: 'https://example.com/docs',
+        faviconUrl: undefined,
+      },
+    });
+
+    const settingsTransfer = makeDataTransfer({
+      json: JSON.stringify({ type: 'pane-tab', tabId: 'settings-tab' }),
+      types: ['application/json', 'text/right-sidebar-tab'],
+    });
+    assert.equal(isComposerMentionDrag(settingsTransfer, tabs), false);
+    assert.equal(getComposerMentionDragLabel(settingsTransfer, tabs), null);
+    assert.equal(resolveComposerMentionDropData(settingsTransfer, tabs), null);
   });
 });

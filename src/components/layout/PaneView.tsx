@@ -15,12 +15,16 @@ import { useCallback, useRef, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Pane, Tab } from '../../../shared/types/layout';
 import { STATEFUL_TAB_TYPES } from '../../../shared/types/layout';
-import { MAIN_COMPOSER_INPUT_ID, PANE_CONTENT_ID } from '../../../shared/element-ids';
+import { PANE_CONTENT_ID } from '../../../shared/element-ids';
 import { TabContent } from './TabContent';
-import { resolvePaneTabDragData } from '../../utils/paneTabDrag';
+import { clearActivePaneTabDragData, resolvePaneTabDragData } from '../../utils/paneTabDrag';
 import type { PaneTabDragData } from '../../utils/paneTabDrag';
 import { pathBasename } from '@/ipc';
-import { isComposerFileDrag, resolveComposerFileDropData } from '../../utils/composerDrop';
+import {
+  getComposerMentionDragLabel,
+  isComposerMentionDrag,
+  resolveComposerMentionDropData,
+} from '../../utils/composerDrop';
 import { isResolvedFileDrag, markActiveFileDragHandled, resolveFileDragData } from '../../utils/fileDragData';
 
 type DropZone = 'center' | 'left' | 'right' | 'top' | 'bottom';
@@ -61,17 +65,6 @@ function detectZone(e: React.DragEvent, el: HTMLElement): DropZone {
   return 'center';
 }
 
-function getEffectiveFileDropZone(
-  zone: DropZone,
-  currentTab: Tab | null,
-  droppedOnAgentComposer: boolean,
-): DropZone {
-  if (currentTab?.type === 'agent' && !droppedOnAgentComposer && zone === 'center') {
-    return 'right';
-  }
-  return zone;
-}
-
 /** Compute fixed-position rect for a drop zone overlay, given the pane's bounding rect.
  *  Edge overlays match the 20% detection strip; center covers the inner 60%. */
 function getZoneOverlayStyle(zone: DropZone, rect: DOMRect): React.CSSProperties {
@@ -88,22 +81,6 @@ function getZoneOverlayStyle(zone: DropZone, rect: DOMRect): React.CSSProperties
     case 'center':
       return { top: rect.top, left: rect.left, width: rect.width, height: rect.height };
   }
-}
-
-function isPointInsideRect(clientX: number, clientY: number, rect: DOMRect): boolean {
-  return (
-    clientX >= rect.left
-    && clientX <= rect.right
-    && clientY >= rect.top
-    && clientY <= rect.bottom
-  );
-}
-
-function getVisibleAgentComposerRect(agentId: string): DOMRect | null {
-  const composerEl = document.querySelector<HTMLElement>(
-    `[data-persistent-tab="${agentId}"][data-persistent-visible="true"] [data-testid="${MAIN_COMPOSER_INPUT_ID}"]`,
-  );
-  return composerEl?.getBoundingClientRect() ?? null;
 }
 
 export function PaneView({
@@ -172,31 +149,38 @@ export function PaneView({
   }, []);
 
   const [isContentFileDrag, setIsContentFileDrag] = useState(false);
+  const [isChatMentionDrag, setIsChatMentionDrag] = useState(false);
+  const [chatMentionDropLabel, setChatMentionDropLabel] = useState<string | null>(null);
   const [overlayRect, setOverlayRect] = useState<DOMRect | null>(null);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-
+    const currentTab = pane.activeTabId ? tabs[pane.activeTabId] : null;
     if (contentRef.current) {
       setOverlayRect(contentRef.current.getBoundingClientRect());
     }
 
-    const currentTab = pane.activeTabId ? tabs[pane.activeTabId] : null;
-    const composerRect = currentTab?.type === 'agent'
-      ? getVisibleAgentComposerRect(currentTab.id)
-      : null;
-    const overAgentComposer = currentTab?.type === 'agent'
-      && composerRect != null
-      && isPointInsideRect(e.clientX, e.clientY, composerRect)
-      && isComposerFileDrag(e.dataTransfer, tabs);
-
-    if (overAgentComposer) {
+    if (currentTab?.type === 'agent') {
       setIsContentFileDrag(false);
       setActiveZone(null);
-      e.dataTransfer.dropEffect = 'copy';
-    } else if (isResolvedFileDrag(e.dataTransfer) && contentRef.current) {
-      const rawZone = detectZone(e, contentRef.current);
-      const zone = getEffectiveFileDropZone(rawZone, currentTab, false);
+      if (isComposerMentionDrag(e.dataTransfer, tabs)) {
+        e.preventDefault();
+        setIsChatMentionDrag(true);
+        setChatMentionDropLabel(getComposerMentionDragLabel(e.dataTransfer, tabs));
+        e.dataTransfer.dropEffect = 'copy';
+      } else {
+        setIsChatMentionDrag(false);
+        setChatMentionDropLabel(null);
+        e.dataTransfer.dropEffect = 'none';
+      }
+      return;
+    }
+
+    e.preventDefault();
+    setIsChatMentionDrag(false);
+    setChatMentionDropLabel(null);
+
+    if (isResolvedFileDrag(e.dataTransfer) && contentRef.current) {
+      const zone = detectZone(e, contentRef.current);
       const centerAccepts = zone === 'center' && tabAcceptsFileContent(currentTab);
       setIsContentFileDrag(centerAccepts);
       setActiveZone(zone);
@@ -219,6 +203,8 @@ export function PaneView({
       setActiveZone(null);
       setOverlayRect(null);
       setIsContentFileDrag(false);
+      setIsChatMentionDrag(false);
+      setChatMentionDropLabel(null);
     }
   }, []);
 
@@ -229,46 +215,60 @@ export function PaneView({
     setActiveZone(null);
     setOverlayRect(null);
     setIsContentFileDrag(false);
+    setIsChatMentionDrag(false);
+    setChatMentionDropLabel(null);
 
-    const rawZone = contentRef.current ? detectZone(e, contentRef.current) : 'center';
     const currentTab = pane.activeTabId ? tabs[pane.activeTabId] : null;
-
-    const composerRect = currentTab?.type === 'agent'
-      ? getVisibleAgentComposerRect(currentTab.id)
-      : null;
-    const droppedOnAgentComposer = currentTab?.type === 'agent'
-      && composerRect != null
-      && isPointInsideRect(e.clientX, e.clientY, composerRect);
-
-    if (droppedOnAgentComposer) {
-      const composerDrop = resolveComposerFileDropData(e.dataTransfer, tabs);
-      if (composerDrop) {
+    if (currentTab?.type === 'agent') {
+      const mentionDrop = resolveComposerMentionDropData(e.dataTransfer, tabs);
+      if (mentionDrop?.kind === 'file') {
         markActiveFileDragHandled('pane-composer-drop', {
           agentId: currentTab.id,
-          filePath: composerDrop.filePath,
+          filePath: mentionDrop.filePath,
         });
         window.dispatchEvent(new CustomEvent('composer:file-drop', {
           detail: {
-            filePath: composerDrop.filePath,
-            fileName: composerDrop.fileName,
-            isDirectory: composerDrop.isDirectory,
+            filePath: mentionDrop.filePath,
+            fileName: mentionDrop.fileName,
+            isDirectory: mentionDrop.isDirectory,
             agentId: currentTab.id,
           },
         }));
-        return;
+      } else if (mentionDrop?.kind === 'tab-mention') {
+        window.dispatchEvent(new CustomEvent('composer:tab-mention-drop', {
+          detail: {
+            mention: mentionDrop.mention,
+            agentId: currentTab.id,
+          },
+        }));
+      } else if (e.dataTransfer.files.length > 0) {
+        for (const file of Array.from(e.dataTransfer.files)) {
+          const nativeFile = file as File & { path?: string };
+          const filePath = window.electron?.getPathForFile?.(file) ?? nativeFile.path;
+          if (filePath) {
+            window.dispatchEvent(new CustomEvent('composer:file-drop', {
+              detail: {
+                filePath,
+                fileName: nativeFile.name || pathBasename(filePath) || 'file',
+                isDirectory: false,
+                agentId: currentTab.id,
+              },
+            }));
+          }
+        }
       }
+      clearActivePaneTabDragData();
+      return;
     }
 
-    const zone = getEffectiveFileDropZone(rawZone, currentTab, droppedOnAgentComposer);
+    const zone = contentRef.current ? detectZone(e, contentRef.current) : 'center';
     const resolvedFileDrop = resolveFileDragData(e.dataTransfer);
     const paneTabDrag = resolvePaneTabDragData(e.dataTransfer);
     console.log('[file-drag-debug] pane:drop', {
       paneId: pane.id,
       activeTabId: currentTab?.id ?? null,
       activeTabType: currentTab?.type ?? null,
-      rawZone,
       zone,
-      droppedOnAgentComposer,
       resolvedFileDrop,
       paneTabDrag,
       types: Array.from(e.dataTransfer.types ?? []),
@@ -369,8 +369,36 @@ export function PaneView({
         </div>
       )}
 
+      {/* Chat mention drop overlay */}
+      {isChatMentionDrag && overlayRect && createPortal(
+        <div
+          data-testid="chat-mention-drop-overlay"
+          className="flex items-end justify-center pb-8"
+          style={{
+            position: 'fixed',
+            top: overlayRect.top + 10,
+            left: overlayRect.left + 10,
+            width: Math.max(0, overlayRect.width - 20),
+            height: Math.max(0, overlayRect.height - 20),
+            zIndex: 25,
+            pointerEvents: 'none',
+            border: '1.5px dashed color-mix(in srgb, var(--foreground) 20%, transparent)',
+            borderRadius: 16,
+            backgroundColor: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+            transition: 'all 100ms ease-out',
+          }}
+        >
+          <div className="rounded-full border border-foreground/15 bg-background/95 px-3.5 py-1.5 text-[12px] font-medium text-foreground shadow-sm backdrop-blur-sm">
+            {chatMentionDropLabel
+              ? `Drop "${chatMentionDropLabel}" to mention in chat`
+              : 'Drop to mention in chat'}
+          </div>
+        </div>,
+        document.body,
+      )}
+
       {/* Drop zone visual overlay */}
-      {activeZone && overlayRect && createPortal(
+      {!isChatMentionDrag && activeZone && overlayRect && createPortal(
         <div
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}

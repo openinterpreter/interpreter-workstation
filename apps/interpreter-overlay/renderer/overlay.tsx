@@ -2914,6 +2914,7 @@ export function Overlay() {
             {!usesPillInputDesign && (
               <InputPanel
                 simpleMode={state.simpleMode}
+                scopeBounds={effectiveScopeBounds}
                 visible={showInput}
                 shown={inputComposerVisible}
                 screenshot={state.screenshot}

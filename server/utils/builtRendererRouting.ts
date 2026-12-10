@@ -5,7 +5,8 @@ const BUILT_RENDERER_BYPASS_PREFIXES = [
 ] as const;
 
 function matchesRoutePrefix(pathname: string, prefix: string): boolean {
-  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+  const normalized = pathname.toLowerCase();
+  return normalized === prefix || normalized.startsWith(`${prefix}/`);
 }
 
 export function shouldServeBuiltRendererRequest(method: string, pathname: string): boolean {

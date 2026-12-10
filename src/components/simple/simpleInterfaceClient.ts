@@ -46,19 +46,45 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown):
   return response.data as T;
 }
 
+function withProjectQuery(path: string, projectPath?: string): string {
+  if (!projectPath) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}projectPath=${encodeURIComponent(projectPath)}`;
+}
+
+export type WorkspaceInterfaceCreatedResponse = {
+  project: SimpleProject;
+  appFile: string;
+  stylesFile: string;
+  skillFile: string;
+  agentsFile: string;
+};
+
 export const simpleInterfaceClient = {
-  read: () => request<SimpleAppStatus>('GET', ''),
-  refresh: () => isWorkstationReadOnly()
-    ? request<SimpleAppStatus>('GET', '')
-    : request<SimpleAppStatus>('POST', '/promote'),
-  appState: () => request<Record<string, unknown>>('GET', '/app/state'),
-  setAppState: (value: Record<string, unknown>) => request<{ success: true }>('POST', '/app/state', value),
-  updateAppState: (key: string, value: unknown) => request<{ success: true }>('POST', '/app/state/update', { key, value }),
-  appUiState: () => request<Record<string, unknown>>('GET', '/app/ui-state'),
-  setAppUiState: (value: Record<string, unknown>) => request<{ success: true }>('POST', '/app/ui-state', value),
-  resolvePath: (path: string) => request<SimpleResolvedPath>('POST', '/app/resolve-path', { path }),
-  runtimeError: (message: string) => request<{ success: true }>('POST', '/app/runtime-error', { message }),
+  read: (projectPath?: string) => request<SimpleAppStatus>('GET', withProjectQuery('', projectPath)),
+  refresh: (projectPath?: string) => isWorkstationReadOnly()
+    ? request<SimpleAppStatus>('GET', withProjectQuery('', projectPath))
+    : request<SimpleAppStatus>('POST', '/promote', projectPath ? { projectPath } : undefined),
+  appState: (projectPath?: string) => request<Record<string, unknown>>('GET', withProjectQuery('/app/state', projectPath)),
+  setAppState: (value: Record<string, unknown>, projectPath?: string) =>
+    request<{ success: true }>('POST', withProjectQuery('/app/state', projectPath), value),
+  updateAppState: (key: string, value: unknown, projectPath?: string) =>
+    request<{ success: true }>('POST', '/app/state/update', { key, value, ...(projectPath ? { projectPath } : {}) }),
+  appUiState: (projectPath?: string) => request<Record<string, unknown>>('GET', withProjectQuery('/app/ui-state', projectPath)),
+  setAppUiState: (value: Record<string, unknown>, projectPath?: string) =>
+    request<{ success: true }>('POST', withProjectQuery('/app/ui-state', projectPath), value),
+  resolvePath: (path: string, projectPath?: string) =>
+    request<SimpleResolvedPath>('POST', '/app/resolve-path', { path, ...(projectPath ? { projectPath } : {}) }),
+  runtimeError: (message: string, projectPath?: string) =>
+    request<{ success: true }>('POST', '/app/runtime-error', { message, ...(projectPath ? { projectPath } : {}) }),
   projects: () => request<{ active: SimpleProject; recent: SimpleProject[] }>('GET', '/projects'),
+  listWorkspaceInterfaces: (workspacePath?: string) =>
+    request<{ interfaces: SimpleProject[] }>('GET', workspacePath ? `/workspace-interfaces?workspacePath=${encodeURIComponent(workspacePath)}` : '/workspace-interfaces'),
+  createWorkspaceInterface: (workspacePath?: string, name?: string) =>
+    request<WorkspaceInterfaceCreatedResponse>('POST', '/workspace-interfaces/new', {
+      ...(workspacePath ? { workspacePath } : {}),
+      ...(name ? { name } : {}),
+    }),
   createProject: (path: string, options?: { activate?: boolean }) => request<SimpleProject>('POST', '/projects/new', { path, ...options }),
   openProject: (path: string, options?: { activate?: boolean }) => request<SimpleProject>('POST', '/projects/open', { path, ...options }),
   presentation: () => request<SimplePresentation | null>('GET', '/presentation'),

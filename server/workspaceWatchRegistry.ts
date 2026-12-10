@@ -1,9 +1,8 @@
 import { realpath } from 'node:fs/promises';
-import { extname, join as pathJoin } from 'node:path';
+import { join as pathJoin } from 'node:path';
 import { FileWatcherManager } from './fileWatcher';
 import { broadcastEvent } from './handlers/broadcast';
 import { invalidateRunnableProjectDetection } from './utils/runnableProjects';
-import { invalidateVaultIndex } from './utils/vaultIndex';
 
 type WorkspaceKey = string;
 type FileChangeCallback = Parameters<FileWatcherManager['start']>[0];
@@ -114,10 +113,6 @@ function handleWorkspaceWatchEvent(
   mtime?: number,
 ): void {
   for (const workspacePath of entry.workspacePaths) {
-    if (shouldInvalidateVaultIndexForWorkspaceEvent(eventType, relativePath)) {
-      invalidateVaultIndex(workspacePath);
-    }
-
     invalidateRunnableProjectDetection(pathJoin(workspacePath, relativePath));
     broadcastEvent('workspace:files-changed', { eventType, path: relativePath, mtime }, { workspacePath });
 
@@ -125,18 +120,6 @@ function handleWorkspaceWatchEvent(
       thumbnailService.invalidate(pathJoin(workspacePath, relativePath));
     }
   }
-}
-
-export function shouldInvalidateVaultIndexForWorkspaceEvent(
-  eventType: 'add' | 'unlink' | 'addDir' | 'unlinkDir' | 'change',
-  relativePath: string,
-): boolean {
-  if (eventType === 'addDir' || eventType === 'unlinkDir') {
-    return true;
-  }
-
-  const extension = extname(relativePath).toLowerCase();
-  return extension === '.md' || extension === '.markdown';
 }
 
 async function startWorkspaceWatch(entry: WorkspaceWatchEntry): Promise<void> {

@@ -16,7 +16,7 @@
   border: var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 68%, transparent);
   background: color-mix(in srgb, var(--oa-bg-input, var(--background)) 90%, var(--oa-bg-subtle, var(--hover-bg)) 10%);
   color: var(--oa-text, var(--foreground));
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
   font-size: 0.82em;
   line-height: 1.2;
   vertical-align: baseline;
@@ -30,7 +30,7 @@
 .composer-attachment-chip:hover {
   background: color-mix(in srgb, var(--oa-bg-input, var(--background)) 82%, var(--oa-bg-subtle, var(--hover-bg)) 18%);
   border-color: color-mix(in srgb, var(--oa-border-strong, var(--oa-border, var(--border))) 72%, transparent);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px color-mix(in srgb, var(--oa-text, var(--foreground)) 6%, transparent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 0 0 1px color-mix(in srgb, var(--oa-text, var(--foreground)) 6%, transparent);
 }
 
 .composer-attachment-chip[data-attachment-kind='pasted-image'],

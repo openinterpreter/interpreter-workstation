@@ -40,6 +40,8 @@ export interface BuiltinToolContext {
   saveToDiskPath?: string;
   /** True only for internal overlay actions already accepted through computer_batch review. */
   overlayReviewedAction?: boolean;
+  /** True only for internal overlay user-initiated region/element selections. */
+  overlayUserSelectedRegion?: boolean;
 }
 
 // Re-export types from shared for convenience

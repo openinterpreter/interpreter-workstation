@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getAppServerOrigin, isBrowserDevMode } from '@/ipc';
 import { InboxSetupWhatsApp } from '../../InboxSetupWhatsApp';
+import { Button } from '../../ui/button';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
 import { useOnboarding } from '../OnboardingContext';
 
@@ -50,9 +51,9 @@ export function SimpleWhatsAppSetupScreen({ onFinish }: { onFinish: () => Promis
           <p role="status" className="text-ui-sm text-[var(--oa-text-strong)]">
             {connected ? 'WhatsApp is connected. Bind it to your conversation in Settings after your first message.' : 'WhatsApp is not connected. You can start using Interpreter now.'}
           </p>
-          {!connected && !pairing && <button type="button" onClick={() => setPairing(true)}
-            className="mt-4 rounded-full border border-[var(--oa-border)] px-4 py-2 text-ui-sm font-medium">Pair WhatsApp</button>}
-          {pairing && <div className="mt-4 overflow-hidden rounded-[18px] border border-[var(--oa-border)]">
+          {!connected && !pairing && <Button type="button" variant="outline" size="sm" onClick={() => setPairing(true)}
+            className="mt-4 rounded-full px-4">Pair WhatsApp</Button>}
+          {pairing && <div className="mt-4 overflow-hidden rounded-[18px] border-solid border-[var(--oa-border)] [border-width:var(--border-width)]">
             <InboxSetupWhatsApp onConnected={() => { setPairing(false); void refresh(); }} onCancel={() => setPairing(false)} />
           </div>}
           {error && <p role="alert" className="mt-3 text-ui-sm text-destructive">{error}</p>}

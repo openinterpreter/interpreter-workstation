@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { assertSimpleProjectChildPath, getActiveSimpleProject } from '../simpleProjects';
+import { assertSimpleProjectChildPath, getActiveSimpleProject, resolveSimpleProjectByPath } from '../simpleProjects';
 import type { SimpleInterfaceProblemKind } from '../../shared/simpleInterfaceProblem';
 
 const MAX_STATE_BYTES = 512 * 1024;
@@ -80,8 +80,10 @@ const DEFAULT_CSS = `.starter-page { display: grid; min-height: 100dvh; place-it
 .file-switcher button.selected { background: var(--io-inset); color: var(--io-ink-secondary); }
 `;
 
-async function appPaths() {
-  const project = await getActiveSimpleProject();
+async function appPaths(explicitProjectPath?: string) {
+  const project = explicitProjectPath
+    ? resolveSimpleProjectByPath(explicitProjectPath)
+    : await getActiveSimpleProject();
   const projectPath = project.path;
   const sourcePath = assertSimpleProjectChildPath(projectPath, join(projectPath, 'src'));
   const runtimePath = assertSimpleProjectChildPath(projectPath, join(projectPath, project.legacy ? '.runtime' : join('.interpreter', 'runtime')));
@@ -112,8 +114,8 @@ export async function writeIfMissing(
   }
 }
 
-export async function seedSimpleApp(): Promise<void> {
-  const { projectPath, sourcePath, statePath, uiStatePath } = await appPaths();
+export async function seedSimpleApp(explicitProjectPath?: string): Promise<void> {
+  const { projectPath, sourcePath, statePath, uiStatePath } = await appPaths(explicitProjectPath);
   await writeIfMissing(assertSimpleProjectChildPath(projectPath, join(sourcePath, 'main.jsx')), DEFAULT_MAIN);
   await writeIfMissing(assertSimpleProjectChildPath(projectPath, join(sourcePath, 'App.jsx')), DEFAULT_APP);
   await writeIfMissing(assertSimpleProjectChildPath(projectPath, join(sourcePath, 'styles.css')), DEFAULT_CSS);
@@ -160,8 +162,8 @@ function validateState(value: unknown): Record<string, unknown> {
   return JSON.parse(encoded) as Record<string, unknown>;
 }
 
-export async function readSimpleAppState(): Promise<Record<string, unknown>> {
-  const { statePath: path } = await appPaths();
+export async function readSimpleAppState(explicitProjectPath?: string): Promise<Record<string, unknown>> {
+  const { statePath: path } = await appPaths(explicitProjectPath);
   try { return validateState(JSON.parse(await readFile(path, 'utf8'))); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
@@ -169,19 +171,19 @@ export async function readSimpleAppState(): Promise<Record<string, unknown>> {
   }
 }
 
-export async function writeSimpleAppState(value: unknown): Promise<{ success: true }> {
+export async function writeSimpleAppState(value: unknown, explicitProjectPath?: string): Promise<{ success: true }> {
   const next = validateState(value);
-  const { statePath: path } = await appPaths();
+  const { statePath: path } = await appPaths(explicitProjectPath);
   await atomicWrite(path, `${JSON.stringify(next, null, 2)}\n`);
   return { success: true };
 }
 
 const stateUpdates = new Map<string, Promise<void>>();
 
-export async function updateSimpleAppState(key: unknown, value: unknown): Promise<{ success: true }> {
+export async function updateSimpleAppState(key: unknown, value: unknown, explicitProjectPath?: string): Promise<{ success: true }> {
   if (typeof key !== 'string' || !key.trim() || key.length > 200) throw new Error('Interface state key must be a non-empty string of at most 200 characters.');
   if (value === undefined || typeof value === 'function' || typeof value === 'symbol') throw new Error('Interface state value must be JSON serializable.');
-  const { statePath } = await appPaths();
+  const { statePath } = await appPaths(explicitProjectPath);
   const previous = stateUpdates.get(statePath) ?? Promise.resolve();
   const update = previous.catch(() => {}).then(async () => {
     let current: Record<string, unknown> = {};
@@ -206,8 +208,8 @@ function validateUiState(value: unknown): Record<string, unknown> {
   return JSON.parse(encoded) as Record<string, unknown>;
 }
 
-export async function readSimpleAppUiState(): Promise<Record<string, unknown>> {
-  const { uiStatePath } = await appPaths();
+export async function readSimpleAppUiState(explicitProjectPath?: string): Promise<Record<string, unknown>> {
+  const { uiStatePath } = await appPaths(explicitProjectPath);
   try { return validateUiState(JSON.parse(await readFile(uiStatePath, 'utf8'))); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
@@ -215,16 +217,16 @@ export async function readSimpleAppUiState(): Promise<Record<string, unknown>> {
   }
 }
 
-export async function writeSimpleAppUiState(value: unknown): Promise<{ success: true }> {
+export async function writeSimpleAppUiState(value: unknown, explicitProjectPath?: string): Promise<{ success: true }> {
   const next = validateUiState(value);
-  const { uiStatePath } = await appPaths();
+  const { uiStatePath } = await appPaths(explicitProjectPath);
   await atomicWrite(uiStatePath, `${JSON.stringify(next, null, 2)}\n`);
   return { success: true };
 }
 
-export async function resolveSimpleAppFile(inputPath: unknown): Promise<{ path: string; name: string; directory: boolean }> {
+export async function resolveSimpleAppFile(inputPath: unknown, explicitProjectPath?: string): Promise<{ path: string; name: string; directory: boolean }> {
   if (typeof inputPath !== 'string' || !inputPath.trim()) throw new Error('A file path is required.');
-  const { projectPath } = await appPaths();
+  const { projectPath } = await appPaths(explicitProjectPath);
   const requested = resolve(projectPath, inputPath);
   const path = requested === resolve(projectPath)
     ? resolve(projectPath)
@@ -235,11 +237,11 @@ export async function resolveSimpleAppFile(inputPath: unknown): Promise<{ path: 
   return { path, name: basename(path), directory: info.isDirectory() };
 }
 
-export async function recordSimpleAppRuntimeError(message: unknown): Promise<{ success: true }> {
+export async function recordSimpleAppRuntimeError(message: unknown, explicitProjectPath?: string): Promise<{ success: true }> {
   const text = String(message ?? 'Interface runtime error').slice(0, 4000);
   // The only record of a frame that failed to mount; keep it in the log too.
   console.warn(`[simpleApp] interface runtime error: ${text.slice(0, 300)}`);
-  const { runtimePath } = await appPaths();
+  const { runtimePath } = await appPaths(explicitProjectPath);
   await atomicWrite(join(runtimePath, 'runtime-error.json'), `${JSON.stringify({ error: text, at: new Date().toISOString() }, null, 2)}\n`);
   return { success: true };
 }

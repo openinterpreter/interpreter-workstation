@@ -45,7 +45,7 @@ function parseDescribeOutput(output) {
   };
 }
 
-const listOutput = execFileSync(binaryPath, ['list-tools', '--no-daemon'], {
+const listOutput = execFileSync(binaryPath, ['list-tools'], {
   encoding: 'utf8',
   maxBuffer: 10 * 1024 * 1024,
 });
@@ -53,8 +53,7 @@ const listOutput = execFileSync(binaryPath, ['list-tools', '--no-daemon'], {
 const toolNames = listOutput
   .split(/\r?\n/)
   .map((line) => line.trim())
-  .filter(Boolean)
-  .map((line) => line.split(':', 1)[0]?.trim())
+  .map((line) => /^([a-z][a-z0-9_]*):/.exec(line)?.[1] ?? null)
   .filter(Boolean);
 
 if (toolNames.length === 0) {
@@ -62,7 +61,7 @@ if (toolNames.length === 0) {
 }
 
 const tools = toolNames.map((toolName) => {
-  const describeOutput = execFileSync(binaryPath, ['describe', toolName, '--compact', '--no-daemon'], {
+  const describeOutput = execFileSync(binaryPath, ['describe', toolName], {
     encoding: 'utf8',
     maxBuffer: 10 * 1024 * 1024,
   });

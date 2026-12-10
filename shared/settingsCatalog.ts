@@ -2,14 +2,11 @@ export type SettingsTabId =
   | 'general'
   | 'models'
   | 'permissions'
-  | 'tools'
   | 'browser'
-  | 'extensions'
   | 'textToSpeech'
   | 'sounds'
   | 'overlay'
   | 'inbox'
-  | 'durableThreads'
   | 'style';
 
 export type SettingsSectionId =
@@ -21,18 +18,15 @@ export type SettingsSectionId =
   | 'onboarding'
   | 'customInstructions'
   | 'models'
-  | 'tools'
   | 'mcpPermissions'
   | 'runtimePermissions'
   | 'browser'
-  | 'extensions'
   | 'speechToText'
   | 'textToSpeech'
   | 'sounds'
   | 'overlay'
   | 'style'
-  | 'inbox'
-  | 'durableThreads';
+  | 'inbox';
 
 export interface SettingsTabCatalogEntry {
   id: SettingsTabId;
@@ -82,22 +76,10 @@ export const SETTINGS_TABS: readonly SettingsTabCatalogEntry[] = [
     descriptionKey: 'help.settings.permissions.description',
   },
   {
-    id: 'tools',
-    titleKey: 'settings.tabs.tools',
-    defaultLabel: 'Tools',
-    descriptionKey: 'help.settings.tools.description',
-  },
-  {
     id: 'browser',
     titleKey: 'settings.tabs.browser',
     defaultLabel: 'Browser',
     descriptionKey: 'help.settings.browser.description',
-  },
-  {
-    id: 'extensions',
-    titleKey: 'settings.tabs.extensions',
-    defaultLabel: 'Extensions',
-    descriptionKey: 'help.settings.extensions.description',
   },
   {
     id: 'textToSpeech',
@@ -120,14 +102,8 @@ export const SETTINGS_TABS: readonly SettingsTabCatalogEntry[] = [
   {
     id: 'inbox',
     titleKey: 'settings.tabs.inbox',
-    defaultLabel: 'Inbox',
+    defaultLabel: 'Channels',
     descriptionKey: 'help.settings.inbox.description',
-  },
-  {
-    id: 'durableThreads',
-    titleKey: 'settings.tabs.durableThreads',
-    defaultLabel: 'Durable Threads',
-    descriptionKey: 'help.settings.durableThreads.description',
   },
   {
     id: 'style',
@@ -146,18 +122,15 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionCatalogEntry[] = [
   { id: 'onboarding', tabId: 'general', defaultLabel: 'Onboarding' },
   { id: 'customInstructions', tabId: 'general', defaultLabel: 'Custom Instructions' },
   { id: 'models', tabId: 'models', defaultLabel: 'Models' },
-  { id: 'tools', tabId: 'tools', defaultLabel: 'Tools' },
-  { id: 'mcpPermissions', tabId: 'permissions', defaultLabel: 'MCP Permissions' },
+  { id: 'mcpPermissions', tabId: 'permissions', defaultLabel: 'Plugin Permissions' },
   { id: 'runtimePermissions', tabId: 'permissions', defaultLabel: 'Runtime Permissions' },
   { id: 'browser', tabId: 'browser', defaultLabel: 'Browser' },
-  { id: 'extensions', tabId: 'extensions', defaultLabel: 'Extensions' },
   { id: 'speechToText', tabId: 'textToSpeech', defaultLabel: 'Speech to Text' },
   { id: 'textToSpeech', tabId: 'textToSpeech', defaultLabel: 'Text to Speech' },
   { id: 'sounds', tabId: 'sounds', defaultLabel: 'Sounds' },
   { id: 'overlay', tabId: 'overlay', defaultLabel: 'Overlay' },
   { id: 'style', tabId: 'style', defaultLabel: 'Style' },
-  { id: 'inbox', tabId: 'inbox', defaultLabel: 'Inbox' },
-  { id: 'durableThreads', tabId: 'durableThreads', defaultLabel: 'Durable Threads' },
+  { id: 'inbox', tabId: 'inbox', defaultLabel: 'Channels' },
 ] as const;
 
 export const SETTINGS_SECTION_TO_TAB: Record<string, SettingsTabId> = Object.fromEntries(
@@ -227,16 +200,16 @@ export const AGENT_SETTINGS_PATHS: readonly AgentSettingsPathCatalogEntry[] = [
   },
   {
     path: 'globalDisabledTools',
-    defaultLabel: 'Blocked tools',
-    tabId: 'tools',
-    sectionId: 'tools',
+    defaultLabel: 'Blocked plugins',
+    tabId: 'permissions',
+    sectionId: 'mcpPermissions',
     requiresApproval: true,
   },
   {
     path: 'builtinToolsEnabled',
-    defaultLabel: 'Built-in tools',
-    tabId: 'tools',
-    sectionId: 'tools',
+    defaultLabel: 'Built-in capabilities',
+    tabId: 'permissions',
+    sectionId: 'mcpPermissions',
     requiresApproval: true,
   },
   {

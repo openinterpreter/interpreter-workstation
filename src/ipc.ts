@@ -52,7 +52,6 @@ import type { BrowserAccessPolicy } from '../shared/browserAccessPolicy';
 import type { CuaAccessPolicy } from '../shared/cuaAccessPolicy';
 import type { FileThumbnailData } from '../shared/types/fileThumbnail';
 import type { ProjectRunnerState } from '../shared/types/projectRunner';
-import type { VaultNoteContext, VaultSnapshot, VaultSearchResult, VaultTagSummary } from '../shared/types/vault';
 import {
   marketingDemoApprovalsIpc,
   marketingDemoAgentTabsIpc,
@@ -81,7 +80,6 @@ import {
   marketingDemoUiSettingsIpc,
   marketingDemoZoomFactorIpc,
   marketingDemoUserNameIpc,
-  marketingDemoVaultIpc,
   marketingDemoWindowIpc,
   marketingDemoWorkspaceIpc,
 } from './demo/marketingDemo';
@@ -847,13 +845,6 @@ interface BrowserControlIpc {
   onChanged?(callback: (event: BrowserControlChangedEvent) => void): () => void;
 }
 
-interface VaultIpc {
-  getSnapshot(): Promise<VaultSnapshot>;
-  getNoteContext(request: { filePath: string }): Promise<VaultNoteContext>;
-  getTags(request?: { limit?: number }): Promise<{ tags: VaultTagSummary[] }>;
-  searchNotes(request: { query: string; limit?: number }): Promise<{ results: VaultSearchResult[] }>;
-}
-
 interface ProjectRunnerIpc {
   start(projectPath: string): Promise<{ success: boolean; state: ProjectRunnerState; error?: string }>;
   stop(projectPath: string): Promise<{ success: boolean; state: ProjectRunnerState; error?: string }>;
@@ -944,7 +935,6 @@ export const simpleLive: {
 export const workspace = isRemoteWorkstationMode()
   ? remoteWorkstationWorkspaceIpc
   : isMarketingDemoMode() ? marketingDemoWorkspaceIpc : client.workspace;
-export const vault: VaultIpc = isMarketingDemoMode() ? marketingDemoVaultIpc : client.vault;
 export const setup = client.setup;
 export const computerUseSetup: ComputerUseSetupIpc = {
   onRequested: (callback) => client.computerUseSetup.onRequested(callback),

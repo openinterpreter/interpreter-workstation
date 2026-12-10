@@ -8,11 +8,13 @@ import { getBrowserAccessPolicyWithGrants } from '../../../utils/browserAccessGr
 import { getWindowSessionByKey, listWindowSessions } from '../../../utils/windowSessions';
 import type { BuiltinToolDefinition } from '../../builtinTools';
 import type { BrowserControlPageElementInventory, BrowserControlStatus } from '../../../../shared/types/browserControl';
+import type { AxElementListResult } from '../../../../shared/types/axElements';
 import {
   BROWSER_ACCESS_PERMISSION_KINDS,
   doesBrowserAccessPolicyAllowUrl,
   type BrowserAccessPolicy,
 } from '../../../../shared/browserAccessPolicy';
+import { queryCuaAxElements } from '../cua-driver/tools';
 import { buildBrowserPageTargetIdentity } from './browserTargetIdentity';
 
 let browserStatusProvider: () => Promise<BrowserControlStatus> = getBrowserControlStatus;
@@ -21,6 +23,13 @@ let browserPageElementProvider: (input: {
   tabRef: string;
   maxElementsPerFrame?: number;
 }) => Promise<BrowserControlPageElementInventory> = getBrowserControlPageElementInventory;
+let cuaAxElementsProvider: (input: {
+  app: string;
+  role?: string;
+  query?: string;
+  maxElements?: number;
+  context?: import('../../builtinTools').BuiltinToolContext;
+}) => Promise<AxElementListResult> = queryCuaAxElements;
 
 export function setWholeComputerStateBrowserStatusProviderForTest(
   provider: (() => Promise<BrowserControlStatus>) | null,
@@ -41,6 +50,18 @@ export function setWholeComputerStateBrowserPageElementProviderForTest(
   }) => Promise<BrowserControlPageElementInventory>) | null,
 ): void {
   browserPageElementProvider = provider ?? getBrowserControlPageElementInventory;
+}
+
+export function setWholeComputerStateAxElementsProviderForTest(
+  provider: ((input: {
+    app: string;
+    role?: string;
+    query?: string;
+    maxElements?: number;
+    context?: import('../../builtinTools').BuiltinToolContext;
+  }) => Promise<AxElementListResult>) | null,
+): void {
+  cuaAxElementsProvider = provider ?? queryCuaAxElements;
 }
 
 function optionalStringArg(args: Record<string, unknown>, key: string): string | null | undefined {
@@ -273,6 +294,22 @@ export const wholeComputerStateGetTool: BuiltinToolDefinition = {
         type: 'number',
         description: 'Maximum number of page elements per frame to return for browser_tab_ref_for_elements, capped at 100.',
       },
+      app_for_ax_elements: {
+        type: ['string', 'null'],
+        description: 'Optional desktop application name to inspect for unified TryCUA accessibility elements (same element_index refs as Computer Use tools).',
+      },
+      ax_role: {
+        type: ['string', 'null'],
+        description: 'Optional accessibility role filter when app_for_ax_elements is provided.',
+      },
+      ax_query: {
+        type: ['string', 'null'],
+        description: 'Optional text query filter when app_for_ax_elements is provided.',
+      },
+      max_ax_elements: {
+        type: 'number',
+        description: 'Maximum AX elements to return when app_for_ax_elements is provided, capped at 200.',
+      },
     },
     required: [],
   },
@@ -281,7 +318,7 @@ export const wholeComputerStateGetTool: BuiltinToolDefinition = {
     idempotentHint: true,
     destructiveHint: false,
   },
-  handler: async (args) => {
+  handler: async (args, context) => {
     try {
       const workspacePath = optionalStringArg(args, 'workspace_path');
       const windowSessionKey = optionalStringArg(args, 'window_session_key');
@@ -289,6 +326,16 @@ export const wholeComputerStateGetTool: BuiltinToolDefinition = {
       const maxBrowserTabs = optionalPositiveIntegerArg(args, 'max_browser_tabs', 40);
       const browserTabRefForElements = optionalStringArg(args, 'browser_tab_ref_for_elements');
       const maxBrowserElements = optionalPositiveIntegerArg(args, 'max_browser_elements', 80);
+      const appForAxElements = optionalStringArg(args, 'app_for_ax_elements');
+      const axRole = optionalStringArg(args, 'ax_role');
+      const axQuery = optionalStringArg(args, 'ax_query');
+      let maxAxElements = 120;
+      if ('max_ax_elements' in args && args.max_ax_elements !== undefined) {
+        if (typeof args.max_ax_elements !== 'number' || !Number.isInteger(args.max_ax_elements) || args.max_ax_elements <= 0) {
+          throw new Error('max_ax_elements must be a positive integer.');
+        }
+        maxAxElements = Math.min(args.max_ax_elements, 200);
+      }
 
       const interpreterWindows = listWindowSessions()
         .filter((session) => {
@@ -342,6 +389,15 @@ export const wholeComputerStateGetTool: BuiltinToolDefinition = {
         browserTabRefForElements,
         maxBrowserElements,
       });
+      const axElements = appForAxElements
+        ? await cuaAxElementsProvider({
+            app: appForAxElements,
+            ...(axRole ? { role: axRole } : {}),
+            ...(axQuery ? { query: axQuery } : {}),
+            maxElements: maxAxElements,
+            context,
+          })
+        : undefined;
 
       return {
         content: [{
@@ -354,6 +410,7 @@ export const wholeComputerStateGetTool: BuiltinToolDefinition = {
             truncated_window_count: Math.max(0, combinedWindows.length - windows.length),
             windows,
             browser_control: browserControl,
+            ...(axElements !== undefined ? { ax_elements: axElements } : {}),
           }, null, 2),
         }],
         isError: false,

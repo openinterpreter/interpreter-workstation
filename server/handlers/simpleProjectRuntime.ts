@@ -3,7 +3,7 @@ import { constants, existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { resolveBundledResourceCandidates } from '../utils/bundledRuntimePaths';
-import { assertSimpleProjectChildPath, getActiveSimpleProject, peekSelectedSimpleProject } from '../simpleProjects';
+import { assertSimpleProjectChildPath, getActiveSimpleProject, peekSelectedSimpleProject, resolveSimpleProjectByPath } from '../simpleProjects';
 import {
   SIMPLE_INTERFACE_COMPONENT_CSS,
   SIMPLE_INTERFACE_RUNTIME_MODULE,
@@ -124,6 +124,8 @@ const MOTION_PACKAGE = `${JSON.stringify({
 
 const pendingRefreshes = new Map<string, Promise<SimpleAppStatus>>();
 const projectRuntimeTokens = new Map<string, string>();
+const runningInterfaceLastUsed = new Map<string, number>();
+const MAX_CONCURRENT_INTERFACES = 2;
 /**
  * The running Simple project most recently reported to a renderer, and the
  * window session that selected it. The preview proxy targets it only while it
@@ -232,7 +234,7 @@ async function ensureManifest(projectPath: string): Promise<string> {
 }
 
 async function ensureScaffold(projectPath: string): Promise<string> {
-  await seedSimpleApp();
+  await seedSimpleApp(projectPath);
   const appPath = assertSimpleProjectChildPath(projectPath, path.join(projectPath, 'app'));
   const interfacePath = assertSimpleProjectChildPath(projectPath, path.join(projectPath, '.interpreter', 'packages', 'interface'));
   const motionPath = assertSimpleProjectChildPath(projectPath, path.join(projectPath, '.interpreter', 'packages', 'motion'));
@@ -351,9 +353,45 @@ async function installDependencies(projectPath: string, fingerprint: string): Pr
   await writeManaged(markerPath, `${fingerprint}\n`);
 }
 
-async function refreshProject(workstationOrigin: string): Promise<SimpleAppStatus> {
-  const project = await getActiveSimpleProject();
+async function evictOldestInterfaceRuntimeIfNeeded(targetProjectPath: string): Promise<void> {
+  runningInterfaceLastUsed.set(targetProjectPath, Date.now());
+  const activeSelection = await peekSelectedSimpleProject(getCurrentWindowSessionKey());
+  const protectedPath = activeSelection?.path ?? null;
+
+  const runningOthers: Array<{ path: string; lastUsed: number }> = [];
+  for (const [candidatePath, lastUsed] of runningInterfaceLastUsed.entries()) {
+    if (candidatePath === targetProjectPath || candidatePath === protectedPath) continue;
+    const status = await trustedProjectRunner.status(candidatePath);
+    if (status.state.status === 'running' || status.state.status === 'starting') {
+      runningOthers.push({ path: candidatePath, lastUsed });
+    } else {
+      runningInterfaceLastUsed.delete(candidatePath);
+    }
+  }
+
+  // Keep target + at most MAX_CONCURRENT_INTERFACES - 1 other warm runtimes.
+  if (runningOthers.length >= MAX_CONCURRENT_INTERFACES) {
+    runningOthers.sort((a, b) => a.lastUsed - b.lastUsed);
+    const excess = runningOthers.length - (MAX_CONCURRENT_INTERFACES - 1);
+    for (let i = 0; i < excess; i += 1) {
+      const victim = runningOthers[i];
+      if (!victim) continue;
+      runningInterfaceLastUsed.delete(victim.path);
+      await trustedProjectRunner.stop(victim.path);
+    }
+  }
+}
+
+async function resolveProjectForRuntime(explicitProjectPath?: string) {
+  return explicitProjectPath
+    ? resolveSimpleProjectByPath(explicitProjectPath)
+    : getActiveSimpleProject();
+}
+
+async function refreshProject(workstationOrigin: string, explicitProjectPath?: string): Promise<SimpleAppStatus> {
+  const project = await resolveProjectForRuntime(explicitProjectPath);
   const fingerprint = await ensureScaffold(project.path);
+  await evictOldestInterfaceRuntimeIfNeeded(project.path);
   const installed = await readInstallMarker(project.path);
   if (installed !== fingerprint || !await hasCoreDependencies(project.path)) {
     await trustedProjectRunner.stop(project.path);
@@ -376,7 +414,12 @@ async function refreshProject(workstationOrigin: string): Promise<SimpleAppStatu
     [INTERPRETER_CLI_SERVER_CONNECTION_ENV]: workstationOrigin,
     [INTERPRETER_CALLER_TOKEN_ENV]: projectRuntimeToken(project.path),
   }, 120_000); // Cold Next compilation can outlast the generic project budget.
-  await reportPreviewProject(project.path, result.success && result.state.status === 'running');
+  if (!explicitProjectPath) {
+    await reportPreviewProject(project.path, result.success && result.state.status === 'running');
+  }
+  if (result.success && result.state.status === 'running') {
+    runningInterfaceLastUsed.set(project.path, Date.now());
+  }
   return {
     revision: project.metadata.id,
     sourceRevision: fingerprint,
@@ -388,19 +431,21 @@ async function refreshProject(workstationOrigin: string): Promise<SimpleAppStatu
   };
 }
 
-export async function promoteSimpleProjectApp(workstationOrigin: string): Promise<SimpleAppStatus> {
-  const project = await getActiveSimpleProject();
+export async function promoteSimpleProjectApp(workstationOrigin: string, explicitProjectPath?: string): Promise<SimpleAppStatus> {
+  const project = await resolveProjectForRuntime(explicitProjectPath);
   const existing = pendingRefreshes.get(project.path);
   if (existing) return existing;
-  const pending = refreshProject(workstationOrigin).finally(() => pendingRefreshes.delete(project.path));
+  const pending = refreshProject(workstationOrigin, explicitProjectPath).finally(() => pendingRefreshes.delete(project.path));
   pendingRefreshes.set(project.path, pending);
   return pending;
 }
 
-export async function readSimpleProjectAppStatus(): Promise<SimpleAppStatus> {
-  const project = await getActiveSimpleProject();
+export async function readSimpleProjectAppStatus(explicitProjectPath?: string): Promise<SimpleAppStatus> {
+  const project = await resolveProjectForRuntime(explicitProjectPath);
   const result = await trustedProjectRunner.status(project.path);
-  await reportPreviewProject(project.path, result.state.status === 'running');
+  if (!explicitProjectPath) {
+    await reportPreviewProject(project.path, result.state.status === 'running');
+  }
   const fingerprint = await readInstallMarker(project.path);
   return {
     revision: project.metadata.id,
@@ -436,6 +481,7 @@ export async function getSimplePreviewTarget(): Promise<{ port: number; cookieSc
 }
 
 export async function resetSimpleProjectRuntimeForTest(projectPath: string): Promise<void> {
+  runningInterfaceLastUsed.delete(projectPath);
   if (previewProject?.path === projectPath) previewProject = null;
   pendingRefreshes.delete(projectPath);
   await trustedProjectRunner.stop(projectPath);

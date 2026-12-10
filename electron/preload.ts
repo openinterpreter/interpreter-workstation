@@ -201,6 +201,8 @@ import type {
   WorkstationCloseTabEvent,
   WorkstationFocusTabEvent,
   WorkstationToggleSidebarEvent,
+  WorkstationOpenInterfaceEvent,
+  WorkstationSetFullscreenArtifactEvent,
   ToolServersChangedEvent,
   SubagentToolCallEvent,
   AgentNotificationEvent,
@@ -493,7 +495,7 @@ export interface ElectronAPI {
     write: (path: string, content: string) => Promise<FilesWriteResponse>;
     writeBinary: (path: string, buffer: ArrayBuffer) => Promise<FilesWriteBinaryResponse>;
     getThumbnails: (paths: string[], size?: number) => Promise<FilesGetThumbnailsResponse>;
-    create: (type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'automation' | 'remotion' | 'movie', workspacePath: string) => Promise<FilesCreateResponse>;
+    create: (type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'remotion' | 'movie', workspacePath: string) => Promise<FilesCreateResponse>;
     createFolder: (parentPath: string, name?: string) => Promise<FilesCreateFolderResponse>;
     createBookmark: (url: string, title: string, faviconUrl: string | undefined, destFolder: string) => Promise<FilesCreateBookmarkResponse>;
     copyExternal: (sourcePaths: string[], destFolder: string) => Promise<FilesCopyExternalResponse>;
@@ -699,6 +701,8 @@ export interface ElectronAPI {
     onCloseTab: (callback: (event: WorkstationCloseTabEvent) => void) => () => void;
     onFocusTab: (callback: (event: WorkstationFocusTabEvent) => void) => () => void;
     onToggleSidebar: (callback: (event: WorkstationToggleSidebarEvent) => void) => () => void;
+    onOpenInterface: (callback: (event: WorkstationOpenInterfaceEvent) => void) => () => void;
+    onSetFullscreenArtifact: (callback: (event: WorkstationSetFullscreenArtifactEvent) => void) => () => void;
   };
 
   appUpdate: {
@@ -1238,7 +1242,7 @@ contextBridge.exposeInMainWorld('electron', {
       const request: FilesGetThumbnailsRequest = { paths, size };
       return ipcRenderer.invoke(IPC_CHANNELS.FILES_GET_THUMBNAILS, request);
     },
-    create: (type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'automation' | 'remotion' | 'movie', workspacePath: string) => {
+    create: (type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'remotion' | 'movie', workspacePath: string) => {
       const request: FilesCreateRequest = { type, workspacePath };
       return ipcRenderer.invoke(IPC_CHANNELS.FILES_CREATE, request);
     },
@@ -1744,6 +1748,16 @@ contextBridge.exposeInMainWorld('electron', {
       const listener = (_: any, event: WorkstationToggleSidebarEvent) => callback(event);
       ipcRenderer.on(IPC_CHANNELS.WORKSTATION_TOGGLE_SIDEBAR, listener);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.WORKSTATION_TOGGLE_SIDEBAR, listener);
+    },
+    onOpenInterface: (callback: (event: WorkstationOpenInterfaceEvent) => void) => {
+      const listener = (_: any, event: WorkstationOpenInterfaceEvent) => callback(event);
+      ipcRenderer.on(IPC_CHANNELS.WORKSTATION_OPEN_INTERFACE, listener);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.WORKSTATION_OPEN_INTERFACE, listener);
+    },
+    onSetFullscreenArtifact: (callback: (event: WorkstationSetFullscreenArtifactEvent) => void) => {
+      const listener = (_: any, event: WorkstationSetFullscreenArtifactEvent) => callback(event);
+      ipcRenderer.on(IPC_CHANNELS.WORKSTATION_SET_FULLSCREEN_ARTIFACT, listener);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.WORKSTATION_SET_FULLSCREEN_ARTIFACT, listener);
     },
   },
 

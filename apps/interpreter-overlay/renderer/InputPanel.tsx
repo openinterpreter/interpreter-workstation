@@ -26,6 +26,7 @@ import '../../../agent/components/composer/attachment/attachment.css';
 
 interface InputPanelProps {
   simpleMode?: boolean;
+  scopeBounds?: { x: number; y: number; width: number; height: number } | null;
   visible: boolean;
   shown: boolean;
   screenshot: string | null;
@@ -307,6 +308,7 @@ function InputPanelContextChip({
 
 export function InputPanel({
   simpleMode = false,
+  scopeBounds = null,
   visible,
   shown,
   transcript,
@@ -364,9 +366,30 @@ export function InputPanel({
     : (isRecording ? 'Say what to do...' : 'Ask Interpreter anything...');
   const hasDraftText = hasComposerContent;
   const buttonMode = isRecording ? 'dismiss' : (hasDraftText ? 'send' : 'voice');
-  const scaledText = TEXT_SCALE_STYLES[textScale];
-  const fontSize = simpleMode ? 17 : scaledText.fontSize;
-  const lineHeight = simpleMode ? 24 : scaledText.lineHeight;
+  const fontSize = 15;
+  const lineHeight = 22;
+  const pillMaxWidth = 560;
+  const pillMargin = 16;
+  const pillHeightEstimate = 52;
+  const pillTargetGap = 12;
+  const anchoredPillPosition = useMemo(() => {
+    if (!scopeBounds || typeof window === 'undefined') {
+      return null;
+    }
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const pillWidth = Math.min(pillMaxWidth, Math.max(240, vw - pillMargin * 2));
+    const minLeft = pillMargin;
+    const maxLeft = Math.max(minLeft, vw - pillWidth - pillMargin);
+    const left = Math.min(Math.max(scopeBounds.x + (scopeBounds.width - pillWidth) / 2, minLeft), maxLeft);
+    const belowTop = scopeBounds.y + scopeBounds.height + pillTargetGap;
+    const aboveTop = scopeBounds.y - pillHeightEstimate - pillTargetGap;
+    const maxTop = Math.max(pillMargin, vh - pillHeightEstimate - pillMargin);
+    const top = belowTop <= maxTop
+      ? belowTop
+      : Math.min(Math.max(aboveTop, pillMargin), maxTop);
+    return { left, top, width: pillWidth };
+  }, [scopeBounds]);
   useLayoutEffect(() => {
     visibleRef.current = visible;
   }, [visible]);
@@ -726,9 +749,9 @@ export function InputPanel({
           min-width: 0;
           pointer-events: none;
           color: rgba(255, 255, 255, 0.56);
-          font-size: ${simpleMode ? 17 : 32}px;
+          font-size: 15px;
           font-weight: 470;
-          letter-spacing: -0.02em;
+          letter-spacing: -0.01em;
           font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
           white-space: nowrap;
           overflow: hidden;
@@ -900,7 +923,7 @@ export function InputPanel({
           height: stripHeight,
           pointerEvents: 'none',
           zIndex: 1,
-          opacity: simpleMode ? 0 : (shown ? panelOpacity : 0),
+          opacity: 0,
           transition: 'opacity 100ms ease-out',
           background: 'linear-gradient(to top, rgba(0,0,0,0.78) 0%, rgba(0,0,0,0.64) 18%, rgba(0,0,0,0.44) 40%, rgba(0,0,0,0.20) 68%, rgba(0,0,0,0) 100%)',
         }}
@@ -943,31 +966,33 @@ export function InputPanel({
 
       <div
         data-interactive
+        data-unified-pill-composer="true"
         data-simple-overlay-composer={simpleMode ? 'true' : undefined}
         data-overlay-selection-tooltip-suppress="true"
         style={{
           position: 'absolute',
-          left: simpleMode ? '50%' : '40px',
-          bottom: simpleMode ? '24px' : '50px',
-          right: simpleMode ? 'auto' : '40px',
-          width: simpleMode ? 'min(780px, calc(100vw - 32px))' : undefined,
-          minHeight: simpleMode ? '52px' : undefined,
-          padding: simpleMode ? '5px 7px 5px 18px' : undefined,
-          borderRadius: simpleMode ? '999px' : undefined,
-          border: simpleMode ? '1px solid rgba(255, 255, 255, 0.14)' : undefined,
-          background: simpleMode ? 'rgba(29, 29, 31, 0.78)' : undefined,
-          boxShadow: simpleMode ? '0 20px 64px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255,255,255,0.08)' : undefined,
-          backdropFilter: simpleMode ? 'blur(28px) saturate(1.2)' : undefined,
-          WebkitBackdropFilter: simpleMode ? 'blur(28px) saturate(1.2)' : undefined,
+          left: anchoredPillPosition ? `${anchoredPillPosition.left}px` : '50%',
+          top: anchoredPillPosition ? `${anchoredPillPosition.top}px` : undefined,
+          bottom: anchoredPillPosition ? 'auto' : '24px',
+          right: 'auto',
+          width: anchoredPillPosition ? `${anchoredPillPosition.width}px` : 'min(560px, calc(100vw - 32px))',
+          minHeight: '50px',
+          padding: '5px 7px 5px 18px',
+          borderRadius: '999px',
+          border: '1px solid rgba(255, 255, 255, 0.14)',
+          background: 'rgba(24, 24, 24, 0.86)',
+          boxShadow: '0 20px 64px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255,255,255,0.08)',
+          backdropFilter: 'blur(28px) saturate(1.2)',
+          WebkitBackdropFilter: 'blur(28px) saturate(1.2)',
           pointerEvents: selectionInteractionActive ? 'none' : 'auto',
           zIndex: 3,
           display: 'flex',
-          alignItems: 'flex-end',
-          gap: '16px',
+          alignItems: 'center',
+          gap: '12px',
           opacity: shown ? panelOpacity : 0,
-          transform: simpleMode
-            ? (shown ? 'translate(-50%, 0)' : 'translate(-50%, 10px)')
-            : (shown ? 'translateY(0)' : 'translateY(10px)'),
+          transform: anchoredPillPosition
+            ? (shown ? 'translateY(0)' : 'translateY(8px)')
+            : (shown ? 'translate(-50%, 0)' : 'translate(-50%, 10px)'),
           transition: 'opacity 100ms ease-out, transform 100ms ease-out',
         }}
         onClick={(event) => event.stopPropagation()}
@@ -980,9 +1005,9 @@ export function InputPanel({
             display: 'flex',
             flex: 1,
             minWidth: 0,
-            gap: '12px',
-            minHeight: simpleMode ? '42px' : `${fieldHeight}px`,
-            alignItems: simpleMode ? 'center' : 'flex-end',
+            gap: '10px',
+            minHeight: '40px',
+            alignItems: 'center',
           }}
         >
           <div
@@ -991,8 +1016,8 @@ export function InputPanel({
               flex: 1,
               minWidth: 0,
               position: 'relative',
-              alignItems: simpleMode ? 'center' : 'flex-end',
-              minHeight: simpleMode ? '42px' : `${fieldHeight}px`,
+              alignItems: 'center',
+              minHeight: '40px',
             }}
           >
             {!inputValue && (
@@ -1006,11 +1031,11 @@ export function InputPanel({
               data-overlay-selection-tooltip-suppress="true"
               style={{
                 flex: 1,
-                minHeight: simpleMode ? '24px' : `${lineHeight}px`,
-                height: simpleMode ? `${Math.min(Math.max(fieldHeight, 24), 120)}px` : `${fieldHeight}px`,
+                minHeight: '22px',
+                height: `${Math.min(Math.max(fieldHeight, 22), 120)}px`,
                 color: 'white',
                 fontWeight: 500,
-                paddingRight: '12px',
+                paddingRight: '8px',
                 fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
               }}
             >
@@ -1052,10 +1077,10 @@ export function InputPanel({
                 }}
                 style={{
                   width: '100%',
-                  height: simpleMode ? `${Math.min(Math.max(fieldHeight, 24), 120)}px` : `${fieldHeight}px`,
-                  maxHeight: simpleMode ? '120px' : `${MAX_INPUT_HEIGHT}px`,
+                  height: `${Math.min(Math.max(fieldHeight, 22), 120)}px`,
+                  maxHeight: '120px',
                   resize: 'none',
-                  overflowY: fieldHeight >= MAX_INPUT_HEIGHT ? 'auto' : 'hidden',
+                  overflowY: fieldHeight >= 120 ? 'auto' : 'hidden',
                   border: 0,
                   outline: 'none',
                   padding: 0,
@@ -1117,9 +1142,9 @@ export function InputPanel({
                 : 'Send request'
           }
           style={{
-            width: simpleMode ? 40 : OVERLAY_CONTROL_SIZE_PX,
-            height: simpleMode ? 40 : OVERLAY_CONTROL_SIZE_PX,
-            flexBasis: simpleMode ? 40 : OVERLAY_CONTROL_SIZE_PX,
+            width: 38,
+            height: 38,
+            flexBasis: 38,
             background: 'rgba(255, 255, 255, 0.92)',
             border: '1px solid rgba(255, 255, 255, 0.96)',
             color: 'rgba(17, 20, 24, 0.94)',

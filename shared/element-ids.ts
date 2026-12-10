@@ -223,7 +223,6 @@ export const MOVIE_SOURCE_PREVIEW_EXPAND_BUTTON_ANY_SELECTOR = `[data-testid^="$
 export const MOVIE_CLIP_ID = (clipId: string) => `movie-clip-${clipId}` as const;
 export const MOVIE_TRACK_ID = (trackId: string) => `movie-track-${trackId}` as const;
 export const EDITOR_CONTENT_ID = 'editor-content' as const;
-export const MARKDOWN_FRONTMATTER_CARD_ID = 'markdown-frontmatter-card' as const;
 export const BROWSER_VIEW_CONTAINER_ID = 'browser-view-container' as const;
 
 // =============================================================================
@@ -458,7 +457,6 @@ export const ELEMENT_IDS = {
   movieClip: MOVIE_CLIP_ID,
   movieTrack: MOVIE_TRACK_ID,
   editorContent: EDITOR_CONTENT_ID,
-  markdownFrontmatterCard: MARKDOWN_FRONTMATTER_CARD_ID,
   browserViewContainer: BROWSER_VIEW_CONTAINER_ID,
 
   // === FILE SYSTEM ===

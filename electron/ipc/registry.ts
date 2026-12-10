@@ -280,6 +280,8 @@ export const IPC_CHANNELS = {
   WORKSTATION_CLOSE_TAB: 'workstation:close-tab',
   WORKSTATION_FOCUS_TAB: 'workstation:focus-tab',
   WORKSTATION_TOGGLE_SIDEBAR: 'workstation:toggle-sidebar',
+  WORKSTATION_OPEN_INTERFACE: 'workstation:open-interface',
+  WORKSTATION_SET_FULLSCREEN_ARTIFACT: 'workstation:set-fullscreen-artifact',
 
   // Renderer lifecycle (renderer -> main, one-way)
   RENDERER_READY: 'renderer:ready',
@@ -1394,7 +1396,7 @@ export interface FilesGetThumbnailsResponse {
 }
 
 export interface FilesCreateRequest {
-  type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'automation' | 'remotion' | 'movie';
+  type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'remotion' | 'movie';
   workspacePath: string;
 }
 
@@ -1776,6 +1778,16 @@ export interface WorkstationFocusTabEvent {
 export interface WorkstationToggleSidebarEvent {
   side: 'left' | 'right';
   open?: boolean;  // explicit open/close state (if undefined, toggles)
+}
+
+export interface WorkstationOpenInterfaceEvent {
+  projectPath: string;
+  label?: string;
+  fullscreen?: boolean;
+}
+
+export interface WorkstationSetFullscreenArtifactEvent {
+  tabId: string | null;
 }
 
 // App Update

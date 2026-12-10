@@ -4,7 +4,6 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 
-import type { ElectronApplication, Page } from '@playwright/test';
 import { test, expect, withSetupPhase } from './fixtures';
 import {
   apiCall,
@@ -76,114 +75,6 @@ function createFreshWikiWorkspace(): {
     persistentWikiPath: path.join(workspacePath, 'wiki', 'concepts', 'persistent-wiki.md'),
     rawSourcePath,
   };
-}
-
-async function openMarkdownFile(page: Page, filePath: string): Promise<void> {
-  await page.evaluate((targetPath: string) => {
-    (window as typeof window & {
-      __layoutContext?: {
-        openFile: (path: string) => void;
-      };
-    }).__layoutContext?.openFile(targetPath);
-  }, filePath);
-  await page.waitForTimeout(800);
-}
-
-async function expectEditorFile(page: Page, filePath: string): Promise<void> {
-  await expect
-    .poll(
-      () => page.locator(sel('editorArea')).evaluateAll(
-        (nodes, expectedFilePath) => nodes.some((node) => node.getAttribute('data-file-path') === expectedFilePath),
-        filePath,
-      ),
-      { timeout: 10000 },
-    )
-    .toBe(true);
-}
-
-async function editorTextForFile(page: Page, filePath: string): Promise<string> {
-  return page.locator(sel('editorArea')).evaluateAll(
-    (nodes, expectedFilePath) => {
-      const editorNode = nodes.find((node) => node.getAttribute('data-file-path') === expectedFilePath);
-      return editorNode?.textContent ?? '';
-    },
-    filePath,
-  );
-}
-
-async function blurActiveElement(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    (document.activeElement as HTMLElement | null)?.blur?.();
-  });
-  await page.waitForTimeout(100);
-}
-
-async function getWindowId(page: Page): Promise<number | null> {
-  return page.evaluate(() => {
-    return (window as typeof window & {
-      electron?: {
-        getWindowId?: () => number | null;
-      };
-    }).electron?.getWindowId?.() ?? null;
-  });
-}
-
-async function triggerMenuShortcut(
-  electronApp: ElectronApplication,
-  page: Page,
-  accelerator: string,
-): Promise<void> {
-  await blurActiveElement(page);
-
-  const windowId = await getWindowId(page);
-  if (windowId == null) {
-    throw new Error('Failed to resolve the current renderer window id');
-  }
-
-  await electronApp.evaluate(({ BrowserWindow, Menu }, payload: { accelerator: string; windowId: number }) => {
-    const targetWindow = BrowserWindow.fromId(payload.windowId);
-    if (!targetWindow) {
-      throw new Error(`Window ${payload.windowId} is no longer available`);
-    }
-
-    targetWindow.focus();
-
-    const menu = Menu.getApplicationMenu();
-    if (!menu) {
-      throw new Error('Application menu is not available');
-    }
-
-    const stack = [...menu.items];
-    while (stack.length > 0) {
-      const item = stack.shift();
-      if (!item) continue;
-
-      if (item.accelerator === payload.accelerator) {
-        if (!item.click) {
-          throw new Error(`Menu item ${payload.accelerator} has no click handler`);
-        }
-
-        const originalGetFocusedWindow = BrowserWindow.getFocusedWindow;
-        Object.assign(BrowserWindow, {
-          getFocusedWindow: () => targetWindow,
-        });
-        try {
-          item.click(item, targetWindow, {} as never);
-        } finally {
-          Object.assign(BrowserWindow, {
-            getFocusedWindow: originalGetFocusedWindow,
-          });
-        }
-        return;
-      }
-
-      if (item.submenu) {
-        stack.push(...item.submenu.items);
-      }
-    }
-
-    throw new Error(`Menu item ${payload.accelerator} not found`);
-  }, { accelerator, windowId });
 }
 
 test.describe('Wiki workflows', () => {
@@ -290,55 +181,5 @@ test.describe('Wiki workflows', () => {
     expect(streamRequests).toHaveLength(1);
     expect(streamRequests[0]).toContain('Read $wiki-maintainer. Read index.md first');
     expect(streamRequests[0]).toContain('How is this different from RAG?');
-  });
-
-  test('Create > Daily Note opens today and links back to yesterday when it exists', async ({ page }) => {
-    await page.locator(sel.suggestionPill('cat:create')).click();
-    await expect(page.locator(sel.suggestionPill('create:daily-note'))).toBeVisible({ timeout: 10000 });
-    await page.locator(sel.suggestionPill('create:daily-note')).click();
-
-    const todayPath = path.join(wikiWorkspace.workspacePath, 'daily', `${wikiWorkspace.todayLabel}.md`);
-    await expect
-      .poll(() => fs.existsSync(todayPath), { timeout: 10000 })
-      .toBe(true);
-
-    const dailyNoteContent = fs.readFileSync(todayPath, 'utf-8');
-    expect(dailyNoteContent).toContain(`# ${wikiWorkspace.todayLabel}`);
-    expect(dailyNoteContent).toContain(`Previous: [[${wikiWorkspace.yesterdayLabel}]]`);
-    expect(dailyNoteContent).toContain('## Tasks');
-    expect(dailyNoteContent).toContain('## Journal');
-
-    await expectEditorFile(page, todayPath);
-    await expect.poll(() => editorTextForFile(page, todayPath), { timeout: 10000 }).toContain(wikiWorkspace.todayLabel);
-    await expect.poll(() => editorTextForFile(page, todayPath), { timeout: 10000 }).toContain(wikiWorkspace.yesterdayLabel);
-  });
-
-  test('opens human-readable wikilinks and content-search source notes through quick open', async ({ page, electronApp }) => {
-    await openMarkdownFile(page, wikiWorkspace.indexPath);
-    await expectEditorFile(page, wikiWorkspace.indexPath);
-
-    const persistentWikiLink = page.locator('[data-wikilink][data-target="Persistent Wiki"]').first();
-    await expect(persistentWikiLink).toBeVisible({ timeout: 10000 });
-    await persistentWikiLink.click();
-    await expectEditorFile(page, wikiWorkspace.persistentWikiPath);
-
-    const frontmatterCard = page.locator(sel('markdownFrontmatterCard'));
-    await expect(frontmatterCard).toBeVisible({ timeout: 10000 });
-    await expect(frontmatterCard).toContainText('Metadata');
-    await expect(frontmatterCard).toContainText('Persistent Wiki');
-    await expect(frontmatterCard).toContainText('raw/llm-wiki.md');
-
-    expect(await editorTextForFile(page, wikiWorkspace.persistentWikiPath)).not.toContain('---');
-
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+K');
-    const explorerSearchInput = page.locator(sel('explorerSearchInput'));
-    await expect(explorerSearchInput).toBeFocused({ timeout: 10000 });
-    await explorerSearchInput.fill('NotebookLM');
-
-    await expect(page.getByText('NotebookLM').first()).toBeVisible({ timeout: 10000 });
-    await page.keyboard.press('Enter');
-
-    await expectEditorFile(page, wikiWorkspace.rawSourcePath);
-    await expect.poll(() => editorTextForFile(page, wikiWorkspace.rawSourcePath), { timeout: 10000 }).toContain('NotebookLM');
   });
 });

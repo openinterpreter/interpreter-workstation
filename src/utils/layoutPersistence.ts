@@ -25,8 +25,52 @@ function getBootstrapConsumedKey(windowSessionKey: string): string {
   return `${BOOTSTRAP_CONSUMED_KEY_PREFIX}.${windowSessionKey}`;
 }
 
+function sanitizeLayoutStateForPersistence(state: LayoutState): LayoutState {
+  const ephemeralIds = new Set<string>();
+  const tabs: LayoutState['tabs'] = {};
+
+  for (const [id, tab] of Object.entries(state.tabs)) {
+    if (tab.type === 'computer-use' || tab.type === 'terminal') {
+      ephemeralIds.add(id);
+      continue;
+    }
+    tabs[id] = tab;
+  }
+
+  if (ephemeralIds.size === 0) {
+    return state;
+  }
+
+  const nextSidebarPane = state.sidebarPane
+    ? (() => {
+        const nextTabIds = state.sidebarPane.tabIds.filter((id) => !ephemeralIds.has(id) && Boolean(tabs[id]));
+        if (nextTabIds.length === 0) {
+          return null;
+        }
+        return {
+          ...state.sidebarPane,
+          tabIds: nextTabIds,
+          activeTabId: nextSidebarPaneActiveId(state.sidebarPane.activeTabId, nextTabIds),
+        };
+      })()
+    : null;
+
+  return {
+    ...state,
+    tabs,
+    sidebarPane: nextSidebarPane,
+  };
+}
+
+function nextSidebarPaneActiveId(current: string | null | undefined, tabIds: string[]): string | null {
+  if (current && tabIds.includes(current)) {
+    return current;
+  }
+  return tabIds[0] ?? null;
+}
+
 function writeLayoutState(storageKey: string, state: LayoutState): void {
-  localStorage.setItem(storageKey, JSON.stringify(state));
+  localStorage.setItem(storageKey, JSON.stringify(sanitizeLayoutStateForPersistence(state)));
 }
 
 function resolveInitialLayoutState(

@@ -8,25 +8,17 @@ import { TableHeader } from '@tiptap/extension-table-header';
 import Placeholder from '@tiptap/extension-placeholder';
 import Highlight from '@tiptap/extension-highlight';
 import TaskList from '@tiptap/extension-task-list';
-import { useEffect, forwardRef, useImperativeHandle, useRef, useCallback, useMemo, useState } from 'react';
+import { useEffect, forwardRef, useImperativeHandle, useRef, useCallback, useMemo } from 'react';
 import Underline from '@tiptap/extension-underline';
 import { DraggableTaskItem } from '../extensions/DraggableTaskItem';
 import { ResizableImage, type ResolveImageSrc } from '../extensions/ResizableImage';
 import { AnimationHighlight } from '../extensions/AnimationHighlight';
-import { openExternal, showContextMenu, vault, workspace, type ContextMenuItem } from '@/ipc';
+import { openExternal, showContextMenu, type ContextMenuItem } from '@/ipc';
 import { markdownToTiptap } from '../utils/markdown-parser';
 import { resolveLocalLinkTarget } from '../utils/localLinkDetection';
-import { shouldRefreshUnlinkedMentionCandidatesFromWorkspaceEvent } from '../utils/unlinkedMentionRefresh';
 import { FileMention } from '../../agent/components/composer/mention/FileMentionExtension';
 import { createFileMentionSuggestion } from '../../agent/components/composer/mention/fileMentionSuggestion';
-import { Wikilink } from '../extensions/Wikilink';
-import { WikilinkAutocomplete } from '../extensions/WikilinkAutocomplete';
 import { openMentionTarget } from '../../agent/components/mentions/openMentionTarget';
-import { UnlinkedMentionSuggestions } from '../extensions/UnlinkedMentionSuggestions';
-import type { UnlinkedMentionCandidate } from '../utils/unlinkedMentions';
-import { buildUnlinkedMentionCandidates } from '../utils/unlinkedMentions';
-import { Button } from './ui/button';
-import type { WorkspaceFilesChangedEvent } from '../../electron/ipc/registry';
 
 export interface SearchMatch {
   from: number;
@@ -76,74 +68,6 @@ interface TipTapViewerProps {
   mentionContainer?: () => HTMLElement | null;
 }
 
-interface ActiveUnlinkedMention {
-  from: number;
-  to: number;
-  text: string;
-  ignoreKey: string;
-  targetPath: string;
-  targetLabel: string;
-  targetRelativePath: string;
-  targetWikilink: string;
-  rect: DOMRect;
-}
-
-const UNLINKED_MENTION_CLOSE_DELAY_MS = 120;
-const UNLINKED_MENTION_POPOVER_WIDTH = 280;
-const UNLINKED_MENTION_POPOVER_ESTIMATED_HEIGHT = 118;
-
-function isMarkdownNotePath(filePath: string | undefined): boolean {
-  return Boolean(filePath && /\.(md|markdown)$/i.test(filePath));
-}
-
-function parseActiveUnlinkedMention(element: HTMLElement): ActiveUnlinkedMention | null {
-  const from = Number(element.getAttribute('data-from'));
-  const to = Number(element.getAttribute('data-to'));
-  const ignoreKey = element.getAttribute('data-ignore-key');
-  const targetPath = element.getAttribute('data-target-path');
-  const targetLabel = element.getAttribute('data-target-label');
-  const targetRelativePath = element.getAttribute('data-target-relative-path');
-  const targetWikilink = element.getAttribute('data-target-wikilink');
-  const text = element.textContent ?? '';
-
-  if (
-    !Number.isFinite(from)
-    || !Number.isFinite(to)
-    || !ignoreKey
-    || !targetPath
-    || !targetLabel
-    || !targetRelativePath
-    || !targetWikilink
-    || !text
-  ) {
-    return null;
-  }
-
-  return {
-    from,
-    to,
-    text,
-    ignoreKey,
-    targetPath,
-    targetLabel,
-    targetRelativePath,
-    targetWikilink,
-    rect: element.getBoundingClientRect(),
-  };
-}
-
-function getUnlinkedMentionPopoverPosition(rect: DOMRect): { left: number; top: number } {
-  const maxLeft = Math.max(12, window.innerWidth - UNLINKED_MENTION_POPOVER_WIDTH - 12);
-  const centeredLeft = rect.left + rect.width / 2 - UNLINKED_MENTION_POPOVER_WIDTH / 2;
-  const left = Math.min(maxLeft, Math.max(12, centeredLeft));
-  const preferredTop = rect.bottom + 10;
-  const shouldPlaceAbove = preferredTop + UNLINKED_MENTION_POPOVER_ESTIMATED_HEIGHT > window.innerHeight - 12;
-  const top = shouldPlaceAbove
-    ? Math.max(12, rect.top - UNLINKED_MENTION_POPOVER_ESTIMATED_HEIGHT - 10)
-    : preferredTop;
-  return { left, top };
-}
-
 /**
  * TipTap editor/viewer component for displaying and editing markdown content
  * with full support for tables, images, and links
@@ -155,7 +79,6 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
     editable = false,
     placeholder = '',
     onUpdate,
-    filePath,
     resolveImageSrc,
     mentionContainer,
   }, ref) {
@@ -164,17 +87,6 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
   // Use ref to hold latest onUpdate callback to avoid stale closures
   const onUpdateRef = useRef(onUpdate);
   const viewerContainerRef = useRef<HTMLDivElement>(null);
-  const unlinkedMentionPopoverRef = useRef<HTMLDivElement>(null);
-  const unlinkedMentionCloseTimerRef = useRef<number | null>(null);
-  const unlinkedMentionRefreshTimerRef = useRef<number | null>(null);
-  const [unlinkedMentionCandidates, setUnlinkedMentionCandidates] = useState<UnlinkedMentionCandidate[]>([]);
-  const unlinkedMentionCandidatesRef = useRef<UnlinkedMentionCandidate[]>([]);
-  const [ignoredUnlinkedMentionKeys, setIgnoredUnlinkedMentionKeys] = useState<Set<string>>(() => new Set());
-  const ignoredUnlinkedMentionKeysRef = useRef<Set<string>>(new Set());
-  const [activeUnlinkedMention, setActiveUnlinkedMention] = useState<ActiveUnlinkedMention | null>(null);
-
-  const getUnlinkedMentionCandidates = useCallback(() => unlinkedMentionCandidatesRef.current, []);
-  const getIgnoredUnlinkedMentionKeys = useCallback(() => ignoredUnlinkedMentionKeysRef.current, []);
 
   useEffect(() => {
     onUpdateRef.current = onUpdate;
@@ -187,17 +99,6 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
     }
     return undefined;
   }, [editable, mentionContainer]);
-
-  const unlinkedMentionExtension = useMemo(() => {
-    if (!editable || !filePath) {
-      return undefined;
-    }
-
-    return UnlinkedMentionSuggestions.configure({
-      getCandidates: getUnlinkedMentionCandidates,
-      getIgnoredKeys: getIgnoredUnlinkedMentionKeys,
-    });
-  }, [editable, filePath, getIgnoredUnlinkedMentionKeys, getUnlinkedMentionCandidates]);
 
   const viewer = useEditor({
     extensions: [
@@ -241,9 +142,6 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
       FileMention.configure({
         suggestion: mentionSuggestion || { char: '@', items: () => [] },
       }),
-      Wikilink,
-      WikilinkAutocomplete,
-      ...(unlinkedMentionExtension ? [unlinkedMentionExtension] : []),
       Table.configure({
         resizable: true,
         HTMLAttributes: {
@@ -271,21 +169,6 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
       },
       handleClick: (_view, _pos, event) => {
         const target = event.target as HTMLElement;
-
-        // Wikilinks: dispatch wikilink:open so the workspace resolver can open the target.
-        const wikilink = target.closest('[data-wikilink]') as HTMLElement | null;
-        if (wikilink) {
-          event.preventDefault();
-          const wikiTarget = wikilink.getAttribute('data-target') || '';
-          const fragment = wikilink.getAttribute('data-fragment') || undefined;
-          const display = wikilink.getAttribute('data-display') || undefined;
-          if (wikiTarget) {
-            window.dispatchEvent(new CustomEvent('wikilink:open', {
-              detail: { target: wikiTarget, fragment, display },
-            }));
-          }
-          return true;
-        }
 
         // Local links reuse the same open-target logic as mentions; external links use the system browser.
         const link = target.closest('a') as HTMLAnchorElement | null;
@@ -338,106 +221,6 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
       }
     },
   });
-
-  useEffect(() => {
-    unlinkedMentionCandidatesRef.current = unlinkedMentionCandidates;
-    if (viewer) {
-      (viewer.storage as any).unlinkedMentionSuggestions?.refresh?.();
-    }
-  }, [unlinkedMentionCandidates, viewer]);
-
-  useEffect(() => {
-    ignoredUnlinkedMentionKeysRef.current = ignoredUnlinkedMentionKeys;
-    if (viewer) {
-      (viewer.storage as any).unlinkedMentionSuggestions?.refresh?.();
-    }
-  }, [ignoredUnlinkedMentionKeys, viewer]);
-
-  useEffect(() => {
-    setIgnoredUnlinkedMentionKeys(new Set());
-    setActiveUnlinkedMention(null);
-  }, [filePath]);
-
-  const refreshUnlinkedMentionCandidates = useCallback(async () => {
-    if (!editable || !filePath || !isMarkdownNotePath(filePath)) {
-      setUnlinkedMentionCandidates([]);
-      return;
-    }
-
-    try {
-      const snapshot = await vault.getSnapshot();
-      setUnlinkedMentionCandidates(buildUnlinkedMentionCandidates(snapshot.notes, filePath));
-    } catch (error) {
-      console.error('[TipTapViewer] Failed to load unlinked mention candidates:', error);
-      setUnlinkedMentionCandidates([]);
-    }
-  }, [editable, filePath]);
-
-  useEffect(() => {
-    void refreshUnlinkedMentionCandidates();
-  }, [refreshUnlinkedMentionCandidates]);
-
-  useEffect(() => {
-    if (!editable || !filePath) {
-      return;
-    }
-
-    const unsubscribe = workspace.onFilesChanged((event: WorkspaceFilesChangedEvent) => {
-      if (!shouldRefreshUnlinkedMentionCandidatesFromWorkspaceEvent(event, filePath)) {
-        return;
-      }
-
-      if (unlinkedMentionRefreshTimerRef.current !== null) {
-        window.clearTimeout(unlinkedMentionRefreshTimerRef.current);
-      }
-
-      unlinkedMentionRefreshTimerRef.current = window.setTimeout(() => {
-        unlinkedMentionRefreshTimerRef.current = null;
-        void refreshUnlinkedMentionCandidates();
-      }, 120);
-    });
-
-    return () => {
-      unsubscribe();
-      if (unlinkedMentionRefreshTimerRef.current !== null) {
-        window.clearTimeout(unlinkedMentionRefreshTimerRef.current);
-      }
-    };
-  }, [editable, filePath, refreshUnlinkedMentionCandidates]);
-
-  const clearUnlinkedMentionCloseTimer = useCallback(() => {
-    if (unlinkedMentionCloseTimerRef.current !== null) {
-      window.clearTimeout(unlinkedMentionCloseTimerRef.current);
-      unlinkedMentionCloseTimerRef.current = null;
-    }
-  }, []);
-
-  const openUnlinkedMentionPopover = useCallback((element: HTMLElement) => {
-    const parsed = parseActiveUnlinkedMention(element);
-    if (!parsed) {
-      return;
-    }
-
-    clearUnlinkedMentionCloseTimer();
-    setActiveUnlinkedMention(parsed);
-  }, [clearUnlinkedMentionCloseTimer]);
-
-  const scheduleCloseUnlinkedMentionPopover = useCallback((relatedTarget?: EventTarget | null) => {
-    if (relatedTarget instanceof Node) {
-      if (
-        unlinkedMentionPopoverRef.current?.contains(relatedTarget)
-        || (relatedTarget instanceof HTMLElement && relatedTarget.closest('[data-unlinked-mention="true"]'))
-      ) {
-        return;
-      }
-    }
-
-    clearUnlinkedMentionCloseTimer();
-    unlinkedMentionCloseTimerRef.current = window.setTimeout(() => {
-      setActiveUnlinkedMention(null);
-      unlinkedMentionCloseTimerRef.current = null;
-    }, UNLINKED_MENTION_CLOSE_DELAY_MS);
-  }, [clearUnlinkedMentionCloseTimer]);
 
   // Search function to find all matches of a query
   const searchText = useCallback((query: string): SearchMatch[] => {
@@ -558,122 +341,12 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
     }
   }, [viewer, content]);
 
-  useEffect(() => {
-    if (!viewer) {
-      return;
-    }
-
-    const handleEditorUpdate = () => {
-      setActiveUnlinkedMention(null);
-    };
-
-    viewer.on('update', handleEditorUpdate);
-    return () => {
-      viewer.off('update', handleEditorUpdate);
-    };
-  }, [viewer]);
-
-  useEffect(() => {
-    const container = viewerContainerRef.current;
-    if (!container || !editable || !filePath) {
-      return;
-    }
-
-    const handleMouseOver = (event: MouseEvent) => {
-      const target = event.target;
-      if (!(target instanceof HTMLElement)) {
-        return;
-      }
-      const mention = target.closest('[data-unlinked-mention="true"]');
-      if (mention instanceof HTMLElement) {
-        openUnlinkedMentionPopover(mention);
-      }
-    };
-
-    const handleMouseOut = (event: MouseEvent) => {
-      const target = event.target;
-      if (!(target instanceof HTMLElement) || !target.closest('[data-unlinked-mention="true"]')) {
-        return;
-      }
-      scheduleCloseUnlinkedMentionPopover(event.relatedTarget);
-    };
-
-    const handleFocusIn = (event: FocusEvent) => {
-      const target = event.target;
-      if (!(target instanceof HTMLElement)) {
-        return;
-      }
-      const mention = target.closest('[data-unlinked-mention="true"]');
-      if (mention instanceof HTMLElement) {
-        openUnlinkedMentionPopover(mention);
-      }
-    };
-
-    const handleFocusOut = (event: FocusEvent) => {
-      const target = event.target;
-      if (!(target instanceof HTMLElement) || !target.closest('[data-unlinked-mention="true"]')) {
-        return;
-      }
-      scheduleCloseUnlinkedMentionPopover(event.relatedTarget);
-    };
-
-    const handleClick = (event: MouseEvent) => {
-      const target = event.target;
-      if (!(target instanceof HTMLElement)) {
-        return;
-      }
-      const mention = target.closest('[data-unlinked-mention="true"]');
-      if (mention instanceof HTMLElement) {
-        event.preventDefault();
-        openUnlinkedMentionPopover(mention);
-      }
-    };
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        clearUnlinkedMentionCloseTimer();
-        setActiveUnlinkedMention(null);
-      }
-    };
-
-    const handleViewportChange = () => {
-      setActiveUnlinkedMention(null);
-    };
-
-    container.addEventListener('mouseover', handleMouseOver);
-    container.addEventListener('mouseout', handleMouseOut);
-    container.addEventListener('focusin', handleFocusIn);
-    container.addEventListener('focusout', handleFocusOut);
-    container.addEventListener('click', handleClick);
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('scroll', handleViewportChange, true);
-    window.addEventListener('resize', handleViewportChange);
-
-    return () => {
-      container.removeEventListener('mouseover', handleMouseOver);
-      container.removeEventListener('mouseout', handleMouseOut);
-      container.removeEventListener('focusin', handleFocusIn);
-      container.removeEventListener('focusout', handleFocusOut);
-      container.removeEventListener('click', handleClick);
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('scroll', handleViewportChange, true);
-      window.removeEventListener('resize', handleViewportChange);
-    };
-  }, [
-    clearUnlinkedMentionCloseTimer,
-    editable,
-    filePath,
-    openUnlinkedMentionPopover,
-    scheduleCloseUnlinkedMentionPopover,
-  ]);
-
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      clearUnlinkedMentionCloseTimer();
       viewer?.destroy();
     };
-  }, [clearUnlinkedMentionCloseTimer, viewer]);
+  }, [viewer]);
 
   // Apply formatting action to the editor
   const applyFormat = useCallback((action: string) => {
@@ -771,53 +444,6 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
     }
   }, [editable, viewer, applyFormat]);
 
-  const handleLinkUnlinkedMention = useCallback(() => {
-    if (!viewer || !activeUnlinkedMention) {
-      return;
-    }
-
-    const wikilinkNode = viewer.state.schema.nodes.wikilink?.create({
-      target: activeUnlinkedMention.targetWikilink,
-      fragment: null,
-      display: activeUnlinkedMention.text === activeUnlinkedMention.targetLabel
-        ? null
-        : activeUnlinkedMention.text,
-    });
-    if (!wikilinkNode) {
-      return;
-    }
-
-    viewer.chain().focus().insertContentAt(
-      { from: activeUnlinkedMention.from, to: activeUnlinkedMention.to },
-      wikilinkNode,
-    ).run();
-    setActiveUnlinkedMention(null);
-  }, [activeUnlinkedMention, viewer]);
-
-  const handleIgnoreUnlinkedMention = useCallback(() => {
-    if (!activeUnlinkedMention) {
-      return;
-    }
-
-    setIgnoredUnlinkedMentionKeys((previous) => {
-      const next = new Set(previous);
-      next.add(activeUnlinkedMention.ignoreKey);
-      return next;
-    });
-    setActiveUnlinkedMention(null);
-  }, [activeUnlinkedMention]);
-
-  const handleOpenUnlinkedMentionTarget = useCallback(() => {
-    if (!activeUnlinkedMention) {
-      return;
-    }
-
-    openMentionTarget({
-      path: activeUnlinkedMention.targetPath,
-      itemType: 'file',
-    });
-  }, [activeUnlinkedMention]);
-
   if (!viewer) {
     return null;
   }
@@ -832,56 +458,6 @@ export const TipTapViewer = forwardRef<TipTapViewerRef, TipTapViewerProps>(
         editor={viewer}
         className="h-full [&_.ProseMirror]:h-full [&_.ProseMirror]:text-ui-base [&_.ProseMirror]:text-[var(--oa-text)] [&_.ProseMirror]:[color:var(--oa-text)] [&_.ProseMirror]:[-webkit-text-fill-color:var(--oa-text)] [&_.ProseMirror]:[caret-color:var(--oa-text)] [&_h1]:text-3xl [&_h1]:font-bold [&_h2]:text-2xl [&_h2]:font-bold [&_h3]:text-xl [&_h3]:font-bold [&_.ProseMirror_a.file-link]:bg-[var(--surface-secondary)] [&_.ProseMirror_a.file-link]:border [&_.ProseMirror_a.file-link]:border-[var(--border)] [&_.ProseMirror_a.file-link]:rounded-[var(--control-radius)] [&_.ProseMirror_a.file-link]:px-1.5 [&_.ProseMirror_a.file-link]:py-px [&_.ProseMirror_a.file-link]:text-[0.9em] [&_.ProseMirror_a.file-link]:no-underline [&_.ProseMirror_a.file-link]:text-[var(--oa-link)] [&_.ProseMirror_a.file-link]:whitespace-nowrap"
       />
-      {activeUnlinkedMention ? (
-        <div
-          ref={unlinkedMentionPopoverRef}
-          className="rounded-[14px] px-3 py-2 shadow-[var(--oa-shadow-md)]"
-          style={{
-            position: 'fixed',
-            width: `${UNLINKED_MENTION_POPOVER_WIDTH}px`,
-            ...getUnlinkedMentionPopoverPosition(activeUnlinkedMention.rect),
-            border: 'var(--border-width) solid color-mix(in srgb, var(--oa-border) 82%, transparent)',
-            background: 'color-mix(in srgb, var(--oa-bg-app) 94%, white)',
-            zIndex: 80,
-          }}
-          onMouseEnter={clearUnlinkedMentionCloseTimer}
-          onMouseLeave={(event) => scheduleCloseUnlinkedMentionPopover(event.relatedTarget)}
-        >
-          <p className="text-ui-sm text-[var(--oa-text)]">
-            Link <span className="font-medium">{activeUnlinkedMention.text}</span> to{' '}
-            <span className="font-medium">{activeUnlinkedMention.targetLabel}</span>?
-          </p>
-          <p className="pt-1 text-ui-xs text-[var(--oa-text-muted)]">
-            {activeUnlinkedMention.targetRelativePath}
-          </p>
-          <div className="flex items-center gap-2 pt-3">
-            <Button
-              type="button"
-              size="sm"
-              className="h-7 px-2.5 text-ui-sm"
-              onClick={handleLinkUnlinkedMention}
-            >
-              Link
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-7 px-2.5 text-ui-sm"
-              onClick={handleIgnoreUnlinkedMention}
-            >
-              Ignore
-            </Button>
-            <button
-              type="button"
-              onClick={handleOpenUnlinkedMentionTarget}
-              className="ml-auto text-ui-xs text-[var(--oa-link)]"
-            >
-              Open note
-            </button>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 });
