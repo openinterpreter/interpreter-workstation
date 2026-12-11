@@ -61,6 +61,7 @@ export function hostOnboardingStepIndices(steps: readonly number[], host: HostCa
     if (id === 'model-credits') return host.modelSetup.hostedAccount;
     if (id === 'workspace-choice') return host.workspace === 'filesystem';
     if (id === 'ai-setup') return host.onboardingSteps.environmentDetection;
+    if (id === 'overlay-first-use' || id === 'overlay-permissions') return host.workspace === 'filesystem';
     return true;
   });
 }
