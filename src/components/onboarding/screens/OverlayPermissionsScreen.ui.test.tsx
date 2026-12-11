@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { OnboardingProvider, useOnboarding } from '../OnboardingContext';
 
 const overlaySettingsMock = vi.hoisted(() => ({
+  get: vi.fn(),
+  set: vi.fn(),
   getPermissionStatus: vi.fn(),
   requestAccessibilityPermission: vi.fn(),
   requestScreenRecordingPermission: vi.fn(),
@@ -47,6 +49,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('../../../ipc', () => ({
+  getRuntimeSystemInfo: () => ({ platform: 'darwin' }),
   overlaySettings: overlaySettingsMock,
 }));
 
@@ -69,6 +72,24 @@ function ContinueHarness() {
 describe('OverlayPermissionsScreen', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    overlaySettingsMock.get.mockResolvedValue({
+      settings: {
+        accountUserId: null,
+        enabled: false,
+        mode: 'sticky',
+        permissionSetupPending: false,
+        hotkey: 'Control+Space',
+        preferredWorkspacePath: null,
+        preferredNoWorkspace: false,
+        preferredProfileId: null,
+        advancedVoiceEnabled: true,
+        advancedVoiceWorkspacePath: null,
+        advancedVoiceModel: 'interpreter-fast',
+        hiddenAgentModel: 'interpreter-fast',
+        readToolPromptInjectionGuard: { enabled: false, modelProfileId: null },
+      },
+    });
+    overlaySettingsMock.set.mockResolvedValue({ success: true });
     overlaySettingsMock.getPermissionStatus.mockResolvedValue({
       status: {
         accessibilityGranted: false,
@@ -121,6 +142,10 @@ describe('OverlayPermissionsScreen', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Set up AI' }));
 
     await waitFor(() => {
+      expect(overlaySettingsMock.set).toHaveBeenCalledWith(expect.objectContaining({
+        enabled: true,
+        mode: 'sticky',
+      }));
       expect(onNext).toHaveBeenCalledTimes(1);
     });
   });
@@ -148,6 +173,32 @@ describe('OverlayPermissionsScreen', () => {
 
     await waitFor(() => {
       expect(overlaySettingsMock.requestScreenRecordingPermission).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  test('allows choosing Simple mode during onboarding setup and persists it', async () => {
+    const onNext = vi.fn();
+
+    render(
+      <OnboardingProvider totalSteps={22}>
+        <OverlayPermissionsScreen onNext={onNext} />
+        <ContinueHarness />
+      </OnboardingProvider>,
+    );
+
+    await waitFor(() => {
+      expect(overlaySettingsMock.get).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByTestId('onboarding-overlay-mode-simple'));
+    fireEvent.click(screen.getByRole('button', { name: 'Set up AI' }));
+
+    await waitFor(() => {
+      expect(overlaySettingsMock.set).toHaveBeenCalledWith(expect.objectContaining({
+        enabled: true,
+        mode: 'simple',
+      }));
+      expect(onNext).toHaveBeenCalledTimes(1);
     });
   });
 });

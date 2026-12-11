@@ -106,6 +106,8 @@ const STEPS_WITHOUT_BUCKET = ONBOARDING_STEPS_WITHOUT_BUCKET_INDICES;
 const SIMPLE_ENABLED_STEPS = [
   STEP_NAME,
   STEP_PRIVACY,
+  STEP_OVERLAY_FIRST_USE,
+  STEP_OVERLAY_PERMISSIONS,
   STEP_TOOL_ADDONS,
   STEP_MODEL_SETUP,
   STEP_MODEL_REVIEW,
@@ -367,7 +369,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
   const activeStepIndices = useMemo(() => {
     const steps = simpleMode
       ? shouldShowSimpleMcpStep(simpleMcpSummary)
-        ? [...SIMPLE_ENABLED_STEPS.slice(0, 3), STEP_SIMPLE_MCP, ...SIMPLE_ENABLED_STEPS.slice(3)]
+        ? [...SIMPLE_ENABLED_STEPS.slice(0, 5), STEP_SIMPLE_MCP, ...SIMPLE_ENABLED_STEPS.slice(5)]
         : SIMPLE_ENABLED_STEPS
       : isDetectionComplete && detectionResults?.isConfident
         ? STEPS_WITHOUT_BUCKET

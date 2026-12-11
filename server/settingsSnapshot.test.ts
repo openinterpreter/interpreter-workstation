@@ -27,7 +27,7 @@ describe('settings snapshot helpers', () => {
       showHelpPanelPreview: false,
       reviewMarkdownEdits: true,
       launchAtLogin: false,
-      advancedMode: false,
+      advancedMode: true,
       showSimpleFeedback: true,
       autoApproveLowRiskMediaCards: false,
       telemetryEnabled: false,
@@ -74,12 +74,12 @@ describe('settings snapshot helpers', () => {
     expect(nextConfig.mcpServers).toEqual(baseConfig.mcpServers);
   });
 
-  test('Simple is the default and Advanced survives a settings snapshot round trip', () => {
+  test('Advanced is the default and Simple survives a settings snapshot round trip', () => {
     const initial = buildSettingsSnapshot({ agents: {} });
-    expect(initial.advancedMode).toBe(false);
-    const advanced = applySettingsSnapshot({ agents: {} }, { ...initial, advancedMode: true });
-    expect(buildSettingsSnapshot(advanced).advancedMode).toBe(true);
-    expect(buildSettingsSnapshot({ agents: {} }).advancedMode).toBe(false);
+    expect(initial.advancedMode).toBe(true);
+    const simple = applySettingsSnapshot({ agents: {} }, { ...initial, advancedMode: false });
+    expect(buildSettingsSnapshot(simple).advancedMode).toBe(false);
+    expect(buildSettingsSnapshot({ agents: {} }).advancedMode).toBe(true);
   });
 
   test('assertValidSettingsSnapshot rejects invalid snapshots', () => {

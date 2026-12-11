@@ -9,6 +9,7 @@ import { mouse } from '@nut-tree-fork/nut-js';
 import { approvalManager } from '../../../server/approvalManager';
 import { agentTabManager } from '../../../server/agentTabManager';
 import { startAgentTask } from '../../../server/agentTaskService';
+import { getCodexService } from '../../../src/lib/codex/service';
 import { readDocxText } from '../../../server/utils/documentText';
 import { readPdfStructure } from '../../../server/utils/pdfStructure';
 import { readSpreadsheetTextPreview } from '../../../server/utils/spreadsheetText';
@@ -261,7 +262,15 @@ import {
 } from './access.js';
 import { INTERPRETER_OVERLAY_CHANNELS as CHANNELS } from './channels.js';
 import { completedHotkeyHoldAfterInputOpenMs, hotkeyHoldIsActive, timedVoiceHoldIsLongEnough } from './hotkey-hold.js';
-import { buildOverlayRunningAgents } from './agent-dashboard.js';
+import {
+  buildOverlayRunningAgents,
+  sanitizeOverlayDashboardText,
+} from './agent-dashboard.js';
+import {
+  computeFallbackStickyAnchorBounds,
+  detectSingleWindowForBounds,
+  extractStickyChatMessages,
+} from './sticky-chat.js';
 import { buildOverlayDashboardApprovals } from './approval-dashboard.js';
 import { OverlayWindow } from './overlay-window.js';
 import { getPendingHotkeyContextWaitPlan } from './pending-hotkey-context.js';
@@ -1751,6 +1760,9 @@ export class InterpreterOverlayService {
   private overlayApprovalAgentIds = new Set<string>();
   private globalApprovalPollTimer: NodeJS.Timeout | null = null;
   private agentDashboardPollTimer: NodeJS.Timeout | null = null;
+  private stickyChatPollTimer: NodeJS.Timeout | null = null;
+  private activeStickyChat: import('../shared/ipc.js').OverlayStickyChatState | null = null;
+  private stickyChatThreadSyncInFlight = false;
   private agentTabCompletionCleanup: (() => void) | null = null;
   private readonly advancedVoice = new AdvancedVoiceController({
     baseUrl: this.baseUrl,
@@ -4249,7 +4261,123 @@ export class InterpreterOverlayService {
     }, 300);
   }
 
+  private focusWorkstationWindow(
+    targetWindowId: number | null,
+    windowSessionKey?: string | null,
+  ): void {
+    const resolvedWindowId =
+      targetWindowId
+      ?? (windowSessionKey ? getWindowSessionByKey(windowSessionKey)?.windowId ?? null : null);
+    const targetWindow = resolvedWindowId ? BrowserWindow.fromId(resolvedWindowId) : null;
+    if (targetWindow && !targetWindow.isDestroyed()) {
+      if (targetWindow.isMinimized()) {
+        targetWindow.restore();
+      }
+      targetWindow.show();
+      targetWindow.setSkipTaskbar(false);
+      targetWindow.focus();
+      return;
+    }
+    this.showMainWindow();
+  }
+
+  private revealAgentChat(agentId: string): void {
+    const binding = agentTabManager.listAgentWindowBindings().find((item) => item.agentId === agentId);
+    agentTabManager.requestAgentWindowReveal(agentId);
+    this.focusWorkstationWindow(null, binding?.windowSessionKey ?? this.activeStickyChat?.windowSessionKey ?? null);
+    this.refreshAgentDashboardState();
+  }
+
+  private startStickyChatPoller(agentId: string): void {
+    this.stopStickyChatPoller();
+    void this.refreshStickyChatState();
+    this.stickyChatPollTimer = setInterval(() => {
+      if (!this.activeStickyChat || this.activeStickyChat.agentId !== agentId) {
+        this.stopStickyChatPoller();
+        return;
+      }
+      void this.refreshStickyChatState();
+    }, 550);
+  }
+
+  private stopStickyChatPoller(): void {
+    if (this.stickyChatPollTimer) {
+      clearInterval(this.stickyChatPollTimer);
+      this.stickyChatPollTimer = null;
+    }
+  }
+
+  private async refreshStickyChatState(): Promise<void> {
+    if (!this.activeStickyChat || this.stickyChatThreadSyncInFlight) {
+      return;
+    }
+    this.stickyChatThreadSyncInFlight = true;
+    try {
+      const current = this.activeStickyChat;
+      if (!current) {
+        return;
+      }
+      const binding = agentTabManager.listAgentWindowBindings().find((item) => item.agentId === current.agentId);
+      const threadId = binding?.threadId ?? current.threadId;
+      let messages = current.messages;
+      if (threadId) {
+        try {
+          const { thread } = await getCodexService().readThreadPage(threadId, { limit: 20 });
+          const extracted = extractStickyChatMessages(thread.turns ?? []);
+          if (extracted.length > 0) {
+            messages = extracted;
+          }
+        } catch {
+          // Keep last known messages while thread loads.
+        }
+      }
+
+      const isRunning = binding?.activity?.isRunning ?? (current.status === 'working');
+      const status: 'working' | 'idle' | 'error' = isRunning
+        ? 'working'
+        : current.status === 'error'
+          ? 'error'
+          : 'idle';
+      const cleanedPreview = sanitizeOverlayDashboardText(binding?.activity?.lastMessagePreview);
+      const activitySummary = cleanedPreview || (status === 'working' ? 'Working…' : 'Ready');
+      const nextSticky = {
+        ...current,
+        threadId: threadId ?? null,
+        windowSessionKey: binding?.windowSessionKey ?? current.windowSessionKey,
+        status,
+        activitySummary,
+        messages,
+      };
+      if (JSON.stringify(nextSticky) !== JSON.stringify(current)) {
+        this.activeStickyChat = nextSticky;
+        this.send({ stickyChat: nextSticky });
+      }
+    } finally {
+      this.stickyChatThreadSyncInFlight = false;
+    }
+  }
+
+  private clearStickyChat(options?: { fadeMs?: number; detachSession?: boolean }): void {
+    const active = this.activeStickyChat;
+    this.stopStickyChatPoller();
+    this.activeStickyChat = null;
+    if (options?.detachSession && active) {
+      void overlaySessionManager.detach(active.agentId).catch(() => {});
+    }
+    if (this.pinnedTarget) {
+      this.resetOverlaySelectionState();
+      this.scopeSelectionInProgress = false;
+      this.endPinningWorldOverlay(options?.fadeMs ?? 0);
+    }
+    this.send({
+      ...DEFAULT_OVERLAY_STATE,
+      stickyChat: null,
+    });
+  }
+
   private stopAgentDashboardPoller(): void {
+    this.stopStickyChatPoller();
+    this.activeStickyChat = null;
     if (this.agentDashboardPollTimer) {
       clearInterval(this.agentDashboardPollTimer);
       this.agentDashboardPollTimer = null;
@@ -5494,23 +5622,33 @@ ${promptBody}
     reason: 'agent_detach' | 'agent_complete',
   ): Promise<void> {
     this.requireAttachedToolSession(session);
+    const keepStickyMounted =
+      reason === 'agent_complete'
+      && this.activeStickyChat?.agentId === session.agentId;
     this.setAutomationPreferredTargetWindow(null);
     this.engine?.endAttachedToolSession();
     this.activeAttachedSessionId = null;
     this.activeAttachedAgentId = null;
     this.notePresentationCloseRequested(reason);
+    if (keepStickyMounted) {
+      this.activeStickyChat = {
+        ...this.activeStickyChat!,
+        status: 'idle',
+        activitySummary: this.activeStickyChat?.activitySummary || 'Ready',
+      };
+      this.send({ stickyChat: { ...this.activeStickyChat } });
+      return;
+    }
+    this.stopStickyChatPoller();
+    this.activeStickyChat = null;
     if (this.overlayState.mode === 'idle' && this.pinnedTarget) {
-      // The send() state machine unpins the world overlay on the
-      // working/review -> idle transition. A completed run can land here with
-      // the state already idle (the run engine settles to idle after the last
-      // batch), so close the world pin explicitly or it stays glued to the
-      // target forever.
       this.resetOverlaySelectionState();
       this.scopeSelectionInProgress = false;
       this.endPinningWorldOverlay(WORLD_OVERLAY_CLOSE_FADE_MS);
     }
     this.send({
       ...DEFAULT_OVERLAY_STATE,
+      stickyChat: null,
       screenshot: null,
       transcript: '',
       isRecording: false,
@@ -6459,12 +6597,14 @@ ${promptBody}
     const renderedStateSignature = JSON.stringify(renderedState);
     const isInputMode = renderedState.mode === 'input';
     const hasAgentDashboard = renderedState.runningAgents.length > 0 || renderedState.dashboardApprovals.length > 0;
+    const hasStickyChat = Boolean(renderedState.stickyChat);
     console.log('[InterpreterOverlay] send', {
       mode: this.overlayState.mode,
       visualMode: renderedState.mode,
       isInputMode,
       runningAgentCount: renderedState.runningAgents.length,
       dashboardApprovalCount: renderedState.dashboardApprovals.length,
+      hasStickyChat,
       inputReady: renderedState.inputReady,
       selectableElementCount: renderedState.selectableElements.length,
       hasAction: !!renderedState.action,
@@ -6476,18 +6616,11 @@ ${promptBody}
     });
 
     this.setMainWindowFocusSuppressed(hideForExecutingAction);
-    this.overlay.setFocusable(isInputMode);
+    this.overlay.setFocusable(isInputMode || hasAgentDashboard || hasStickyChat);
 
-    // Leaving input mode always ends an in-flight region-drag capture.
     if (this.regionDragCaptureActive && !isInputMode) {
       this.regionDragCaptureActive = false;
     }
-    // Input mode captures the mouse fully: macOS routes an entire drag
-    // session to whichever app received the initial mousedown, so a region
-    // drag that starts click-through cannot be reclaimed mid-gesture and
-    // system-selects content in the app underneath. The open input surface is
-    // the explicit input control the click-through contract allows to
-    // capture; working/idle modes stay click-through.
     if (isInputMode) {
       this.overlay.enableMouseEvents();
     } else if (!this.regionDragCaptureActive) {
@@ -6496,11 +6629,8 @@ ${promptBody}
 
     this.syncProgressiveBlurVisibility();
 
-    if (renderedState.mode !== 'idle' || hasAgentDashboard) {
+    if (renderedState.mode !== 'idle' || hasAgentDashboard || hasStickyChat) {
       this.showOverlayOnInteractionDisplay();
-    }
-    if (!isInputMode && hasAgentDashboard) {
-      this.overlay.setFocusable(true);
     }
 
     const window = this.overlay.getWindow();
@@ -7829,13 +7959,50 @@ ${promptBody}
         break;
 
       case 'reveal-agent-window':
-        agentTabManager.requestAgentWindowReveal(action.agentId);
-        this.refreshAgentDashboardState();
+      case 'reveal-sticky-chat':
+        this.revealAgentChat(action.agentId);
         break;
 
       case 'stop-agent-window':
         agentTabManager.requestAgentWindowStop(action.agentId);
         this.refreshAgentDashboardState();
+        if (this.activeStickyChat?.agentId === action.agentId) {
+          this.activeStickyChat = {
+            ...this.activeStickyChat,
+            status: 'idle',
+            activitySummary: 'Stopped',
+          };
+          this.send({ stickyChat: { ...this.activeStickyChat } });
+        }
+        break;
+
+      case 'send-sticky-chat-message': {
+        const message = action.message.trim();
+        if (!message) {
+          break;
+        }
+        if (this.activeStickyChat && this.activeStickyChat.agentId === action.agentId) {
+          this.activeStickyChat = {
+            ...this.activeStickyChat,
+            status: 'working',
+            activitySummary: 'Working…',
+            messages: [
+              ...this.activeStickyChat.messages,
+              { id: `user-${Date.now()}`, role: 'user', text: message },
+            ],
+          };
+          this.send({ stickyChat: { ...this.activeStickyChat } });
+        }
+        agentTabManager.requestAgentWindowMessage({
+          agentId: action.agentId,
+          message,
+        });
+        this.refreshAgentDashboardState();
+        break;
+      }
+
+      case 'detach-sticky-chat':
+        this.clearStickyChat({ fadeMs: WORLD_OVERLAY_CLOSE_FADE_MS, detachSession: true });
         break;
 
       case 'send-agent-window-message': {
@@ -8143,7 +8310,10 @@ ${promptBody}
         this.lastWorkspaceAgentLaunch = null;
         this.beginDebugRun();
 
-        await this.beginPinningWorldOverlayToTarget();
+        const overlayBehaviorMode = this.effectiveSettings.mode === 'simple' ? 'simple' : 'sticky';
+        this.stopStickyChatPoller();
+        this.activeStickyChat = null;
+
         this.notePresentationCloseRequested('submit');
         this.send({
           mode: 'working',
@@ -8156,6 +8326,7 @@ ${promptBody}
           amplitude: 0,
           ctrlPressed: false,
           shiftPressed: false,
+          stickyChat: null,
         });
         this.resetOverlayInputTracking();
 
@@ -8167,20 +8338,40 @@ ${promptBody}
           const targetWindow = await this.resolveOverlayTargetWindow(
             action.workspacePath,
             action.targetWindowSessionKey,
-            { background: !targetContext },
+            { background: overlayBehaviorMode !== 'simple' },
           );
 
-          if (!targetContext) {
+          if (overlayBehaviorMode === 'simple') {
+            this.endPinningWorldOverlay(0);
+            const display = this.interactionDisplay ?? this.capture?.getActiveDisplay() ?? null;
+            const snapshotContext = display && (targetContext || this.scopeBounds)
+              ? await this.captureContextForScope({
+                  displayId: display.id,
+                  scopeBounds: this.scopeBounds,
+                  persistScreenshotToTmp: true,
+                  targetContext,
+                  targetWindowSessionKey: targetWindow.targetWindowSessionKey,
+                })
+              : null;
+            const launchMessage = snapshotContext
+              ? this.buildOverlayLaunchMessage(
+                  effectivePrompt,
+                  snapshotContext,
+                  targetContext,
+                  imageMentions,
+                )
+              : prependOverlayMentions(effectivePrompt, imageMentions);
+
             await startAgentTask({
               agentId,
               callerToken,
               mode: 'headed',
-              message: prependOverlayMentions(effectivePrompt, imageMentions),
+              message: launchMessage,
               modelConfig: profileToModelConfig(selectedProfile, {
                 reasoningEffort: selectedProfile.reasoningEffort,
               }),
               workspace: targetWindow.workspacePath ?? undefined,
-              activate: false,
+              activate: true,
               targetWindowSessionKey: targetWindow.targetWindowSessionKey,
               toolProfileId: selectedProfile.id,
             });
@@ -8189,161 +8380,192 @@ ${promptBody}
               request: textControllerRequest,
               launch: {
                 agentId,
-                target: 'workspace',
+                target: targetContext ? 'overlay_target' : 'workspace',
                 profileId: selectedProfile.id,
                 workspacePath: targetWindow.workspacePath,
                 targetWindowSessionKey: targetWindow.targetWindowSessionKey,
                 allowedToolCount: 0,
-                initialElementCount: null,
+                initialElementCount: snapshotContext?.elementCount ?? null,
               },
               toolCalls: [this.buildOverlayAgentLaunchManagedToolCall({
                 agentId,
-                target: 'workspace',
+                target: targetContext ? 'overlay_target' : 'workspace',
                 profileId: selectedProfile.id,
                 workspacePath: targetWindow.workspacePath,
                 targetWindowSessionKey: targetWindow.targetWindowSessionKey,
                 allowedToolCount: 0,
-                initialElementCount: null,
-                activate: false,
-                resultText: 'Started visible Interpreter agent.',
+                initialElementCount: snapshotContext?.elementCount ?? null,
+                activate: true,
+                resultText: 'Started frontmost Interpreter chat from Simple Overlay.',
               })],
               now: Date.now(),
             });
+            this.resetOverlaySelectionState();
+            this.scopeSelectionInProgress = false;
             this.runStartedAt = null;
             this.lastRunInputMethod = null;
-            this.finishDebugRun('completed', '', 'background_agent_started');
-            this.send({ ...DEFAULT_OVERLAY_STATE });
+            this.finishDebugRun('completed', '', 'simple_capture_chat_started');
+            this.send({
+              ...DEFAULT_OVERLAY_STATE,
+              stickyChat: null,
+            });
+            this.focusWorkstationWindow(targetWindow.targetWindowId, targetWindow.targetWindowSessionKey);
             break;
           }
 
+          const singleWindowCheck = await detectSingleWindowForBounds(
+            this.scopeBounds,
+            windowAtPoint,
+          );
+          if (singleWindowCheck.pinnedToWindow) {
+            await this.beginPinningWorldOverlayToTarget();
+          }
+
           let agentLaunchPrompt = effectivePrompt;
-          if (trimmedText && hasExecutableTargetRefs(targetContext)) {
-            const fastPath = await this.attemptOverlayTypedFastPathSubmit({
-              agentId,
-              callerToken,
-              targetContext,
-              contextItems,
-              userText: trimmedText,
-              selectedProfile,
-              workspacePath: targetWindow.workspacePath,
-              windowSessionKey: targetWindow.targetWindowSessionKey,
-            });
-            if (fastPath.handled) {
-              break;
-            }
-            if (fastPath.handoffSummary) {
+          if (targetContext) {
+            const closedTargetMessage = await committedTargetWindowClosedMessage(targetContext);
+            if (closedTargetMessage) {
+              console.warn('[InterpreterOverlay] [STICKY] dead-target-observation', {
+                at: 'agent_handoff',
+                message: closedTargetMessage,
+              });
               agentLaunchPrompt = [
-                effectivePrompt,
-                '<fast_path_handoff>',
-                'A fast typed controller attempted this request first against the selected target and handed off. Its conversation summary:',
-                fastPath.handoffSummary,
-                '</fast_path_handoff>',
+                agentLaunchPrompt,
+                '<target_window_closed>',
+                closedTargetMessage,
+                '</target_window_closed>',
               ].join('\n\n');
             }
           }
 
-          // The handoff/launch path must not inherit a dead target silently:
-          // if the committed target window is gone, the agent prompt carries
-          // the observation explicitly so the agent knows the refs are dead.
-          const closedTargetMessage = await committedTargetWindowClosedMessage(targetContext);
-          if (closedTargetMessage) {
-            console.warn('[InterpreterOverlay] [FAST_PATH] dead-target-observation', {
-              at: 'agent_handoff',
-              message: closedTargetMessage,
-            });
-            agentLaunchPrompt = [
-              agentLaunchPrompt,
-              '<target_window_closed>',
-              closedTargetMessage,
-              '</target_window_closed>',
-            ].join('\n\n');
-          }
+          const stickyAddendum = [
+            systemAddendum,
+            'This conversation was launched from a Sticky Overlay pinned to the selected window or screen region.',
+            'If Chrome extension browser refs (tab_ref / ref_id) are present in the context, prefer builtin-interpreter browser page tools (interpreter_browser_page_inspect, interpreter_browser_page_type, interpreter_browser_page_select, interpreter_browser_page_click) directly.',
+            'Keep your response concise for the floating overlay chat pill, and keep the overlay attached after completing unless detaching is explicitly requested.',
+          ].filter(Boolean).join('\n\n');
 
-          const session = await this.createAgentToolSession({
-            agentId,
-            callerToken,
-            workspacePath: targetWindow.workspacePath,
-            windowSessionKey: targetWindow.targetWindowSessionKey,
-            targetContext,
-          });
+          const session = targetContext
+            ? await this.createAgentToolSession({
+                agentId,
+                callerToken,
+                workspacePath: targetWindow.workspacePath,
+                windowSessionKey: targetWindow.targetWindowSessionKey,
+                targetContext,
+              })
+            : null;
+
+          const launchMessage = session
+            ? this.buildOverlayLaunchMessage(
+                agentLaunchPrompt,
+                session.initialContext,
+                targetContext,
+                imageMentions,
+              )
+            : prependOverlayMentions(effectivePrompt, imageMentions);
 
           await startAgentTask({
             agentId,
             callerToken,
             mode: 'headed',
-            message: this.buildOverlayLaunchMessage(
-              agentLaunchPrompt,
-              session.initialContext,
-              targetContext,
-              imageMentions,
-            ),
-            system: await this.buildOverlaySystemPrompt(session, systemAddendum),
+            message: launchMessage,
+            system: session ? await this.buildOverlaySystemPrompt(session, stickyAddendum) : undefined,
             modelConfig: profileToModelConfig(selectedProfile, {
               reasoningEffort: selectedProfile.reasoningEffort,
             }),
             workspace: targetWindow.workspacePath ?? undefined,
-            activate: true,
+            activate: false,
             targetWindowSessionKey: targetWindow.targetWindowSessionKey,
-            allowedToolNames: OVERLAY_AGENT_ALLOWED_TOOL_NAMES,
+            allowedToolNames: session ? OVERLAY_AGENT_ALLOWED_TOOL_NAMES : undefined,
             toolProfileId: selectedProfile.id,
           });
+
+          const displayBoundsDIP = this.interactionDisplay?.boundsDIP ?? { x: 0, y: 0, width: 1280, height: 800 };
+          const localScopeBounds = this.scopeBounds
+            ? toLocalBounds(this.scopeBounds, displayBoundsDIP)
+            : null;
+          const anchorBounds =
+            localScopeBounds
+            ?? computeFallbackStickyAnchorBounds(this.getWindowLocalWorkArea() ?? this.overlayState.displayWorkArea);
+
+          this.activeStickyChat = {
+            agentId,
+            threadId: null,
+            windowSessionKey: targetWindow.targetWindowSessionKey,
+            pinnedToWindow: this.pinnedTarget !== null,
+            anchorBounds,
+            status: 'working',
+            activitySummary: 'Working…',
+            messages: [
+              {
+                id: 'initial-user',
+                role: 'user',
+                text: trimmedText || 'Overlay request',
+              },
+            ],
+          };
+
           this.overlayTextManagedContext = recordOverlayTextControllerAgentLaunchResult({
             managedContext: textControllerRequest.managedContext,
             request: textControllerRequest,
             launch: {
               agentId,
-              target: 'overlay_target',
+              target: session ? 'overlay_target' : 'workspace',
               profileId: selectedProfile.id,
               workspacePath: targetWindow.workspacePath,
               targetWindowSessionKey: targetWindow.targetWindowSessionKey,
-              allowedToolCount: OVERLAY_AGENT_ALLOWED_TOOL_NAMES.length,
-              initialElementCount: session.initialContext.elementCount,
+              allowedToolCount: session ? OVERLAY_AGENT_ALLOWED_TOOL_NAMES.length : 0,
+              initialElementCount: session?.initialContext.elementCount ?? null,
             },
             toolCalls: [this.buildOverlayAgentLaunchManagedToolCall({
               agentId,
-              target: 'overlay_target',
+              target: session ? 'overlay_target' : 'workspace',
               profileId: selectedProfile.id,
               workspacePath: targetWindow.workspacePath,
               targetWindowSessionKey: targetWindow.targetWindowSessionKey,
-              allowedToolCount: OVERLAY_AGENT_ALLOWED_TOOL_NAMES.length,
-              initialElementCount: session.initialContext.elementCount,
-              activate: true,
-              resultText: 'Started visible Interpreter agent.',
+              allowedToolCount: session ? OVERLAY_AGENT_ALLOWED_TOOL_NAMES.length : 0,
+              initialElementCount: session?.initialContext.elementCount ?? null,
+              activate: false,
+              resultText: 'Started Sticky Overlay background chat.',
             })],
             now: Date.now(),
           });
 
-          this.lastWorkspaceAgentLaunch = {
-            agentId,
-            callerToken,
-            overlaySessionId: session.id,
-            profileId: selectedProfile.id,
-            workspacePath: targetWindow.workspacePath,
-            targetWindowSessionKey: targetWindow.targetWindowSessionKey,
-            targetWindowId: targetWindow.targetWindowId,
-            scopeBoundsDIP: session.scopeBoundsDIP,
-            startupAttachmentCount: 0,
-            initialElementCount: session.initialContext.elementCount,
-            hasInitialScreenshot: Boolean(session.initialContext.screenshotPath),
-            initialScreenshotPath: session.initialContext.screenshotPath ?? null,
-            launchedAt: Date.now(),
-          };
+          this.lastWorkspaceAgentLaunch = session
+            ? {
+                agentId,
+                callerToken,
+                overlaySessionId: session.id,
+                profileId: selectedProfile.id,
+                workspacePath: targetWindow.workspacePath,
+                targetWindowSessionKey: targetWindow.targetWindowSessionKey,
+                targetWindowId: targetWindow.targetWindowId,
+                scopeBoundsDIP: session.scopeBoundsDIP,
+                startupAttachmentCount: 0,
+                initialElementCount: session.initialContext.elementCount,
+                hasInitialScreenshot: Boolean(session.initialContext.screenshotPath),
+                initialScreenshotPath: session.initialContext.screenshotPath ?? null,
+                launchedAt: Date.now(),
+              }
+            : null;
           this.send({
             ...DEFAULT_OVERLAY_STATE,
+            mode: 'idle',
+            action: null,
+            ghosts: [],
+            pill: { kind: 'hidden' },
             screenshot: null,
             transcript: '',
             isRecording: false,
             amplitude: 0,
             ctrlPressed: false,
             shiftPressed: false,
+            scopeBounds: localScopeBounds,
+            worldPinActive: this.pinnedTarget !== null,
+            worldTargetBounds: this.worldTargetBounds,
+            stickyChat: this.activeStickyChat,
           });
-          showOverlayAgentNotification({
-            body: buildProgrammaticRunNotificationBody(
-              trimmedText || 'Interpreter Overlay request',
-            ),
-            targetWindowId: targetWindow.targetWindowId,
-            showMainWindow: this.showMainWindow,
-          });
+          this.startStickyChatPoller(agentId);
         } catch (error) {
           const message = getErrorMessage(error);
           console.error('[InterpreterOverlay] Failed to launch workspace agent from overlay:', error);
@@ -8923,6 +9145,14 @@ ${promptBody}
       scopeBounds: localScope,
       worldTargetBounds: this.worldTargetBounds,
     };
+
+    if (this.activeStickyChat && this.activeStickyChat.pinnedToWindow) {
+      this.activeStickyChat = {
+        ...this.activeStickyChat,
+        anchorBounds: localScope,
+      };
+      partial.stickyChat = { ...this.activeStickyChat };
+    }
 
     const getInitialActionBounds = (action: ReviewAction): Bounds => {
       const cached = this.pinnedTarget!.initialActionBoundsAbsolute.get(action.id);

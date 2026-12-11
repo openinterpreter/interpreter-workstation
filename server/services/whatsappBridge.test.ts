@@ -167,7 +167,7 @@ describe('whatsappBridge', () => {
 
   test('a persisted outbound transport ID never wakes a durable thread on reconnect', async () => {
     durableBinding = { threadId: 'thread-12345678', accountId: '15551234567' };
-    knownId.mockResolvedValue(true);
+    knownId.mockResolvedValueOnce(true);
     fakeConnectionEvents.emit('message', makeSelfChatMessage({ id: 'replayed-outbound-123', body: 'Finished interface' }));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(knownId).toHaveBeenCalledWith('replayed-outbound-123');

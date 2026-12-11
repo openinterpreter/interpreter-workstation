@@ -326,7 +326,7 @@ const browserProjectLocalNamespaces: Record<string, Record<string, (...args: any
     },
   },
   uiSettings: {
-    getAdvancedMode: async () => ({ enabled: browserProjectStored('advancedMode', false) }),
+    getAdvancedMode: async () => ({ enabled: browserProjectStored('advancedMode', true) }),
     setAdvancedMode: async (enabled: boolean) => { browserProjectSave('advancedMode', enabled);
       return { success: true, enabled }; },
     onAdvancedModeChanged: () => NOOP_UNSUBSCRIBE,

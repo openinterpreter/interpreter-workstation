@@ -7,6 +7,7 @@ import {
   type SettingsSnapshot,
 } from './configSchema';
 import { sanitizeInterpreterOverlaySettings } from '../apps/interpreter-overlay/shared/settings';
+import { BOOLEAN_UI_SETTINGS } from '../shared/booleanSettings';
 
 export { DEFAULT_BACKGROUND_OPACITY } from '../shared/uiDefaults';
 
@@ -32,7 +33,7 @@ export function buildSettingsSnapshot(config: AppConfig): SettingsSnapshot {
     showHelpPanelPreview: config.showHelpPanelPreview ?? false,
     reviewMarkdownEdits: config.reviewMarkdownEdits ?? true,
     launchAtLogin: config.launchAtLogin ?? false,
-    advancedMode: config.advancedMode ?? false,
+    advancedMode: config.advancedMode ?? BOOLEAN_UI_SETTINGS.advancedMode.default,
     showSimpleFeedback: config.showSimpleFeedback ?? true,
     autoApproveLowRiskMediaCards: config.autoApproveLowRiskMediaCards ?? false,
     telemetryEnabled: config.telemetryEnabled ?? false,

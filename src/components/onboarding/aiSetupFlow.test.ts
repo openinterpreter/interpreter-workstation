@@ -45,8 +45,8 @@ describe('AI setup onboarding flow', () => {
     const simpleSteps = overlaySource.match(/const SIMPLE_ENABLED_STEPS = \[([\s\S]*?)\];/)?.[1] ?? '';
 
     expect(simpleSteps).not.toContain('STEP_AI_SETUP');
-    expect(simpleSteps).not.toContain('STEP_OVERLAY_FIRST_USE');
-    expect(simpleSteps).not.toContain('STEP_OVERLAY_PERMISSIONS');
+    expect(simpleSteps).toContain('STEP_OVERLAY_FIRST_USE');
+    expect(simpleSteps).toContain('STEP_OVERLAY_PERMISSIONS');
     expect(simpleSteps).toContain('STEP_MODEL_SETUP');
     expect(simpleSteps).toContain('STEP_TOOL_ADDONS');
     expect(simpleSteps).not.toContain('STEP_SIMPLE_MCP');
@@ -56,7 +56,7 @@ describe('AI setup onboarding flow', () => {
     expect(simpleSteps).not.toContain('STEP_WORKSPACE_CHOICE');
     expect(simpleSteps).toContain('STEP_SIMPLE_WHATSAPP');
     expect(simpleSteps).not.toContain('STEP_FEEDBACK');
-    expect(overlaySource).toContain('if (simpleMode) await workspaceIpc.getSimple();');
+    expect(overlaySource).toContain("if (simpleMode && hostCapabilities.workspace === 'filesystem') await workspaceIpc.getSimple();");
     expect(overlaySource).toContain('<SimpleWhatsAppSetupScreen onFinish={handleOnboardingComplete} />');
   });
 

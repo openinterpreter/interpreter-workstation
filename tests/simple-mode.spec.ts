@@ -420,6 +420,12 @@ test('Simple first run offers Chrome and optional WhatsApp without Advanced setu
     await reloadAndWaitForPageLoadSignals(page);
     await waitForUiStability(page);
 
+    await expect(page.getByRole('heading', { name: 'Start with the overlay' })).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('onboarding-continue-button').click();
+    await expect(page.getByTestId('onboarding-overlay-enable-switch')).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('onboarding-continue-button').click();
+
+    await expect(page.getByTestId('onboarding-overlay-enable-switch')).toHaveCount(0, { timeout: 15_000 });
     await expect(page.getByRole('heading', { name: 'Connect Interpreter to Chrome' })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('button', { name: 'Get the Chrome extension' })).toBeVisible();
     // An isolated first-run machine may not have the optional browser bridge
@@ -433,8 +439,7 @@ test('Simple first run offers Chrome and optional WhatsApp without Advanced setu
     await expect(page.getByRole('heading', { name: 'WhatsApp' })).toHaveCount(0);
     await expect(page.locator('video')).toHaveCount(0);
 
-    // The ten built-in tool servers are not configured MCP connections. On a
-    // clean profile Chrome should lead straight to model selection.
+    // Chrome leads straight to model selection.
     await page.getByRole('button', { name: 'Next step' }).click();
     await expect(page.getByRole('heading', { name: 'Models', exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('heading', { name: 'Your existing connections' })).toHaveCount(0);
@@ -442,7 +447,7 @@ test('Simple first run offers Chrome and optional WhatsApp without Advanced setu
     await setOnboardingState(page, {
       ...createDefaultOnboardingState(),
       completed: false,
-      completedStepIds: ['name', 'privacy', 'tool-addons', 'simple-mcp', 'model-setup', 'model-review', 'model-credits'],
+      completedStepIds: ['name', 'privacy', 'tool-addons', 'overlay-first-use', 'overlay-permissions', 'simple-mcp', 'model-setup', 'model-review', 'model-credits'],
     });
     await reloadAndWaitForPageLoadSignals(page);
     await waitForUiStability(page);
