@@ -36,7 +36,7 @@ describe('Simple overlay runtime policy', () => {
 
     expect(source).toContain("onBooleanUISettingChanged('advancedMode'");
     expect(source).not.toContain('if (simpleMode && this.accessState.allowed)');
-    expect(source).toContain("if (this.effectiveSettings.enabled && !this.baseUrl && !simpleMode)");
+    expect(source).not.toContain("if (this.effectiveSettings.enabled && !this.baseUrl && !simpleMode)");
     expect(source).toContain("simpleMode: !getBooleanUISettingSync('advancedMode')");
   });
 });

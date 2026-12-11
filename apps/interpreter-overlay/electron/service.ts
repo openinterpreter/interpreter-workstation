@@ -287,7 +287,7 @@ const OVERLAY_RENDERER_BOOT_MOUNT_GRACE_MS = 8000;
 const OVERLAY_RENDERER_IDLE_SILENCE_MS = 10000;
 // At hotkey open, a last report older than this proves the renderer is not
 // running; recover immediately instead of waiting out the wedge grace.
-const OVERLAY_RENDERER_OPEN_STALE_MS = 3000;
+const OVERLAY_RENDERER_OPEN_STALE_MS = 10_000;
 const OVERLAY_VISUAL_HEALTH_RECOVERY_COOLDOWN_MS = 1500;
 const OVERLAY_VISUAL_HEALTH_MAX_RECOVERY_ATTEMPTS = 3;
 const OVERLAY_EMERGENCY_STOP_CHECK_INTERVAL_MS = 16;
