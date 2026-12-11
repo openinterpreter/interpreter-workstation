@@ -108,7 +108,7 @@ export function ScrollToBottomButton() {
       style={{
         background: 'color-mix(in srgb, var(--oa-bg-app, var(--background)) 80%, transparent)',
         borderColor: 'color-mix(in srgb, var(--oa-border, var(--border)) 58%, transparent)',
-        boxShadow: '0 1px 2px rgba(15, 23, 42, 0.05)',
+        boxShadow: '0 1px 2px rgba(0, 0, 0, 0.05)',
         backdropFilter: 'blur(10px)',
       }}
       title={t('chat.scrollToBottom')}

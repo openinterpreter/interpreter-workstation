@@ -1,14 +1,11 @@
 import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { motion, useReducedMotion } from 'motion/react';
-import { MarkdownFrontmatterCard } from './MarkdownFrontmatterCard';
-import { MarkdownNoteContextCard } from './MarkdownNoteContextCard';
 import { TipTapViewer, TipTapViewerRef, SearchMatch } from './TipTapViewer';
 import { markdownToTiptap, tiptapToMarkdown } from '../utils/markdown-parser';
 import {
   extractMarkdownFrontmatter,
   mapMarkdownSourceLineRangeToBody,
-  serializeFrontmatterData,
   serializeMarkdownWithFrontmatter,
   type MarkdownFrontmatter,
 } from '../utils/markdownFrontmatter';
@@ -16,9 +13,8 @@ import { shouldShowDiff, shouldUseMarkdownDiffReview } from '../utils/diffDetect
 import { scrollToHeading, scrollToLine, highlightLineRange, highlightHeadingRange, getLineElementsRect, getHeadingElementRect } from '../utils/editorScrolling';
 import { readFile, writeFile } from '../api';
 import { trackDocumentEdited } from '../utils/telemetry';
-import { showContextMenu, getFileUrl, pathBasename, pathDirname, pathJoin, isAbsolutePath, uiSettings, vault, type ContextMenuItem } from '@/ipc';
+import { showContextMenu, getFileUrl, pathBasename, pathDirname, pathJoin, isAbsolutePath, uiSettings, type ContextMenuItem } from '@/ipc';
 import type { BooleanSettingChangedEvent } from '../../shared/booleanSettings';
-import type { VaultNoteContext } from '../../shared/types/vault';
 import { useFileRefresh } from '../hooks/useFileRefresh';
 import * as Diff from 'diff';
 import { Input } from './ui/input';
@@ -83,11 +79,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [viewMode, setViewMode] = useState<ViewMode>('rich');
   const [rawContent, setRawContent] = useState<string>('');
-  const [isMetadataOpen, setIsMetadataOpen] = useState(true);
-  const [hasLinkMetadata, setHasLinkMetadata] = useState(false);
-  const [initialNoteContext, setInitialNoteContext] = useState<VaultNoteContext | null>(null);
-  const [initialNoteContextError, setInitialNoteContextError] = useState<string | null>(null);
-  const [noteContextReady, setNoteContextReady] = useState(false);
   const [showToolbar, setShowToolbar] = useState(true);
   const [toolbarTransitionsEnabled, setToolbarTransitionsEnabled] = useState(false);
   const [reloadTrigger, setReloadTrigger] = useState(0);
@@ -136,18 +127,10 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
     ((markdownContent: string, options?: { trackEdit?: boolean }) => Promise<void>) | null
   >(null);
   const mentionContainerRef = useRef<HTMLDivElement>(null);
-  const frontmatterCardRef = useRef<HTMLDivElement>(null);
   const getMentionContainer = useCallback(() => mentionContainerRef.current, []);
 
   useEffect(() => {
     hasTrackedEditRef.current = false;
-  }, [filePath]);
-
-  useEffect(() => {
-    setIsMetadataOpen(true);
-    setInitialNoteContext(null);
-    setInitialNoteContextError(null);
-    setNoteContextReady(false);
   }, [filePath]);
 
   useEffect(() => {
@@ -160,11 +143,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
 
   // Base directory for resolving relative paths in local file links
   const baseDir = useMemo(() => pathDirname(filePath), [filePath]);
-  const hasMetadata = useMemo(
-    () => Boolean(frontmatter && Object.keys(frontmatter.data).length > 0),
-    [frontmatter],
-  );
-  const shouldShowMetadataPanel = hasMetadata || hasLinkMetadata;
 
   const parseMarkdownDocument = useCallback((markdown: string) => {
     const parsed = extractMarkdownFrontmatter(markdown);
@@ -243,32 +221,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
     return mapMarkdownSourceLineRangeToBody(frontmatter, lineStart, lineEnd);
   }, [frontmatter]);
 
-  const scrollFrontmatterCardIntoView = useCallback(() => {
-    const frontmatterElement = frontmatterCardRef.current;
-    if (frontmatterElement) {
-      frontmatterElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return true;
-    }
-
-    return false;
-  }, []);
-
-  const highlightFrontmatterCard = useCallback(() => {
-    const frontmatterElement = frontmatterCardRef.current;
-    if (!frontmatterElement) {
-      return null;
-    }
-
-    frontmatterElement.classList.add('mention-hover-highlight');
-    return () => {
-      frontmatterElement.classList.remove('mention-hover-highlight');
-    };
-  }, []);
-
-  const getFrontmatterCardRect = useCallback((): DOMRect | null => {
-    return frontmatterCardRef.current?.getBoundingClientRect() ?? null;
-  }, []);
-
   // Resolve image src paths to displayable API URLs.
   // Handles absolute paths, relative paths (resolved from this file's directory),
   // and passes through external URLs unchanged.
@@ -305,41 +257,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
   useEffect(() => {
     let mounted = true;
 
-    function loadNoteContext() {
-      // Keep note indexing metadata off the critical first-read path so markdown can render as soon as file I/O finishes.
-      void vault.getNoteContext({ filePath })
-        .then((context) => {
-          if (!mounted) return;
-
-          setInitialNoteContext(context);
-          setInitialNoteContextError(null);
-          const note = context.note;
-          setHasLinkMetadata(Boolean(
-            note
-            && (
-              note.outgoingLinks.length > 0
-              || note.backlinks.length > 0
-            ),
-          ));
-        })
-        .catch((noteContextError) => {
-          if (!mounted) return;
-
-          setInitialNoteContext(null);
-          setInitialNoteContextError(
-            noteContextError instanceof Error
-              ? noteContextError.message
-              : 'Failed to load note context',
-          );
-          setHasLinkMetadata(false);
-        })
-        .finally(() => {
-          if (mounted) {
-            setNoteContextReady(true);
-          }
-        });
-    }
-
     async function loadMarkdown() {
       setLoading(true);
       setShowLoading(false);
@@ -350,10 +267,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
       setFrontmatter(null);
       setRawContent('');
       lastSavedContentRef.current = '';
-      setNoteContextReady(false);
-      setInitialNoteContext(null);
-      setInitialNoteContextError(null);
-      setHasLinkMetadata(false);
 
       if (loadingTimerRef.current !== null) {
         clearTimeout(loadingTimerRef.current);
@@ -373,7 +286,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
         });
         if (!mounted) return;
         setError(err instanceof Error ? err.message : 'Failed to load markdown file');
-        setNoteContextReady(true);
       }
 
       if (!mounted) return;
@@ -389,7 +301,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
           applyMarkdownDocument(markdown);
         }
 
-        loadNoteContext();
         setSaveStatus('saved');
       }
 
@@ -483,53 +394,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
 
     saveTimeoutRef.current = window.setTimeout(flushPendingRawContent, SAVE_DEBOUNCE_MS);
   }, [flushPendingRawContent]);
-
-  const handleFrontmatterChange = useCallback((key: string, value: unknown) => {
-    setFrontmatter((current) => {
-      const baseData = current?.data ?? {};
-      const nextData = {
-        ...baseData,
-        [key]: value,
-      };
-      const normalizedData = Object.fromEntries(
-        Object.entries(nextData).filter(([, entryValue]) => {
-          if (typeof entryValue === 'string') {
-            return entryValue.trim() !== '';
-          }
-
-          if (Array.isArray(entryValue)) {
-            return entryValue.length > 0;
-          }
-
-          return entryValue != null;
-        }),
-      );
-      const nextFrontmatter = Object.keys(normalizedData).length > 0
-        ? {
-          data: normalizedData,
-          rawBlock: serializeFrontmatterData(normalizedData),
-          bodyPrefix: current?.bodyPrefix ?? '\n\n',
-        }
-        : null;
-
-      const currentJson = editorRef.current?.getJSON() ?? content;
-      const bodyMarkdown = currentJson ? tiptapToMarkdown(currentJson as Record<string, unknown>) : '';
-      const markdownContent = serializeMarkdownWithFrontmatter(bodyMarkdown, nextFrontmatter);
-
-      setRawContent(markdownContent);
-      setSaveStatus('unsaved');
-
-      if (saveTimeoutRef.current !== null) {
-        clearTimeout(saveTimeoutRef.current);
-      }
-
-      saveTimeoutRef.current = window.setTimeout(() => {
-        void persistMarkdown(markdownContent, { trackEdit: true });
-      }, SAVE_DEBOUNCE_MS);
-
-      return nextFrontmatter;
-    });
-  }, [content, persistMarkdown]);
 
   // Handle content changes from editor
   const handleUpdate = useCallback(() => {
@@ -774,18 +638,15 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
         scrollToHeading(editor, detail.fragment);
       } else if (detail.lineStart != null) {
         const lineTarget = resolveSourceLineTarget(detail.lineStart, detail.lineEnd);
-        if (lineTarget.region === 'frontmatter') {
-          scrollFrontmatterCardIntoView();
-          return;
+        if (lineTarget.region === 'body') {
+          scrollToLine(editor, lineTarget.lineStart, lineTarget.lineEnd);
         }
-
-        scrollToLine(editor, lineTarget.lineStart, lineTarget.lineEnd);
       }
     };
 
     window.addEventListener('mention:scroll-to', handler);
     return () => window.removeEventListener('mention:scroll-to', handler);
-  }, [filePath, resolveSourceLineTarget, scrollFrontmatterCardIntoView]);
+  }, [filePath, resolveSourceLineTarget]);
 
   // Listen for mention:hover-start/end to highlight specific lines or headings
   useEffect(() => {
@@ -812,9 +673,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
           scrollToHeading(editor, detail.fragment);
         } else if (detail.lineStart != null) {
           const lineTarget = resolveSourceLineTarget(detail.lineStart, detail.lineEnd);
-          if (lineTarget.region === 'frontmatter') {
-            scrollFrontmatterCardIntoView();
-          } else {
+          if (lineTarget.region === 'body') {
             scrollToLine(editor, lineTarget.lineStart, lineTarget.lineEnd);
           }
         }
@@ -825,9 +684,9 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
         cleanup = highlightHeadingRange(editor, detail.fragment);
       } else if (detail.lineStart != null) {
         const lineTarget = resolveSourceLineTarget(detail.lineStart, detail.lineEnd);
-        cleanup = lineTarget.region === 'frontmatter'
-          ? highlightFrontmatterCard()
-          : highlightLineRange(editor, lineTarget.lineStart, lineTarget.lineEnd);
+        if (lineTarget.region === 'body') {
+          cleanup = highlightLineRange(editor, lineTarget.lineStart, lineTarget.lineEnd);
+        }
       }
 
       // Dispatch highlight-rect for line-specific mentions so ConnectionOverlay
@@ -840,9 +699,9 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
             rect = getHeadingElementRect(editor, detail.fragment);
           } else if (detail.lineStart != null) {
             const lineTarget = resolveSourceLineTarget(detail.lineStart, detail.lineEnd);
-            rect = lineTarget.region === 'frontmatter'
-              ? getFrontmatterCardRect()
-              : getLineElementsRect(editor, lineTarget.lineStart, lineTarget.lineEnd);
+            if (lineTarget.region === 'body') {
+              rect = getLineElementsRect(editor, lineTarget.lineStart, lineTarget.lineEnd);
+            }
           }
           if (rect) {
             window.dispatchEvent(new CustomEvent('mention:highlight-rect', {
@@ -867,13 +726,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
       window.removeEventListener('mention:hover-end', handleHoverEnd);
       if (cleanup) cleanup();
     };
-  }, [
-    filePath,
-    getFrontmatterCardRect,
-    highlightFrontmatterCard,
-    resolveSourceLineTarget,
-    scrollFrontmatterCardIntoView,
-  ]);
+  }, [filePath, resolveSourceLineTarget]);
 
   // Helper to build content from segments - join with '' to preserve exact structure
   const buildContentFromSegments = useCallback((segments: DiffSegment[]): string => {
@@ -1128,7 +981,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
   // Count remaining diffs
   const remainingDiffs = diffSegments.filter(s => s.type === 'diff').length;
   const hasHydratedContent = Boolean(content) || rawContent.length > 0;
-  const isInitialViewReady = !loading && noteContextReady;
+  const isInitialViewReady = !loading;
   const showEditableToolbar = showToolbar && !isWorkstationReadOnly();
   const toolbarStyle = {
     height: showEditableToolbar ? TOOLBAR_HEIGHT : '0px',
@@ -1349,19 +1202,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
             >
               {t('markdown.rawToggle')}
             </Button>
-            {!isMetadataOpen && shouldShowMetadataPanel ? (
-              <>
-                <EditorToolbarSeparator className="mx-1" />
-                <Button
-                  variant="ghost"
-                  size="row"
-                  className="text-xs"
-                  onMouseDown={(e) => { e.preventDefault(); setIsMetadataOpen(true); }}
-                >
-                  Show Metadata
-                </Button>
-              </>
-            ) : null}
           </div>
           <SaveStatus status={saveStatus} />
         </div>
@@ -1542,53 +1382,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
               }
             }}
           >
-            {shouldShowMetadataPanel ? (
-              <motion.div
-                ref={frontmatterCardRef}
-                initial={false}
-                animate={reduceMotion
-                  ? { opacity: isMetadataOpen ? 1 : 0 }
-                  : {
-                    opacity: isMetadataOpen ? 1 : 0,
-                    height: isMetadataOpen ? 'auto' : 0,
-                    y: isMetadataOpen ? 0 : -8,
-                  }}
-                transition={reduceMotion ? { duration: 0.01 } : { duration: 0.26, ease: [0.16, 1, 0.3, 1] }}
-                style={{
-                  overflow: isMetadataOpen ? 'visible' : 'hidden',
-                  pointerEvents: isMetadataOpen ? 'auto' : 'none',
-                }}
-              >
-                <div
-                  aria-hidden={!isMetadataOpen}
-                  style={{ visibility: isMetadataOpen ? 'visible' : 'hidden' }}
-                >
-                  <MarkdownFrontmatterCard
-                    frontmatter={frontmatter}
-                    onChange={handleFrontmatterChange}
-                    onClose={() => setIsMetadataOpen(false)}
-                    readOnly={isWorkstationReadOnly()}
-                  >
-                  <MarkdownNoteContextCard
-                    filePath={filePath}
-                    initialContext={initialNoteContext}
-                    initialError={initialNoteContextError}
-                    skipInitialLoad={true}
-                    onContextChange={(context) => {
-                      const note = context?.note ?? null;
-                      setHasLinkMetadata(Boolean(
-                        note
-                        && (
-                          note.outgoingLinks.length > 0
-                          || note.backlinks.length > 0
-                        ),
-                      ));
-                    }}
-                  />
-                </MarkdownFrontmatterCard>
-              </div>
-            </motion.div>
-          ) : null}
             {content ? (
               <TipTapViewer
                 ref={editorRef}

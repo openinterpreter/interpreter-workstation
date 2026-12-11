@@ -21,6 +21,10 @@ export interface ComposerFileDropData {
   isDirectory: boolean;
 }
 
+export type ComposerMentionDropData =
+  | ({ kind: 'file' } & ComposerFileDropData)
+  | { kind: 'tab-mention'; mention: ComposerTabMentionData };
+
 export function getComposerTabMentionData(tab: Tab | null | undefined): ComposerTabMentionData | null {
   if (!tab) return null;
 
@@ -32,13 +36,21 @@ export function getComposerTabMentionData(tab: Tab | null | undefined): Composer
     };
   }
 
-  if (tab.type === 'browser' && tab.browserId && tab.url) {
+  if (tab.type === 'browser' && tab.url) {
     return {
-      id: tab.browserId,
+      id: tab.browserId || tab.id,
       label: tab.label || tab.url,
       itemType: 'browser-tab',
       url: tab.url,
       faviconUrl: tab.faviconUrl,
+    };
+  }
+
+  if (tab.type === 'computer-use' && tab.computerUse?.latestScreenshotPath) {
+    return {
+      id: tab.computerUse.latestScreenshotPath,
+      label: tab.label || tab.computerUse.appName || pathBasename(tab.computerUse.latestScreenshotPath) || 'Screenshot',
+      itemType: 'file',
     };
   }
 
@@ -57,6 +69,15 @@ export function getComposerFileDropData(tab: Tab | null | undefined): ComposerFi
   };
 }
 
+function getMentionDataForPaneTabDrag(
+  dataTransfer: Pick<DataTransfer, 'getData' | 'types'>,
+  tabs: Record<string, Tab>,
+): ComposerTabMentionData | null {
+  const paneTabDrag = resolvePaneTabDragData(dataTransfer);
+  if (!paneTabDrag) return null;
+  return getComposerTabMentionData(tabs[paneTabDrag.tabId] ?? paneTabDrag.tab);
+}
+
 export function isComposerFileDrag(
   dataTransfer: Pick<DataTransfer, 'getData' | 'types'>,
   tabs: Record<string, Tab>,
@@ -66,11 +87,18 @@ export function isComposerFileDrag(
   }
 
   const paneTabDrag = resolvePaneTabDragData(dataTransfer);
-  if (paneTabDrag && getComposerFileDropData(tabs[paneTabDrag.tabId])) {
+  if (paneTabDrag && getComposerFileDropData(tabs[paneTabDrag.tabId] ?? paneTabDrag.tab)) {
     return true;
   }
 
   return hasNativeFileDrag(dataTransfer);
+}
+
+export function isComposerMentionDrag(
+  dataTransfer: Pick<DataTransfer, 'getData' | 'types'>,
+  tabs: Record<string, Tab>,
+): boolean {
+  return isComposerFileDrag(dataTransfer, tabs) || getMentionDataForPaneTabDrag(dataTransfer, tabs) !== null;
 }
 
 export function resolveComposerFileDropData(
@@ -84,11 +112,48 @@ export function resolveComposerFileDropData(
 
   const paneTabDrag = resolvePaneTabDragData(dataTransfer);
   if (paneTabDrag) {
-    const fileDropData = getComposerFileDropData(tabs[paneTabDrag.tabId]);
+    const fileDropData = getComposerFileDropData(tabs[paneTabDrag.tabId] ?? paneTabDrag.tab);
     if (fileDropData) {
       return fileDropData;
     }
   }
 
   return null;
+}
+
+export function resolveComposerMentionDropData(
+  dataTransfer: Pick<DataTransfer, 'getData' | 'files' | 'types'>,
+  tabs: Record<string, Tab>,
+): ComposerMentionDropData | null {
+  const resolvedFileDrag = resolveFileDragData(dataTransfer);
+  if (resolvedFileDrag) {
+    return { kind: 'file', ...resolvedFileDrag };
+  }
+
+  const tabMention = getMentionDataForPaneTabDrag(dataTransfer, tabs);
+  if (tabMention) {
+    if (tabMention.itemType === 'file') {
+      return {
+        kind: 'file',
+        filePath: tabMention.id,
+        fileName: tabMention.label,
+        isDirectory: false,
+      };
+    }
+    return { kind: 'tab-mention', mention: tabMention };
+  }
+
+  const fileDropData = resolveComposerFileDropData(dataTransfer, tabs);
+  return fileDropData ? { kind: 'file', ...fileDropData } : null;
+}
+
+export function getComposerMentionDragLabel(
+  dataTransfer: Pick<DataTransfer, 'getData' | 'files' | 'types'>,
+  tabs: Record<string, Tab>,
+): string | null {
+  const resolvedFileDrag = resolveFileDragData(dataTransfer);
+  if (resolvedFileDrag) {
+    return resolvedFileDrag.fileName || pathBasename(resolvedFileDrag.filePath) || null;
+  }
+  return getMentionDataForPaneTabDrag(dataTransfer, tabs)?.label ?? null;
 }

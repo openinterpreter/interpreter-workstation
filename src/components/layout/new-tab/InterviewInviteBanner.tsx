@@ -42,7 +42,7 @@ export function InterviewInviteBanner({
           '--oa-surface-bg-current':
             'color-mix(in srgb, var(--oa-composer-surface, var(--oa-bg-input, var(--background))) 96%, var(--oa-bg-app, var(--background)) 4%)',
           '--oa-surface-shadow-current':
-            '0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 18px rgba(15, 23, 42, 0.04)',
+            '0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 18px rgba(0, 0, 0, 0.04)',
         }}
         data-testid={INTERVIEW_INVITE_BANNER_ID}
       >
@@ -95,9 +95,9 @@ export function InterviewInviteBanner({
             size="sm"
             className="h-8 rounded-full px-4 text-ui-sm font-medium sm:self-end"
             style={{
-              backgroundColor: '#111111',
-              color: '#ffffff',
-              boxShadow: '0 1px 2px rgba(15, 23, 42, 0.08)',
+              backgroundColor: 'var(--brand-accent)',
+              color: 'var(--brand-accent-foreground)',
+              boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
             }}
             onClick={() => {
               void openExternal(status.bookingUrl);

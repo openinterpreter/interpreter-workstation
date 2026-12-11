@@ -24,7 +24,7 @@ export function buildSettingsSnapshot(config: AppConfig): SettingsSnapshot {
       supportedLanguages[0],
     primaryColor:
       (config.primaryColor as SettingsSnapshot['primaryColor'] | undefined) ??
-      'gray',
+      'blue',
     maxSteps: config.maxSteps ?? DEFAULT_MAX_STEPS,
     maxSubagentDepth: config.maxSubagentDepth ?? DEFAULT_MAX_SUBAGENT_DEPTH,
     autoContinuationLimit:

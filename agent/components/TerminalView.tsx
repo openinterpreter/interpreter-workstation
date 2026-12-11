@@ -305,43 +305,45 @@ export function TerminalView({ tabId, isVisible, cwd, terminalAgent = 'claude-co
         // Resize PTY to match terminal
         await terminal.resize(result.sessionId, term.cols, term.rows);
 
-        // Wait for shell prompt before sending agent command
-        const sendAgentCommand = async () => {
-          if (!sessionIdRef.current) return;
-          // Check if this is a known agent, otherwise use the command prop
-          const isKnownAgent = terminalAgent in TERMINAL_AGENTS;
-          const agentConfig = isKnownAgent ? TERMINAL_AGENTS[terminalAgent as TerminalAgentId] : null;
-          const agentCommand = command || agentConfig?.command || terminalAgent;
-          const fullCommand = agentCommand;
-          // const mcpArgs = agentConfig?.getMcpArgs?.(...);
-          // const fullCommand = mcpArgs ? `${agentCommand} ${mcpArgs}` : agentCommand;
-
-          // Launch the configured CLI as-is.
-          await terminal.write(sessionIdRef.current, `${fullCommand}\n`);
-          // Trigger fade-in animation after command is sent
+        // Wait for shell prompt before sending agent command (unless opening a plain shell)
+        if (terminalAgent === 'shell' && !command) {
           setTimeout(() => setIsReady(true), 100);
-        };
+        } else {
+          const sendAgentCommand = async () => {
+            if (!sessionIdRef.current) return;
+            // Check if this is a known agent, otherwise use the command prop
+            const isKnownAgent = terminalAgent in TERMINAL_AGENTS;
+            const agentConfig = isKnownAgent ? TERMINAL_AGENTS[terminalAgent as TerminalAgentId] : null;
+            const agentCommand = command || agentConfig?.command || terminalAgent;
+            const fullCommand = agentCommand;
 
-        // Listen for data events to detect prompt, with 1 second timeout
-        let promptDetected = false;
-        const unsubscribePromptWatch = terminal.onData((event: { sessionId: string; data: string }) => {
-          if (promptDetected || event.sessionId !== result.sessionId) return;
-          // Check if data contains a prompt character
-          if (event.data.includes('❯') || event.data.includes('$') || event.data.includes('%')) {
-            promptDetected = true;
-            unsubscribePromptWatch();
-            sendAgentCommand();
-          }
-        });
+            // Launch the configured CLI as-is.
+            await terminal.write(sessionIdRef.current, `${fullCommand}\n`);
+            // Trigger fade-in animation after command is sent
+            setTimeout(() => setIsReady(true), 100);
+          };
 
-        // Timeout after 1 second - send anyway
-        setTimeout(() => {
-          if (!promptDetected) {
-            promptDetected = true;
-            unsubscribePromptWatch();
-            sendAgentCommand();
-          }
-        }, 1000);
+          // Listen for data events to detect prompt, with 1 second timeout
+          let promptDetected = false;
+          const unsubscribePromptWatch = terminal.onData((event: { sessionId: string; data: string }) => {
+            if (promptDetected || event.sessionId !== result.sessionId) return;
+            // Check if data contains a prompt character
+            if (event.data.includes('❯') || event.data.includes('$') || event.data.includes('%')) {
+              promptDetected = true;
+              unsubscribePromptWatch();
+              sendAgentCommand();
+            }
+          });
+
+          // Timeout after 1 second - send anyway
+          setTimeout(() => {
+            if (!promptDetected) {
+              promptDetected = true;
+              unsubscribePromptWatch();
+              sendAgentCommand();
+            }
+          }, 1000);
+        }
       } catch (e: any) {
         console.error('[Terminal] Failed to create session:', e);
         setError(e.message || 'Failed to create terminal session');

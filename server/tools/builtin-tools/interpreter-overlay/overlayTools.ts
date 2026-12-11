@@ -225,6 +225,7 @@ Use this after the underlying app changes, after you click/type/scroll, or befor
         content: [
           { type: 'text', text: buildContextText(latestContext) },
         ],
+        ...(latestContext.screenshotPath ? { imagePaths: [latestContext.screenshotPath] } : {}),
       };
     } catch (error) {
       return overlayError(error instanceof Error ? error.message : String(error));
@@ -255,6 +256,7 @@ export const overlayScreenshotTool: BuiltinToolDefinition = {
             ].join('\n\n'),
           },
         ],
+        ...(latestContext.screenshotPath ? { imagePaths: [latestContext.screenshotPath] } : {}),
       };
     } catch (error) {
       return overlayError(error instanceof Error ? error.message : String(error));

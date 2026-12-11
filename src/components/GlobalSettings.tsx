@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Footprints, MessageSquare, Settings, Palette, Wrench, Plug, AudioLines, Volume2, Monitor, Globe, Shield, MessagesSquare } from 'lucide-react';
+import { Footprints, MessageSquare, Settings, Palette, AudioLines, Volume2, Monitor, Globe, Shield } from 'lucide-react';
 import { getRuntimeSystemInfo } from '@/ipc';
-import { resetOnboardingState, resetRuntimeConfigFiles } from '../api';
+import { resetOnboardingState } from '../api';
 import { isInterpreterOverlaySupportedPlatform } from '../../shared/constants/interpreter-overlay-platform';
 import type { Profile } from '../../shared/types/profile';
 import { APP_VERSION } from '../../shared/version';
@@ -17,15 +17,12 @@ import { useSpatialNavigation } from '../hooks/useSpatialNavigation';
 import { AccountSectionContent } from "./settings/AccountSection";
 import { PlanSectionContent } from "./settings/PlanSection";
 import { ProfilesSectionContent } from "./settings/ProfilesSection";
-import { ToolsSectionContent } from "./settings/ToolsSection";
 import { InboxSectionContent } from "./settings/InboxSection";
-import { DurableThreadsSectionContent } from './settings/DurableThreadsSection';
 import { StyleSectionContent } from "./settings/StyleSection";
 import { TelemetrySectionContent } from "./settings/TelemetrySection";
 import { SettingsPane, SettingsSection } from "./settings/SettingsSection";
 import { NativeToolsSection } from "./settings/NativeToolsSection";
 import { EditorSectionContent } from './settings/EditorSection';
-import { ExtensionsSectionContent } from './settings/ExtensionsSection';
 import { LanguageSectionContent } from './settings/LanguageSection';
 import { TextToSpeechSectionContent } from './settings/TextToSpeechSection';
 import { SoundsSectionContent } from './settings/SoundsSection';
@@ -38,7 +35,6 @@ import { ExperienceSectionContent } from './settings/ExperienceSection';
 import { CustomInstructionsSectionContent } from './settings/CustomInstructionsSection';
 import { OverlaySectionContent, OverlaySectionIntroContent } from './settings/OverlaySection';
 import { BrowserSectionContent } from './settings/BrowserSection';
-import { useLayoutActions } from '../hooks/useLayout';
 import {
   SETTINGS_SECTION_TO_TAB,
   SETTINGS_TABS,
@@ -63,18 +59,16 @@ const TAB_INFO: Record<SettingsTabId, { icon: any }> = {
   general: { icon: Settings },
   models: { icon: MessageSquare },
   permissions: { icon: Shield },
-  tools: { icon: Wrench },
   browser: { icon: Globe },
-  extensions: { icon: Plug },
   textToSpeech: { icon: AudioLines },
   sounds: { icon: Volume2 },
   overlay: { icon: Monitor },
   inbox: { icon: Footprints },
-  durableThreads: { icon: MessagesSquare },
   style: { icon: Palette },
 };
 
 const TAB_KEYS = SETTINGS_TABS.map((tab) => tab.id);
+const WORKSPACE_TAB_IDS = new Set<SettingsTabId>(['general', 'models', 'permissions', 'style']);
 const SETTINGS_CONTENT_WIDTH = "720px";
 const SETTINGS_HEADER_INSET = "3.75rem";
 const SETTINGS_HEADER_FADE_TAIL = "32px";
@@ -88,7 +82,6 @@ export function GlobalSettings({
   "use no memo";
 
   const { t } = useTranslation();
-  const { openSeededAgentTab } = useLayoutActions();
   const overlaySupported = isInterpreterOverlaySupportedPlatform(getRuntimeSystemInfo().platform);
   const overlayVisible = overlaySupported;
   const getInitialTab = (): SettingsTabId => {
@@ -188,6 +181,10 @@ export function GlobalSettings({
 
   // Navigate to section when initialSection changes
   useEffect(() => {
+    if (initialSection === 'tools') {
+      window.dispatchEvent(new CustomEvent('workstation:open-plugins'));
+      return;
+    }
     if (initialSection && SETTINGS_SECTION_TO_TAB[initialSection]) {
       focusSection(initialSection);
     }
@@ -235,9 +232,11 @@ export function GlobalSettings({
     return () => window.removeEventListener(SETTINGS_FOCUS_SECTION_EVENT, handler);
   }, [focusSection]);
 
-  // Listen for navigate-to-tools event
+  // Redirect legacy navigate-to-tools event to unified Plugins view
   useEffect(() => {
-    const handleNavigateToTools = () => setActiveTab("tools");
+    const handleNavigateToTools = () => {
+      window.dispatchEvent(new CustomEvent('workstation:open-plugins'));
+    };
     window.addEventListener(
       "settings:navigate-to-tools",
       handleNavigateToTools,
@@ -262,38 +261,11 @@ export function GlobalSettings({
 
   // Reset & restart onboarding
   const [showResetConfirm, setShowResetConfirm] = useState(false);
-  const [showRuntimeConfigResetConfirm, setShowRuntimeConfigResetConfirm] = useState(false);
-  const [isResettingRuntimeConfigFiles, setIsResettingRuntimeConfigFiles] = useState(false);
-  const [runtimeConfigResetSuccess, setRuntimeConfigResetSuccess] = useState(false);
-  const [runtimeConfigResetError, setRuntimeConfigResetError] = useState<string | null>(null);
   const handleResetAndRestart = useCallback(async () => {
     await resetOnboardingState();
     // Tell App.tsx to re-enter onboarding immediately
     window.dispatchEvent(new Event("settings:restart-onboarding"));
   }, []);
-
-  const handleResetRuntimeConfigFiles = useCallback(async () => {
-    setIsResettingRuntimeConfigFiles(true);
-    setRuntimeConfigResetSuccess(false);
-    setRuntimeConfigResetError(null);
-
-    try {
-      const result = await resetRuntimeConfigFiles();
-      if (!result.success) {
-        const failure = result.files.find((entry) => entry.error);
-        throw new Error(
-          failure?.error || t('settings.general.resetRuntimeConfigsGenericError')
-        );
-      }
-
-      setRuntimeConfigResetSuccess(true);
-      setShowRuntimeConfigResetConfirm(false);
-    } catch (error) {
-      setRuntimeConfigResetError(error instanceof Error ? error.message : t('settings.general.resetRuntimeConfigsGenericError'));
-    } finally {
-      setIsResettingRuntimeConfigFiles(false);
-    }
-  }, [t]);
 
   const tabCatalogById = Object.fromEntries(SETTINGS_TABS.map((tab) => [tab.id, tab])) as Record<SettingsTabId, (typeof SETTINGS_TABS)[number]>;
   const currentPageTitle = t(tabCatalogById[activeTab].titleKey, { defaultValue: tabCatalogById[activeTab].defaultLabel });
@@ -302,10 +274,40 @@ export function GlobalSettings({
     bottomFade: "0px",
   });
   const navButtonBaseClassName =
-    "relative flex w-full items-center gap-3 rounded-[10px] px-3 py-2 text-left text-[13px] leading-5 transition-[background-color,color,opacity] duration-150";
-  const handleAskAgent = useCallback(() => {
-    openSeededAgentTab('What settings can you change in this app?');
-  }, [openSeededAgentTab]);
+    "relative flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-ui-sm leading-5 transition-[background-color,color,opacity] duration-150";
+  const workspaceTabKeys = visibleTabKeys.filter((key) => WORKSPACE_TAB_IDS.has(key));
+  const capabilityTabKeys = visibleTabKeys.filter((key) => !WORKSPACE_TAB_IDS.has(key));
+
+  const renderNavTab = (key: SettingsTabId) => {
+    const { icon: Icon } = TAB_INFO[key];
+    const isActive = activeTab === key;
+    const tabCatalog = tabCatalogById[key];
+
+    return (
+      <button
+        key={key}
+        ref={(el) => {
+          tabRefs.current[key] = el;
+        }}
+        type="button"
+        onClick={() => setActiveTab(key)}
+        data-testid={SETTINGS_TAB_ID(key)}
+        data-help-title={t(tabCatalog.titleKey, { defaultValue: tabCatalog.defaultLabel })}
+        data-help-description={t(tabCatalog.descriptionKey, { defaultValue: tabCatalog.defaultLabel })}
+        className={[
+          navButtonBaseClassName,
+          isActive
+            ? "bg-foreground/[0.07] font-medium text-foreground"
+            : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
+        ].join(" ")}
+      >
+        <Icon className="size-3.5 shrink-0" />
+        <span className="min-w-0 truncate">
+          {t(tabCatalog.titleKey, { defaultValue: tabCatalog.defaultLabel })}
+        </span>
+      </button>
+    );
+  };
 
   return (
     <div
@@ -319,49 +321,27 @@ export function GlobalSettings({
       <div className="hidden" data-testid={SETTINGS_ERROR_CONTAINER_ID} />
 
       <div className="mx-auto flex h-full min-h-0 w-full max-w-[1020px] gap-6 px-5 pt-5 max-[1100px]:gap-5 max-[1100px]:px-4 max-[900px]:gap-3.5 max-[900px]:px-3">
-        <aside className="sticky top-0 self-start w-[180px] shrink-0 pt-1 max-[1100px]:w-[166px] max-[900px]:w-[150px]">
-          <nav className="space-y-1.5">
-            {visibleTabKeys.map((key) => {
-              const { icon: Icon } = TAB_INFO[key];
-              const isActive = activeTab === key;
-              const tabCatalog = tabCatalogById[key];
-
-              return (
-                <button
-                  key={key}
-                  ref={(el) => {
-                    tabRefs.current[key] = el;
-                  }}
-                  type="button"
-                  onClick={() => setActiveTab(key)}
-                  data-testid={SETTINGS_TAB_ID(key)}
-                  data-help-title={t(tabCatalog.titleKey, { defaultValue: tabCatalog.defaultLabel })}
-                  data-help-description={t(tabCatalog.descriptionKey, { defaultValue: tabCatalog.defaultLabel })}
-                  className={[
-                    navButtonBaseClassName,
-                    isActive
-                      ? "font-medium text-foreground hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
-                      : "text-muted-foreground hover:bg-black/[0.03] hover:text-foreground dark:hover:bg-white/[0.04]",
-                  ].join(" ")}
-                >
-                  <Icon className="size-4 shrink-0" />
-                  <span className="min-w-0 truncate">
-                    {t(tabCatalog.titleKey, { defaultValue: tabCatalog.defaultLabel })}
-                  </span>
-                </button>
-              );
-            })}
+        <aside className="sticky top-0 self-start w-[var(--oa-settings-nav-w)] shrink-0 pt-1 max-[1100px]:w-[168px] max-[900px]:w-[152px]">
+          <nav className="space-y-4">
+            <div>
+              <div className="mb-1 px-2.5 text-ui-xs font-medium text-muted-foreground/70">
+                Workspace
+              </div>
+              <div className="space-y-0.5">
+                {workspaceTabKeys.map(renderNavTab)}
+              </div>
+            </div>
+            {capabilityTabKeys.length > 0 ? (
+              <div>
+                <div className="mb-1 px-2.5 text-ui-xs font-medium text-muted-foreground/70">
+                  Capabilities
+                </div>
+                <div className="space-y-0.5">
+                  {capabilityTabKeys.map(renderNavTab)}
+                </div>
+              </div>
+            ) : null}
           </nav>
-          <div className="mt-4">
-            <Button
-              type="button"
-              variant="default"
-              className="w-full justify-center"
-              onClick={handleAskAgent}
-            >
-              Ask Agent
-            </Button>
-          </div>
         </aside>
 
         <section className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -372,7 +352,7 @@ export function GlobalSettings({
             }}
           >
             <div className="mx-auto w-full px-5 sm:px-6" style={{ maxWidth: SETTINGS_CONTENT_WIDTH }}>
-              <h1 className="text-[18px] font-medium tracking-[-0.01em] text-foreground">
+              <h1 className="text-ui-title font-medium tracking-[-0.01em] text-foreground">
                 {currentPageTitle}
               </h1>
             </div>
@@ -471,61 +451,6 @@ export function GlobalSettings({
                             </p>
                           </div>
                         )}
-
-                        <div className="mt-3 border-t border-border/60 pt-3">
-                          {!showRuntimeConfigResetConfirm ? (
-                            <Button
-                              onClick={() => {
-                                setRuntimeConfigResetSuccess(false);
-                                setRuntimeConfigResetError(null);
-                                setShowRuntimeConfigResetConfirm(true);
-                              }}
-                              variant="ghost"
-                              className="justify-start px-0 text-sm text-destructive hover:bg-transparent hover:text-destructive"
-                            >
-                              {t('settings.general.resetRuntimeConfigs')}
-                            </Button>
-                          ) : (
-                            <div className="flex items-center gap-4 max-[560px]:flex-col max-[560px]:items-start">
-                              <div className="flex shrink-0 items-center gap-3">
-                                <Button
-                                  onClick={handleResetRuntimeConfigFiles}
-                                  variant="destructive"
-                                  size="sm"
-                                  disabled={isResettingRuntimeConfigFiles}
-                                >
-                                  {isResettingRuntimeConfigFiles ? t('common.loading') : t("common.confirm")}
-                                </Button>
-                                <Button
-                                  onClick={() => {
-                                    setShowRuntimeConfigResetConfirm(false);
-                                    setRuntimeConfigResetError(null);
-                                  }}
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={isResettingRuntimeConfigFiles}
-                                >
-                                  {t("common.cancel")}
-                                </Button>
-                              </div>
-                              <p className="min-w-0 flex-1 text-sm text-destructive text-pretty">
-                                {t('settings.general.resetRuntimeConfigsConfirmMessage')}
-                              </p>
-                            </div>
-                          )}
-
-                          {runtimeConfigResetSuccess && (
-                            <p className="mt-2 text-sm text-muted-foreground">
-                              {t('settings.general.resetRuntimeConfigsSuccess')}
-                            </p>
-                          )}
-
-                          {runtimeConfigResetError && (
-                            <p className="mt-2 text-sm text-destructive text-pretty">
-                              {runtimeConfigResetError}
-                            </p>
-                          )}
-                        </div>
                       </div>
                     </SettingsSection>
                   </div>
@@ -546,21 +471,10 @@ export function GlobalSettings({
                   />
                 )}
 
-                {activeTab === "tools" && (
-                  <SettingsPane>
-                    <SettingsSection
-                      title={t("settings.tabs.tools")}
-                      contentClassName="px-5 py-5 sm:px-6"
-                    >
-                      <ToolsSectionContent />
-                    </SettingsSection>
-                  </SettingsPane>
-                )}
-
                 {activeTab === "permissions" && (
                   <SettingsPane>
                     <SettingsSection
-                      title="MCP Permissions"
+                      title="Plugin Permissions"
                       sectionId="mcpPermissions"
                     >
                       <McpSettingsSectionContent />
@@ -578,10 +492,7 @@ export function GlobalSettings({
 
                 {activeTab === "browser" && <BrowserSectionContent />}
 
-                {activeTab === "extensions" && <ExtensionsSectionContent />}
-
                 {activeTab === "inbox" && <InboxSectionContent />}
-                {activeTab === "durableThreads" && <DurableThreadsSectionContent />}
 
                 {activeTab === "textToSpeech" && (
                   <SettingsPane>

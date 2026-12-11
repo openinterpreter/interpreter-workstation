@@ -98,14 +98,6 @@ vi.mock('../../hooks/useLayout', () => ({
   useLayoutActions: () => layoutMocks,
 }));
 
-vi.mock('../../contexts/HelpContext', () => ({
-  getFileHelp: () => ({
-    title: 'File',
-    description: 'File',
-    itemType: 'file',
-  }),
-}));
-
 vi.mock('../../lib/react-arborist/context', () => ({
   useNodesContext: () => ({
     drag: { destinationParentId: null },

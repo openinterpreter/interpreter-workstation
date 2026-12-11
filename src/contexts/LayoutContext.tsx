@@ -19,9 +19,11 @@ import {
   createFolderTab,
   createBrowserTab,
   createEmailTab,
+  createInterfaceTab,
   createEmptyAgentTab,
   createSettingsTab,
   createTerminalEditorTab,
+  findInterfaceTabByPath,
 } from '../utils/layoutHelpers';
 import {
   addTabToPane,
@@ -43,7 +45,7 @@ import { appendSidebarPaneTab, insertSidebarPaneTab, removeSidebarPaneTab } from
 import type { AgentModelConfig } from '../../shared/types/model';
 import { saveLayoutState, loadLayoutState, flushLayoutState } from '../utils/layoutPersistence';
 import { getWorkspace, getProfiles } from '../api';
-import type { WorkstationContext, Selection } from '../../shared/types/workstation';
+import type { WorkstationContext, Selection, InterfaceTabContext, ComputerUseTabContext } from '../../shared/types/workstation';
 import {
   browserControl,
   profiles as profilesIpc,
@@ -56,7 +58,6 @@ import {
 } from '@/ipc';
 import type { BrowserControlStatus } from '../../shared/types/browserControl';
 import { useSelectionTracking } from '../hooks/useSelectionTracking';
-import { useWikilinkResolver } from '../hooks/useWikilinkResolver';
 import { useTabOpeners } from '../hooks/useTabOpeners';
 import { useLayoutIpcListeners } from '../hooks/useLayoutIpcListeners';
 import { getAgentActivity, subscribeAgentActivity } from '../stores/agentActivityStore';
@@ -79,6 +80,7 @@ import { syncAgentProfileTabs } from '../utils/syncAgentProfileTabs';
 import { getDefaultModelConfig, profileToModelConfig } from '../../shared/types/profile';
 import { getStoredDefaultReasoningEffort } from '../utils/reasoningPreference';
 import type { PaneTabDragData } from '../utils/paneTabDrag';
+import { dispatchRightPanelTab } from '../components/RightPanel';
 import lodashGet from 'lodash/get';
 import lodashSet from 'lodash/set';
 import cloneDeep from 'lodash/cloneDeep';
@@ -113,8 +115,16 @@ export interface LayoutActions {
   updateBrowserTabLabel(tabId: string, label: string): void;
   openEmail(emailId: string, subject: string, paneId?: string): void;
   openChat(threadId: string, channel: import('../../shared/types/messaging').MessagingChannel, label: string, paneId?: string): void;
+  openComputerUse(artifact: import('../../shared/types/computerUseArtifact').ComputerUseArtifactData): string;
+  openInterface(projectPath: string, label?: string): string;
+  setFullscreenArtifactTabId(tabId: string | null): void;
+  toggleFullscreenArtifact(tabId?: string | null): void;
   openSettings(paneId?: string, section?: string): void;
   toggleSettings(paneId?: string): void;
+  openScheduled(paneId?: string): void;
+  toggleScheduled(paneId?: string): void;
+  openPlugins(paneId?: string): void;
+  togglePlugins(paneId?: string): void;
   openAgentTab(agentTabId: string, label: string, extra?: { terminalAgent?: string; modelConfig?: AgentModelConfig; cwd?: string; workspacePath?: string }, paneId?: string): void;
   morphNewTabToAgent(oldTabId: string, initialMessage: string, modelConfig: AgentModelConfig): void;
   registerSidebarTab(tab: Tab): void;
@@ -228,7 +238,6 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setActiveFilePathSnapshot(getActiveFilePathFromState(state));
   }, [state]);
-  useWikilinkResolver(workspacePath);
 
   // When text selection appears, clear any external selection
   useEffect(() => {
@@ -579,6 +588,47 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   const setLeftSidebarWidth = useCallback((width: number) => updateState(prev => ({ ...prev, leftSidebar: { ...prev.leftSidebar, width } })), [updateState]);
   const setRightSidebarWidth = useCallback((width: number) => updateState(prev => ({ ...prev, rightSidebar: { ...prev.rightSidebar, width } })), [updateState]);
 
+  const setFullscreenArtifactTabId = useCallback((tabId: string | null) => {
+    updateState((prev) => {
+      if (!tabId) {
+        if (!prev.fullscreenArtifactTabId) return prev;
+        return { ...prev, fullscreenArtifactTabId: null };
+      }
+      const targetTab = prev.tabs[tabId];
+      if (!targetTab) return prev;
+      let nextSidebarPane = prev.sidebarPane;
+      if (prev.sidebarPane?.tabIds.includes(tabId) && prev.sidebarPane.activeTabId !== tabId) {
+        nextSidebarPane = { ...prev.sidebarPane, activeTabId: tabId };
+      }
+      return {
+        ...prev,
+        sidebarPane: nextSidebarPane,
+        fullscreenArtifactTabId: tabId,
+      };
+    });
+  }, [updateState]);
+
+  const toggleFullscreenArtifact = useCallback((tabId?: string | null) => {
+    updateState((prev) => {
+      if (prev.fullscreenArtifactTabId && (!tabId || prev.fullscreenArtifactTabId === tabId)) {
+        return { ...prev, fullscreenArtifactTabId: null };
+      }
+      const candidateId = tabId ?? prev.sidebarPane?.activeTabId ?? prev.sidebarPane?.tabIds[0] ?? null;
+      if (!candidateId || !prev.tabs[candidateId]) {
+        return prev;
+      }
+      let nextSidebarPane = prev.sidebarPane;
+      if (prev.sidebarPane?.tabIds.includes(candidateId) && prev.sidebarPane.activeTabId !== candidateId) {
+        nextSidebarPane = { ...prev.sidebarPane, activeTabId: candidateId };
+      }
+      return {
+        ...prev,
+        sidebarPane: nextSidebarPane,
+        fullscreenArtifactTabId: candidateId,
+      };
+    });
+  }, [updateState]);
+
   // Core tab actions
   const closeTab = useCallback((tabId: string) => {
     const tabToClose = stateRef.current.tabs[tabId];
@@ -624,6 +674,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
         tree,
         sidebarPane,
         activePaneId,
+        fullscreenArtifactTabId: prev.fullscreenArtifactTabId === tabId ? null : prev.fullscreenArtifactTabId,
         activeTabRegion: wasSidebarTab
           ? sanitizeActiveTabRegion('sidebar', sidebarPane, prev.rightSidebar.isOpen)
           : sanitizeActiveTabRegion(prev.activeTabRegion, sidebarPane, prev.rightSidebar.isOpen),
@@ -676,6 +727,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
         tree,
         sidebarPane,
         activePaneId,
+        fullscreenArtifactTabId: prev.fullscreenArtifactTabId === tabId ? null : prev.fullscreenArtifactTabId,
         activeTabRegion: wasSidebarTab
           ? sanitizeActiveTabRegion('sidebar', sidebarPane, prev.rightSidebar.isOpen)
           : sanitizeActiveTabRegion(prev.activeTabRegion, sidebarPane, prev.rightSidebar.isOpen),
@@ -794,6 +846,21 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     // Imperatively flip PersistentLayer visibility BEFORE React re-renders.
     // This makes the tab switch appear instant while React reconciles in the background.
     const prev = stateRef.current;
+
+    if (prev.sidebarPane?.tabIds.includes(tabId)) {
+      updateState((curr) => {
+        if (!curr.sidebarPane?.tabIds.includes(tabId)) return curr;
+        return {
+          ...curr,
+          sidebarPane: { ...curr.sidebarPane, activeTabId: tabId },
+          rightSidebar: { ...curr.rightSidebar, isOpen: true },
+          activeTabRegion: 'sidebar',
+        };
+      });
+      dispatchRightPanelTab('viewer');
+      return;
+    }
+
     const pane = findPaneByTabId(prev.tree, tabId);
     if (!pane) return;
     const oldActiveTabId = pane.activeTabId;
@@ -963,7 +1030,8 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   useLayoutIpcListeners({
     stateRef, workspacePath,
     openFile: tabOpeners.openFile, refreshTab: tabOpeners.refreshTab, closeTab, setActiveTab,
-    openNewTab: tabOpeners.openNewTab, openSettings: tabOpeners.openSettings, openAgentSessionTab: tabOpeners.openAgentSessionTab, splitPaneAction,
+    openNewTab: tabOpeners.openNewTab, openSettings: tabOpeners.openSettings, openInterface: tabOpeners.openInterface, openAgentSessionTab: tabOpeners.openAgentSessionTab, splitPaneAction,
+    setFullscreenArtifactTabId,
     openBrowserRef: tabOpeners.openBrowserRef, closeTabByBrowserIdRef: tabOpeners.closeTabByBrowserIdRef,
     toggleLeftSidebar, toggleRightSidebar, setLeftSidebarOpen, setRightSidebarOpen, setLeftSidebarTab, setSidebarActiveTab, setActiveTabRegion,
   });
@@ -1297,15 +1365,34 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     const files: { path: string; isActive: boolean }[] = [];
     const browsers: { browserId: string; title: string; url: string; isActive: boolean }[] = [];
     const emails: { emailId: string; subject: string; isActive: boolean }[] = [];
-    for (const pane of getAllPanes(s.tree)) {
+    const interfaces: InterfaceTabContext[] = [];
+    const computerUse: ComputerUseTabContext[] = [];
+    const collectTabs = (pane: Pane, paneActiveId: string | null) => {
       for (const tabId of pane.tabIds) {
         const tab = s.tabs[tabId];
         if (!tab) continue;
-        const isActive = pane.activeTabId === tabId;
+        const isActive = paneActiveId === tabId || s.fullscreenArtifactTabId === tabId;
         if (tab.type === 'file' && tab.path) files.push({ path: tab.path, isActive });
         else if (tab.type === 'browser' && tab.browserId) browsers.push({ browserId: tab.browserId, title: tab.label, url: tab.url || '', isActive });
         else if (tab.type === 'email' && tab.emailId) emails.push({ emailId: tab.emailId, subject: tab.label, isActive });
+        else if (tab.type === 'interface' && tab.interfaceProjectPath) {
+          interfaces.push({
+            tabId: tab.id,
+            label: tab.label,
+            projectPath: tab.interfaceProjectPath,
+            isActive,
+            isFullscreen: s.fullscreenArtifactTabId === tabId,
+          });
+        } else if (tab.type === 'computer-use') {
+          computerUse.push({ tabId: tab.id, label: tab.label, isActive });
+        }
       }
+    };
+    for (const pane of getAllPanes(s.tree)) {
+      collectTabs(pane, pane.activeTabId);
+    }
+    if (s.sidebarPane) {
+      collectTabs(s.sidebarPane, s.rightSidebar.isOpen ? s.sidebarPane.activeTabId : null);
     }
     const browserStatus = browserControlStatusRef.current;
     for (const connection of browserStatus?.connections ?? []) {
@@ -1319,14 +1406,30 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
         });
       }
     }
+    const fullscreenTab = s.fullscreenArtifactTabId ? s.tabs[s.fullscreenArtifactTabId] : undefined;
     return {
       workspace: workspacePath,
-      tabs: { files, browsers, emails },
+      tabs: { files, browsers, emails, interfaces, computerUse },
       selection: currentSelectionRef.current,
       sidebars: {
         left: { isOpen: s.leftSidebar.isOpen, activeTab: s.leftSidebar.activeTab },
         right: { isOpen: s.rightSidebar.isOpen },
       },
+      rightPanel: {
+        isOpen: s.rightSidebar.isOpen,
+        activeTabId: s.sidebarPane?.activeTabId ?? null,
+        tabCount: s.sidebarPane?.tabIds.length ?? 0,
+      },
+      fullscreenArtifact: fullscreenTab
+        ? {
+            tabId: fullscreenTab.id,
+            type: fullscreenTab.type,
+            label: fullscreenTab.label,
+            ...(fullscreenTab.path ? { path: fullscreenTab.path } : {}),
+            ...(fullscreenTab.url ? { url: fullscreenTab.url } : {}),
+            ...(fullscreenTab.interfaceProjectPath ? { interfaceProjectPath: fullscreenTab.interfaceProjectPath } : {}),
+          }
+        : null,
     };
   }, [workspacePath, currentSelectionRef]);
 
@@ -1340,6 +1443,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       if (tab.url) entry.url = tab.url;
       if (tab.browserId) entry.browser_id = tab.browserId;
       if (tab.emailId) entry.email_id = tab.emailId;
+      if (tab.interfaceProjectPath) entry.interface_project_path = tab.interfaceProjectPath;
       if (tab.agentTabId) entry.agent_tab_id = tab.agentTabId;
       if (tab.terminalAgent) entry.terminal_agent = tab.terminalAgent;
       if (tab.settingsSection) entry.settings_section = tab.settingsSection;
@@ -1352,11 +1456,22 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       }
       return { kind: 'split', direction: node.direction, ratio: node.ratio, children: node.children.map(serializeNode) };
     }
+    const activePane = (s.activePaneId ? findPaneById(s.tree, s.activePaneId) : null) ?? getFirstPane(s.tree);
+    const activeSessionTab = activePane.activeTabId && s.tabs[activePane.activeTabId] && isAgentTab(s.tabs[activePane.activeTabId])
+      ? s.tabs[activePane.activeTabId]
+      : Object.values(s.tabs).find((t) => isAgentTab(t) && findPaneByTabId(s.tree, t.id) != null);
     return {
       tree: serializeNode(s.tree),
       active_pane_id: s.activePaneId,
+      active_session: activeSessionTab ? { tab_id: activeSessionTab.id, label: activeSessionTab.label } : null,
       sidebar_tabs: s.sidebarPane ? s.sidebarPane.tabIds.map(id => s.tabs[id]).filter(Boolean).map(tab => serializeTab(tab, s.sidebarPane?.activeTabId === tab.id)) : [],
       sidebars: { left: { is_open: s.leftSidebar.isOpen, active_tab: s.leftSidebar.activeTab }, right: { is_open: s.rightSidebar.isOpen } },
+      right_panel: {
+        is_open: s.rightSidebar.isOpen,
+        active_tab_id: s.sidebarPane?.activeTabId ?? null,
+        tab_count: s.sidebarPane?.tabIds.length ?? 0,
+      },
+      fullscreen_artifact_tab_id: s.fullscreenArtifactTabId ?? null,
       workspace: workspacePath,
     };
   }, [workspacePath]);
@@ -1380,6 +1495,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
 
     function inferEntryType(entry: any): Tab['type'] | null {
       if (entry.tab_id && s.tabs[entry.tab_id]) return s.tabs[entry.tab_id].type;
+      if (entry.interface_project_path || entry.type === 'interface') return 'interface';
       if (entry.type === 'folder' && entry.path) return 'folder';
       if (entry.path) return 'file';
       if (entry.url) return 'browser';
@@ -1392,6 +1508,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     function describeEntry(entry: any): string {
       if (entry.tab_id && s.tabs[entry.tab_id]) return s.tabs[entry.tab_id].label;
       if (entry.label) return entry.label;
+      if (entry.interface_project_path) return entry.interface_project_path;
       if (entry.path) return entry.path;
       if (entry.url) return entry.url;
       if (entry.email_id) return entry.email_id;
@@ -1422,12 +1539,27 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
         }
 
         // Warn if tab_id was provided but doesn't exist (likely stale reference)
-        if (entry.tab_id && !s.tabs[entry.tab_id] && !entry.path && !entry.url && !entry.email_id && !entry.agent_tab_id && entry.type !== 'settings' && !requestedSettingsSection) {
-          _warnings.push(`Tab ID "${entry.tab_id}" not found in current state — tab was dropped. Provide a "path", "url", or other identifying field as a fallback.`);
+        if (entry.tab_id && !s.tabs[entry.tab_id] && !entry.path && !entry.interface_project_path && !entry.url && !entry.email_id && !entry.agent_tab_id && entry.type !== 'settings' && !requestedSettingsSection) {
+          _warnings.push(`Tab ID "${entry.tab_id}" not found in current state — tab was dropped. Provide a "path", "interface_project_path", "url", or other identifying field as a fallback.`);
           return null;
         }
 
         // Infer type from fields — fields are unambiguous, type is optional
+        if (entry.interface_project_path) {
+          const existingInterface = findInterfaceTabByPath(s.tabs, entry.interface_project_path);
+          if (existingInterface) {
+            const nextInterface = entry.label && entry.label !== existingInterface.label
+              ? { ...existingInterface, label: entry.label }
+              : existingInterface;
+            mentionedTabIds.add(nextInterface.id);
+            newTabs[nextInterface.id] = nextInterface;
+            return nextInterface;
+          }
+          const t = createInterfaceTab(entry.interface_project_path, entry.label);
+          mentionedTabIds.add(t.id);
+          newTabs[t.id] = t;
+          return t;
+        }
         if (entry.type === 'folder' && entry.path) {
           const existingFolderTab = findFolderTabByPath(s.tabs, entry.path);
           if (existingFolderTab) {
@@ -1465,7 +1597,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
 
         // Unresolvable — warn
         const desc = entry.label || JSON.stringify(entry);
-        _warnings.push(`Dropped unresolvable tab entry: ${desc}. Provide a "path" for files, "url" for browsers, "email_id" for emails, "agent_tab_id" for terminals, or "settings_section" for Settings.`);
+        _warnings.push(`Dropped unresolvable tab entry: ${desc}. Provide a "path" for files, "interface_project_path" for interfaces, "url" for browsers, "email_id" for emails, "agent_tab_id" for terminals, or "settings_section" for Settings.`);
         return null;
       } catch (err) {
         const desc = entry.label || entry.url || entry.path || JSON.stringify(entry);
@@ -1516,14 +1648,14 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       for (const entry of desired.sidebar_tabs) {
         const inferredType = inferEntryType(entry);
         if (inferredType && !SIDEBAR_TAB_TYPES.has(inferredType)) {
-          _warnings.push(`Cannot move "${describeEntry(entry)}" (type: ${inferredType}) to sidebar — only agent and terminal tabs are allowed in the sidebar. Leave non-agent tabs in the main tree.`);
+          _warnings.push(`Cannot move "${describeEntry(entry)}" (type: ${inferredType}) to right panel — that tab type stays in the center workspace.`);
           continue;
         }
 
         const t = resolveTab(entry);
         if (t) {
           if (!SIDEBAR_TAB_TYPES.has(t.type)) {
-            _warnings.push(`Cannot move "${t.label}" (type: ${t.type}) to sidebar — only agent and terminal tabs are allowed in the sidebar. Leave non-agent tabs in the main tree.`);
+            _warnings.push(`Cannot move "${t.label}" (type: ${t.type}) to right panel — that tab type stays in the center workspace.`);
             continue;
           }
           if (!sTabIds.includes(t.id)) {
@@ -1623,8 +1755,25 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     let newActivePaneId = desired.active_pane_id || s.activePaneId;
     if (!getAllPanes(newTree).some(p => p.id === newActivePaneId)) newActivePaneId = getFirstPane(newTree).id;
 
-    const newState: LayoutState = { ...s, tree: newTree, tabs: { ...newTabs }, activePaneId: newActivePaneId, sidebarPane: newSidebarPane, leftSidebar: newLeft, rightSidebar: newRight };
-    for (const id of placedTabIds) { if (!newState.tabs[id] && s.tabs[id]) newState.tabs[id] = s.tabs[id]; }
+    let nextFullscreenArtifactTabId: string | null = s.fullscreenArtifactTabId ?? null;
+    if (desired.fullscreen_artifact_tab_id === null || desired.fullscreen_artifact_tab_id === false) {
+      nextFullscreenArtifactTabId = null;
+    } else if (typeof desired.fullscreen_artifact_tab_id === 'string' && desired.fullscreen_artifact_tab_id.trim()) {
+      const requestedFullscreenId = desired.fullscreen_artifact_tab_id.trim();
+      if (newTabs[requestedFullscreenId] || s.tabs[requestedFullscreenId]) {
+        nextFullscreenArtifactTabId = requestedFullscreenId;
+      } else {
+        _warnings.push(`Fullscreen artifact tab "${requestedFullscreenId}" was not found in layout.`);
+      }
+    }
+
+    const mergedTabs: Record<string, Tab> = { ...newTabs };
+    for (const id of placedTabIds) { if (!mergedTabs[id] && s.tabs[id]) mergedTabs[id] = s.tabs[id]; }
+    if (nextFullscreenArtifactTabId && !mergedTabs[nextFullscreenArtifactTabId]) {
+      nextFullscreenArtifactTabId = null;
+    }
+
+    const newState: LayoutState = { ...s, tree: newTree, tabs: mergedTabs, activePaneId: newActivePaneId, sidebarPane: newSidebarPane, leftSidebar: newLeft, rightSidebar: newRight, fullscreenArtifactTabId: nextFullscreenArtifactTabId };
 
     const oldSidebarIds = new Set(s.sidebarPane?.tabIds || []);
     const newSidebarIds = new Set(newSidebarPane?.tabIds || []);
@@ -1643,8 +1792,12 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     (window as any).__layoutContext = {
       getState, openFile: tabOpeners.openFile, refreshTab: tabOpeners.refreshTab, closeTab, setActiveTab, moveTab,
       splitPaneAction, setActivePaneId, setActiveTabRegion, updateSplitRatioAction, handleTabDrop,
-      openNewTab: tabOpeners.openNewTab, openSeededAgentTab: tabOpeners.openSeededAgentTab, openFolder: tabOpeners.openFolder, openBrowser: tabOpeners.openBrowser, updateBrowserTabLabel: tabOpeners.updateBrowserTabLabel, openEmail: tabOpeners.openEmail, openChat: tabOpeners.openChat,
-      openSettings: tabOpeners.openSettings, toggleSettings: tabOpeners.toggleSettings, openAgentTab: tabOpeners.openAgentTab,
+      openNewTab: tabOpeners.openNewTab, openSeededAgentTab: tabOpeners.openSeededAgentTab, openFolder: tabOpeners.openFolder, openBrowser: tabOpeners.openBrowser, updateBrowserTabLabel: tabOpeners.updateBrowserTabLabel, openEmail: tabOpeners.openEmail, openChat: tabOpeners.openChat, openComputerUse: tabOpeners.openComputerUse, openInterface: tabOpeners.openInterface,
+      setFullscreenArtifactTabId, toggleFullscreenArtifact,
+      openSettings: tabOpeners.openSettings, toggleSettings: tabOpeners.toggleSettings,
+      openScheduled: tabOpeners.openScheduled, toggleScheduled: tabOpeners.toggleScheduled,
+      openPlugins: tabOpeners.openPlugins, togglePlugins: tabOpeners.togglePlugins,
+      openAgentTab: tabOpeners.openAgentTab,
       detachTabToNewWindow, transferTabOut,
       toggleLeftSidebar, toggleRightSidebar, setLeftSidebarOpen, setRightSidebarOpen, setLeftSidebarTab, setLeftSidebarWidth, setRightSidebarWidth,
       moveSidebarTab, unpinSidebarTab,
@@ -1673,8 +1826,12 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     toggleLeftSidebar, toggleRightSidebar, setLeftSidebarOpen, setRightSidebarOpen, setLeftSidebarTab, setLeftSidebarWidth, setRightSidebarWidth,
     openFile: tabOpeners.openFile, openFolder: tabOpeners.openFolder, refreshTab: tabOpeners.refreshTab, closeTab, setActiveTab, moveTab, updateTabPath, updateTabLabel,
     splitPaneAction, setActivePaneId, setActiveTabRegion, updateSplitRatioAction,
-    openNewTab: tabOpeners.openNewTab, openSeededAgentTab: tabOpeners.openSeededAgentTab, openBrowser: tabOpeners.openBrowser, updateBrowserTabLabel: tabOpeners.updateBrowserTabLabel, openEmail: tabOpeners.openEmail, openChat: tabOpeners.openChat,
-    openSettings: tabOpeners.openSettings, toggleSettings: tabOpeners.toggleSettings, openAgentTab: tabOpeners.openAgentTab,
+    openNewTab: tabOpeners.openNewTab, openSeededAgentTab: tabOpeners.openSeededAgentTab, openBrowser: tabOpeners.openBrowser, updateBrowserTabLabel: tabOpeners.updateBrowserTabLabel, openEmail: tabOpeners.openEmail, openChat: tabOpeners.openChat, openComputerUse: tabOpeners.openComputerUse, openInterface: tabOpeners.openInterface,
+    setFullscreenArtifactTabId, toggleFullscreenArtifact,
+    openSettings: tabOpeners.openSettings, toggleSettings: tabOpeners.toggleSettings,
+    openScheduled: tabOpeners.openScheduled, toggleScheduled: tabOpeners.toggleScheduled,
+    openPlugins: tabOpeners.openPlugins, togglePlugins: tabOpeners.togglePlugins,
+    openAgentTab: tabOpeners.openAgentTab,
     detachTabToNewWindow,
     morphNewTabToAgent: tabOpeners.morphNewTabToAgent,
     registerSidebarTab, unregisterSidebarTab, setSidebarActiveTab, updateSidebarTabLabel, updateTabModelConfig, updateTab, moveTabToSidebar, moveSidebarTab, unpinSidebarTab,
@@ -1684,8 +1841,12 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     toggleLeftSidebar, toggleRightSidebar, setLeftSidebarOpen, setRightSidebarOpen, setLeftSidebarTab, setLeftSidebarWidth, setRightSidebarWidth,
     tabOpeners.openFile, tabOpeners.openFolder, tabOpeners.refreshTab, closeTab, setActiveTab, moveTab, updateTabPath, updateTabLabel,
     splitPaneAction, setActivePaneId, setActiveTabRegion, updateSplitRatioAction,
-    tabOpeners.openNewTab, tabOpeners.openSeededAgentTab, tabOpeners.openBrowser, tabOpeners.updateBrowserTabLabel, tabOpeners.openEmail, tabOpeners.openChat,
-    tabOpeners.openSettings, tabOpeners.toggleSettings, tabOpeners.openAgentTab,
+    tabOpeners.openNewTab, tabOpeners.openSeededAgentTab, tabOpeners.openBrowser, tabOpeners.updateBrowserTabLabel, tabOpeners.openEmail, tabOpeners.openChat, tabOpeners.openComputerUse, tabOpeners.openInterface,
+    setFullscreenArtifactTabId, toggleFullscreenArtifact,
+    tabOpeners.openSettings, tabOpeners.toggleSettings,
+    tabOpeners.openScheduled, tabOpeners.toggleScheduled,
+    tabOpeners.openPlugins, tabOpeners.togglePlugins,
+    tabOpeners.openAgentTab,
     detachTabToNewWindow,
     tabOpeners.morphNewTabToAgent,
     registerSidebarTab, unregisterSidebarTab, setSidebarActiveTab, updateSidebarTabLabel, updateTabModelConfig, updateTab, moveTabToSidebar, moveSidebarTab, unpinSidebarTab,

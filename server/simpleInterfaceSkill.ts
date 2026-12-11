@@ -172,8 +172,7 @@ visual change to the interface is an audible voice reply.
 - If a file is displayed, prove that the canonical Workstation surface is
   actually mounted; for editable types such as Markdown, make an edit and prove
   it reaches disk.
-- Use the app's visual inspection/computer-use capability after compiling. Do
-  not declare a design complete from source alone.
+- Inspect the rendered result via headless Playwright or HTTP verification against the promoted local runtime URL at realistic viewport sizes before calling it done. Do not use desktop Computer Use (\`builtin-cua-driver\`) on Interpreter's own window to inspect the interface.
 - When replacing a file in \`public/\`, verify that the live interface actually
   displays the new bytes. A successful build alone does not prove a same-URL
   image or video changed in the current window.

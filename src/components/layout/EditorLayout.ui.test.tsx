@@ -137,18 +137,21 @@ describe('shouldHideSingleAgentTabBar', () => {
     })).toBe(true);
   });
 
-  test('keeps the tab bar when there are multiple tabs', () => {
+  test('keeps the tab bar for non-agent active tabs or split panes in helper', () => {
     expect(shouldHideSingleAgentTabBar({
-      pane: pane(['agent-one', 'file-one']),
+      pane: {
+        kind: 'pane',
+        id: 'pane-one',
+        tabIds: ['agent-one', 'file-one'],
+        activeTabId: 'file-one',
+      },
       tabs: {
         'agent-one': agentTab('agent-one'),
         'file-one': fileTab('file-one'),
       },
       isSinglePane: true,
     })).toBe(false);
-  });
 
-  test('keeps the tab bar for a single non-agent tab or split pane', () => {
     expect(shouldHideSingleAgentTabBar({
       pane: pane(['file-one']),
       tabs: { 'file-one': fileTab('file-one') },
@@ -160,6 +163,21 @@ describe('shouldHideSingleAgentTabBar', () => {
       tabs: { 'agent-one': agentTab('agent-one') },
       isSinglePane: false,
     })).toBe(false);
+  });
+
+  test('omits the pane tab bar in local Advanced mode even with multiple agent tabs', async () => {
+    const agentOne = agentTab('agent-one', 'thread-1');
+    const agentTwo = agentTab('agent-two', 'thread-2');
+    layoutMocks.state = layoutStateFor([agentOne.id, agentTwo.id], {
+      [agentOne.id]: agentOne,
+      [agentTwo.id]: agentTwo,
+    });
+    const { EditorLayout } = await import('./EditorLayout');
+
+    render(<EditorLayout />);
+
+    expect(screen.getByTestId('mock-pane-view')).toBeVisible();
+    expect(screen.queryByTestId('pane-tab-bar-pane-one')).not.toBeInTheDocument();
   });
 
   test('omits the pane tab bar in the single-agent editor shell', async () => {

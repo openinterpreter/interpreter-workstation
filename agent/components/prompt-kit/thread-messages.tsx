@@ -774,7 +774,7 @@ export function UserMessageBubble({
             borderRadius: 'var(--oa-radius-18)',
             padding: '0.5rem 1rem',
             boxShadow:
-              'var(--oa-shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.04))',
+              'var(--oa-shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.04))',
             ...bubbleWidthStyle,
           }}
         >

@@ -855,6 +855,33 @@ export class WakeSources {
       ? { ...source, ...scheduleDefinitionMetadata(source) } : source), commandOutput: WAKE_COMMAND_OUTPUT };
   }
 
+  /** Global schedule inventory across all threads, active first then sorted by nextAt. */
+  listAllSchedules(options?: { includeCancelled?: boolean }) {
+    const includeCancelled = options?.includeCancelled === true;
+    const statusPriority = (source: WakeSource): number => {
+      if (source.status === 'running') return 0;
+      if (source.status === 'waiting' && !source.paused) return 1;
+      if (source.paused) return 2;
+      if (source.status === 'error') return 3;
+      if (source.status === 'delivered') return 4;
+      return 5;
+    };
+    return structuredClone(
+      this.state.sources.filter(
+        source => source.kind === 'schedule' && (includeCancelled || source.status !== 'cancelled'),
+      ),
+    )
+      .sort((a, b) => {
+        const rank = statusPriority(a) - statusPriority(b);
+        if (rank !== 0) return rank;
+        const aNext = a.nextAt ? Date.parse(a.nextAt) : Number.MAX_SAFE_INTEGER;
+        const bNext = b.nextAt ? Date.parse(b.nextAt) : Number.MAX_SAFE_INTEGER;
+        if (aNext !== bNext) return aNext - bNext;
+        return b.sequence - a.sequence;
+      })
+      .map(source => ({ ...source, ...scheduleDefinitionMetadata(source) }));
+  }
+
   /** A copy of one event, or undefined. */
   find(threadId: string, sourceId: string, eventId: string): WakeEvent | undefined {
     const event = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId &&

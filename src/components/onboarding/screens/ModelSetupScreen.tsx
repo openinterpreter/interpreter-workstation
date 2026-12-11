@@ -291,9 +291,9 @@ function ModelPackCard({
         }
         onAction();
       }}
-      variant="outline"
+      variant="default"
       size="sm"
-      className="w-full rounded-full border-black bg-black text-white hover:border-black hover:bg-black hover:text-white dark:border-white dark:bg-white dark:text-black dark:hover:border-white dark:hover:bg-white dark:hover:text-black"
+      className="w-full rounded-full"
       style={{ maxWidth: vertical ? '100%' : MODEL_CARD_ACTION_WIDTH }}
       disabled={actionDisabled}
     >
@@ -1662,7 +1662,7 @@ export function ModelSetupScreen({
                   size="sm"
                   onClick={() => void handleAddCustomModel()}
                   disabled={actionsLocked}
-                  className="rounded-full border-black bg-black text-white hover:border-black hover:bg-black hover:text-white dark:border-white dark:bg-white dark:text-black dark:hover:border-white dark:hover:bg-white dark:hover:text-black"
+                  className="rounded-full"
                 >
                   {t('onboarding.modelSetup.addCustomModel')}
                 </Button>

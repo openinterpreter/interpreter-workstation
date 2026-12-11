@@ -1,7 +1,6 @@
 import type { LayoutState } from '../../shared/types/layout';
 import type { FileThumbnailData } from '../../shared/types/fileThumbnail';
 import type { RunnableProjectMetadata } from '../../shared/types/projectRunner';
-import type { VaultNoteContext, VaultSearchResult, VaultSnapshot } from '../../shared/types/vault';
 import type { WindowFullscreenChangedEvent } from '../../electron/ipc/registry';
 import type { Profile, ProfileSetupStatus } from '../../shared/types/profile';
 import { profileToModelConfig } from '../../shared/types/profile';
@@ -201,23 +200,6 @@ const MARKETING_DEMO_CODEX_STATUS: CodexStatus = {
   installed: false,
   loggedIn: false,
 };
-const MARKETING_DEMO_EMPTY_VAULT_SNAPSHOT: VaultSnapshot = {
-  workspacePath: DEMO_WORKSPACE_ROOT,
-  builtAt: MARKETING_DEMO_VAULT_BUILT_AT,
-  noteCount: 0,
-  tagCount: 0,
-  notes: [],
-};
-const MARKETING_DEMO_EMPTY_VAULT_CONTEXT: VaultNoteContext = {
-  workspacePath: DEMO_WORKSPACE_ROOT,
-  builtAt: MARKETING_DEMO_VAULT_BUILT_AT,
-  noteCount: 0,
-  tagCount: 0,
-  note: null,
-};
-const MARKETING_DEMO_EMPTY_VAULT_SEARCH_RESULTS: { results: VaultSearchResult[] } = {
-  results: [],
-};
 const MARKETING_DEMO_DISCOVERED_MCPS: MarketingDemoDiscoveredMcp[] = [
   {
     id: 'github',
@@ -258,18 +240,6 @@ const MARKETING_DEMO_DEEP_SCAN_MCPS: MarketingDemoDiscoveredMcp[] = [
     args: ['-y', '@modelcontextprotocol/server-postgres'],
   },
 ];
-const MARKETING_DEMO_DETECTED_NOTE_WORKSPACES = [
-  {
-    path: '/Users/demo/Research Vault',
-    name: 'Research Vault',
-    source: 'obsidian',
-  },
-  {
-    path: '/Users/demo/Product Notes',
-    name: 'Product Notes',
-    source: 'foam',
-  },
-] as const;
 
 const viteEnv = (import.meta as ImportMeta & {
   env?: Record<string, string | boolean | undefined>;
@@ -349,10 +319,6 @@ export function getMarketingDemoUseCaseId(): MarketingDemoUseCaseId {
 
 export function getMarketingDemoAutoplayPromptId(): string | null {
   return getSearchParams().get(DEMO_AUTOPLAY_PROMPT_PARAM);
-}
-
-export function getMarketingDemoDetectedNoteWorkspaces() {
-  return MARKETING_DEMO_DETECTED_NOTE_WORKSPACES.map((workspace) => ({ ...workspace }));
 }
 
 export function getMarketingDemoWorkspacePath(): string {
@@ -1043,9 +1009,9 @@ function ensureMarketingDemoWikiBase(): {
 ## Ingest checklist
 
 1. Capture the source thesis in one sentence.
-2. Update [[wiki/index]] and [[wiki/log]].
+2. Update wiki/index.md and wiki/log.md.
 3. Revise at least one concept page and one company or research page.
-4. Add explicit wikilinks to the surrounding pages.
+4. Add explicit markdown links to the surrounding pages.
 
 ## Query rule
 
@@ -1060,19 +1026,19 @@ When a question leads to a durable conclusion, file it into the wiki instead of 
 ## Paper ingest
 
 1. Read the abstract, intro, and conclusion.
-2. Update [[wiki/research/pi0]] or the relevant research page.
-3. Revise [[wiki/concepts/vision-language-action-models]] and [[wiki/concepts/data-flywheel]] if the source changes the argument.
+2. Update wiki/research/pi0.md or the relevant research page.
+3. Revise wiki/concepts/vision-language-action-models.md and wiki/concepts/data-flywheel.md if the source changes the argument.
 4. Update the relevant company page if the paper materially changes the market map.
 
 ## Company ingest
 
 1. Capture the product wedge, the data story, and the embodiment story.
-2. Update [[wiki/companies/company-map]].
-3. Add new risks or open questions to [[wiki/questions/open-questions]].
+2. Update wiki/companies/company-map.md.
+3. Add new risks or open questions to wiki/questions/open-questions.md.
 
 ## Lint
 
-- find broken or weak wikilinks
+- find broken or weak links
 - collapse duplicated theses
 - surface contradictions across company pages
 - keep the market map honest
@@ -1085,9 +1051,9 @@ When a question leads to a durable conclusion, file it into the wiki instead of 
 
 ## Current read
 
-- [[wiki/companies/physical-intelligence]] feels strongest on foundation-model framing.
-- [[wiki/companies/skild-ai]] feels strongest on the general robot brain narrative.
-- [[wiki/companies/figure]] feels strongest on deployment visibility and operational ambition.
+- Physical Intelligence feels strongest on foundation-model framing.
+- Skild AI feels strongest on the general robot brain narrative.
+- Figure feels strongest on deployment visibility and operational ambition.
 
 ## What to watch
 
@@ -2718,13 +2684,6 @@ export const marketingDemoFilesIpc = {
       marketingDemoFilesRefreshedListeners,
       callback as (event: { filePath: string }) => void,
     ),
-};
-
-export const marketingDemoVaultIpc = {
-  getSnapshot: async () => structuredClone(MARKETING_DEMO_EMPTY_VAULT_SNAPSHOT),
-  getNoteContext: async () => structuredClone(MARKETING_DEMO_EMPTY_VAULT_CONTEXT),
-  getTags: async () => ({ tags: [] }),
-  searchNotes: async () => structuredClone(MARKETING_DEMO_EMPTY_VAULT_SEARCH_RESULTS),
 };
 
 export const marketingDemoPdfIpc = {

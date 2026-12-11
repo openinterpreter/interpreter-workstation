@@ -28,10 +28,15 @@ import {
 } from "../handlers/simpleProjectRuntime";
 import {
   createSimpleProject,
+  createWorkspaceInterfaceProject,
   getActiveSimpleProject,
   listSimpleProjects,
+  listWorkspaceInterfaceProjects,
   openSimpleProject,
+  resolveSimpleProjectByPath,
 } from "../simpleProjects";
+import { getCurrentWorkspace } from "../utils/workspace";
+import path from "node:path";
 import {
   clearSimplePresentation,
   readSimplePresentation,
@@ -121,10 +126,15 @@ async function forRenderer(req: Request, status: SimpleAppStatus): Promise<Simpl
   return { ...status, runtimeUrl: withSimplePreviewTicket(runtimeUrl, ticket) };
 }
 
+function optionalProjectPath(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
 router.get("/", async (req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store");
-    res.json(await forRenderer(req, await readSimpleProjectAppStatus()));
+    const explicitProjectPath = optionalProjectPath(req.query.projectPath);
+    res.json(await forRenderer(req, await readSimpleProjectAppStatus(explicitProjectPath)));
   } catch (error) {
     const { status } = errorResponse(error);
     res.status(status).json({ error: 'The interface project could not be checked.', problemKind: classifySimpleProjectStartError(error) });
@@ -134,12 +144,50 @@ router.get("/", async (req, res) => {
 router.post("/promote", async (req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store");
+    const explicitProjectPath = optionalProjectPath(req.body?.projectPath ?? req.query.projectPath);
     // The project server calls back over loopback regardless of how this
     // request reached the sidecar.
-    res.json(await forRenderer(req, await promoteSimpleProjectApp(getServerLocalOrigin())));
+    res.json(await forRenderer(req, await promoteSimpleProjectApp(getServerLocalOrigin(), explicitProjectPath)));
   } catch (error) {
     const { status } = errorResponse(error);
     res.status(status).json({ error: 'The interface project could not be started.', problemKind: classifySimpleProjectStartError(error) });
+  }
+});
+
+router.get("/workspace-interfaces", (req, res) => {
+  try {
+    res.setHeader("Cache-Control", "no-store");
+    const workspace = optionalProjectPath(req.query.workspacePath) ?? getCurrentWorkspace();
+    if (!workspace) {
+      return res.json({ interfaces: [] });
+    }
+    return res.json({ interfaces: listWorkspaceInterfaceProjects(workspace) });
+  } catch (error) {
+    const { status, message } = errorResponse(error);
+    return res.status(status).json({ error: message });
+  }
+});
+
+router.post("/workspace-interfaces/new", async (req, res) => {
+  try {
+    res.setHeader("Cache-Control", "no-store");
+    const workspace = optionalProjectPath(req.body?.workspacePath) ?? getCurrentWorkspace();
+    if (!workspace) {
+      return res.status(400).json({ error: "No active workspace folder selected." });
+    }
+    const name = typeof req.body?.name === "string" ? req.body.name : undefined;
+    const project = await createWorkspaceInterfaceProject(workspace, name);
+    resolveSimpleProjectByPath(project.path);
+    return res.status(201).json({
+      project,
+      appFile: path.join(project.path, "src", "App.jsx"),
+      stylesFile: path.join(project.path, "src", "styles.css"),
+      skillFile: path.join(project.path, ".interpreter", "skills", "interface-design", "SKILL.md"),
+      agentsFile: path.join(project.path, "AGENTS.md"),
+    });
+  } catch (error) {
+    const { status, message } = errorResponse(error);
+    return res.status(status).json({ error: message });
   }
 });
 
@@ -410,10 +458,10 @@ router.get("/app/bridge.js", (_req, res) => {
   })();`);
 });
 
-router.get("/app/state", async (_req, res) => {
+router.get("/app/state", async (req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store");
-    res.json(await readSimpleAppState());
+    res.json(await readSimpleAppState(optionalProjectPath(req.query.projectPath)));
   } catch (error) {
     const { status, message } = errorResponse(error);
     res.status(status).json({ error: message });
@@ -422,7 +470,11 @@ router.get("/app/state", async (_req, res) => {
 
 router.post("/app/state", async (req, res) => {
   try {
-    res.json(await writeSimpleAppState(req.body));
+    const explicitProjectPath = optionalProjectPath(req.query.projectPath ?? req.body?.__projectPath);
+    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) && "__projectPath" in req.body
+      ? (({ __projectPath: _unused, ...rest }) => rest)(req.body as Record<string, unknown>)
+      : req.body;
+    res.json(await writeSimpleAppState(body, explicitProjectPath));
   } catch (error) {
     const { status, message } = errorResponse(error);
     res.status(status).json({ error: message });
@@ -431,17 +483,21 @@ router.post("/app/state", async (req, res) => {
 
 router.post("/app/state/update", async (req, res) => {
   try {
-    res.json(await updateSimpleAppState(req.body?.key, req.body?.value));
+    res.json(await updateSimpleAppState(
+      req.body?.key,
+      req.body?.value,
+      optionalProjectPath(req.body?.projectPath ?? req.query.projectPath),
+    ));
   } catch (error) {
     const { status, message } = errorResponse(error);
     res.status(status).json({ error: message });
   }
 });
 
-router.get("/app/ui-state", async (_req, res) => {
+router.get("/app/ui-state", async (req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store");
-    res.json(await readSimpleAppUiState());
+    res.json(await readSimpleAppUiState(optionalProjectPath(req.query.projectPath)));
   } catch (error) {
     const { status, message } = errorResponse(error);
     res.status(status).json({ error: message });
@@ -450,7 +506,11 @@ router.get("/app/ui-state", async (_req, res) => {
 
 router.post("/app/ui-state", async (req, res) => {
   try {
-    res.json(await writeSimpleAppUiState(req.body));
+    const explicitProjectPath = optionalProjectPath(req.query.projectPath ?? req.body?.__projectPath);
+    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) && "__projectPath" in req.body
+      ? (({ __projectPath: _unused, ...rest }) => rest)(req.body as Record<string, unknown>)
+      : req.body;
+    res.json(await writeSimpleAppUiState(body, explicitProjectPath));
   } catch (error) {
     const { status, message } = errorResponse(error);
     res.status(status).json({ error: message });
@@ -460,7 +520,10 @@ router.post("/app/ui-state", async (req, res) => {
 router.post("/app/resolve-path", async (req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store");
-    res.json(await resolveSimpleAppFile(req.body?.path));
+    res.json(await resolveSimpleAppFile(
+      req.body?.path,
+      optionalProjectPath(req.body?.projectPath ?? req.query.projectPath),
+    ));
   } catch (error) {
     const { status, message } = errorResponse(error);
     res.status(status).json({ error: message });
@@ -469,7 +532,10 @@ router.post("/app/resolve-path", async (req, res) => {
 
 router.post("/app/runtime-error", async (req, res) => {
   try {
-    res.json(await recordSimpleAppRuntimeError(req.body?.message));
+    res.json(await recordSimpleAppRuntimeError(
+      req.body?.message,
+      optionalProjectPath(req.body?.projectPath ?? req.query.projectPath),
+    ));
   } catch (error) {
     const { status, message } = errorResponse(error);
     res.status(status).json({ error: message });

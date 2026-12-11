@@ -3,7 +3,6 @@ const EXCLUDED_PARENT_TYPES = new Set([
   'linkReference',
   'fileLink',
   'skillLink',
-  'wikilink',
   'inlineCode',
   'code',
   'pastedContent',

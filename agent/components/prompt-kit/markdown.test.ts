@@ -4,7 +4,6 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { Markdown } from './markdown';
-import { clearFileCache, setFileCache } from '../../../src/stores/fileStore';
 
 describe('agent markdown file mentions', () => {
   test('renders serialized pasted-content blocks as chips instead of placeholder text', () => {
@@ -66,35 +65,6 @@ describe('agent markdown file mentions', () => {
     assert.match(html, /data-path=\"\/tmp\/README\.md\"/);
     assert.match(html, />README<\/span>/);
     assert.doesNotMatch(html, />README\.md<\/span>/);
-  });
-
-  test('renders wikilinks with the same normalized note label and heading suffix as file mentions', () => {
-    const globalObject = globalThis as any;
-    const previousWindow = globalObject.window;
-
-    try {
-      globalObject.window = previousWindow ?? new EventTarget();
-      globalObject.window.__layoutContext = { workspacePath: '/workspace' };
-      setFileCache([
-        {
-          path: '/workspace/wiki/README.md',
-          name: 'README.md',
-          type: 'file',
-        },
-      ]);
-
-      const html = renderToStaticMarkup(
-        React.createElement(Markdown, null, 'See [[wiki/README.md#intro]] now.'),
-      );
-
-      assert.match(html, /data-path=\"\/workspace\/wiki\/README\.md\"/);
-      assert.match(html, />README<\/span>/);
-      assert.match(html, /#intro/);
-      assert.doesNotMatch(html, />README\.md#intro<\/span>/);
-    } finally {
-      clearFileCache();
-      globalObject.window = previousWindow;
-    }
   });
 
   test('renders file-first bullet lists with details as a rich file list', () => {

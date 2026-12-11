@@ -17,7 +17,6 @@ import { cn } from '@/lib/utils';
 import { RUN_AGENT_SEARCH_BUTTON_ID, SEARCH_COMPUTER_BUTTON_ID } from '../../shared/element-ids';
 import { Button } from './ui/button';
 import { shouldOfferExplorerAgentSearch } from '../utils/explorerAgentSearch';
-import type { VaultSearchResult } from '../../shared/types/vault';
 import type { LocaleKey } from '../i18n';
 
 export interface SystemSearchResult {
@@ -38,9 +37,6 @@ export interface FileSearchResultsProps {
   emptyActionLabel?: string;
   emptyActionDescription?: string;
   onEmptyAction?: (query: string) => void;
-  noteMatches?: VaultSearchResult[];
-  noteSearchLoading?: boolean;
-  onSelectNoteMatch?: (match: VaultSearchResult) => void;
   contentMatches?: WorkspaceContentMatch[];
   contentSearchLoading?: boolean;
   onSelectContentMatch?: (match: WorkspaceContentMatch) => void;
@@ -72,9 +68,6 @@ export const FileSearchResults = forwardRef<FileSearchResultsRef, FileSearchResu
     emptyActionLabel,
     emptyActionDescription,
     onEmptyAction,
-    noteMatches = [],
-    noteSearchLoading = false,
-    onSelectNoteMatch,
     contentMatches = [],
     contentSearchLoading = false,
     onSelectContentMatch,
@@ -93,17 +86,13 @@ export const FileSearchResults = forwardRef<FileSearchResultsRef, FileSearchResu
     const [systemResults, setSystemResults] = useState<SystemSearchResult[]>([]);
     const [hasSearchedSystem, setHasSearchedSystem] = useState(false);
     const trimmedQuery = query.trim();
-    const noteMatchPaths = new Set(noteMatches.map((match) => match.path));
-    const dedupedItems = filteredItems.filter((item) => item.type !== 'file' || !item.path || !noteMatchPaths.has(item.path));
-    const noteMatchesCount = noteMatches.length;
     const contentMatchesCount = contentMatches.length;
-    const totalResultCount = noteMatchesCount + dedupedItems.length + contentMatchesCount + systemResults.length;
+    const totalResultCount = filteredItems.length + contentMatchesCount + systemResults.length;
     const showEmptyAction = Boolean(emptyActionLabel && onEmptyAction && shouldOfferExplorerAgentSearch(trimmedQuery, totalResultCount));
     const actionIndex = showEmptyAction ? totalResultCount : -1;
     const selectableCount = totalResultCount + (showEmptyAction ? 1 : 0);
-    const fileItemsStartIndex = noteMatchesCount;
-    const contentMatchesStartIndex = noteMatchesCount + dedupedItems.length;
-    const systemResultsStartIndex = noteMatchesCount + dedupedItems.length + contentMatchesCount;
+    const contentMatchesStartIndex = filteredItems.length;
+    const systemResultsStartIndex = filteredItems.length + contentMatchesCount;
 
     // Reset selection and system search when query changes
     useEffect(() => {
@@ -150,11 +139,11 @@ export const FileSearchResults = forwardRef<FileSearchResultsRef, FileSearchResu
     }, [selectedIndex]);
 
     const selectItem = useCallback((index: number) => {
-      const item = dedupedItems[index];
+      const item = filteredItems[index];
       if (item) {
         onSelect(item);
       }
-    }, [dedupedItems, onSelect]);
+    }, [filteredItems, onSelect]);
 
     const handleEmptyAction = useCallback(() => {
       if (!onEmptyAction || !trimmedQuery) {
@@ -193,17 +182,8 @@ export const FileSearchResults = forwardRef<FileSearchResultsRef, FileSearchResu
         }
 
         event.preventDefault();
-        if (selectedIndex < noteMatchesCount) {
-          const noteMatch = noteMatches[selectedIndex];
-          if (noteMatch && onSelectNoteMatch) {
-            onSelectNoteMatch(noteMatch);
-            return true;
-          }
-          return true;
-        }
-
-        if (selectedIndex >= fileItemsStartIndex && selectedIndex < contentMatchesStartIndex) {
-          selectItem(selectedIndex - fileItemsStartIndex);
+        if (selectedIndex < contentMatchesStartIndex) {
+          selectItem(selectedIndex);
           return true;
         }
 
@@ -223,18 +203,18 @@ export const FileSearchResults = forwardRef<FileSearchResultsRef, FileSearchResu
       }
 
       return false;
-    }, [actionIndex, contentMatches, contentMatchesStartIndex, contentMatchesCount, dedupedItems.length, fileItemsStartIndex, handleEmptyAction, handleSystemResultSelect, noteMatches, noteMatchesCount, onSelectContentMatch, onSelectNoteMatch, selectableCount, selectedIndex, selectItem, showEmptyAction, systemResults, systemResultsStartIndex]);
+    }, [actionIndex, contentMatches, contentMatchesStartIndex, contentMatchesCount, handleEmptyAction, handleSystemResultSelect, onSelectContentMatch, selectableCount, selectedIndex, selectItem, showEmptyAction, systemResults, systemResultsStartIndex]);
 
     useImperativeHandle(ref, () => ({
       onKeyDown: handleKeyDown,
       getSelectedItem: () => (
-        selectedIndex >= fileItemsStartIndex && selectedIndex < contentMatchesStartIndex
-          ? dedupedItems[selectedIndex - fileItemsStartIndex] || null
+        selectedIndex < contentMatchesStartIndex
+          ? filteredItems[selectedIndex] || null
           : null
       ),
-    }), [contentMatchesStartIndex, dedupedItems, fileItemsStartIndex, handleKeyDown, selectedIndex]);
+    }), [contentMatchesStartIndex, filteredItems, handleKeyDown, selectedIndex]);
 
-    const noResultsMessage = noteMatchesCount === 0 && dedupedItems.length === 0 && contentMatchesCount === 0 && !contentSearchLoading && !noteSearchLoading
+    const noResultsMessage = filteredItems.length === 0 && contentMatchesCount === 0 && !contentSearchLoading
       ? (hasSearchedSystem && systemResults.length === 0
         ? translate('explorer.search.noFilesFoundOnComputer')
         : (emptyMessage ?? translate('explorer.search.noMatchesFound')))
@@ -298,61 +278,11 @@ export const FileSearchResults = forwardRef<FileSearchResultsRef, FileSearchResu
           </div>
         )}
 
-        {noteSearchLoading && noteMatchesCount === 0 && trimmedQuery.length >= 1 && (
-          <div className="px-4 py-1.5 flex items-center gap-2 text-muted-foreground text-ui-sm">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            <span>{translate('explorer.search.searchingNotes')}</span>
-          </div>
-        )}
-
-        {noteMatchesCount > 0 && (
-          <>
-            <div className="px-4 py-1.5 text-ui-sm text-muted-foreground font-normal">
-              {translate('common.notes')}
-            </div>
-            {noteMatches.map((match, index) => {
-              const isSelected = index === selectedIndex;
-              const aliasText = match.aliases.slice(0, 2).join(', ');
-              const tagText = match.tags.slice(0, 3).map((tag) => `#${tag}`).join(' ');
-              return (
-                <div
-                  key={match.path}
-                  ref={(el) => {
-                    if (el) itemRefs.current.set(index, el);
-                    else itemRefs.current.delete(index);
-                  }}
-                  className={getResultRowClassName(isSelected, 'px-3 py-2')}
-                  data-selected={isSelected ? 'true' : 'false'}
-                  onClick={() => onSelectNoteMatch?.(match)}
-                  title={match.relativePath}
-                >
-                  <div className="flex items-start gap-2">
-                    <FileText className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 opacity-60" />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-baseline gap-2">
-                        <span className="truncate text-ui-sm font-medium text-foreground">{match.title}</span>
-                        <span className="truncate text-ui-xs text-muted-foreground">{match.relativePath}</span>
-                      </div>
-                      {(aliasText || tagText) ? (
-                        <div className="truncate text-ui-xs text-muted-foreground">
-                          {aliasText ? `${translate('explorer.search.aliases')}: ${aliasText}` : ''}
-                          {aliasText && tagText ? ' • ' : ''}
-                          {tagText}
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </>
-        )}
-
         {/* Workspace results */}
-        {dedupedItems.map((item, index) => {
-          const overallIndex = fileItemsStartIndex + index;
+        {filteredItems.map((item, index) => {
+          const overallIndex = index;
           const isOpen = item.isOpen;
-          const prevItem = dedupedItems[index - 1];
+          const prevItem = filteredItems[index - 1];
           const isFirstOpen = isOpen && index === 0;
           const isFirstNonOpen = !isOpen && (index === 0 || prevItem?.isOpen);
           const isSelected = overallIndex === selectedIndex;

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { browserControl, openExternal } from '../../../ipc';
+import { Button } from '../../ui/button';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
 import { useOnboarding } from '../OnboardingContext';
 
@@ -88,8 +89,8 @@ export function SimpleBrowserSetupScreen({ onNext, discoveryReady }: { onNext: (
             {error ? 'Could not check Chrome connection. You can try again or continue.' : connected === null ? 'Checking Chrome connection…' : connected ? 'Chrome is connected.' : 'Chrome is not connected yet.'}
           </p>
           <div className="mt-4 flex gap-3">
-            <button type="button" onClick={() => void openExternal(CHROME_EXTENSION_INSTALL_URL)} className="rounded-full border border-[var(--oa-border)] px-4 py-2 text-ui-sm font-medium">Get the Chrome extension</button>
-            <button type="button" onClick={() => void refresh()} className="rounded-full border border-[var(--oa-border)] px-4 py-2 text-ui-sm">Check again</button>
+            <Button type="button" variant="outline" size="sm" className="rounded-full px-4" onClick={() => void openExternal(CHROME_EXTENSION_INSTALL_URL)}>Get the Chrome extension</Button>
+            <Button type="button" variant="outline" size="sm" className="rounded-full px-4" onClick={() => void refresh()}>Check again</Button>
           </div>
         </OnboardingSection>
       </div>

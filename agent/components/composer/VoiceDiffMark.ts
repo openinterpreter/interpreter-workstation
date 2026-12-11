@@ -17,7 +17,7 @@ export const VoiceDiffMark = Mark.create({
       mergeAttributes(
         {
           'data-voice-diff': 'true',
-          style: 'color: #2563eb;',
+          style: 'color: #0022ff;',
         },
         HTMLAttributes,
       ),

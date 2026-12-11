@@ -14,23 +14,9 @@ import { writeFileTreeCache } from '../fileTreeCache';
 import { spawn } from 'node:child_process';
 import { resolveRipgrepBinaryPath } from '../utils/ripgrep';
 import * as rgPath from '@vscode/ripgrep';
-import {
-  getDetectedNoteWorkspaces,
-  getRecentFolders,
-  setDetectedNoteWorkspaces,
-} from '../configStore';
-import { scanForNoteWorkspaces } from '../utils/noteWorkspaceScanner';
+import { getRecentFolders } from '../configStore';
 import { detectWorkspaceType } from '../utils/workspaceTypeDetector';
 import { detectRunnableProject } from '../utils/runnableProjects';
-import { resolveVaultWikilinkPath } from '../utils/vaultIndex';
-import { normalizeLooseWikilinkName, normalizeLooseWikilinkSegments } from '../../shared/wikilinkMatching';
-import {
-  getWikilinkBasename,
-  getWikilinkTargetCandidates,
-  hasMarkdownFileExtension,
-  normalizeExactWikilinkRelativeTarget,
-  splitWikilinkTarget,
-} from '../../shared/wikilinkTargets';
 
 const router = Router();
 
@@ -50,16 +36,10 @@ const defaultWorkspaceCoreRouteDeps: WorkspaceCoreRouteDeps = {
 
 type WorkspacePickerRouteDeps = {
   getRecentFolders: typeof getRecentFolders;
-  getDetectedNoteWorkspaces: typeof getDetectedNoteWorkspaces;
-  scanForNoteWorkspaces: typeof scanForNoteWorkspaces;
-  setDetectedNoteWorkspaces: typeof setDetectedNoteWorkspaces;
 };
 
 const defaultWorkspacePickerRouteDeps: WorkspacePickerRouteDeps = {
   getRecentFolders,
-  getDetectedNoteWorkspaces,
-  scanForNoteWorkspaces,
-  setDetectedNoteWorkspaces,
 };
 
 // Helper function to build file tree recursively
@@ -77,15 +57,10 @@ interface FileTreeNode {
 }
 
 type ProgressCallback = (current: number, total: number, phase: 'counting' | 'processing') => void;
-const WIKILINK_IGNORE_DIRS = new Set(['.git', 'node_modules', '.obsidian', '.trash', '.DS_Store']);
 
 function getTreeRelativePath(basePath: string, fullPath: string): string {
   const relativePath = pathRelative(basePath, fullPath);
   return pathSep === '/' ? relativePath : relativePath.split(pathSep).join('/');
-}
-
-function joinWikilinkPath(workspacePath: string, target: string): string {
-  return pathJoin(workspacePath, ...splitWikilinkTarget(target));
 }
 
 async function getActiveWorkspacePath(overridePath: string | null = null): Promise<string | null> {
@@ -141,114 +116,6 @@ export function buildWorkspaceContentSearchSnippet(
   }
 
   return normalizedLine.slice(start, end);
-}
-
-export function resolveWikilinkPathInWorkspace(
-  currentWorkspace: string,
-  target: string,
-): string | null {
-  const trimmedTarget = target.trim();
-  if (!trimmedTarget) {
-    return null;
-  }
-
-  const hasSeparator = trimmedTarget.includes('/') || trimmedTarget.includes('\\');
-  if (hasSeparator) {
-    for (const candidate of getWikilinkTargetCandidates(trimmedTarget)) {
-      const directPath = joinWikilinkPath(currentWorkspace, candidate);
-      if (existsSync(directPath) && statSync(directPath).isFile()) {
-        return directPath;
-      }
-    }
-  }
-
-  const targetBasenameCandidates = new Set(
-    getWikilinkTargetCandidates(getWikilinkBasename(trimmedTarget))
-      .map((candidate) => candidate.toLowerCase()),
-  );
-  const exactRelativeCandidates = new Set(
-    getWikilinkTargetCandidates(trimmedTarget)
-      .map((candidate) => normalizeExactWikilinkRelativeTarget(candidate))
-      .filter(Boolean),
-  );
-  const looseRelativeCandidates = new Set(
-    getWikilinkTargetCandidates(trimmedTarget)
-      .map((candidate) => normalizeLooseWikilinkSegments(splitWikilinkTarget(candidate)))
-      .filter(Boolean),
-  );
-  const looseBasenameCandidates = new Set(
-    getWikilinkTargetCandidates(getWikilinkBasename(trimmedTarget))
-      .map((candidate) => normalizeLooseWikilinkName(candidate))
-      .filter(Boolean),
-  );
-
-  let exactRelativeMatch: string | null = null;
-  let exactBasenameMatch: string | null = null;
-  let looseRelativeMatch: string | null = null;
-  let looseBasenameMatch: string | null = null;
-
-  function walk(dir: string, depth: number): void {
-    if ((exactRelativeMatch !== null) || (exactBasenameMatch && !hasSeparator) || depth > 8) return;
-
-    let entries: import('node:fs').Dirent[];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    // Files first (shallow preference), then directories.
-    for (const entry of entries) {
-      if ((exactRelativeMatch !== null) || (exactBasenameMatch && !hasSeparator)) return;
-      if (!entry.isFile()) continue;
-      const fullPath = pathJoin(dir, entry.name);
-      const relativePath = getTreeRelativePath(currentWorkspace, fullPath);
-
-      if (
-        hasSeparator &&
-        exactRelativeCandidates.has(normalizeExactWikilinkRelativeTarget(relativePath))
-      ) {
-        exactRelativeMatch = fullPath;
-        return;
-      }
-
-      if (targetBasenameCandidates.has(entry.name.toLowerCase())) {
-        exactBasenameMatch ??= fullPath;
-        if (!hasSeparator) {
-          return;
-        }
-      }
-
-      if (
-        hasSeparator &&
-        looseRelativeMatch === null &&
-        looseRelativeCandidates.has(normalizeLooseWikilinkSegments(splitWikilinkTarget(relativePath)))
-      ) {
-        looseRelativeMatch = fullPath;
-      }
-
-      if (
-        looseBasenameMatch === null &&
-        looseBasenameCandidates.has(normalizeLooseWikilinkName(entry.name))
-      ) {
-        looseBasenameMatch = fullPath;
-      }
-    }
-
-    for (const entry of entries) {
-      if ((exactRelativeMatch !== null) || (exactBasenameMatch && !hasSeparator)) return;
-      if (!entry.isDirectory()) continue;
-      if (WIKILINK_IGNORE_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-      walk(pathJoin(dir, entry.name), depth + 1);
-    }
-  }
-
-  walk(currentWorkspace, 0);
-  if (hasSeparator) {
-    return exactRelativeMatch ?? looseRelativeMatch ?? exactBasenameMatch ?? looseBasenameMatch;
-  }
-
-  return exactBasenameMatch ?? looseBasenameMatch;
 }
 
 async function buildFileTreeWithProgress(
@@ -685,7 +552,6 @@ router.get("/search-content", async (req: Request, res: Response) => {
       '--hidden',
       '--glob', '!.git',
       '--glob', '!node_modules',
-      '--glob', '!.obsidian',
       '--',
       query,
       currentWorkspace,
@@ -754,29 +620,6 @@ router.get("/search-content", async (req: Request, res: Response) => {
   }
 });
 
-// Resolve an Obsidian-style wikilink target ([[Page Name]]) to an absolute
-// markdown file path within the current workspace. Walks the workspace
-// directory tree, matching the filename (with or without .md/.markdown)
-// case-insensitively.
-// Returns the first match, preferring shallow/earlier hits.
-router.get("/resolve-wikilink", async (req: Request, res: Response) => {
-  try {
-    const currentWorkspace = await getActiveWorkspacePath();
-    if (!currentWorkspace) {
-      return res.status(400).json({ error: "No workspace set" });
-    }
-
-    const target = typeof req.query.target === 'string' ? req.query.target.trim() : '';
-    if (!target) {
-      return res.status(400).json({ error: "target is required" });
-    }
-
-    return res.json({ path: await resolveVaultWikilinkPath(target, currentWorkspace) });
-  } catch (error: any) {
-    res.status(500).json({ error: error?.message || "Failed to resolve wikilink" });
-  }
-});
-
 // Returns the list of recent workspace folders (most recently opened first).
 export function registerWorkspacePickerRoutes(
   targetRouter: Router,
@@ -792,36 +635,12 @@ export function registerWorkspacePickerRoutes(
       res.status(500).json({ error: error?.message || "Failed to load recent folders" });
     }
   });
-
-  // Returns the last user-requested scan. This route deliberately performs no
-  // filesystem reads so opening a workspace picker never triggers OS prompts.
-  targetRouter.get("/detect-note-workspaces", async (_req: Request, res: Response) => {
-    try {
-      const workspaces = await deps.getDetectedNoteWorkspaces();
-      res.json({ workspaces });
-    } catch (error: any) {
-      res.status(500).json({ error: error?.message || "Failed to load detected note workspaces" });
-    }
-  });
-
-  // Performs a broad scan only after an explicit user action in onboarding or
-  // the workspace picker, then saves the results for future picker opens.
-  targetRouter.post("/detect-note-workspaces", async (_req: Request, res: Response) => {
-    try {
-      const workspaces = deps.scanForNoteWorkspaces();
-      await deps.setDetectedNoteWorkspaces(workspaces);
-      res.json({ workspaces });
-    } catch (error: any) {
-      res.status(500).json({ error: error?.message || "Failed to scan for note workspaces" });
-    }
-  });
 }
 
 registerWorkspacePickerRoutes(router);
 
-// Classifies the current workspace (or a supplied path) as obsidian-vault,
-// wiki, markdown-heavy, or general. Used by the UI to pick context-aware
-// suggestion pills and onboarding hints.
+// Classifies the current workspace (or a supplied path) as wiki,
+// markdown-heavy, or general.
 router.get("/type", async (req: Request, res: Response) => {
   try {
     const overridePath = typeof req.query.path === 'string' ? req.query.path : null;

@@ -2,6 +2,7 @@ import * as ReactModule from 'react';
 import * as ReactJsxDevRuntimeModule from 'react/jsx-dev-runtime';
 import * as ReactJsxRuntimeModule from 'react/jsx-runtime';
 import { canUseHostNativeFileManager } from '../remote/workstationConnection';
+import { dispatchRightPanelTab } from './RightPanel';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
@@ -807,7 +808,7 @@ function LiveVideoMonitor({
 export function MovieViewer({ filePath, refreshKey = 0 }: MovieViewerProps) {
   "use no memo";
 
-  const { setLeftSidebarOpen, setLeftSidebarTab } = useLayoutActions();
+  const { setRightSidebarOpen } = useLayoutActions();
   const { showToast } = useToast();
 
   const [project, setProject] = useState<ResolvedMovieProject | null>(null);
@@ -2347,8 +2348,8 @@ export function MovieViewer({ filePath, refreshKey = 0 }: MovieViewerProps) {
 
     const action = await showContextMenu(items, 'movie_viewer');
     if (action === 'reveal-in-explorer' && canRevealInExplorer) {
-      setLeftSidebarTab('explorer');
-      setLeftSidebarOpen(true);
+      dispatchRightPanelTab('files');
+      setRightSidebarOpen(true);
       window.setTimeout(() => {
         window.dispatchEvent(new CustomEvent('reveal-in-explorer', {
           detail: { path: assetPath },
@@ -2359,7 +2360,7 @@ export function MovieViewer({ filePath, refreshKey = 0 }: MovieViewerProps) {
     if (action === 'reveal-in-finder') {
       await showItemInFolder(assetPath);
     }
-  }, [setLeftSidebarOpen, setLeftSidebarTab]);
+  }, [setRightSidebarOpen]);
 
   const updateStyleNumber = useCallback((
     key: 'x' | 'y' | 'width' | 'height' | 'rotation' | 'opacity' | 'blur' | 'zIndex',

@@ -6,6 +6,7 @@
  */
 
 import type { LayoutState, Tab, Pane } from '../utils/layoutHelpers';
+import type { ComputerUseArtifactData } from '../../shared/types/computerUseArtifact';
 import { getAllPanes, findPaneById } from '../utils/treeOperations';
 
 /**
@@ -18,6 +19,7 @@ interface LayoutContextGetter {
       openFile: (path: string, paneId?: string) => void;
       openFolder: (path: string, paneId?: string) => string;
       openBrowser: (url: string, paneId?: string, browserId?: string) => void;
+      openComputerUse: (artifact: ComputerUseArtifactData) => string;
       closeTab: (tabId: string) => void;
       setActiveTab: (tabId: string) => void;
       moveTab: (tabId: string, targetPaneId: string, index: number) => void;
@@ -143,6 +145,18 @@ export class WindowingAPI {
       actions.openBrowser(url, options?.paneId, options?.browserId);
     } catch (error) {
       console.error('Error opening browser:', error);
+    }
+  }
+
+  openComputerUse(artifact: ComputerUseArtifactData): string {
+    if (!this.ensureInitialized()) return '';
+
+    try {
+      const { actions } = this.getContext!();
+      return actions.openComputerUse(artifact);
+    } catch (error) {
+      console.error('Error opening computer use viewer:', error);
+      return '';
     }
   }
 

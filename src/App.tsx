@@ -2,17 +2,17 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { APP_DEFAULT_TRANSITION } from "@/lib/animationConfig";
 import { Sidebar } from "./components/Sidebar";
-import { AgentSidebar } from "../agent/components/AgentSidebar";
+import { RightPanel } from "./components/RightPanel";
 import { LayoutProvider } from "./contexts/LayoutContext";
 import { AuthProvider } from "./contexts/AuthContext";
 import { ToolServersProvider } from "./contexts/ToolServersContext";
 import { CommandOverlayProvider } from "./contexts/CommandOverlayContext";
-import { HelpProvider } from "./contexts/HelpContext";
 import { useLayout } from "./hooks/useLayout";
 import { CustomTitleBar } from "./components/layout/CustomTitleBar";
 import { EditorLayout } from "./components/layout/EditorLayout";
 import { FileDropOverlay } from "./components/layout/FileDropOverlay";
 import { PersistentLayer } from "./components/layout/PersistentLayer";
+import { FullscreenArtifactOverlay } from "./components/FullscreenArtifactOverlay";
 import { MorphOverlay } from "./components/MorphOverlay";
 import { ConnectionOverlay } from "./components/ConnectionOverlay";
 import { MentionPreviewOverlay } from "./components/MentionPreviewOverlay";
@@ -37,13 +37,21 @@ import { preloadOnboardingTourVideos, disposeOnboardingTourVideos } from "./comp
 import { MarketingDemoSurfaceRenderer } from "./demo/MarketingDemoSurfaceRenderer";
 import { getOnboardingState } from "./api";
 import { shouldShowOnboarding } from "./lib/onboardingGate";
-import { appToasts, backgroundOpacity as backgroundOpacityIpc, theme as themeIpc, primaryColor as primaryColorIpc, windowIpc, locale as localeIpc, profiles as profilesIpc, openPath, getRuntimeSystemInfo } from "@/ipc";
+import { appToasts, backgroundOpacity as backgroundOpacityIpc, theme as themeIpc, windowIpc, locale as localeIpc, profiles as profilesIpc, zoomFactor as zoomFactorIpc, openPath, getRuntimeSystemInfo } from "@/ipc";
+
+declare global {
+  interface Window {
+    __updatePaneRectImperative?: (
+      paneId: string,
+      rect: { top: number; left: number; width: number; height: number } | null,
+    ) => void;
+  }
+}
 import { getTabBarClosedPadding as computeTabBarClosedPadding, getTabBarRightPadding as computeTabBarRightPadding } from "./utils/titlebarLayout";
 import { I18nextProvider } from 'react-i18next';
 import i18n from './i18n';
-import { initCustomColors } from "./components/settings/ColorCustomization";
 import { ACTIVE_APP_BRAND, applyAppBrand, clearAppBrand } from "./branding";
-import { PRIMARY_COLOR_VALUES, type PrimaryColorId } from "../shared/types/colors";
+import { PRIMARY_COLOR_VALUES } from "../shared/types/colors";
 import { DEFAULT_BACKGROUND_OPACITY } from "../shared/uiDefaults";
 import { useApprovalNotifications } from "./hooks/useApprovalNotifications";
 import { useTokenUsageWarningToasts } from "./hooks/useTokenUsageWarningToasts";
@@ -55,8 +63,6 @@ import type {
   BackgroundOpacityChangedEvent,
   ThemeGetResponse,
   ThemeChangedEvent,
-  PrimaryColorGetResponse,
-  PrimaryColorChangedEvent,
   LocaleGetResponse,
   LocaleChangedEvent,
   ProfilesConfigRecoveredEvent,
@@ -175,7 +181,6 @@ function AppContent() {
   const marketingDemoMode = isMarketingDemoMode();
   const readOnlyWorkstation = isWorkstationReadOnly();
   const marketingDemoWindowChrome = marketingDemoMode && isMarketingDemoWindowChromeEnabled();
-  const [primaryColor, setPrimaryColor] = useState<PrimaryColorId>('blue');
   const [_isDraggingLeft, setIsDraggingLeft] = useState(false);
   const [_isDraggingRight, setIsDraggingRight] = useState(false);
   const layout = useLayout();
@@ -386,8 +391,8 @@ function AppContent() {
   const tabBarRightPaddingRef = useRef<HTMLDivElement | null>(null);
 
   // Current animated widths (not React state - we update DOM directly)
-  const animatedLeftWidth = useRef(state.leftSidebar.isOpen ? state.leftSidebar.width || 300 : 0);
-  const animatedRightWidth = useRef(state.rightSidebar.isOpen ? state.rightSidebar.width || 400 : 0);
+  const animatedLeftWidth = useRef(state.leftSidebar.isOpen ? state.leftSidebar.width || 260 : 0);
+  const animatedRightWidth = useRef(state.rightSidebar.isOpen ? state.rightSidebar.width || 340 : 0);
   const animationRef = useRef<number | null>(null);
 
   // Calculate tab bar closed padding from CSS variables (recalculates for fullscreen)
@@ -421,8 +426,15 @@ function AppContent() {
     return Math.max(DEFAULT_TAB_BAR_RIGHT_RESERVE, windowsRightReserve);
   }, [isWindows, marketingDemoMode]);
 
-  const setTrafficLightsWidth = useCallback((isFullScreen: boolean) => {
-    const width = isMac && !isFullScreen && (!marketingDemoMode || marketingDemoWindowChrome) ? '80px' : '0px';
+  const isFullScreenRef = useRef(false);
+  const zoomFactorRef = useRef(1);
+
+  const setTrafficLightsWidth = useCallback((isFullScreen: boolean, zoomFactor = zoomFactorRef.current) => {
+    isFullScreenRef.current = isFullScreen;
+    const compensated = Math.round(80 / Math.max(0.5, zoomFactor || 1));
+    const width = isMac && !isFullScreen && (!marketingDemoMode || marketingDemoWindowChrome)
+      ? `${compensated}px`
+      : '0px';
     document.documentElement.style.setProperty('--traffic-lights-width', width);
   }, [isMac, marketingDemoMode, marketingDemoWindowChrome]);
 
@@ -526,7 +538,7 @@ function AppContent() {
     const rightStart = animatedRightWidth.current;
 
     const syncPaneRects = () => {
-      const syncFn = (window as any).__updatePaneRectImperative;
+      const syncFn = window.__updatePaneRectImperative;
       if (syncFn) {
         document.querySelectorAll('[data-pane-id]').forEach((el) => {
           const paneId = el.getAttribute('data-pane-id');
@@ -596,8 +608,8 @@ function AppContent() {
   // Set initial values BEFORE first paint using useLayoutEffect
   useLayoutEffect(() => {
     setTrafficLightsWidth(false);
-    const leftWidth = state.leftSidebar.isOpen ? state.leftSidebar.width || 300 : 0;
-    const rightWidth = state.rightSidebar.isOpen ? state.rightSidebar.width || 400 : 0;
+    const leftWidth = state.leftSidebar.isOpen ? state.leftSidebar.width || 260 : 0;
+    const rightWidth = state.rightSidebar.isOpen ? state.rightSidebar.width || 540 : 0;
     applyValues(leftWidth, rightWidth);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -612,8 +624,8 @@ function AppContent() {
 
   // Trigger animation when sidebar open state changes - use useLayoutEffect to run before paint
   useLayoutEffect(() => {
-    const leftTarget = state.leftSidebar.isOpen ? state.leftSidebar.width || 300 : 0;
-    const rightTarget = state.rightSidebar.isOpen ? state.rightSidebar.width || 400 : 0;
+    const leftTarget = state.leftSidebar.isOpen ? state.leftSidebar.width || 260 : 0;
+    const rightTarget = state.rightSidebar.isOpen ? state.rightSidebar.width || 540 : 0;
     animateSidebars(leftTarget, rightTarget);
   }, [state.leftSidebar.isOpen, state.rightSidebar.isOpen, animateSidebars, state.leftSidebar.width, state.rightSidebar.width]);
 
@@ -626,8 +638,8 @@ function AppContent() {
   const workspaceShellMounted = advancedMode === true;
   useLayoutEffect(() => {
     if (!workspaceShellMounted) return;
-    const leftWidth = state.leftSidebar.isOpen ? state.leftSidebar.width || 300 : 0;
-    const rightWidth = state.rightSidebar.isOpen ? state.rightSidebar.width || 400 : 0;
+    const leftWidth = state.leftSidebar.isOpen ? state.leftSidebar.width || 260 : 0;
+    const rightWidth = state.rightSidebar.isOpen ? state.rightSidebar.width || 540 : 0;
     applyValues(leftWidth, rightWidth);
   }, [workspaceShellMounted]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -640,22 +652,45 @@ function AppContent() {
     return () => window.removeEventListener(TITLEBAR_LAYOUT_CHANGED_EVENT, handleTitlebarLayoutChanged);
   }, [applyValues]);
 
-  // Update traffic-lights-width and tab bar padding when fullscreen changes
+  // Update traffic-lights-width and tab bar padding when fullscreen or zoom changes
   useEffect(() => {
-    const unsubscribe = windowIpc.onFullscreenChanged((event: { isFullScreen: boolean }) => {
-      setTrafficLightsWidth(event.isFullScreen);
+    let alive = true;
+    void zoomFactorIpc.get()
+      .then((res: { zoomFactor?: number }) => {
+        if (!alive || typeof res?.zoomFactor !== 'number' || !Number.isFinite(res.zoomFactor)) return;
+        zoomFactorRef.current = res.zoomFactor;
+        setTrafficLightsWidth(isFullScreenRef.current, res.zoomFactor);
+      })
+      .catch(() => {});
+
+    const unsubZoom = zoomFactorIpc.onChanged((event: { zoomFactor: number }) => {
+      if (!Number.isFinite(event?.zoomFactor)) return;
+      zoomFactorRef.current = event.zoomFactor;
+      setTrafficLightsWidth(isFullScreenRef.current, event.zoomFactor);
+      requestAnimationFrame(() => {
+        applyValues(animatedLeftWidth.current, animatedRightWidth.current);
+      });
+    });
+
+    const unsubFullscreen = windowIpc.onFullscreenChanged((event: { isFullScreen: boolean }) => {
+      setTrafficLightsWidth(event.isFullScreen, zoomFactorRef.current);
       // Recalculate tab bar padding with new CSS variable value
       requestAnimationFrame(() => {
         applyValues(animatedLeftWidth.current, animatedRightWidth.current);
       });
     });
-    return unsubscribe;
+
+    return () => {
+      alive = false;
+      unsubZoom();
+      unsubFullscreen();
+    };
   }, [applyValues, setTrafficLightsWidth]);
 
   useEffect(() => {
     const handleResize = () => {
-      const leftWidth = state.leftSidebar.isOpen ? state.leftSidebar.width || 300 : 0;
-      const rightWidth = state.rightSidebar.isOpen ? state.rightSidebar.width || 400 : 0;
+      const leftWidth = state.leftSidebar.isOpen ? state.leftSidebar.width || 260 : 0;
+      const rightWidth = state.rightSidebar.isOpen ? state.rightSidebar.width || 540 : 0;
       applyValues(leftWidth, rightWidth);
     };
 
@@ -666,7 +701,7 @@ function AppContent() {
   // Update width when resizing (instant, no animation)
   useLayoutEffect(() => {
     if (state.leftSidebar.isOpen) {
-      const width = state.leftSidebar.width || 300;
+      const width = state.leftSidebar.width || 260;
       // Only update if not currently animating
       if (!animationRef.current) {
         applyValues(width, animatedRightWidth.current);
@@ -676,7 +711,7 @@ function AppContent() {
 
   useLayoutEffect(() => {
     if (state.rightSidebar.isOpen) {
-      const width = state.rightSidebar.width || 400;
+      const width = state.rightSidebar.width || 540;
       // Only update if not currently animating
       if (!animationRef.current) {
         applyValues(animatedLeftWidth.current, width);
@@ -711,20 +746,38 @@ function AppContent() {
   const handleRightResizeStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     setIsDraggingRight(true);
+    const maxRightWidth = Math.max(800, Math.round(window.innerWidth * 0.72));
 
-    const handleMouseMove = (e: MouseEvent) => {
-      const newWidth = Math.max(200, Math.min(800, window.innerWidth - e.clientX));
-      // Update DOM directly - no React state during drag
-      applyValues(animatedLeftWidth.current, newWidth);
+    const syncPaneRectsImmediate = () => {
+      const syncFn = window.__updatePaneRectImperative;
+      if (!syncFn) return;
+      document.querySelectorAll('[data-pane-id]').forEach((el) => {
+        const paneId = el.getAttribute('data-pane-id');
+        if (paneId) {
+          const r = el.getBoundingClientRect();
+          syncFn(paneId, { top: r.top, left: r.left, width: r.width, height: r.height });
+        }
+      });
     };
 
-    const handleMouseUp = (e: MouseEvent) => {
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const newWidth = Math.max(320, Math.min(maxRightWidth, window.innerWidth - moveEvent.clientX));
+      // Update DOM directly - no React state during drag
+      applyValues(animatedLeftWidth.current, newWidth);
+      syncPaneRectsImmediate();
+    };
+
+    const handleMouseUp = (upEvent: MouseEvent) => {
       setIsDraggingRight(false);
-      const finalWidth = Math.max(200, Math.min(800, window.innerWidth - e.clientX));
+      const finalWidth = Math.max(320, Math.min(maxRightWidth, window.innerWidth - upEvent.clientX));
       // Save to React state only on release
       setRightSidebarWidth(finalWidth);
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
+      requestAnimationFrame(() => {
+        syncPaneRectsImmediate();
+        window.dispatchEvent(new CustomEvent('layout:resize-end'));
+      });
     };
 
     document.addEventListener('mousemove', handleMouseMove);
@@ -739,6 +792,7 @@ function AppContent() {
         openFile,
         openFolder: layout.openFolder,
         openBrowser: layout.openBrowser,
+        openComputerUse: layout.openComputerUse,
         closeTab,
         setActiveTab: setActiveTabInLayout,
         moveTab,
@@ -770,6 +824,8 @@ function AppContent() {
     state,
     openFile,
     layout.openFolder,
+    layout.openBrowser,
+    layout.openComputerUse,
     closeTab,
     setActiveTabInLayout,
     moveTab,
@@ -847,37 +903,31 @@ function AppContent() {
     }
   }, [theme]);
 
-  // Load initial primary color and listen for changes
+  // Enforce single pure-blue accent across theme modes (no custom override persistence)
   useEffect(() => {
-    primaryColorIpc.get().then((response: PrimaryColorGetResponse) => {
-      setPrimaryColor(response.color as PrimaryColorId);
-    }).catch((error: unknown) => {
-      console.error('[App] Failed to load primary color:', error);
-    });
-
-    const unsubscribe = primaryColorIpc.onChanged((event: PrimaryColorChangedEvent) => {
-      setPrimaryColor(event.color as PrimaryColorId);
-    });
-
-    return unsubscribe;
-  }, []);
-
-  // Apply primary color CSS variables
-  useEffect(() => {
+    try {
+      localStorage.removeItem('workstation-custom-colors');
+    } catch {
+      // Ignore storage failures
+    }
     const root = document.documentElement;
-    const colorValues = PRIMARY_COLOR_VALUES[primaryColor] || PRIMARY_COLOR_VALUES.gray;
-
-    // Determine if we're in dark mode
+    const colorValues = PRIMARY_COLOR_VALUES.blue;
     const isDark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    const resolvedPrimary = isDark ? colorValues.dark : colorValues.light;
 
-    // Apply the primary color CSS variable
-    root.style.setProperty('--primary', isDark ? colorValues.dark : colorValues.light);
+    root.style.setProperty('--primary', resolvedPrimary);
     root.style.setProperty('--primary-foreground', colorValues.foreground);
-  }, [primaryColor, theme]);
+    root.style.setProperty('--brand-accent', resolvedPrimary);
+    root.style.setProperty('--brand-accent-foreground', colorValues.foreground);
+  }, [theme]);
 
   useEffect(() => {
     const root = document.documentElement;
     applyAppBrand(root, ACTIVE_APP_BRAND);
+    const colorValues = PRIMARY_COLOR_VALUES.blue;
+    const isDark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    root.style.setProperty('--brand-accent', isDark ? colorValues.dark : colorValues.light);
+    root.style.setProperty('--brand-accent-foreground', colorValues.foreground);
     return () => {
       clearAppBrand(root, ACTIVE_APP_BRAND);
     };
@@ -909,11 +959,6 @@ function AppContent() {
       delete root.dataset.marketingDemo;
     };
   }, [marketingDemoMode]);
-
-  // Initialize custom colors from localStorage
-  useEffect(() => {
-    return initCustomColors();
-  }, []);
 
   // Desktop notifications for approvals/questions
   useApprovalNotifications();
@@ -964,7 +1009,7 @@ function AppContent() {
 
       <LowerLeftNoticeViewport
         leftSidebarOpen={advancedMode === true && state.leftSidebar.isOpen}
-        leftSidebarWidth={state.leftSidebar.width || 300}
+        leftSidebarWidth={state.leftSidebar.width || 260}
       />
 
       {/* Main container - full height, relative for absolute title bar */}
@@ -1037,6 +1082,7 @@ function AppContent() {
               <>
                 <EditorLayout onTopRightPaddingRef={handleTabBarRightPaddingRef} />
                 <PersistentLayer />
+                <FullscreenArtifactOverlay />
                 <FileDropOverlay />
                 <MorphOverlay />
                 <ConnectionOverlay />
@@ -1067,7 +1113,7 @@ function AppContent() {
               ref={rightContentRef}
               className="h-full ml-auto box-border"
             >
-              {shouldRenderMainSurfaces ? <AgentSidebar /> : null}
+              {shouldRenderMainSurfaces ? <RightPanel onFileOpen={handleFileOpen} /> : null}
             </div>
           </div> : null}
         </div>
@@ -1121,13 +1167,11 @@ export default function App() {
               <AuthProvider>
                 <ToolServersProvider>
                   <LayoutProvider>
-                    <HelpProvider>
-                      <CommandOverlayProvider>
-                        <AppContent />
-                        <BrowserContextMenu />
-                        <BrowserSelect />
-                      </CommandOverlayProvider>
-                    </HelpProvider>
+                    <CommandOverlayProvider>
+                      <AppContent />
+                      <BrowserContextMenu />
+                      <BrowserSelect />
+                    </CommandOverlayProvider>
                   </LayoutProvider>
                 </ToolServersProvider>
               </AuthProvider>

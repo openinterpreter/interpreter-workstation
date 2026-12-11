@@ -264,30 +264,30 @@ export function ExtensionDownloadBar() {
       `}
     >
       <div
-        className="w-full overflow-hidden rounded-[16px] border border-black/[0.06] bg-[var(--oa-surface-center)] shadow-[0_8px_30px_rgba(0,0,0,0.08)] dark:border-white/[0.08] dark:shadow-[0_10px_32px_rgba(0,0,0,0.4)]"
+        className="w-full overflow-hidden rounded-[16px] border-solid border-[var(--oa-border)] [border-width:var(--border-width)] bg-[var(--oa-surface-center)] shadow-[var(--oa-shadow-md)]"
       >
         <div className="flex items-start gap-2.5 px-3 py-3">
           <div className="mt-0.5 shrink-0">
             {isComplete ? (
-              <Check className="size-3.5 text-[#6b7280] dark:text-[#b4b4b4]" />
+              <Check className="size-3.5 text-[var(--oa-text-muted)]" />
             ) : hasError ? null : (
-              <div className="size-3.5 border-[1.5px] border-[#6b7280]/60 border-t-transparent rounded-full animate-spin dark:border-[#b4b4b4]/60 dark:border-t-transparent" />
+              <div className="size-3.5 rounded-full border-[1.5px] border-[var(--oa-text-muted)]/60 border-t-transparent animate-spin" />
             )}
           </div>
 
           <div className="min-w-0 flex-1">
-            <span className={`text-ui-sm font-medium leading-tight ${hasError ? 'text-status-error' : 'text-[#202123] dark:text-[#f5f5f5]'}`}>
+            <span className={`text-ui-sm font-medium leading-tight ${hasError ? 'text-destructive' : 'text-[var(--oa-text-strong)]'}`}>
               {label}
             </span>
             {isInstalling && (
-              <p className="mt-1 text-ui-xs text-[#6b7280] dark:text-[#b4b4b4]">
+              <p className="mt-1 text-ui-xs text-[var(--oa-text-muted)]">
                 {onlyTtsModel || onlyVoice
                   ? 'Voice features will be available once the download completes.'
                   : 'Some features may be unavailable while extensions download.'}
               </p>
             )}
             {hasError && errorMessage && (
-              <p className="mt-1 text-ui-xs text-status-error/90 truncate" title={errorMessage}>
+              <p className="mt-1 text-ui-xs text-destructive/90 truncate" title={errorMessage}>
                 {errorMessage}
               </p>
             )}
@@ -295,7 +295,7 @@ export function ExtensionDownloadBar() {
 
           <button
             onClick={() => setDismissed(true)}
-            className="mt-0.5 shrink-0 text-[#6b7280]/40 hover:text-[#6b7280] dark:text-[#b4b4b4]/40 dark:hover:text-[#b4b4b4] transition-colors"
+            className="mt-0.5 shrink-0 text-[var(--oa-text-faint)] hover:text-[var(--oa-text-muted)] transition-colors"
           >
             <X className="size-3" />
           </button>
@@ -303,12 +303,12 @@ export function ExtensionDownloadBar() {
 
         {/* Progress track */}
         {!isComplete && !hasError && (
-          <div className="h-[2px] bg-black/[0.04] dark:bg-white/[0.06]">
+          <div className="h-[2px] bg-[var(--oa-bg-subtle)]">
             {isIndeterminate ? (
-              <div className="h-full bg-[#6b7280]/40 animate-pulse dark:bg-[#b4b4b4]/40" style={{ width: '100%' }} />
+              <div className="h-full bg-[var(--oa-text-muted)]/40 animate-pulse" style={{ width: '100%' }} />
             ) : (
               <div
-                className="h-full bg-[#6b7280]/40 dark:bg-[#b4b4b4]/40 transition-all duration-300 ease-out"
+                className="h-full bg-[var(--oa-text-muted)]/40 transition-all duration-300 ease-out"
                 style={{ width: `${progressPercent}%` }}
               />
             )}

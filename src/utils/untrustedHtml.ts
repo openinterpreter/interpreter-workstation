@@ -83,14 +83,14 @@ const EMAIL_BASE_STYLES = `
   }
 
   a {
-    color: #2563eb;
+    color: #0022ff;
   }
 
   blockquote {
     margin: 1rem 0;
     padding-left: 1rem;
-    border-left: 2px solid #d1d5db;
-    color: #4b5563;
+    border-left: 2px solid #d4d4d4;
+    color: #525252;
   }
 `;
 

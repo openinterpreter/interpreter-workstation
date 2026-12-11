@@ -273,35 +273,6 @@ function parseInlineContent(text: string, baseDir?: string): TiptapNode[] {
   let remaining = text;
 
   while (remaining.length > 0) {
-    // Wikilink ([[Target]], [[Target|Display]], [[Target#Heading]], [[Target#Heading|Display]])
-    const wikilinkMatch = remaining.match(/^\[\[([^\[\]\n|]+?)(?:\|([^\[\]\n]+?))?\]\]/);
-    if (wikilinkMatch) {
-      const rawTarget = wikilinkMatch[1].trim();
-      const rawDisplay = wikilinkMatch[2]?.trim();
-      if (rawTarget) {
-        let target = rawTarget;
-        let fragment: string | null = null;
-        const hashIndex = rawTarget.indexOf('#');
-        if (hashIndex >= 0) {
-          target = rawTarget.slice(0, hashIndex).trim();
-          const frag = rawTarget.slice(hashIndex + 1).trim();
-          fragment = frag.length > 0 ? frag : null;
-        }
-        if (target) {
-          nodes.push({
-            type: 'wikilink',
-            attrs: {
-              target,
-              fragment,
-              display: rawDisplay && rawDisplay.length > 0 ? rawDisplay : null,
-            },
-          });
-          remaining = remaining.slice(wikilinkMatch[0].length);
-          continue;
-        }
-      }
-    }
-
     // File mention (@[label](path)) — backward compatible legacy format
     const mentionMatch = remaining.match(/^@\[([^\]]+)\]\(((?:[^()]|\([^()]*\))+)\)/);
     if (mentionMatch) {
@@ -584,16 +555,6 @@ function tableToMarkdown(tableNode: TiptapNode): string {
 }
 
 function inlineNodeToMarkdown(node: TiptapNode): string {
-  // Handle wikilink nodes — serialize as [[target]], [[target|display]], or [[target#fragment]]
-  if (node.type === 'wikilink') {
-    const target = (node.attrs?.target as string) || '';
-    const fragment = node.attrs?.fragment as string | null | undefined;
-    const display = node.attrs?.display as string | null | undefined;
-    if (!target) return '';
-    const targetWithFragment = fragment ? `${target}#${fragment}` : target;
-    return display ? `[[${targetWithFragment}|${display}]]` : `[[${targetWithFragment}]]`;
-  }
-
   // Handle fileMention nodes — serialize as standard markdown links
   if (node.type === 'fileMention') {
     return serializeFileMention(node);

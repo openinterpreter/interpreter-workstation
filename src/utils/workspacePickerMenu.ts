@@ -1,10 +1,6 @@
 import { createElement, type ReactNode } from 'react';
-import { ArrowUp, BookOpen, Folder, FolderOpen, FolderSearch, type LucideIcon } from 'lucide-react';
-import type {
-  DetectedNoteWorkspace,
-  DetectedNoteWorkspaceSource,
-  RecentWorkspaceFolder,
-} from '../api';
+import { ArrowUp, Folder, FolderOpen, FolderSearch, type LucideIcon } from 'lucide-react';
+import type { RecentWorkspaceFolder } from '../api';
 import { pathBasename, pathDirname } from '@/ipc';
 
 export interface WorkspacePickerMenuItem {
@@ -21,37 +17,13 @@ export interface WorkspacePickerMenuItem {
 interface BuildWorkspacePickerMenuItemsOptions {
   workspacePath: string | null;
   recentFolders: RecentWorkspaceFolder[];
-  noteWorkspaces: DetectedNoteWorkspace[];
   revealWorkspaceLabel: string;
   openFolderShortcut?: string;
   onRevealWorkspace: (path: string) => void;
   onOpenFolder: () => void;
   onSelectWorkspace: (path: string) => void;
-  onScanNoteWorkspaces?: () => void;
-  isScanningNoteWorkspaces?: boolean;
   includeNativeFileManagerActions?: boolean;
 }
-
-const NOTE_WORKSPACE_SOURCE_ORDER: DetectedNoteWorkspaceSource[] = [
-  'obsidian',
-  'logseq',
-  'dendron',
-  'foam',
-];
-
-export const NOTE_WORKSPACE_SOURCE_SECTION_LABELS: Record<DetectedNoteWorkspaceSource, string> = {
-  obsidian: 'Obsidian vaults',
-  logseq: 'Logseq graphs',
-  dendron: 'Dendron workspaces',
-  foam: 'Foam workspaces',
-};
-
-export const NOTE_WORKSPACE_SOURCE_KIND_LABELS: Record<DetectedNoteWorkspaceSource, string> = {
-  obsidian: 'Obsidian vault',
-  logseq: 'Logseq graph',
-  dendron: 'Dendron workspace',
-  foam: 'Foam workspace',
-};
 
 function menuIcon(Icon: LucideIcon): ReactNode {
   return createElement(Icon, { className: 'size-4 text-muted-foreground' });
@@ -85,21 +57,17 @@ function trimTrailingSeparator(items: WorkspacePickerMenuItem[]): WorkspacePicke
 export function buildWorkspacePickerMenuItems({
   workspacePath,
   recentFolders,
-  noteWorkspaces,
   revealWorkspaceLabel,
   openFolderShortcut,
   onRevealWorkspace,
   onOpenFolder,
   onSelectWorkspace,
-  onScanNoteWorkspaces,
-  isScanningNoteWorkspaces = false,
   includeNativeFileManagerActions = true,
 }: BuildWorkspacePickerMenuItemsOptions): WorkspacePickerMenuItem[] {
   const items: WorkspacePickerMenuItem[] = [];
   const filteredRecentFolders = recentFolders
     .filter((folder) => folder.path !== workspacePath)
     .slice(0, 6);
-  const filteredNoteWorkspaces = noteWorkspaces.filter((workspace) => workspace.path !== workspacePath);
   const parentFolderPath = workspacePath ? pathDirname(workspacePath) : null;
   const canOpenParent = !!parentFolderPath && parentFolderPath !== workspacePath && parentFolderPath.length > 0;
 
@@ -138,47 +106,6 @@ export function buildWorkspacePickerMenuItems({
         onClick: () => onSelectWorkspace(folder.path),
       });
     }
-    pushSeparator(items);
-  }
-
-  for (const source of NOTE_WORKSPACE_SOURCE_ORDER) {
-    const workspacesForSource = filteredNoteWorkspaces
-      .filter((workspace) => workspace.source === source)
-      .slice(0, 4);
-
-    if (workspacesForSource.length === 0) {
-      continue;
-    }
-
-    items.push({
-      label: NOTE_WORKSPACE_SOURCE_SECTION_LABELS[source],
-      sectionLabel: true,
-    });
-
-    for (const workspace of workspacesForSource) {
-      items.push({
-        label: workspace.name,
-        icon: menuIcon(BookOpen),
-        onClick: () => onSelectWorkspace(workspace.path),
-      });
-    }
-  }
-
-  if (filteredNoteWorkspaces.length > 0) {
-    pushSeparator(items);
-  }
-
-  if (onScanNoteWorkspaces) {
-    items.push({
-      label: isScanningNoteWorkspaces
-        ? 'Scanning for note workspaces…'
-        : noteWorkspaces.length > 0
-          ? 'Rescan for note workspaces…'
-          : 'Scan for note workspaces…',
-      icon: menuIcon(FolderSearch),
-      onClick: onScanNoteWorkspaces,
-      disabled: isScanningNoteWorkspaces,
-    });
     pushSeparator(items);
   }
 

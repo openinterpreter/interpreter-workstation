@@ -42,7 +42,6 @@ const invalidateMock = mock((_path: string) => {});
 
 const {
   bindWindowSessionWorkspace,
-  shouldInvalidateVaultIndexForWorkspaceEvent,
   setWorkspaceWatchManagerFactoryForTests,
   setWorkspaceWatchThumbnailServiceForTests,
   stopAllWorkspaceWatches,
@@ -185,12 +184,5 @@ describe('workspaceWatchRegistry', () => {
     expect(invalidateMock).toHaveBeenCalledTimes(2);
     expect(invalidateMock).toHaveBeenNthCalledWith(1, join(workspacePath, 'images/example.png'));
     expect(invalidateMock).toHaveBeenNthCalledWith(2, join(workspaceAliasPath, 'images/example.png'));
-  });
-
-  test('invalidates the vault index only for markdown files and directory events', () => {
-    expect(shouldInvalidateVaultIndexForWorkspaceEvent('change', 'notes/example.md')).toBe(true);
-    expect(shouldInvalidateVaultIndexForWorkspaceEvent('change', 'images/example.png')).toBe(false);
-    expect(shouldInvalidateVaultIndexForWorkspaceEvent('addDir', 'notes')).toBe(true);
-    expect(shouldInvalidateVaultIndexForWorkspaceEvent('unlinkDir', 'notes')).toBe(true);
   });
 });

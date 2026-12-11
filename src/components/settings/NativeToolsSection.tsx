@@ -854,7 +854,7 @@ export function NativeToolsSection() {
                 "linear-gradient(180deg, color-mix(in srgb, var(--oa-bg-subtle) 22%, transparent) 0%, transparent 72%)",
             }}
           >
-            <AlertDialogMedia className="bg-yellow-500/10 text-yellow-600 dark:text-yellow-400">
+            <AlertDialogMedia className="bg-[color-mix(in_srgb,var(--oa-warning)_12%,transparent)] text-[var(--oa-warning)]">
               <AlertTriangle />
             </AlertDialogMedia>
             <AlertDialogTitle>Restart Interpreter?</AlertDialogTitle>

@@ -116,7 +116,7 @@ export function SimpleConnectionsSettings() {
                   type="button"
                   disabled={pending || !apiKey.trim()}
                   onClick={() => void save()}
-                  className="flex h-9 shrink-0 items-center gap-2 rounded-full bg-foreground px-4 text-ui-sm font-medium text-background disabled:opacity-40"
+                  className="flex h-9 shrink-0 items-center gap-2 rounded-full bg-[var(--brand-accent)] px-4 text-ui-sm font-medium text-[var(--brand-accent-foreground)] disabled:opacity-40"
                 >
                   {pending ? <Loader2 className="size-3.5 animate-spin" /> : null}
                   Save

@@ -27,7 +27,7 @@ export interface FileMocks {
   rename?: (path: string, newName: string) => Promise<FilesRenameResponse>;
   delete?: (path: string) => Promise<FilesDeleteResponse>;
   create?: (
-    type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'automation' | 'remotion' | 'movie',
+    type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'remotion' | 'movie',
     workspace: string
   ) => Promise<FilesCreateResponse>;
   copyExternal?: (sources: string[], dest: string) => Promise<FilesCopyExternalResponse>;
@@ -81,7 +81,7 @@ export const filesService = {
   },
 
   async create(
-    type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'automation' | 'remotion' | 'movie',
+    type: 'note' | 'document' | 'spreadsheet' | 'slides' | 'remotion' | 'movie',
     workspace: string
   ): Promise<FilesCreateResponse> {
     recordCall('create', [type, workspace]);

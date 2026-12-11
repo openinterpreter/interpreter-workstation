@@ -18,6 +18,7 @@ import { trackNewChat, trackSettingsOpened } from '@/utils/telemetry';
 import { recordFileOpenActivity } from '../api';
 import { focusComposer } from '../../agent/utils/focusComposer';
 import type { LayoutState } from '../../shared/types/layout';
+import type { ComputerUseArtifactData } from '../../shared/types/computerUseArtifact';
 import {
   createFileTab,
   createFolderTab,
@@ -25,7 +26,11 @@ import {
   createEmailTab,
   createChatTab,
   createSettingsTab,
+  createScheduledTab,
+  createPluginsTab,
   createTerminalEditorTab,
+  createComputerUseTab,
+  createInterfaceTab,
   createEmptyAgentTab,
   createAgentTab,
   createConfiguredAgentTab,
@@ -35,17 +40,21 @@ import {
   findTabByEmailId,
   findTabByChatThreadId,
   findSettingsTab,
+  findScheduledTab,
+  findPluginsTab,
+  findComputerUseTabByArtifactId,
+  findInterfaceTabByPath,
 } from '../utils/layoutHelpers';
 import {
+  addTabToPane,
   findPaneById,
   findPaneByTabId,
-  getAllPanes,
-  addTabToPane,
+  removeTabFromPane,
   setActiveTabInPane,
-  splitPane,
   updatePane,
 } from '../utils/treeOperations';
-import { appendSidebarPaneTab } from '../utils/sidebarPane';
+import { appendSidebarPaneTab, removeSidebarPaneTab } from '../utils/sidebarPane';
+import { dispatchRightPanelTab } from '../components/RightPanel';
 import { getFileThumbnails } from '@/ipc';
 import type { AgentModelConfig } from '../../shared/types/model';
 import type { MessagingChannel } from '../../shared/types/messaging';
@@ -59,6 +68,65 @@ interface UseTabOpenersArgs {
   workspacePathRef: React.MutableRefObject<string | null>;
   getDefaultAgentModelConfig: () => AgentModelConfig;
   getFastAgentModelConfig: () => AgentModelConfig | null;
+}
+
+const DEFAULT_RIGHT_SIDEBAR_WIDTH = 540;
+
+function openTabInRightSidebar(
+  prev: LayoutState,
+  tabId: string,
+  nextTabs: Record<string, LayoutState['tabs'][string]>,
+): LayoutState {
+  let tree = prev.tree;
+  const legacyPane = findPaneByTabId(tree, tabId);
+  if (legacyPane) {
+    tree = removeTabFromPane(tree, legacyPane.id, tabId);
+  }
+
+  const sidebarPane = appendSidebarPaneTab(prev.sidebarPane, tabId);
+  return {
+    ...prev,
+    tabs: nextTabs,
+    tree,
+    sidebarPane,
+    rightSidebar: {
+      ...prev.rightSidebar,
+      isOpen: true,
+      width: prev.rightSidebar.width < 360 ? DEFAULT_RIGHT_SIDEBAR_WIDTH : prev.rightSidebar.width,
+    },
+    activeTabRegion: 'sidebar',
+  };
+}
+
+function openTabInMainPane(
+  prev: LayoutState,
+  tabId: string,
+  paneId: string,
+  nextTabs: Record<string, LayoutState['tabs'][string]>,
+): LayoutState {
+  const sidebarPane = prev.sidebarPane?.tabIds.includes(tabId)
+    ? removeSidebarPaneTab(prev.sidebarPane, tabId)
+    : prev.sidebarPane;
+
+  let tree = prev.tree;
+  const existingPane = findPaneByTabId(tree, tabId);
+  if (existingPane?.id === paneId) {
+    tree = setActiveTabInPane(tree, paneId, tabId);
+  } else {
+    if (existingPane) {
+      tree = removeTabFromPane(tree, existingPane.id, tabId);
+    }
+    tree = addTabToPane(tree, paneId, tabId);
+  }
+
+  return {
+    ...prev,
+    tabs: nextTabs,
+    tree,
+    sidebarPane,
+    activePaneId: paneId,
+    activeTabRegion: 'main',
+  };
 }
 
 export function useTabOpeners({
@@ -88,7 +156,7 @@ export function useTabOpeners({
     }
   }, [updateState]);
 
-  const openFolder = useCallback((path: string, paneId?: string) => {
+  const openFolder = useCallback((path: string, _paneId?: string) => {
     if (typeof window !== 'undefined' && !window.electron?.files?.listDirectory) {
       return '';
     }
@@ -97,31 +165,19 @@ export function useTabOpeners({
     updateState(prev => {
       const existingTab = findFolderTabByPath(prev.tabs, path);
       if (existingTab) {
-        const pane = findPaneByTabId(prev.tree, existingTab.id);
-        if (pane) {
-          nextTabId = existingTab.id;
-          return {
-            ...prev,
-            tree: setActiveTabInPane(prev.tree, pane.id, existingTab.id),
-            activePaneId: pane.id,
-            activeTabRegion: 'main',
-          };
-        }
+        nextTabId = existingTab.id;
+        return openTabInRightSidebar(prev, existingTab.id, prev.tabs);
       }
 
       const newTab = createFolderTab(path);
       nextTabId = newTab.id;
-      const targetPaneId = getActivePane(paneId);
-      return {
-        ...prev,
-        tabs: { ...prev.tabs, [newTab.id]: newTab },
-        tree: addTabToPane(prev.tree, targetPaneId, newTab.id),
-        activePaneId: targetPaneId,
-        activeTabRegion: 'main',
-      };
+      return openTabInRightSidebar(prev, newTab.id, { ...prev.tabs, [newTab.id]: newTab });
     });
+    if (nextTabId) {
+      dispatchRightPanelTab('viewer');
+    }
     return nextTabId;
-  }, [getActivePane, updateState]);
+  }, [updateState]);
 
   const openFile = useCallback((path: string, paneId?: string, page?: number) => {
     // Record the file open for the new-tab suggestion signals (best-effort, non-blocking).
@@ -145,42 +201,37 @@ export function useTabOpeners({
     }
 
     let newTabId: string | null = null;
+    let openedInMainPane = false;
 
     updateState(prev => {
-      // Check if file is already open in any pane
+      const targetMainPane = paneId ? findPaneById(prev.tree, paneId) : null;
+      const openTargetTab = (tabId: string, nextTabs: Record<string, LayoutState['tabs'][string]>) => {
+        if (targetMainPane) {
+          openedInMainPane = true;
+          return openTabInMainPane(prev, tabId, targetMainPane.id, nextTabs);
+        }
+        return openTabInRightSidebar(prev, tabId, nextTabs);
+      };
+
       const existingTab = findTabByPath(prev.tabs, path);
       if (existingTab) {
-        // Activate the existing tab in its pane
-        const pane = findPaneByTabId(prev.tree, existingTab.id);
-        if (pane) {
-          const updatedTab = page != null ? { ...existingTab, pdfPage: page } : existingTab;
-          return {
-            ...prev,
-            tabs: { ...prev.tabs, [updatedTab.id]: updatedTab },
-            tree: setActiveTabInPane(prev.tree, pane.id, existingTab.id),
-            activePaneId: pane.id,
-            activeTabRegion: 'main',
-          };
-        }
+        const updatedTab = page != null ? { ...existingTab, pdfPage: page } : existingTab;
+        const nextTabs = page != null ? { ...prev.tabs, [updatedTab.id]: updatedTab } : prev.tabs;
+        return openTargetTab(existingTab.id, nextTabs);
       }
 
-      // Create new tab
       const newTab = createFileTab(path);
       if (page != null) newTab.pdfPage = page;
       newTabId = newTab.id;
-      const targetPaneId = getActivePane(paneId);
 
-      return {
-        ...prev,
-        tabs: { ...prev.tabs, [newTab.id]: newTab },
-        tree: addTabToPane(prev.tree, targetPaneId, newTab.id),
-        activePaneId: targetPaneId,
-        activeTabRegion: 'main',
-      };
+      return openTargetTab(newTab.id, { ...prev.tabs, [newTab.id]: newTab });
     });
 
+    if (!openedInMainPane) {
+      dispatchRightPanelTab('viewer');
+    }
     if (newTabId) fetchThumbnailForTab(newTabId, path);
-  }, [fetchThumbnailForTab, getActivePane, updateState]);
+  }, [fetchThumbnailForTab, updateState]);
 
   // NOTE(victor): Debounce per path so bursty refresh events do not remount a viewer twice.
   const refreshTimestampsRef = useRef<Map<string, number>>(new Map());
@@ -255,19 +306,20 @@ export function useTabOpeners({
     return newTabId;
   }, [getActivePane, getDefaultAgentModelConfig, getFastAgentModelConfig, updateState, workspacePathRef]);
 
-  const openBrowser = useCallback((url: string, paneId?: string, browserId?: string) => {
+  const openBrowser = useCallback((url: string, _paneId?: string, browserId?: string) => {
+    const resolvedUrl = url.trim() || 'https://www.google.com';
     updateState(prev => {
-      const newTab = createBrowserTab(url, browserId);
-      const targetPaneId = getActivePane(paneId);
-      return {
-        ...prev,
-        tabs: { ...prev.tabs, [newTab.id]: newTab },
-        tree: addTabToPane(prev.tree, targetPaneId, newTab.id),
-        activePaneId: targetPaneId,
-        activeTabRegion: 'main',
-      };
+      if (browserId) {
+        const existing = findTabByBrowserId(prev.tabs, browserId);
+        if (existing) {
+          return openTabInRightSidebar(prev, existing.id, prev.tabs);
+        }
+      }
+      const newTab = createBrowserTab(resolvedUrl, browserId);
+      return openTabInRightSidebar(prev, newTab.id, { ...prev.tabs, [newTab.id]: newTab });
     });
-  }, [getActivePane, updateState]);
+    dispatchRightPanelTab('viewer');
+  }, [updateState]);
 
   useEffect(() => {
     openBrowserRef.current = openBrowser;
@@ -290,80 +342,70 @@ export function useTabOpeners({
     });
   }, [updateState]);
 
-  const openEmail = useCallback((emailId: string, subject: string, paneId?: string) => {
+  const openEmail = useCallback((emailId: string, subject: string, _paneId?: string) => {
     updateState(prev => {
       const existing = findTabByEmailId(prev.tabs, emailId);
       if (existing) {
-        const pane = findPaneByTabId(prev.tree, existing.id);
-        if (pane) {
-          return {
-            ...prev,
-            tree: setActiveTabInPane(prev.tree, pane.id, existing.id),
-            activePaneId: pane.id,
-            activeTabRegion: 'main',
-          };
-        }
+        return openTabInRightSidebar(prev, existing.id, prev.tabs);
       }
       const newTab = createEmailTab(emailId, subject);
-      const targetPaneId = getActivePane(paneId);
-      return {
-        ...prev,
-        tabs: { ...prev.tabs, [newTab.id]: newTab },
-        tree: addTabToPane(prev.tree, targetPaneId, newTab.id),
-        activePaneId: targetPaneId,
-        activeTabRegion: 'main',
-      };
+      return openTabInRightSidebar(prev, newTab.id, { ...prev.tabs, [newTab.id]: newTab });
     });
-  }, [getActivePane, updateState]);
+    dispatchRightPanelTab('viewer');
+  }, [updateState]);
 
-  const openChat = useCallback((threadId: string, channel: MessagingChannel, label: string, paneId?: string) => {
+  const openChat = useCallback((threadId: string, channel: MessagingChannel, label: string, _paneId?: string) => {
     updateState(prev => {
       const existing = findTabByChatThreadId(prev.tabs, threadId);
       if (existing) {
-        const pane = findPaneByTabId(prev.tree, existing.id);
-        if (pane) {
-          return {
-            ...prev,
-            tree: setActiveTabInPane(prev.tree, pane.id, existing.id),
-            activePaneId: pane.id,
-            activeTabRegion: 'main',
-          };
-        }
+        return openTabInRightSidebar(prev, existing.id, prev.tabs);
       }
       const newTab = createChatTab(threadId, channel, label);
-      let targetPaneId = getActivePane(paneId);
+      return openTabInRightSidebar(prev, newTab.id, { ...prev.tabs, [newTab.id]: newTab });
+    });
+    dispatchRightPanelTab('viewer');
+  }, [updateState]);
 
-      // NOTE(victor): #574 -- opening a chat while Settings is the active tab
-      // injected the chat into the settings pane, visually overlaying settings.
-      // Route to an alternate pane or split so settings stays undisturbed.
-      const targetPane = findPaneById(prev.tree, targetPaneId);
-      if (targetPane && targetPane.activeTabId && prev.tabs[targetPane.activeTabId]?.type === 'settings') {
-        const alt = getAllPanes(prev.tree).find(p => p.id !== targetPaneId);
-        if (alt) {
-          targetPaneId = alt.id;
-        } else {
-          const result = splitPane(prev.tree, targetPaneId, 'horizontal', 'after');
-          if (result.newPaneId) {
-            return {
-              ...prev,
-              tabs: { ...prev.tabs, [newTab.id]: newTab },
-              tree: addTabToPane(result.tree, result.newPaneId, newTab.id),
-              activePaneId: result.newPaneId,
-              activeTabRegion: 'main',
-            };
-          }
-        }
+  const openComputerUse = useCallback((artifact: ComputerUseArtifactData) => {
+    let tabId = '';
+    updateState(prev => {
+      const existing = findComputerUseTabByArtifactId(prev.tabs, artifact.id);
+      if (existing) {
+        tabId = existing.id;
+        const updatedTab = {
+          ...existing,
+          label: artifact.appName,
+          computerUse: artifact,
+        };
+        return openTabInRightSidebar(prev, existing.id, { ...prev.tabs, [existing.id]: updatedTab });
       }
 
-      return {
-        ...prev,
-        tabs: { ...prev.tabs, [newTab.id]: newTab },
-        tree: addTabToPane(prev.tree, targetPaneId, newTab.id),
-        activePaneId: targetPaneId,
-        activeTabRegion: 'main',
-      };
+      const newTab = createComputerUseTab(artifact);
+      tabId = newTab.id;
+      return openTabInRightSidebar(prev, newTab.id, { ...prev.tabs, [newTab.id]: newTab });
     });
-  }, [updateState, getActivePane]);
+    dispatchRightPanelTab('viewer');
+    return tabId;
+  }, [updateState]);
+
+  const openInterface = useCallback((projectPath: string, label?: string): string => {
+    let tabId = '';
+    updateState(prev => {
+      const existing = findInterfaceTabByPath(prev.tabs, projectPath);
+      if (existing) {
+        tabId = existing.id;
+        const nextTabs = label && label.trim() !== existing.label
+          ? { ...prev.tabs, [existing.id]: { ...existing, label: label.trim() } }
+          : prev.tabs;
+        return openTabInRightSidebar(prev, existing.id, nextTabs);
+      }
+      const newTab = createInterfaceTab(projectPath, label);
+      tabId = newTab.id;
+      return openTabInRightSidebar(prev, newTab.id, { ...prev.tabs, [newTab.id]: newTab });
+    });
+    dispatchRightPanelTab('viewer');
+    return tabId;
+  }, [updateState]);
 
   const openSettings = useCallback((paneId?: string, section?: string) => {
     trackSettingsOpened(section);
@@ -402,6 +444,70 @@ export function useTabOpeners({
     else openSettings(paneId);
   }, [stateRef, closeTab, openSettings]);
 
+  const openScheduled = useCallback((paneId?: string) => {
+    updateState(prev => {
+      const existing = findScheduledTab(prev.tabs);
+      if (existing) {
+        const pane = findPaneByTabId(prev.tree, existing.id);
+        if (pane) {
+          return {
+            ...prev,
+            tree: setActiveTabInPane(prev.tree, pane.id, existing.id),
+            activePaneId: pane.id,
+            activeTabRegion: 'main',
+          };
+        }
+      }
+      const newTab = createScheduledTab();
+      const targetPaneId = getActivePane(paneId);
+      return {
+        ...prev,
+        tabs: { ...prev.tabs, [newTab.id]: newTab },
+        tree: addTabToPane(prev.tree, targetPaneId, newTab.id),
+        activePaneId: targetPaneId,
+        activeTabRegion: 'main',
+      };
+    });
+  }, [updateState, getActivePane]);
+
+  const toggleScheduled = useCallback((paneId?: string) => {
+    const existing = findScheduledTab(stateRef.current.tabs);
+    if (existing) closeTab(existing.id);
+    else openScheduled(paneId);
+  }, [stateRef, closeTab, openScheduled]);
+
+  const openPlugins = useCallback((paneId?: string) => {
+    updateState(prev => {
+      const existing = findPluginsTab(prev.tabs);
+      if (existing) {
+        const pane = findPaneByTabId(prev.tree, existing.id);
+        if (pane) {
+          return {
+            ...prev,
+            tree: setActiveTabInPane(prev.tree, pane.id, existing.id),
+            activePaneId: pane.id,
+            activeTabRegion: 'main',
+          };
+        }
+      }
+      const newTab = createPluginsTab();
+      const targetPaneId = getActivePane(paneId);
+      return {
+        ...prev,
+        tabs: { ...prev.tabs, [newTab.id]: newTab },
+        tree: addTabToPane(prev.tree, targetPaneId, newTab.id),
+        activePaneId: targetPaneId,
+        activeTabRegion: 'main',
+      };
+    });
+  }, [updateState, getActivePane]);
+
+  const togglePlugins = useCallback((paneId?: string) => {
+    const existing = findPluginsTab(stateRef.current.tabs);
+    if (existing) closeTab(existing.id);
+    else openPlugins(paneId);
+  }, [stateRef, closeTab, openPlugins]);
+
   const openAgentTab = useCallback((
     agentTabId: string,
     label: string,
@@ -427,7 +533,11 @@ export function useTabOpeners({
           ...prev,
           tabs: { ...prev.tabs, [newTab.id]: newTab },
           sidebarPane: appendSidebarPaneTab(prev.sidebarPane, newTab.id),
-          rightSidebar: { ...prev.rightSidebar, isOpen: true },
+          rightSidebar: {
+            ...prev.rightSidebar,
+            isOpen: true,
+            width: prev.rightSidebar.width < 360 ? DEFAULT_RIGHT_SIDEBAR_WIDTH : prev.rightSidebar.width,
+          },
           activeTabRegion: 'sidebar',
         };
       }
@@ -441,6 +551,9 @@ export function useTabOpeners({
         activeTabRegion: 'main',
       };
     });
+    if (paneId === 'sidebar') {
+      dispatchRightPanelTab('viewer');
+    }
     if (newTabId && !extra?.terminalAgent) {
       focusComposer({ agentId: newTabId, delay: 0 });
     }
@@ -583,8 +696,14 @@ export function useTabOpeners({
     updateBrowserTabLabel,
     openEmail,
     openChat,
+    openComputerUse,
+    openInterface,
     openSettings,
     toggleSettings,
+    openScheduled,
+    toggleScheduled,
+    openPlugins,
+    togglePlugins,
     openAgentTab,
     openAgentSessionTab,
     morphNewTabToAgent,

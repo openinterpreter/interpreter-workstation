@@ -3,7 +3,6 @@ import { beforeEach, afterEach, describe, expect, test, vi } from 'vitest';
 
 import { ToolServersProvider, useToolServers } from './ToolServersContext';
 import type { ToolServer } from '../api';
-import { ToolsGrid } from '../components/tools/ToolsGrid';
 
 type ToolServersChangedEvent = { servers: ToolServer[] };
 
@@ -48,20 +47,8 @@ function Harness() {
       <div data-testid="error">{error ?? ''}</div>
       <div data-testid="count">{String(servers.length)}</div>
       <div data-testid="names">{servers.map((server) => server.name).join(',')}</div>
+      <div data-testid="statuses">{servers.map((server) => `${server.id}:${server.state.status}`).join(',')}</div>
     </div>
-  );
-}
-
-function GridHarness() {
-  const { servers } = useToolServers();
-
-  return (
-    <ToolsGrid
-      tools={servers}
-      mode="edit"
-      onAddFromStore={() => {}}
-      onCompleteAuth={() => {}}
-    />
   );
 }
 
@@ -190,11 +177,11 @@ describe('ToolServersProvider', () => {
 
     render(
       <ToolServersProvider>
-        <GridHarness />
+        <Harness />
       </ToolServersProvider>,
     );
 
-    expect(await screen.findByRole('button', { name: 'Add Sentry' })).toBeVisible();
+    expect(screen.getByTestId('count')).toHaveTextContent('0');
 
     if (!emitChanged) {
       throw new Error('Expected toolServers.onChanged callback to be registered');
@@ -220,8 +207,9 @@ describe('ToolServersProvider', () => {
     });
 
     await waitFor(() => {
-      expect(screen.queryByRole('button', { name: 'Add Sentry' })).toBeNull();
+      expect(screen.getByTestId('count')).toHaveTextContent('1');
     });
-    expect(screen.getByRole('button', { name: 'Complete auth for Sentry' })).toBeVisible();
+    expect(screen.getByTestId('names')).toHaveTextContent('Sentry');
+    expect(screen.getByTestId('statuses')).toHaveTextContent('sentry:failed');
   });
 });

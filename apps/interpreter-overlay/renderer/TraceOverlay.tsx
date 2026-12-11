@@ -24,7 +24,7 @@ const TRACE_PRIMARY_COLORS = [
   '#ff2d55',
   '#00c853',
   '#ffb300',
-  '#2979ff',
+  '#003bff',
   '#7c4dff',
   '#00bcd4',
   '#ff6d00',

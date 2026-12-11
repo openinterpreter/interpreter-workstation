@@ -151,7 +151,7 @@ export function ButtonWithHoverMenu({
             style={{
               background: 'color-mix(in srgb, var(--oa-bg-app, var(--background)) 92%, var(--oa-bg-subtle, var(--muted)) 8%)',
               border: 'var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 78%, transparent)',
-              boxShadow: '0 28px 60px -34px rgba(15, 23, 42, 0.24), 0 16px 28px -18px rgba(15, 23, 42, 0.16)',
+              boxShadow: '0 28px 60px -34px rgba(0, 0, 0, 0.24), 0 16px 28px -18px rgba(0, 0, 0, 0.16)',
               backdropFilter: 'blur(18px) saturate(1.05)',
             }}
           >

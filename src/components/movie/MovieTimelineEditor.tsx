@@ -337,7 +337,7 @@ export function MovieTimelineEditor({
                   className="absolute left-0 right-0 border-b border-[var(--oa-border)]"
                   style={{ top: rowTop, height: TRACK_HEIGHT }}
                 >
-                  <div className="absolute inset-0 bg-[linear-gradient(90deg,rgba(15,23,42,0.05)_1px,transparent_1px)] [background-size:30px_100%]" />
+                  <div className="absolute inset-0 bg-[linear-gradient(90deg,rgba(0,0,0,0.05)_1px,transparent_1px)] [background-size:30px_100%]" />
                   <div className="absolute inset-x-0 top-1/2 border-t border-black/[0.05]" />
 
                   {sortTrackClips(track).map((clip) => {

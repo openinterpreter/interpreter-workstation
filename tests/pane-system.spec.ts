@@ -7,12 +7,12 @@ test('layout smoke: can split a pane and move a tab into the new pane', async ({
 
   const layout = await page.evaluate(async () => {
     const ctx = (window as any).__layoutContext;
-    await ctx.openFile('/tmp/smoke-a.txt');
-    await ctx.openFile('/tmp/smoke-b.txt');
-
     const before = ctx.getState();
     const sourcePaneId = before.activePaneId;
-    const splitTab = (Object.values(before.tabs) as any[]).find((tab) => tab.type === 'file' && tab.label === 'smoke-b.txt');
+    await ctx.openFile('/tmp/smoke-a.txt', sourcePaneId);
+    await ctx.openFile('/tmp/smoke-b.txt', sourcePaneId);
+
+    const splitTab = (Object.values(ctx.getState().tabs) as any[]).find((tab) => tab.type === 'file' && tab.label === 'smoke-b.txt');
     if (!sourcePaneId || !splitTab) {
       throw new Error('Missing source pane or split tab');
     }

@@ -307,7 +307,7 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Organization</p>
           <h2 className="mt-1 text-xl font-semibold text-foreground">{view?.overview.organization.name ?? 'Administration'}</h2>
-          <p className="mt-1 text-sm text-muted-foreground">Identity, access and audit at a glance</p>
+          <p className="mt-1 text-sm text-muted-foreground">Identity, access, governed plugins and audit at a glance</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-full border border-border bg-muted/30 px-3 py-1 text-xs text-muted-foreground">{view ? 'Session verified' : 'Verified organization session required'}</span>

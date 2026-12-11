@@ -67,53 +67,29 @@ function collectFilePaths(value: any): string[] {
 export const setLayoutTool: BuiltinToolDefinition = {
   name: 'interpreter_set',
   description:
-    'Set a value in the Interpreter layout at the given path. Uses reconciliation to handle tab creation, movement, and pane management. ' +
-    'Tab entries with `tab_id` reuse existing tabs. Entries with `path`, `url`, `email_id`, `agent_tab_id`, or `settings_section` look up or create tabs — type is inferred automatically, you do NOT need to specify it. ' +
-    'Tabs not mentioned in the new layout are appended to the first pane (never silently deleted — use interpreter_close_tab for that). ' +
-    'Empty panes are auto-collapsed. Returns the resulting layout after reconciliation.\n\n' +
-    'CREATING TABS — type is inferred from fields, do NOT specify type:\n' +
-    '- {"path": "/path/to/file.pdf"} → opens a file tab (works for PDFs, images, code, any file)\n' +
-    '- {"path": "/path/to/file.pdf", "page": 5} → opens a PDF and navigates to page 5 (use this to visually show work before filling form fields)\n' +
+    'Set a value in the Interpreter layout at the given path. Uses reconciliation to handle tab creation, movement, artifact display, and fullscreen transitions. ' +
+    'Tab entries with `tab_id` reuse existing tabs. Entries with `path`, `interface_project_path`, `url`, `email_id`, `agent_tab_id`, or `settings_section` look up or create tabs — type is inferred automatically. ' +
+    'Tabs not mentioned in the new layout are appended cleanly (never silently deleted — use interpreter_close_tab for that). Returns the resulting layout after reconciliation.\n\n' +
+    'CREATING & OPENING TABS — type is inferred from fields:\n' +
+    '- {"path": "/path/to/file.pdf"} → opens a file tab (PDFs, images, code, docs)\n' +
+    '- {"path": "/path/to/file.pdf", "page": 5} → opens a PDF and navigates to page 5\n' +
+    '- {"interface_project_path": "/path/to/workspace/.interpreter/interfaces/my-ui"} → opens an interactive Next.js Interface artifact (or call `interpreter_create_interface` to scaffold a new one first)\n' +
     '- {"url": "https://example.com"} → opens a browser tab\n' +
     '- {"email_id": "abc"} → opens an email tab\n' +
     '- {"agent_tab_id": "xyz"} → opens a terminal tab\n' +
-    '- {"settings_section": "runtimePermissions"} → opens the Settings tab and focuses that section\n' +
-    '- {"tab_id": "existing-id"} → reuses an existing tab by ID\n' +
-    '- Existing Settings tabs update to the requested `settings_section` when reused\n' +
-    '- You can create tabs AND arrange layout in a single interpreter_set call. No need to open files separately first.\n\n' +
-    'SIDEBAR RULES — CRITICAL:\n' +
-    '- sidebar_tabs ONLY accepts agent and terminal tabs. You CANNOT move files, PDFs, browsers, emails, or any other content tabs into sidebar_tabs. ' +
-    'Attempting to do so will be rejected with a warning. The sidebar is exclusively for agents/terminals.\n' +
-    '- The user\'s document tabs must ALWAYS stay in the main tree. Never move them to the sidebar.\n\n' +
-    'IMPORTANT — when the user asks to "show", "open", "look at", or "display" content (files, PDFs, URLs, etc.):\n' +
-    'The user wants to SEE the content prominently. Do this in a SINGLE interpreter_set call:\n' +
-    '1. Close the left sidebar (file explorer) so content gets maximum screen space: set sidebars.left.is_open=false\n' +
-    '2. Move yourself to sidebar_tabs if you are not already there — the sidebar is your natural home while the user views content.\n' +
-    '3. Preserve the user\'s existing tabs — never close or discard them.\n' +
-    '4. Open the requested content in the tree layout. Strategy:\n' +
-    '   - If user has N existing items and asks to see N new items → keep existing tabs in the first pane, add new content panes to the right.\n' +
-    '   - If user has 1 pane and asks for multiple items side by side → keep existing tabs in the leftmost pane, create new panes for the requested items.\n' +
-    '   - If the user has a complex layout → consolidate existing tabs into the first pane, build the requested layout in the remaining space.\n' +
-    '   - Never close or discard the user\'s existing tabs.\n' +
-    '5. Ensure the right sidebar is open so you remain accessible: set sidebars.right.is_open=true\n\n' +
-    'SPATIAL RULES — read these carefully:\n' +
-    '- direction="horizontal" → children are SIDE BY SIDE: children[0] is LEFT, children[1] is RIGHT\n' +
-    '- direction="vertical" → children are STACKED: children[0] is TOP, children[1] is BOTTOM\n' +
-    '- "side by side" always means horizontal. "stacked" or "above/below" always means vertical.\n' +
-    '- ratio is children[0]\'s share (0.5 = equal, 0.3 = children[0] gets 30%, children[1] gets 70%)\n' +
-    '- For a 2x2 grid: horizontal split at root, each child is a vertical split\n' +
-    '- For left + stacked right: horizontal split at root, children[1] is a vertical split\n\n' +
+    '- {"settings_section": "runtimePermissions"} → opens Settings and focuses that section\n' +
+    '- {"tab_id": "existing-id"} → reuses an existing tab by ID\n\n' +
+    'RIGHT PANEL ARTIFACTS vs CENTER SESSIONS & FULLSCREEN MODE:\n' +
+    '- Chat/agent conversations belong in the center `tree` panes.\n' +
+    '- Artifacts (files, PDFs, folders, browsers, emails, interactive interfaces, computer-use captures) belong in the Right Panel (`sidebar_tabs`, opened with `sidebars.right.is_open=true`).\n' +
+    '- Set `fullscreen_artifact_tab_id` to any open artifact tab ID to expand it full-bleed with the bottom FloatingChatPill, or `null` to return to split view. Often combine this with `sidebars.left.is_open=false` for distraction-free viewing.\n' +
+    '- When the user asks to "show", "open", or "display" files, URLs, or custom interfaces, prefer adding them to `sidebar_tabs` (with `active: true` and `sidebars.right.is_open=true`) rather than replacing the user\'s active center chat.\n\n' +
     'Examples:\n' +
-    '- Toggle sidebar: path="sidebars.left.is_open", value=false\n' +
-    '- Focus pane: path="active_pane_id", value="<pane_id>"\n' +
-    '- Focus tab within pane: set {"tab_id":"t1","active":true} on one tab in the pane\'s tabs array (the others stay without active). If no tab has active:true, the first tab is active.\n' +
-    '- Open Settings > Permissions > Runtime Permissions: path="tree.children[0].tabs", value=[{"settings_section":"runtimePermissions","active":true}]\n' +
-    '- Side by side: path="tree", value={"kind":"split","direction":"horizontal","ratio":0.5,"children":[{"kind":"pane","tabs":[...]},{"kind":"pane","tabs":[...]}]}\n' +
-    '- Stacked: path="tree", value={"kind":"split","direction":"vertical","ratio":0.5,"children":[{"kind":"pane","tabs":[...]},{"kind":"pane","tabs":[...]}]}\n' +
-    '- Move tabs: path="tree.children[1].tabs", value=[{"tab_id":"t3"},{"tab_id":"t1"}]\n' +
-    '- Open file in pane: path="tree.children[0].tabs", value=[{"tab_id":"t1"},{"path":"/src/new.ts"}]\n' +
-    '- 3 panes equal thirds: use ratio=0.33 at root, ratio=0.5 for the remaining 67%. path="tree", value={"kind":"split","direction":"horizontal","ratio":0.33,"children":[{"kind":"pane","tabs":[{"path":"/a.pdf"}]},{"kind":"split","direction":"horizontal","ratio":0.5,"children":[{"kind":"pane","tabs":[{"path":"/b.pdf"}]},{"kind":"pane","tabs":[{"path":"/c.pdf"}]}]}]}\n' +
-    '- N equal columns: first split ratio=1/N, then nested splits each use ratio=1/(remaining). Do NOT use 0.5 at every level — that produces unequal sizes.',
+    '- Toggle left sidebar: path="sidebars.left.is_open", value=false\n' +
+    '- Open file in Right Panel: path="sidebar_tabs", value=[{"path":"/src/new.ts","active":true}]\n' +
+    '- Expand an artifact fullscreen: path="fullscreen_artifact_tab_id", value="<artifact_tab_id>"\n' +
+    '- Exit fullscreen: path="fullscreen_artifact_tab_id", value=null\n' +
+    '- Open Settings: path="tree.children[0].tabs", value=[{"settings_section":"runtimePermissions","active":true}]',
   inputSchema: {
     type: 'object',
     properties: {

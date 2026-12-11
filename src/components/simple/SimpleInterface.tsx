@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { useSyncedProjectPathRef } from "../../hooks/useSyncedProjectPathRef";
 import { motion } from "motion/react";
 import { isWorkstationReadOnly } from "../../remote/workstationConnection";
 import { getPathForFile, showItemInFolder, simpleInterfaceAgents } from "../../ipc";
@@ -16,8 +17,10 @@ import { simplePreviewTarget } from "../../../shared/simplePreview";
 import { isSimpleInterfaceProblemKind, type SimpleInterfaceProblemKind } from "../../../shared/simpleInterfaceProblem";
 
 type Props = {
-  /** Messages from generated interface code enter the one durable conversation. */
+  /** Messages from generated interface code enter the active conversation. */
   onMessage?: (message: string, source?: string) => Promise<void> | void;
+  /** Optional explicit project path when hosted as an artifact in Advanced Mode. */
+  projectPath?: string;
 };
 
 type BridgeRequest = {
@@ -95,7 +98,7 @@ function pathIsWithin(root: string, candidate: string): boolean {
   return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(`${normalizedRoot}/`);
 }
 
-export function SimpleInterface({ onMessage }: Props) {
+export function SimpleInterface({ onMessage, projectPath }: Props) {
   const [status, setStatus] = useState<SimpleAppStatus | null>(null);
   const [runtimeUrl, setRuntimeUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -109,9 +112,11 @@ export function SimpleInterface({ onMessage }: Props) {
   const inFlightRef = useRef(false);
   const [hostViews, setHostViews] = useState<Record<string, HostView>>({});
   const authorizedDropRootsRef = useRef<Set<string>>(new Set());
-  const projectPathRef = useRef<string | null>(null);
+  const projectPathRef = useRef<string | null>(projectPath ?? null);
   const [frameLoad, setFrameLoad] = useState({ url: null as string | null, attempt: 0 });
   const frameReadyRef = useRef(false);
+
+  useSyncedProjectPathRef(projectPath, projectPathRef);
 
   const postHostEvent = useCallback((name: string, detail: unknown) => {
     iframeRef.current?.contentWindow?.postMessage({ protocol: PROTOCOL, type: "host-event", name, detail }, "*");
@@ -137,10 +142,14 @@ export function SimpleInterface({ onMessage }: Props) {
       });
       frame.postMessage({ protocol: PROTOCOL, type: "host-event", name: "capture-ui-state", detail: { token } }, "*");
     });
-    if (snapshot) await simpleInterfaceClient.setAppUiState(snapshot);
-  }, []);
+    if (snapshot) await simpleInterfaceClient.setAppUiState(snapshot, projectPath);
+  }, [projectPath]);
 
   useEffect(() => {
+    if (projectPath) {
+      projectPathRef.current = projectPath;
+      return;
+    }
     const refreshProjectPath = () => void simpleInterfaceClient.projects().then(({ active }) => {
       projectPathRef.current = active.path;
     }).catch(() => {
@@ -149,7 +158,7 @@ export function SimpleInterface({ onMessage }: Props) {
     refreshProjectPath();
     window.addEventListener("simple-project:changed", refreshProjectPath);
     return () => window.removeEventListener("simple-project:changed", refreshProjectPath);
-  }, []);
+  }, [projectPath]);
 
   useEffect(() => {
     try {
@@ -165,7 +174,7 @@ export function SimpleInterface({ onMessage }: Props) {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     try {
-      const next = await simpleInterfaceClient.refresh();
+      const next = await simpleInterfaceClient.refresh(projectPath);
       const resolvedRuntimeUrl =
         next.ready && next.runtimeUrl
           ? await simpleInterfaceClient.appUrl(next.runtimeUrl)
@@ -216,13 +225,18 @@ export function SimpleInterface({ onMessage }: Props) {
     } finally {
       inFlightRef.current = false;
     }
-  }, [captureUiState, postHostEvent]);
+  }, [captureUiState, postHostEvent, projectPath]);
 
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => {
       void refresh();
     }, 900);
+    if (projectPath) {
+      return () => {
+        window.clearInterval(timer);
+      };
+    }
     const onProjectChanged = () => {
       authorizedDropRootsRef.current.clear();
       revisionRef.current = null;
@@ -240,7 +254,7 @@ export function SimpleInterface({ onMessage }: Props) {
       window.clearInterval(timer);
       window.removeEventListener("simple-project:changed", onProjectChanged);
     };
-  }, [refresh]);
+  }, [projectPath, refresh]);
 
   useEffect(() => {
     const respond = (
@@ -293,7 +307,7 @@ export function SimpleInterface({ onMessage }: Props) {
           request.message ?? "Interface runtime error",
         ).slice(0, 4000);
         setError('project-runtime');
-        void simpleInterfaceClient.runtimeError(message).catch(() => {});
+        void simpleInterfaceClient.runtimeError(message, projectPath).catch(() => {});
         return;
       }
       if (request.type === "tab-captures-list" && typeof request.id === "string") {
@@ -349,7 +363,9 @@ export function SimpleInterface({ onMessage }: Props) {
         }
         void (allowedDropPath
           ? Promise.resolve({ path: requestedPath })
-          : simpleInterfaceClient.resolvePath(requestedPath)
+          : (projectPath
+              ? simpleInterfaceClient.resolvePath(requestedPath, projectPath)
+              : simpleInterfaceClient.resolvePath(requestedPath))
         ).then(async (resolved) => {
           await showItemInFolder(resolved.path);
           respond(source, request.id as string, true, { revealed: true });
@@ -378,7 +394,10 @@ export function SimpleInterface({ onMessage }: Props) {
         const allowedDropPath = [...authorizedDropRootsRef.current].find((root) => pathIsWithin(root, requestedPath));
         setHostViews((current) => ({ ...current, [view.id as string]: { id: view.id as string, kind: view.kind as "file" | "folder", requestedPath, path: allowedDropPath ? requestedPath : current[view.id as string]?.path ?? null, rect } }));
         if (!allowedDropPath) {
-          void simpleInterfaceClient.resolvePath(requestedPath).then((resolved) => {
+          const resolvePromise = projectPath
+            ? simpleInterfaceClient.resolvePath(requestedPath, projectPath)
+            : simpleInterfaceClient.resolvePath(requestedPath);
+          void resolvePromise.then((resolved) => {
             setHostViews((current) => current[view.id as string]
               ? { ...current, [view.id as string]: { ...current[view.id as string], path: resolved.path, kind: resolved.directory ? "folder" : "file", error: undefined } }
               : current);
@@ -447,7 +466,7 @@ export function SimpleInterface({ onMessage }: Props) {
       }
       if (request.type === "state-get") {
         void simpleInterfaceClient
-          .appState()
+          .appState(projectPath)
           .then((value) => respond(source, requestId, true, value))
           .catch((failure) =>
             respond(
@@ -477,7 +496,7 @@ export function SimpleInterface({ onMessage }: Props) {
           return;
         }
         void simpleInterfaceClient
-          .setAppState(request.value as Record<string, unknown>)
+          .setAppState(request.value as Record<string, unknown>, projectPath)
           .then((value) => respond(source, requestId, true, value))
           .catch((failure) =>
             respond(
@@ -497,13 +516,15 @@ export function SimpleInterface({ onMessage }: Props) {
           respond(source, requestId, false, undefined, "Interface state key must be a non-empty string.");
           return;
         }
-        void simpleInterfaceClient.updateAppState(request.key, request.value)
+        void (projectPath
+          ? simpleInterfaceClient.updateAppState(request.key, request.value, projectPath)
+          : simpleInterfaceClient.updateAppState(request.key, request.value))
           .then((value) => respond(source, requestId, true, value))
           .catch((failure) => respond(source, requestId, false, undefined, failure instanceof Error ? failure.message : "State update failed."));
         return;
       }
       if (request.type === "ui-state-get") {
-        void simpleInterfaceClient.appUiState()
+        void simpleInterfaceClient.appUiState(projectPath)
           .then((value) => respond(source, requestId, true, value))
           .catch((failure) => respond(source, requestId, false, undefined, failure instanceof Error ? failure.message : "UI state read failed."));
         return;
@@ -513,14 +534,14 @@ export function SimpleInterface({ onMessage }: Props) {
           respond(source, requestId, false, undefined, "Interface UI state must be an object.");
           return;
         }
-        void simpleInterfaceClient.setAppUiState(request.value as Record<string, unknown>)
+        void simpleInterfaceClient.setAppUiState(request.value as Record<string, unknown>, projectPath)
           .then((value) => respond(source, requestId, true, value))
           .catch((failure) => respond(source, requestId, false, undefined, failure instanceof Error ? failure.message : "UI state write failed."));
       }
     };
     window.addEventListener("message", onBridgeMessage);
     return () => window.removeEventListener("message", onBridgeMessage);
-  }, [onMessage, postHostEvent]);
+  }, [onMessage, postHostEvent, projectPath]);
 
   const frameShown = Boolean(status?.ready && status.revision && runtimeUrl);
   const frameAttempt = frameLoad.url === runtimeUrl ? frameLoad.attempt : 0;

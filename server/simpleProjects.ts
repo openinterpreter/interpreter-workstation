@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { getSimpleProjectSetting, setSimpleProjectSetting } from './configStore';
+import { isAppSourceOrBundlePath } from './workspacePersistence';
 import {
   getCurrentWindowSessionKey,
   getWindowSessionSimpleProject,
@@ -192,6 +194,83 @@ function readSimpleProject(inputPath: string): SimpleProject {
   if (!metadata) throw new Error('This folder is not an Interpreter interface project.');
   syncSimpleProjectManagedFiles(projectPath);
   return { path: projectPath, metadata, legacy: false };
+}
+
+/**
+ * Resolve and validate an existing Interface project by explicit path without
+ * altering Simple Mode's active global/session selection.
+ */
+export function resolveSimpleProjectByPath(inputPath: string): SimpleProject {
+  return readSimpleProject(inputPath);
+}
+
+function sanitizeInterfaceSlug(rawName?: string): string {
+  const normalized = (rawName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return normalized || 'interface';
+}
+
+export async function createWorkspaceInterfaceProject(
+  workspacePath: string,
+  name?: string,
+): Promise<SimpleProject> {
+  let effectiveWorkspacePath = workspacePath;
+  if (isAppSourceOrBundlePath(effectiveWorkspacePath)) {
+    const safeDefault = join(homedir(), 'Documents', 'My Workspace');
+    mkdirSync(safeDefault, { recursive: true });
+    console.warn('[SimpleProjects] Refusing to scaffold interface inside app source/bundle; using workspace:', safeDefault);
+    effectiveWorkspacePath = safeDefault;
+  }
+  const root = canonicalDirectory(effectiveWorkspacePath);
+  const interfacesDir = join(root, '.interpreter', 'interfaces');
+  mkdirSync(interfacesDir, { recursive: true, mode: 0o700 });
+
+  const slug = sanitizeInterfaceSlug(name);
+  let candidate = '';
+  for (let suffix = 0; suffix < 100; suffix += 1) {
+    const folderName = suffix === 0 ? slug : `${slug}-${suffix + 1}`;
+    const nextPath = join(interfacesDir, folderName);
+    if (!existsSync(nextPath)) {
+      candidate = nextPath;
+      break;
+    }
+  }
+  if (!candidate) {
+    throw new Error('Could not allocate a unique folder for this interface.');
+  }
+
+  mkdirSync(candidate, { recursive: false, mode: 0o700 });
+  const canonicalProjectPath = canonicalDirectory(candidate);
+  const displayName = (name && name.trim()) || 'Workspace Interface';
+  const metadata: SimpleProjectMetadata = {
+    version: 1,
+    id: randomUUID(),
+    name: displayName,
+    createdAt: new Date().toISOString(),
+  };
+  seedProject(canonicalProjectPath, metadata);
+  return { path: canonicalProjectPath, metadata, legacy: false };
+}
+
+export function listWorkspaceInterfaceProjects(workspacePath: string): SimpleProject[] {
+  const root = canonicalDirectory(workspacePath);
+  const interfacesDir = join(root, '.interpreter', 'interfaces');
+  if (!existsSync(interfacesDir)) return [];
+  const results: SimpleProject[] = [];
+  for (const entry of readdirSync(interfacesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const candidate = join(interfacesDir, entry.name);
+    try {
+      results.push(readSimpleProject(candidate));
+    } catch {
+      /* Ignore incomplete or invalid interface folders */
+    }
+  }
+  return results.sort((a, b) => Date.parse(b.metadata.createdAt) - Date.parse(a.metadata.createdAt));
 }
 
 function nextDefaultProjectPath(controlPath: string): string {

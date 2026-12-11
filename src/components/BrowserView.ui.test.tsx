@@ -230,4 +230,46 @@ describe('BrowserView', () => {
     expect(browserIpcMocks.attach).toHaveBeenCalledTimes(1);
     expect(browserIpcMocks.attach).toHaveBeenCalledWith('tab-rapid', 99);
   });
+
+  test('re-syncs non-zero bounds on layout:sidebar-settled and ignores zero-sized rects', async () => {
+    const { getByTestId } = render(
+      <BrowserView
+        tabId="tab-bounds"
+        initialUrl="https://example.com"
+        isVisible
+      />,
+    );
+
+    const container = getByTestId('browser-view-container');
+    let mockRect = { x: 0, y: 0, left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0, toJSON: () => ({}) } as DOMRect;
+    vi.spyOn(container, 'getBoundingClientRect').mockImplementation(() => mockRect);
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('layout:sidebar-settled'));
+    });
+    expect(browserIpcMocks.setBounds).not.toHaveBeenCalled();
+
+    mockRect = { x: 820, y: 40, left: 820, top: 40, width: 520, height: 760, right: 1340, bottom: 800, toJSON: () => ({}) } as DOMRect;
+    act(() => {
+      window.dispatchEvent(new CustomEvent('layout:sidebar-settled'));
+    });
+
+    expect(browserIpcMocks.setBounds).toHaveBeenCalledWith('tab-bounds', {
+      x: 820,
+      y: 40,
+      width: 520,
+      height: 760,
+    });
+
+    browserIpcMocks.setBounds.mockClear();
+    act(() => {
+      window.dispatchEvent(new CustomEvent('layout:resize-end'));
+    });
+    expect(browserIpcMocks.setBounds).toHaveBeenCalledWith('tab-bounds', {
+      x: 820,
+      y: 40,
+      width: 520,
+      height: 760,
+    });
+  });
 });

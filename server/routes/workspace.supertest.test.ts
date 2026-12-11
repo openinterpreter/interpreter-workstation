@@ -12,9 +12,6 @@ function createTestHarness() {
   const getCurrentWorkspaceMock = mock(() => null as string | null);
   const writeFileTreeCacheMock = mock((_workspacePath: string, _files: unknown) => {});
   const getRecentFoldersMock = mock(async () => [] as Array<{ path: string; name: string; lastOpened: number }>);
-  const getDetectedNoteWorkspacesMock = mock(async () => [] as Array<{ path: string; name: string; source: 'obsidian' }>);
-  const scanForNoteWorkspacesMock = mock(() => [] as Array<{ path: string; name: string; source: 'obsidian' }>);
-  const setDetectedNoteWorkspacesMock = mock(async (_workspaces: Array<{ path: string; name: string; source: 'obsidian' }>) => {});
   const app = express();
   const router = express.Router();
   app.use(express.json());
@@ -26,9 +23,6 @@ function createTestHarness() {
   });
   registerWorkspacePickerRoutes(router, {
     getRecentFolders: getRecentFoldersMock,
-    getDetectedNoteWorkspaces: getDetectedNoteWorkspacesMock,
-    scanForNoteWorkspaces: scanForNoteWorkspacesMock,
-    setDetectedNoteWorkspaces: setDetectedNoteWorkspacesMock,
   });
   app.use('/', router);
   return {
@@ -38,9 +32,6 @@ function createTestHarness() {
     setWorkspaceHandlerMock,
     writeFileTreeCacheMock,
     getRecentFoldersMock,
-    getDetectedNoteWorkspacesMock,
-    scanForNoteWorkspacesMock,
-    setDetectedNoteWorkspacesMock,
   };
 }
 
@@ -129,8 +120,8 @@ describe('workspace router with supertest', () => {
     );
   });
 
-  test('GET /recent returns saved paths without probing or scanning them', async () => {
-    const { app, getRecentFoldersMock, scanForNoteWorkspacesMock } = createTestHarness();
+  test('GET /recent returns saved paths without probing them', async () => {
+    const { app, getRecentFoldersMock } = createTestHarness();
     getRecentFoldersMock.mockResolvedValue([{
       path: '/protected/iCloud Drive/Notes',
       name: 'Notes',
@@ -145,48 +136,5 @@ describe('workspace router with supertest', () => {
       name: 'Notes',
       lastOpened: 123,
     }]);
-    expect(scanForNoteWorkspacesMock).not.toHaveBeenCalled();
-  });
-
-  test('GET /detect-note-workspaces returns only cached results', async () => {
-    const {
-      app,
-      getDetectedNoteWorkspacesMock,
-      scanForNoteWorkspacesMock,
-      setDetectedNoteWorkspacesMock,
-    } = createTestHarness();
-    getDetectedNoteWorkspacesMock.mockResolvedValue([{
-      path: '/saved/Notes',
-      name: 'Notes',
-      source: 'obsidian',
-    }]);
-
-    const response = await request(app).get('/detect-note-workspaces');
-
-    expect(response.status).toBe(200);
-    expect(response.body.workspaces).toEqual([{
-      path: '/saved/Notes',
-      name: 'Notes',
-      source: 'obsidian',
-    }]);
-    expect(scanForNoteWorkspacesMock).not.toHaveBeenCalled();
-    expect(setDetectedNoteWorkspacesMock).not.toHaveBeenCalled();
-  });
-
-  test('POST /detect-note-workspaces explicitly scans and saves results', async () => {
-    const { app, scanForNoteWorkspacesMock, setDetectedNoteWorkspacesMock } = createTestHarness();
-    const scanned = [{
-      path: '/found/Notes',
-      name: 'Notes',
-      source: 'obsidian' as const,
-    }];
-    scanForNoteWorkspacesMock.mockReturnValue(scanned);
-
-    const response = await request(app).post('/detect-note-workspaces');
-
-    expect(response.status).toBe(200);
-    expect(response.body.workspaces).toEqual(scanned);
-    expect(scanForNoteWorkspacesMock).toHaveBeenCalledTimes(1);
-    expect(setDetectedNoteWorkspacesMock).toHaveBeenCalledWith(scanned);
   });
 });

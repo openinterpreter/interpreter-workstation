@@ -11,7 +11,6 @@ import {
   createProfile,
   updateProfile,
   deleteProfile,
-  setFastProfile,
   resetProfile,
 } from '../api';
 import { ProfileProviderConfig } from './ProfileProviderConfig';
@@ -1291,7 +1290,6 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
     refresh: refreshProviders,
   } = useInterpreterProviders(true);
   const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [fastProfileId, setFastProfileId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [isAddingNew, setIsAddingNew] = useState(false);
@@ -1413,7 +1411,6 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
       setLoading(true);
       const profileData = await getProfiles();
       setProfiles(profileData.profiles);
-      setFastProfileId(profileData.fastProfileId);
     } catch (e) {
       console.error('[ProfileManager] Failed to load data:', e);
     } finally {
@@ -1434,15 +1431,6 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
     } else {
       setConfirmingDelete(profileId);
       setTimeout(() => setConfirmingDelete(null), 3000);
-    }
-  }
-
-  async function handleFastProfileChange(profileId: string) {
-    try {
-      const response = await setFastProfile(profileId);
-      setFastProfileId(response.fastProfileId);
-    } catch (e) {
-      console.error('[ProfileManager] Failed to set fast profile:', e);
     }
   }
 
@@ -1625,25 +1613,6 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
           onOpenSettings={onNavigateToSettings}
         />
       </SettingsSection>
-
-      {!isPopoverMode && !onboardingMode && profiles.length > 0 && (
-        <SettingsSection title={t('settings.models.fastProfileSection')}>
-          <SettingsRow
-            label={t('settings.models.fastProfileLabel')}
-            description={t('settings.models.fastProfileDescription')}
-          >
-            <NativeSelect
-              value={fastProfileId ?? ''}
-              onValueChange={handleFastProfileChange}
-              items={profiles.map((profile) => ({
-                label: profile.name,
-                value: profile.id,
-              }))}
-              className="w-[320px] max-w-full"
-            />
-          </SettingsRow>
-        </SettingsSection>
-      )}
     </div>
   );
 }

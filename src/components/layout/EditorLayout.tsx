@@ -8,7 +8,7 @@
 
 import React, { useCallback, useMemo, useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Plus, X, Globe, Mail, Settings, FileText, FilePlus, FolderOpen } from 'lucide-react';
+import { Plus, X, Globe, Mail, Settings, FileText, FilePlus, FolderOpen, Clock, Puzzle, LayoutGrid } from 'lucide-react';
 import { useLayout } from '../../hooks/useLayout';
 import type { TreeNode, Pane, Tab } from '../../../shared/types/layout';
 import { isAgentTab, isPane } from '../../../shared/types/layout';
@@ -457,6 +457,9 @@ function PaneTabBar({ pane, tabs, isActivePane: _isActivePane, isTopLeft, isTopR
     if (tab.type === 'browser') return tab.faviconUrl ? <img src={tab.faviconUrl} className="size-3.5 object-contain" alt="" onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }} /> : <Globe className="size-3.5" />;
     if (tab.type === 'email') return <Mail className="size-3.5" />;
     if (tab.type === 'settings') return <Settings className="size-3.5" />;
+    if (tab.type === 'scheduled') return <Clock className="size-3.5" />;
+    if (tab.type === 'plugins') return <Puzzle className="size-3.5" />;
+    if (tab.type === 'interface') return <LayoutGrid className="size-3.5" />;
     if (isNewTabLike(tab)) return <FilePlus className="size-3.5" />;
     if (tab.type === 'agent') return <AgentAttentionIndicator tone={indicatorTone ?? 'idle'} className="size-1.5" />;
     if (tab.type === 'terminal') { const tc = tab.modelConfig?.provider === 'terminal' ? tab.modelConfig.providerConfig as import('../../../shared/types/model').TerminalConfig | undefined : undefined; const Icon = getTerminalIcon(tc, tab.terminalAgent); return <Icon className="size-3.5" />; }
@@ -478,6 +481,12 @@ function PaneTabBar({ pane, tabs, isActivePane: _isActivePane, isTopLeft, isTopR
         return t('help.tabs.chat.description');
       case 'settings':
         return t('help.tabs.settings.description');
+      case 'scheduled':
+        return 'View and manage scheduled tasks running in your workspace.';
+      case 'plugins':
+        return 'Browse and configure plugins, connectors, and skills.';
+      case 'interface':
+        return 'Interactive Next.js interface artifact powered by Interpreter.';
       case 'agent':
         return t('help.tabs.agent.description');
       case 'terminal':
@@ -691,7 +700,7 @@ function PaneNodeRenderer({ node, tabs, activePaneId, topLeftPaneId, topRightPan
   const isActivePane = activePaneId === node.id;
   const isTopLeft = node.id === topLeftPaneId;
   const hideTabBar = !isRemoteWorkstationMode()
-    && shouldHideSingleAgentTabBar({ pane: node, tabs, isSinglePane });
+    && (isSinglePane || shouldHideSingleAgentTabBar({ pane: node, tabs, isSinglePane }));
   const isFirstTabActive = node.tabIds.length > 0 && node.activeTabId === node.tabIds[0];
   const firstTabAtEdge = isFirstTabActive && !(isTopLeft && !leftSidebarOpen);
   const flushLeadingEdge = isSinglePane && isTopLeft && leftSidebarOpen && isFirstTabActive;

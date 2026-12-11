@@ -2,24 +2,17 @@
  * WorkspaceChoiceScreen
  *
  * Pick the workspace Interpreter will open on startup.
- * Users can start with the sample workspace, choose a detected notes workspace,
- * or point the app at any folder on disk.
+ * Users can start with the sample workspace or point the app at any folder on disk.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CheckCircle2, Circle, FileText, FolderOpen, LoaderCircle, Notebook, Search } from 'lucide-react';
+import { CheckCircle2, Circle, FileText, FolderOpen } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
 import { workspace as workspaceIpc, openFolderDialog, pathBasename } from '@/ipc';
-import { detectNoteWorkspaces, type DetectedNoteWorkspace } from '../../../api';
-import { NOTE_WORKSPACE_SOURCE_KIND_LABELS } from '../../../utils/workspacePickerMenu';
-import {
-  buildDetectedWorkspaceSections,
-  shouldConstrainDetectedWorkspaceList,
-} from '../../../utils/workspaceChoice';
 import { usePressState } from '../../ui/usePressState';
-import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
+import { OnboardingHeading, OnboardingScreenShell } from '../components/OnboardingScreenShell';
 import { useOnboarding } from '../OnboardingContext';
 
 interface WorkspaceChoiceScreenProps {
@@ -29,7 +22,6 @@ interface WorkspaceChoiceScreenProps {
 
 type Choice =
   | { kind: 'sample' }
-  | { kind: 'detected'; path: string }
   | { kind: 'folder'; path: string };
 
 export function WorkspaceChoiceScreen({
@@ -42,34 +34,9 @@ export function WorkspaceChoiceScreen({
   const { currentStep, setFooterConfig } = useOnboarding();
   const stepRef = useRef(currentStep);
   const isSubmittingRef = useRef(false);
-  const [noteWorkspaces, setNoteWorkspaces] = useState<DetectedNoteWorkspace[]>([]);
   const [selectedChoice, setSelectedChoice] = useState<Choice>({ kind: 'sample' });
   const [pickedFolderPath, setPickedFolderPath] = useState<string | null>(null);
-  const [hasScanned, setHasScanned] = useState(false);
-  const [scanning, setScanning] = useState(false);
-  const [scanFailed, setScanFailed] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-
-  const handleScanNoteWorkspaces = useCallback(async () => {
-    if (scanning || isSubmittingRef.current) {
-      return;
-    }
-
-    setScanning(true);
-    setScanFailed(false);
-    try {
-      const data = await detectNoteWorkspaces();
-      setNoteWorkspaces(data.workspaces);
-      setHasScanned(true);
-    } catch (error) {
-      console.error('[WorkspaceChoiceScreen] Failed to scan note workspaces:', error);
-      setNoteWorkspaces([]);
-      setHasScanned(true);
-      setScanFailed(true);
-    } finally {
-      setScanning(false);
-    }
-  }, [scanning]);
 
   const handlePickFolder = useCallback(async () => {
     if (isSubmittingRef.current) {
@@ -133,12 +100,6 @@ export function WorkspaceChoiceScreen({
     ? pathBasename(pickedFolderPath) || pickedFolderPath
     : null;
 
-  const detectedSections = useMemo(
-    () => buildDetectedWorkspaceSections(noteWorkspaces),
-    [noteWorkspaces],
-  );
-  const constrainDetectedList = shouldConstrainDetectedWorkspaceList(noteWorkspaces.length);
-
   return (
     <OnboardingScreenShell
       size="medium"
@@ -164,79 +125,6 @@ export function WorkspaceChoiceScreen({
             disabled={isSubmitting}
             onClick={() => setSelectedChoice({ kind: 'sample' })}
           />
-
-          <OnboardingSection tone="muted" padding="sm" className="space-y-3 rounded-[20px]">
-            <div className="flex items-start gap-3 px-1">
-              <div className="mt-1 flex size-9 shrink-0 items-center justify-center rounded-[12px] bg-[color-mix(in_oklch,var(--oa-bg-subtle)_48%,transparent)] text-[var(--oa-text-muted)]">
-                {scanning ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
-              </div>
-              <div className="min-w-0 flex-1 space-y-1">
-                <p className="text-[14px] font-medium leading-6 text-[var(--oa-text-strong)]">
-                  {hasScanned ? t('onboarding.workspaceChoice.detectedTitle') : t('onboarding.workspaceChoice.scanTitle')}
-                </p>
-                <p className="text-[13px] leading-5 text-[var(--oa-text-muted)]">
-                  {scanFailed
-                    ? t('onboarding.workspaceChoice.scanFailed')
-                    : scanning
-                      ? t('onboarding.workspaceChoice.scanning')
-                      : hasScanned
-                        ? noteWorkspaces.length > 0
-                          ? t('onboarding.workspaceChoice.detectedDescription', { count: noteWorkspaces.length })
-                          : t('onboarding.workspaceChoice.noDetectedWorkspaces')
-                        : t('onboarding.workspaceChoice.scanDescription')}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={scanning || isSubmitting}
-                onClick={() => {
-                  void handleScanNoteWorkspaces();
-                }}
-                className="shrink-0 rounded-[12px] border-solid bg-[var(--oa-bg-app)] px-3 py-2 text-ui-sm font-medium text-[var(--oa-text-strong)] transition-[background-color,border-color,opacity] duration-150 hover:bg-[var(--oa-bg-hover)] disabled:opacity-60 [border-width:var(--border-width)]"
-              >
-                {scanning
-                  ? t('onboarding.workspaceChoice.scanButtonScanning')
-                  : hasScanned
-                    ? t('onboarding.workspaceChoice.scanButtonAgain')
-                    : t('onboarding.workspaceChoice.scanButton')}
-              </button>
-            </div>
-
-            {noteWorkspaces.length > 0 && (
-              <div
-                className={cn(
-                  'space-y-4',
-                  constrainDetectedList && 'max-h-[min(20rem,38vh)] overflow-y-auto pr-1 [scrollbar-gutter:stable]',
-                )}
-              >
-                {detectedSections.map((section) => (
-                  <div key={section.source} className="space-y-2.5">
-                    <p className="px-1 text-ui-sm font-medium text-[var(--oa-text-muted)]">
-                      {section.title}
-                    </p>
-                    <div className="space-y-2">
-                      {section.workspaces.map((workspace) => {
-                        const isSelected =
-                          selectedChoice.kind === 'detected' && selectedChoice.path === workspace.path;
-
-                        return (
-                          <WorkspaceChoiceCard
-                            key={workspace.path}
-                            icon={<Notebook className="size-4" />}
-                            title={workspace.name}
-                            description={`${NOTE_WORKSPACE_SOURCE_KIND_LABELS[workspace.source]} · ${workspace.path}`}
-                            selected={isSelected}
-                            disabled={isSubmitting}
-                            onClick={() => setSelectedChoice({ kind: 'detected', path: workspace.path })}
-                          />
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </OnboardingSection>
 
           <WorkspaceChoiceCard
             icon={<FolderOpen className="size-4" />}

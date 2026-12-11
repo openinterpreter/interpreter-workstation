@@ -12,12 +12,11 @@ import { markResolvedDirs } from '../../shared/utils/fileTreeTransform';
 import { setFileCache, clearFileCache, FileEntry } from '../stores/fileStore';
 import type { SearchItem } from '../hooks/useFileSearch';
 import { useContentSearch } from '../hooks/useContentSearch';
-import { useVaultSearch } from '../hooks/useVaultSearch';
-import type { WorkspaceContentMatch, RecentWorkspaceFolder, DetectedNoteWorkspace } from '../api';
-import { detectNoteWorkspaces, getDetectedNoteWorkspaces, getRecentWorkspaces } from '../api';
+import type { WorkspaceContentMatch, RecentWorkspaceFolder } from '../api';
+import { getRecentWorkspaces } from '../api';
 import { ContextMenu } from './ContextMenu';
-import { useHelp } from '../contexts/HelpContext';
 import { WorkspaceLanding } from './WorkspaceLanding';
+import { dispatchRightPanelTab } from './RightPanel';
 import { useActiveFilePath } from '../contexts/LayoutContext';
 import { useLayoutActions } from '../hooks/useLayout';
 import { EXPLORER_ID, FILE_TREE_ID, EXPLORER_SEARCH_INPUT_ID, WORKSPACE_PICKER_BUTTON_ID } from '../../shared/element-ids';
@@ -40,7 +39,6 @@ import {
   isPublicWorkstationPublication,
   isWorkstationReadOnly,
 } from '../remote/workstationConnection';
-import type { VaultSearchResult } from '../../shared/types/vault';
 import {
   AGENT_SEED_COMPOSER_EVENT,
   enqueuePendingAgentComposerSeed,
@@ -86,7 +84,6 @@ function folderNodesToFileTree(nodes: FolderTreeNode[], rootPath: string): FileT
   })));
 }
 
-// Inner component that has access to HelpContext
 function ExplorerContent({
   onFileOpen,
   filterQuery,
@@ -104,7 +101,6 @@ function ExplorerContent({
     };
   }).env;
   const { t } = useTranslation();
-  const { isHelpPanelOpen, setIsHelpPanelOpen, setHelpPanelHeight } = useHelp();
   const { isCommandHeld, activatedKey } = useCommandOverlay();
   const isDevelopmentRenderer = Boolean(viteEnv?.DEV) || isUnpackagedElectron();
   const isDevVideoToolingAvailable = isUnpackagedElectron()
@@ -163,8 +159,6 @@ function ExplorerContent({
   const [pickerMenuPos, setPickerMenuPos] = useState<{ x: number; y: number } | null>(null);
   const suppressWorkspacePickerOpenRef = useRef(false);
   const [recentFolders, setRecentFolders] = useState<RecentWorkspaceFolder[]>([]);
-  const [noteWorkspaces, setNoteWorkspaces] = useState<DetectedNoteWorkspace[]>([]);
-  const [isScanningNoteWorkspaces, setIsScanningNoteWorkspaces] = useState(false);
 
   // Search state for the search bar
   const [searchQuery, setSearchQuery] = useState('');
@@ -174,7 +168,7 @@ function ExplorerContent({
 
   // Get active file path for highlighting
   const activeFilePath = useActiveFilePath();
-  const { openNewTab, openSeededAgentTab, setLeftSidebarOpen, setLeftSidebarTab, updateTabPath } = useLayoutActions();
+  const { openNewTab, openSeededAgentTab, setRightSidebarOpen, updateTabPath } = useLayoutActions();
 
   // Drag state for file tree drop zone
   const [isTreeDragOver, setIsTreeDragOver] = useState(false);
@@ -426,7 +420,6 @@ function ExplorerContent({
   }, [isSearching]);
 
   const { matches: contentMatches, loading: contentSearchLoading } = useContentSearch(searchQuery);
-  const { matches: vaultMatches, loading: vaultSearchLoading } = useVaultSearch(searchQuery);
 
   const switchWorkspaceTo = useCallback(async (path: string) => {
     try {
@@ -447,24 +440,7 @@ function ExplorerContent({
 
   const loadWorkspacePickerData = useCallback(() => {
     getRecentWorkspaces().then((data) => setRecentFolders(data.folders)).catch(() => {});
-    getDetectedNoteWorkspaces().then((data) => setNoteWorkspaces(data.workspaces)).catch(() => {});
   }, []);
-
-  const handleScanNoteWorkspaces = useCallback(async () => {
-    const reopenAt = pickerMenuPos;
-    setIsScanningNoteWorkspaces(true);
-    try {
-      const data = await detectNoteWorkspaces();
-      setNoteWorkspaces(data.workspaces);
-      if (reopenAt) {
-        setPickerMenuPos(reopenAt);
-      }
-    } catch (err) {
-      console.error('[Explorer] Failed to scan for note workspaces:', err);
-    } finally {
-      setIsScanningNoteWorkspaces(false);
-    }
-  }, [pickerMenuPos]);
 
   const openWorkspacePickerFromElement = useCallback((anchor: HTMLElement | null) => {
     if (readOnlyWorkstation) return;
@@ -561,8 +537,8 @@ function ExplorerContent({
     const handleSetSearchQuery = (event: Event) => {
       const customEvent = event as CustomEvent<{ query?: string; focus?: boolean }>;
       const nextQuery = customEvent.detail?.query ?? '';
-      setLeftSidebarTab('explorer');
-      setLeftSidebarOpen(true);
+      dispatchRightPanelTab('files');
+      setRightSidebarOpen(true);
       setSearchQuery(nextQuery);
       if (customEvent.detail?.focus !== false) {
         window.setTimeout(() => {
@@ -575,7 +551,7 @@ function ExplorerContent({
     return () => {
       window.removeEventListener('explorer:set-search-query', handleSetSearchQuery as EventListener);
     };
-  }, [setLeftSidebarOpen, setLeftSidebarTab]);
+  }, [setRightSidebarOpen]);
 
   useEffect(() => {
     return () => {
@@ -1105,7 +1081,6 @@ function ExplorerContent({
       { label: 'New Note', action: 'new-note' },
       ...(isMovieAvailable ? [{ label: 'Create New Movie', action: 'new-movie' }] : []),
       ...(isRemotionAvailable ? [{ label: 'New Remotion Project', action: 'new-remotion' }] : []),
-      ...(isDevelopmentRenderer ? [{ label: 'New Automation', action: 'new-automation' }] : []),
       { label: 'New Folder', action: 'new-folder' },
     ];
 
@@ -1123,9 +1098,6 @@ function ExplorerContent({
       items.push({ label: '', action: '', separator: true });
       items.push({ label: 'Collapse All Folders', action: 'collapse-all' });
     }
-
-    items.push({ label: '', action: '', separator: true });
-    items.push({ label: isHelpPanelOpen ? 'Hide Help' : 'Show Help', action: 'toggle-help' });
 
     const action = await showContextMenu(items, 'file_tree');
 
@@ -1147,13 +1119,6 @@ function ExplorerContent({
     } else if (action === 'new-remotion') {
       if (workspacePath) {
         const result = await filesIpc.create('remotion', workspacePath);
-        if (result.success && result.path) {
-          onFileOpen(result.path);
-        }
-      }
-    } else if (action === 'new-automation') {
-      if (workspacePath) {
-        const result = await filesIpc.create('automation', workspacePath);
         if (result.success && result.path) {
           onFileOpen(result.path);
         }
@@ -1180,17 +1145,10 @@ function ExplorerContent({
       }
     } else if (action === 'show-in-finder' && workspacePath) {
       void showItemInFolder(workspacePath);
-    } else if (action === 'toggle-help') {
-      if (isHelpPanelOpen) {
-        setIsHelpPanelOpen(false);
-      } else {
-        setIsHelpPanelOpen(true);
-        setHelpPanelHeight(300);
-      }
     } else if (action === 'collapse-all') {
       collapseAll();
     }
-  }, [workspacePath, hasFixedRoot, isHelpPanelOpen, isMovieAvailable, isRemotionAvailable, isDevelopmentRenderer, readOnlyWorkstation, canUseNativeFileManager, setIsHelpPanelOpen, setHelpPanelHeight, collapseAll]);
+  }, [workspacePath, hasFixedRoot, isMovieAvailable, isRemotionAvailable, isDevelopmentRenderer, readOnlyWorkstation, canUseNativeFileManager, collapseAll]);
 
   const handleTreeBackgroundClick = useCallback((e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
@@ -2035,13 +1993,6 @@ function ExplorerContent({
             ref={searchResultsRef}
             query={searchQuery}
             onSelect={handleSearchSelect}
-            noteMatches={vaultMatches}
-            noteSearchLoading={vaultSearchLoading}
-            onSelectNoteMatch={(match: VaultSearchResult) => {
-              onFileOpen(match.path);
-              setSearchQuery('');
-              searchInputRef.current?.blur();
-            }}
             showBorder={false}
             maxHeight="none"
             className="bg-transparent"
@@ -2134,7 +2085,6 @@ function ExplorerContent({
           items={buildWorkspacePickerMenuItems({
             workspacePath,
             recentFolders,
-            noteWorkspaces,
             revealWorkspaceLabel: getRevealInFileManagerLabel(runtimePlatform),
             openFolderShortcut: openFolderShortcutLabel,
             onRevealWorkspace: (path) => {
@@ -2146,10 +2096,6 @@ function ExplorerContent({
             onSelectWorkspace: (path) => {
               void switchWorkspaceTo(path);
             },
-            onScanNoteWorkspaces: () => {
-              void handleScanNoteWorkspaces();
-            },
-            isScanningNoteWorkspaces,
             includeNativeFileManagerActions: canUseNativeFileManager,
           })}
           onClose={() => setPickerMenuPos(null)}

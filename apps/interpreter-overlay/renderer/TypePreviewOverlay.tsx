@@ -110,7 +110,7 @@ export function TypePreviewOverlay({
   executing = false,
   elevated = false,
   traceIndex = 0,
-  primaryColor = '#2f7cff',
+  primaryColor = '#003bff',
 }: TypePreviewOverlayProps) {
   const isTypeAction = action.type === 'type';
   const previewText = isTypeAction ? (action.text ?? '') : '';

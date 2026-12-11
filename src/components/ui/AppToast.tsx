@@ -67,7 +67,7 @@ export function AppToast({ message, variant, onDismiss, autoDismissMs, actions }
           </div>
 
           <div className="flex-1 min-w-0">
-            <span className={`cursor-text select-text text-ui-sm leading-5 ${isError ? 'text-status-error' : 'text-[var(--oa-text)]'}`}>
+            <span className={`cursor-text select-text text-ui-sm leading-5 ${isError ? 'text-destructive' : 'text-[var(--oa-text)]'}`}>
               {displayMessage}
             </span>
             {actions && actions.length > 0 && (

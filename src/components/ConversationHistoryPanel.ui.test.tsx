@@ -252,4 +252,89 @@ describe('ConversationHistoryPanel refresh behavior', () => {
     fireEvent.click(screen.getByText('Remote conversation'));
     expect(onOpenConversation).toHaveBeenCalledWith(conversation);
   });
+
+  function createTimedThread(id: string, name: string, updatedAtSeconds: number, createdAtSeconds = updatedAtSeconds) {
+    return {
+      id,
+      name,
+      cwd: '/workspace',
+      preview: '',
+      createdAt: createdAtSeconds,
+      updatedAt: updatedAtSeconds,
+      turns: [],
+    };
+  }
+
+  test('keeps sidebar conversations deterministically ordered chronologically even when an older thread is open', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        data: [
+          createTimedThread('thread-oldest', 'Oldest open chat', 100),
+          createTimedThread('thread-newest', 'Newest closed chat', 300),
+          createTimedThread('thread-tie-b', 'Tie B', 200, 200),
+          createTimedThread('thread-tie-a', 'Tie A', 200, 200),
+        ],
+        nextCursor: null,
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    vi.stubGlobal('fetch', fetchMock);
+    layoutState.current.state = {
+      tabs: {
+        'tab-oldest': {
+          id: 'tab-oldest',
+          type: 'agent',
+          label: 'Oldest open chat',
+          agent: {
+            runtime: { modelConfig: { provider: 'hosted', modelId: 'gpt-6.1-sol', profileId: 'p1' } },
+            session: { callerToken: 'agtok_1', codexThreadId: 'thread-oldest' },
+          },
+        },
+        'tab-tie-b': {
+          id: 'tab-tie-b',
+          type: 'agent',
+          label: 'Tie B',
+          agent: {
+            runtime: { modelConfig: { provider: 'hosted', modelId: 'gpt-6.1-sol', profileId: 'p1' } },
+            session: { callerToken: 'agtok_2', codexThreadId: 'thread-tie-b' },
+          },
+        },
+      },
+      tree: {
+        kind: 'pane',
+        id: 'pane-one',
+        tabIds: ['tab-tie-b', 'tab-oldest'],
+        activeTabId: 'tab-oldest',
+      },
+      sidebarPane: null,
+    };
+
+    render(
+      <ConversationHistoryPanel
+        variant="sidebar"
+        activeThreadId="thread-oldest"
+        activeAgentId="tab-oldest"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Newest closed chat')).toBeVisible();
+    });
+
+    const items = screen.getAllByTestId(/^conversation-(?!history-list)/);
+    expect(items.map((el) => el.getAttribute('data-testid'))).toEqual([
+      'conversation-thread-newest',
+      'conversation-thread-tie-a',
+      'conversation-thread-tie-b',
+      'conversation-thread-oldest',
+    ]);
+
+    const activeItem = screen.getByTestId('conversation-thread-oldest');
+    const backgroundOpenItem = screen.getByTestId('conversation-thread-tie-b');
+    expect(activeItem.className).toContain('bg-[var(--oa-bg-active)]');
+    expect(backgroundOpenItem.className).not.toContain('bg-[var(--oa-bg-active)]');
+  });
 });

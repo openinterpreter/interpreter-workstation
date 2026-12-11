@@ -99,18 +99,25 @@ export function ThreadWakeSources({ threadId, readOnly = false }: { threadId: st
     } catch (e) { setError(String(e)); }
   };
 
-  return <div className="rounded-lg border border-border px-3 py-2 text-xs" data-testid="thread-wake-sources">
+  const activeSources = sources.filter(s => s.status !== 'cancelled');
+  const activeEvents = events.filter(e => e.status !== 'admitted');
+
+  if (activeSources.length === 0 && activeEvents.length === 0 && !error && !editing) {
+    return <div className="hidden" data-testid="thread-wake-sources" />;
+  }
+
+  return <div className="rounded-lg border border-border bg-[var(--oa-bg-subtle)] px-3 py-2 text-xs" data-testid="thread-wake-sources">
     <details>
-      <summary className="cursor-pointer font-medium">{sources.some(s => s.status !== 'cancelled') ? '● ' : '○ '}Automations · {sources.filter(s => s.status !== 'cancelled').length}</summary>
+      <summary className="cursor-pointer font-medium">{activeSources.length > 0 ? '● ' : '○ '}Scheduled · {activeSources.length}</summary>
       <div className="mt-2 space-y-2">
-        {sources.filter(s => s.status !== 'cancelled').map(source => <div key={source.id} className="flex items-center gap-2 rounded border border-border p-2">
+        {activeSources.map(source => <div key={source.id} className="flex items-center gap-2 rounded border border-border p-2">
           <span className="min-w-0 flex-1 truncate">{source.kind === 'schedule'
             ? `Schedule · ${source.nextAt ? new Date(source.nextAt).toLocaleString() : 'done'}${source.dailyAt ? ` · daily ${source.dailyAt} ${source.timeZone}` : ''} · ${source.message}`
             : `Command · ${source.argv?.join(' ')}`}</span>
           <span title={source.error} className={source.status === 'error' ? 'text-red-500' : 'text-muted-foreground'}>{source.status}{source.error ? ` · ${source.error}` : ''}</span>
           {!readOnly && <><button type="button" onClick={() => edit(source)}>Edit</button><button type="button" onClick={() => void cancel(source.id)}>Cancel</button></>}
         </div>)}
-        {events.filter(e => e.status !== 'admitted').map(e => <div key={`${e.sourceId}:${e.eventId}`} className="text-muted-foreground">Input {e.eventId}: {e.error ?? (e.status === 'offered' ? 'waiting for native admission' : 'waiting')}</div>)}
+        {activeEvents.map(e => <div key={`${e.sourceId}:${e.eventId}`} className="text-muted-foreground">Input {e.eventId}: {e.error ?? (e.status === 'offered' ? 'waiting for native admission' : 'waiting')}</div>)}
         {!readOnly && <div className="space-y-1">
           <select aria-label="Wake source type" value={kind} onChange={e => setKind(e.target.value as 'schedule' | 'command')}><option value="schedule">Schedule</option><option value="command">Command</option></select>
           {kind === 'schedule' ? <div className="flex flex-wrap gap-1">

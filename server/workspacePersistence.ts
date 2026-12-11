@@ -1,11 +1,72 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync } from 'fs';
-import { join, dirname, resolve as pathResolve } from 'path';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync, lstatSync, realpathSync } from 'fs';
+import { join, dirname, resolve as pathResolve, isAbsolute, relative, sep } from 'path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'os';
 import * as configStore from './configStore';
 
 const CONFIG_DIR = join(homedir(), '.interpreter');
 const DEFAULT_WORKSPACE_BASE = 'My Workspace';
+
+function safeRealpathOrResolve(inputPath: string): string {
+  const resolved = pathResolve(inputPath);
+  if (!existsSync(resolved)) {
+    return resolved;
+  }
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isSameOrChildPath(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * Returns true if `candidatePath` points to (or inside) the Workstation
+ * source repository or packaged app bundle resources. Used so user workspaces
+ * and scaffolded interfaces never default into application source code.
+ */
+export function isAppSourceOrBundlePath(candidatePath: string): boolean {
+  if (!candidatePath || typeof candidatePath !== 'string') {
+    return false;
+  }
+
+  const candidate = safeRealpathOrResolve(candidatePath);
+  const roots = new Set<string>();
+
+  if (existsSync(join(process.cwd(), 'server', 'simpleWorkspace.ts'))) {
+    roots.add(safeRealpathOrResolve(process.cwd()));
+  }
+
+  let cursor = safeRealpathOrResolve(
+    dirname(typeof __filename === 'string' && __filename ? __filename : fileURLToPath(import.meta.url)),
+  );
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (
+      existsSync(join(cursor, 'server', 'simpleWorkspace.ts'))
+      || (existsSync(join(cursor, 'electron', 'main.ts')) && existsSync(join(cursor, 'package.json')))
+    ) {
+      roots.add(cursor);
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+
+  if (process.resourcesPath && existsSync(process.resourcesPath)) {
+    roots.add(safeRealpathOrResolve(process.resourcesPath));
+  }
+
+  for (const root of roots) {
+    if (isSameOrChildPath(root, candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Find the next available workspace name.
@@ -194,8 +255,11 @@ export async function loadLastWorkspace(): Promise<string | null> {
       // Use pathResolve instead of normalizePath to preserve Unicode characters
       const resolvedPath = pathResolve(savedPath);
 
-      // Verify the path still exists
-      if (existsSync(resolvedPath)) {
+      // Never treat the application source tree or bundle as a user workspace
+      if (isAppSourceOrBundlePath(resolvedPath)) {
+        console.warn('[WorkspacePersistence] Ignoring app source/bundle path as workspace:', resolvedPath);
+      } else if (existsSync(resolvedPath)) {
+        // Verify the path still exists
         console.log('[WorkspacePersistence] Loaded last workspace:', resolvedPath);
         return resolvedPath;
       } else {
@@ -212,7 +276,11 @@ export async function loadLastWorkspace(): Promise<string | null> {
   if (existsSync(cacheFile)) {
     try {
       const cache = JSON.parse(readFileSync(cacheFile, 'utf-8'));
-      if (cache.workspacePath && existsSync(cache.workspacePath)) {
+      if (
+        cache.workspacePath
+        && existsSync(cache.workspacePath)
+        && !isAppSourceOrBundlePath(cache.workspacePath)
+      ) {
         console.log('[WorkspacePersistence] Using workspace from cache:', cache.workspacePath);
         return cache.workspacePath;
       }
@@ -221,16 +289,33 @@ export async function loadLastWorkspace(): Promise<string | null> {
     }
   }
 
-  // Fallback 3: Try recentFolders[0] from config
+  // Fallback 3: Try first recent folder that is not the app source or bundle
   try {
     const recentFolders = await configStore.getRecentFolders();
-    const recent = recentFolders[0]?.path;
-    if (recent && existsSync(recent)) {
+    const recent = recentFolders.find((entry) => entry?.path && existsSync(entry.path) && !isAppSourceOrBundlePath(entry.path))?.path;
+    if (recent) {
       console.log('[WorkspacePersistence] Using most recent folder:', recent);
+      await configStore.setLastWorkspace(recent);
       return recent;
     }
   } catch {
     // Ignore errors
+  }
+
+  // Fallback 4: Reuse existing ~/Documents/My Workspace before minting numbered copies
+  const existingDefaultWorkspace = join(homedir(), 'Documents', DEFAULT_WORKSPACE_BASE);
+  try {
+    if (
+      existsSync(existingDefaultWorkspace)
+      && !lstatSync(existingDefaultWorkspace).isSymbolicLink()
+      && statSync(existingDefaultWorkspace).isDirectory()
+    ) {
+      console.log('[WorkspacePersistence] Reusing existing default workspace:', existingDefaultWorkspace);
+      await configStore.setLastWorkspace(existingDefaultWorkspace);
+      return existingDefaultWorkspace;
+    }
+  } catch {
+    // Ignore and fall through to createDefaultWorkspace
   }
 
   // First launch - create default workspace

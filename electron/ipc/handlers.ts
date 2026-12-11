@@ -257,37 +257,6 @@ import type { approvalManager } from '../../server/approvalManager';
 function normalizeRelativeDisplayPath(value: string): string {
   return path.sep === '/' ? value : value.split(path.sep).join('/');
 }
-
-function buildReferenceUpdateConfirmationEvent(options: {
-  workspacePath: string;
-  sourcePath: string;
-  preparedRename: import('../../server/utils/vaultIndex').PreparedVaultRename;
-  includeSourcePath?: boolean;
-}): import('./registry').WorkspaceConfirmationRequestedEvent {
-  const affectedPaths = Array.from(
-    new Set([
-      ...(options.includeSourcePath ? [options.sourcePath] : []),
-      ...options.preparedRename.referringPaths,
-    ]),
-  );
-  const detailItems = affectedPaths
-    .map((filePath) => normalizeRelativeDisplayPath(path.relative(options.workspacePath, filePath)))
-    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
-  const noteName = path.basename(options.sourcePath, path.extname(options.sourcePath));
-
-  return {
-    requestId: randomUUID(),
-    workspacePath: options.workspacePath,
-    title: 'Update Note References',
-    message: `“${noteName}” is referenced elsewhere in this workspace. Should Interpreter update those references after the rename or move?`,
-    permissionNote: 'Interpreter can rewrite markdown note references in these workspace files:',
-    backupNote: 'This is limited to markdown files inside the current workspace. The rename or move still happens either way.',
-    confirmLabel: 'Update References',
-    cancelLabel: 'Leave References',
-    detailItemsLabel: detailItems.length === 1 ? 'File to update' : 'Files to update',
-    detailItems,
-  };
-}
 import type { agentTabManager } from '../../server/agentTabManager';
 import type { globalFileAccessResolver } from '../../server/globalFileAccessResolver';
 import {
@@ -1859,49 +1828,9 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
    */
   registerHandle(
     IPC_CHANNELS.FILES_MOVE,
-    async (event, request: FilesMoveRequest): Promise<FilesMoveResponse> => {
+    async (_event, request: FilesMoveRequest): Promise<FilesMoveResponse> => {
       const { moveFile } = await import('../../server/handlers/files');
-      const { prepareVaultRename } = await import('../../server/utils/vaultIndex');
-      const { requestWorkspaceScopedConfirmation } = await import('./workspaceConfirmation');
-      const workspacePath = getCurrentWorkspace();
-      let updateReferences = true;
-      let preparedRename: import('../../server/utils/vaultIndex').PreparedVaultRename | null = null;
-
-      if (workspacePath) {
-        preparedRename = await prepareVaultRename(request.sourcePath, workspacePath);
-        const includeSourcePath = Boolean(
-          preparedRename
-          && (
-            preparedRename.rewriteDestinationPath
-            || path.dirname(preparedRename.sourcePath) !== path.dirname(request.destPath)
-          ),
-        );
-        const hasReferenceUpdates = Boolean(
-          preparedRename
-          && (
-            preparedRename.referringPaths.length > 0
-            || includeSourcePath
-          ),
-        );
-
-        if (preparedRename && hasReferenceUpdates) {
-          const confirmed = await requestWorkspaceScopedConfirmation(
-            buildReferenceUpdateConfirmationEvent({
-              workspacePath,
-              sourcePath: request.sourcePath,
-              preparedRename,
-              includeSourcePath,
-            }),
-            { windowId: BrowserWindow.fromWebContents(event.sender)?.id ?? null },
-          );
-          updateReferences = confirmed;
-        }
-      }
-
-      const result = await moveFile(request.sourcePath, request.destPath, {
-        updateReferences,
-        preparedRename,
-      });
+      const result = await moveFile(request.sourcePath, request.destPath);
 
       if (result.success) {
         emitWorkspaceFilesChangedForCurrentContext('unlink', request.sourcePath);
@@ -2199,46 +2128,9 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
    */
   registerHandle(
     IPC_CHANNELS.FILES_RENAME,
-    async (event, request: FilesRenameRequest): Promise<FilesRenameResponse> => {
+    async (_event, request: FilesRenameRequest): Promise<FilesRenameResponse> => {
       const { renameFile } = await import('../../server/handlers/files');
-      const { prepareVaultRename } = await import('../../server/utils/vaultIndex');
-      const { requestWorkspaceScopedConfirmation } = await import('./workspaceConfirmation');
-      const workspacePath = getCurrentWorkspace();
-      let updateReferences = true;
-      let preparedRename: import('../../server/utils/vaultIndex').PreparedVaultRename | null = null;
-
-      if (workspacePath) {
-        preparedRename = await prepareVaultRename(request.path, workspacePath);
-        const includeSourcePath = Boolean(
-          preparedRename
-          && preparedRename.rewriteDestinationPath,
-        );
-        const hasReferenceUpdates = Boolean(
-          preparedRename
-          && (
-            preparedRename.referringPaths.length > 0
-            || includeSourcePath
-          ),
-        );
-
-        if (preparedRename && hasReferenceUpdates) {
-          const confirmed = await requestWorkspaceScopedConfirmation(
-            buildReferenceUpdateConfirmationEvent({
-              workspacePath,
-              sourcePath: request.path,
-              preparedRename,
-              includeSourcePath,
-            }),
-            { windowId: BrowserWindow.fromWebContents(event.sender)?.id ?? null },
-          );
-          updateReferences = confirmed;
-        }
-      }
-
-      const result = await renameFile(request.path, request.newName, {
-        updateReferences,
-        preparedRename,
-      });
+      const result = await renameFile(request.path, request.newName);
 
       if (result.success && result.newPath) {
         emitWorkspaceFilesChangedForCurrentContext('change', result.newPath);

@@ -54,11 +54,14 @@ export function shouldHideSingleAgentTabBar(params: {
   tabs: Record<string, Tab>;
   isSinglePane: boolean;
 }): boolean {
-  if (!params.isSinglePane || params.pane.tabIds.length !== 1) {
+  if (!params.isSinglePane) {
     return false;
   }
 
-  const onlyTabId = params.pane.tabIds[0];
-  const onlyTab = params.tabs[onlyTabId];
-  return onlyTab?.type === 'agent';
+  // Local workspace view presents a single active session (or full-canvas utility views)
+  // in the center pane without a top tab strip.
+  const isCenterView = (tab?: Tab) =>
+    !tab || tab.type === 'agent' || tab.type === 'settings' || tab.type === 'scheduled' || tab.type === 'plugins';
+  const activeTab = params.pane.activeTabId ? params.tabs[params.pane.activeTabId] : undefined;
+  return params.pane.tabIds.every((id) => isCenterView(params.tabs[id])) || isCenterView(activeTab);
 }

@@ -10,6 +10,7 @@ describe('shouldServeBuiltRendererRequest', () => {
 
   test('does not intercept backend routes', () => {
     expect(shouldServeBuiltRendererRequest('GET', '/api/servers')).toBe(false);
+    expect(shouldServeBuiltRendererRequest('GET', '/API/AGENT/GROQ-PROXY/models')).toBe(false);
     expect(shouldServeBuiltRendererRequest('GET', '/v1/models')).toBe(false);
     expect(shouldServeBuiltRendererRequest('GET', '/mcp')).toBe(false);
     expect(shouldServeBuiltRendererRequest('GET', '/mcp/session')).toBe(false);

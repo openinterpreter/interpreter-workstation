@@ -1,13 +1,11 @@
-<!-- release-notes-for: 0.2.276 -->
+<!-- release-notes-for: 0.2.277 -->
 ## What's new
 
-- Improves bounded native turn and sub-agent listing, including parent relationships.
-- Keeps Goal input retries and caller-policy repairs bound to the current thread and custody state.
-- Improves durable outcome usage handling and saved-turn result reads.
-- Adds an opt-in final-answer correction path after browser tool results.
-- Preserves rejected browser-tool status after a completed tool call.
-- Reports the current task's terminal state without adopting a stale saved turn.
-- Verifies browser relay ownership before reusing a local process or port.
+- Unifies typography, spacing, button controls, achromatic neutrals, and single accent tokens across desktop views, settings, and onboarding.
+- Consolidates connectors, MCP servers, and skills into the unified Plugins view with inline detail and per-tool approval controls.
+- Streamlines Settings and removes obsolete legacy panels and unused views.
+- Hardens browser extension page access isolation, local relay authentication, log redaction, and per-tab action icon updates.
+- Updates computer-use automation runtime and improves screen artifact viewer presentation.
 
 ## Distribution
 

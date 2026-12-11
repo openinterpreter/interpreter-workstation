@@ -6,7 +6,6 @@ import {
   buildFileTree,
   buildWorkspaceContentSearchSnippet,
   normalizeWorkspaceContentSearchQuery,
-  resolveWikilinkPathInWorkspace,
 } from './workspace';
 
 const tempDirs: string[] = [];
@@ -80,53 +79,6 @@ describe('buildFileTree', () => {
         ],
       },
     ]);
-  });
-});
-
-describe('resolveWikilinkPathInWorkspace', () => {
-  test('resolves .markdown notes without requiring the extension', async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), 'workspace-route-'));
-    tempDirs.push(workspacePath);
-
-    const notePath = join(workspacePath, 'Page.markdown');
-    await writeFile(notePath, '# page\n', 'utf-8');
-
-    expect(resolveWikilinkPathInWorkspace(workspacePath, 'Page')).toBe(notePath);
-  });
-
-  test('resolves nested .markdown wikilinks with path segments', async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), 'workspace-route-'));
-    tempDirs.push(workspacePath);
-
-    await mkdir(join(workspacePath, 'wiki', 'costs'), { recursive: true });
-    const notePath = join(workspacePath, 'wiki', 'costs', 'cost_model.markdown');
-    await writeFile(notePath, '# costs\n', 'utf-8');
-
-    expect(resolveWikilinkPathInWorkspace(workspacePath, 'wiki/costs/cost_model')).toBe(notePath);
-  });
-
-  test('resolves human-readable wikilinks to hyphen-case basenames', async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), 'workspace-route-'));
-    tempDirs.push(workspacePath);
-
-    await mkdir(join(workspacePath, 'wiki', 'concepts'), { recursive: true });
-    const notePath = join(workspacePath, 'wiki', 'concepts', 'persistent-wiki.md');
-    await writeFile(notePath, '# Persistent Wiki\n', 'utf-8');
-
-    expect(resolveWikilinkPathInWorkspace(workspacePath, 'Persistent Wiki')).toBe(notePath);
-  });
-
-  test('prefers the intended relative path when spaces map to hyphen-case segments', async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), 'workspace-route-'));
-    tempDirs.push(workspacePath);
-
-    await mkdir(join(workspacePath, 'archive'), { recursive: true });
-    await writeFile(join(workspacePath, 'archive', 'Persistent Wiki.md'), '# Archive\n', 'utf-8');
-    await mkdir(join(workspacePath, 'wiki', 'concepts'), { recursive: true });
-    const notePath = join(workspacePath, 'wiki', 'concepts', 'persistent-wiki.md');
-    await writeFile(notePath, '# Persistent Wiki\n', 'utf-8');
-
-    expect(resolveWikilinkPathInWorkspace(workspacePath, 'wiki/concepts/Persistent Wiki')).toBe(notePath);
   });
 });
 

@@ -3,9 +3,11 @@
 // never imported by production startup and never touches a real native thread.
 import { mock } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { WakeSources, type WakeNative } from '../utils/wakeSources';
 
 const home = process.env.HOME!;
+process.env.INTERPRETER_WORKSTATION_RENDERER_DIR ??= join(home, 'no-renderer');
 const receiptFile = process.env.WAKE_FIXTURE_RECEIPT!;
 let starts = 0;
 const native: WakeNative = {

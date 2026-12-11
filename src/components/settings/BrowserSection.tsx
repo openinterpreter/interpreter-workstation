@@ -512,7 +512,7 @@ export function BrowserSectionContent() {
               variant="default"
               size="sm"
               data-icon="inline-end"
-              className="shrink-0 bg-foreground text-background hover:bg-foreground/90"
+              className="shrink-0"
               onClick={() => {
                 void openExternal(CHROME_EXTENSION_INSTALL_URL);
               }}

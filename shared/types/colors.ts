@@ -11,7 +11,7 @@ export type PrimaryColorId = typeof PRIMARY_COLOR_IDS[number];
 // UI display options (for settings panels)
 export const PRIMARY_COLORS = [
   { id: 'gray' as const, label: 'Gray', color: '#404040' },
-  { id: 'blue' as const, label: 'Blue', color: '#3b82f6' },
+  { id: 'blue' as const, label: 'Blue', color: '#0022ff' },
   { id: 'purple' as const, label: 'Purple', color: '#8b5cf6' },
   { id: 'pink' as const, label: 'Pink', color: '#ec4899' },
   { id: 'red' as const, label: 'Red', color: '#ef4444' },
@@ -28,9 +28,9 @@ export const PRIMARY_COLOR_VALUES: Record<PrimaryColorId, { light: string; dark:
     foreground: 'oklch(0.98 0 0)',
   },
   blue: {
-    light: 'oklch(0.488 0.243 264.376)',
-    dark: 'oklch(0.42 0.18 266)',
-    foreground: 'oklch(0.97 0.014 254.604)',
+    light: '#0022ff',
+    dark: '#003bff',
+    foreground: '#ffffff',
   },
   purple: {
     light: 'oklch(0.553 0.235 303.4)',

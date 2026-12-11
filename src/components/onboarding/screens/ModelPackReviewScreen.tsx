@@ -849,13 +849,13 @@ export function ModelPackReviewScreen({
             </div>
 
             <div className="space-y-1">
-              <p className={`text-[12px] ${localRuntimeStatus?.running ? 'text-[var(--oa-text-strong)]' : 'text-yellow-700 dark:text-yellow-400'}`}>
+              <p className={`text-ui-sm ${localRuntimeStatus?.running ? 'text-[var(--oa-text-strong)]' : 'text-[var(--oa-warning-text)]'}`}>
                 {localRuntimeStatus?.running
                   ? `${t('onboarding.modelReview.reachable', { runtime: isLocalLmStudioPack ? 'LM Studio' : 'Ollama' })}${ollamaServerVersion ? ` (v${ollamaServerVersion})` : ''}`
                   : t('onboarding.modelReview.unreachable', { runtime: isLocalLmStudioPack ? 'LM Studio' : 'Ollama' })}
               </p>
               {localRuntimeStatus?.running && isOllamaVersionBelowDeveloperRoleFloor(ollamaServerVersion) && (
-                <p className="text-[11px] text-yellow-700 dark:text-yellow-400">
+                <p className="text-ui-xs text-[var(--oa-warning-text)]">
                   {t('settings.profiles.provider.local.ollamaOutdated', {
                     version: ollamaServerVersion,
                     minVersion: MIN_OLLAMA_DEVELOPER_ROLE_VERSION,
@@ -880,7 +880,7 @@ export function ModelPackReviewScreen({
               {localRuntimeStatus?.running
                 && (localRuntimeStatus.totalChatModels || 0) > 0
                 && (localRuntimeStatus.models?.length || 0) === 0 && (
-                <p className="text-[11px] text-yellow-700 dark:text-yellow-400">
+                <p className="text-ui-xs text-[var(--oa-warning-text)]">
                   {isLocalLmStudioPack
                     ? t('settings.profiles.provider.local.lmStudioNoToolModels', { count: localRuntimeStatus.totalChatModels || 0 })
                     : t('settings.profiles.provider.local.ollamaNoToolModels', { count: localRuntimeStatus.totalChatModels || 0 })}
@@ -888,7 +888,7 @@ export function ModelPackReviewScreen({
               )}
               {localRuntimeStatus?.running
                 && (localRuntimeStatus.totalChatModels || 0) === 0 && (
-                <p className="text-[11px] text-yellow-700 dark:text-yellow-400">
+                <p className="text-ui-xs text-[var(--oa-warning-text)]">
                   {isLocalLmStudioPack
                     ? t('settings.profiles.provider.local.lmStudioNoModels')
                     : t('settings.profiles.provider.local.ollamaNoModels')}
@@ -905,7 +905,7 @@ export function ModelPackReviewScreen({
                 </p>
               )}
               {localInstallError && (
-                <p className="text-[11px] text-yellow-700 dark:text-yellow-400">
+                <p className="text-ui-xs text-[var(--oa-warning-text)]">
                   {localInstallError}
                 </p>
               )}
@@ -1072,7 +1072,7 @@ export function ModelPackReviewScreen({
                         </p>
                       )}
                       {isLocalPack && localRuntimeStatus?.running && !isInstalledLocalProfile && (
-                        <p className="mt-1 text-[11px] leading-5 text-yellow-700 dark:text-yellow-400">
+                        <p className="mt-1 text-ui-xs leading-5 text-[var(--oa-warning-text)]">
                           {t('settings.profiles.provider.local.notInstalled', { modelId: profile.modelId })}
                         </p>
                       )}

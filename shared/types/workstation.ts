@@ -131,12 +131,34 @@ export interface EmailTabContext {
 }
 
 /**
+ * Interactive interface artifact tab information
+ */
+export interface InterfaceTabContext {
+  tabId: string;
+  label: string;
+  projectPath: string;
+  isActive: boolean;
+  isFullscreen: boolean;
+}
+
+/**
+ * Computer use artifact tab information
+ */
+export interface ComputerUseTabContext {
+  tabId: string;
+  label: string;
+  isActive: boolean;
+}
+
+/**
  * Collection of all open tabs organized by type
  */
 export interface TabsContext {
   files: FileTabContext[];
   browsers: BrowserTabContext[];
   emails: EmailTabContext[];
+  interfaces?: InterfaceTabContext[];
+  computerUse?: ComputerUseTabContext[];
 }
 
 /**
@@ -180,4 +202,21 @@ export interface WorkstationContext {
 
   /** State of left and right sidebars */
   sidebars: SidebarsContext;
+
+  /** Right artifact panel summary */
+  rightPanel?: {
+    isOpen: boolean;
+    activeTabId: string | null;
+    tabCount: number;
+  };
+
+  /** Currently fullscreened artifact tab, if any */
+  fullscreenArtifact?: {
+    tabId: string;
+    type: string;
+    label: string;
+    path?: string;
+    url?: string;
+    interfaceProjectPath?: string;
+  } | null;
 }

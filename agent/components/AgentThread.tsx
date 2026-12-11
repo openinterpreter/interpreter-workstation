@@ -783,6 +783,19 @@ function AgentThreadWithRuntime({
   const previousMessageCountRef = useRef(0);
   const unreadCountRef = useRef(0);
   const staleThreadToastRef = useRef<string | null>(null);
+  const activityAgentIdRef = useRef<string>(agentId);
+  const hydratedHistoryRef = useRef(false);
+  const lastReportedPreviewRef = useRef('');
+  const lastReportedMsgCountRef = useRef(0);
+  const lastLiveUpdatedAtRef = useRef<string | null>(null);
+
+  if (activityAgentIdRef.current !== agentId) {
+    activityAgentIdRef.current = agentId;
+    hydratedHistoryRef.current = false;
+    lastReportedPreviewRef.current = '';
+    lastReportedMsgCountRef.current = 0;
+    lastLiveUpdatedAtRef.current = null;
+  }
 
   const resetTtsSentenceState = useCallback(() => {
     ttsSentenceStateRef.current = {
@@ -1264,7 +1277,29 @@ function AgentThreadWithRuntime({
       ? stripWorkstationContext(textContent(last) || '').trim().slice(0, 200)
       : '';
     const label = lastMessagePreview ? lastMessagePreview.slice(0, 100) : emptyLabel;
-    const updatedAt = lastMessagePreview ? new Date().toISOString() : null;
+
+    let updatedAt = lastLiveUpdatedAtRef.current;
+    if (historyLoaded) {
+      if (!hydratedHistoryRef.current) {
+        hydratedHistoryRef.current = true;
+        lastReportedPreviewRef.current = lastMessagePreview;
+        lastReportedMsgCountRef.current = allMessages.length;
+        if (isStreaming) {
+          updatedAt = new Date().toISOString();
+          lastLiveUpdatedAtRef.current = updatedAt;
+        }
+      } else {
+        const hasLiveChange = isStreaming
+          || allMessages.length > lastReportedMsgCountRef.current
+          || lastMessagePreview !== lastReportedPreviewRef.current;
+        if (hasLiveChange) {
+          updatedAt = new Date().toISOString();
+          lastLiveUpdatedAtRef.current = updatedAt;
+        }
+        lastReportedPreviewRef.current = lastMessagePreview;
+        lastReportedMsgCountRef.current = allMessages.length;
+      }
+    }
 
     updateAgentActivity(agentId, {
       label,
@@ -1284,7 +1319,7 @@ function AgentThreadWithRuntime({
 
     if (!onLabelUpdate) return;
     onLabelUpdate(agentId, label, isStreaming);
-  }, [allMessages, agentId, browserProject, emptyLabel, onLabelUpdate, isStreaming]);
+  }, [allMessages, agentId, browserProject, emptyLabel, historyLoaded, onLabelUpdate, isStreaming]);
 
   useEffect(() => {
     return () => {

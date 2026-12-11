@@ -21,6 +21,7 @@
  */
 
 import React, { useMemo, useEffect, useLayoutEffect, useRef, useCallback, useState } from 'react';
+import { useViewportSize } from '../../hooks/useViewportSize';
 import type { Tab, Pane, TreeNode } from '../../../shared/types/layout';
 import { isAgentTab, STATEFUL_TAB_TYPES } from '../../../shared/types/layout';
 import { getAllPanes } from '../../utils/treeOperations';
@@ -577,7 +578,7 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
     isStreaming,
   });
   const shouldWaitForSettledReveal = Boolean(!isSidebar && isVisible && showEditorEmptyState);
-  const conversationHistoryLoadKey = shouldWaitForSettledReveal && !marketingDemoMode
+  const conversationHistoryLoadKey = shouldWaitForSettledReveal && readOnlyWorkstation && !marketingDemoMode
     ? agentId
     : null;
   const isConversationHistoryReady = conversationHistoryLoadKey === null
@@ -771,7 +772,7 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
           key="composer-shell"
           ref={composerWrapperRef}
           className={showEditorEmptyState
-            ? 'relative z-20 new-tab-composer-wrapper mx-auto mt-5 w-full max-w-[660px]'
+            ? 'relative z-20 new-tab-composer-wrapper mx-auto mt-0 w-full max-w-[680px] px-4'
             : 'pointer-events-none absolute inset-x-0 bottom-0 z-20'}
         >
           <div ref={composerShellRef} className={showEditorEmptyState ? '' : 'pointer-events-auto'}>
@@ -819,8 +820,8 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
           </div>
         </div> : null}
 
-        {/* Conversation history — only visible in empty state, below composer */}
-        {showEditorEmptyState && !marketingDemoMode ? (
+        {/* Conversation history — only shown in read-only publication view without left sidebar */}
+        {showEditorEmptyState && readOnlyWorkstation && !marketingDemoMode ? (
           <div className={`mx-auto w-full max-w-[520px] px-6 pb-8 ${readOnlyWorkstation ? 'pt-8 sm:pt-10' : 'pt-12 sm:pt-14'}`}>
             <ConversationHistoryPanel
               fillHeight={false}
@@ -849,6 +850,14 @@ export function PersistentLayer() {
     () => getStatefulTabPlacements(tabs, tree, sidebarPane),
     [tabs, tree, sidebarPane],
   );
+
+  // Track viewport bounds so fullscreen artifacts fill edge-to-edge on resize
+  const viewportSize = useViewportSize();
+
+  const fullscreenArtifactTabId = state.fullscreenArtifactTabId && state.tabs[state.fullscreenArtifactTabId]
+    ? state.fullscreenArtifactTabId
+    : null;
+  const leftFullscreenInset = state.leftSidebar.isOpen ? state.leftSidebar.width : 0;
 
   // Store refs to each tab container div for imperative DOM updates
   const tabRefsMap = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -1033,6 +1042,24 @@ export function PersistentLayer() {
     for (const { tab, paneId, isActive } of placements) {
       const el = tabRefsMap.current.get(tab.id);
       if (!el) continue;
+      if (fullscreenArtifactTabId) {
+        const isFullscreenTarget = tab.id === fullscreenArtifactTabId;
+        if (isFullscreenTarget) {
+          el.style.top = '0px';
+          el.style.left = `${leftFullscreenInset}px`;
+          el.style.width = `${Math.max(0, viewportSize.width - leftFullscreenInset)}px`;
+          el.style.height = `${viewportSize.height}px`;
+          el.style.zIndex = '35';
+          el.style.display = 'flex';
+          el.style.visibility = 'visible';
+        } else {
+          el.style.zIndex = '';
+          el.style.display = 'none';
+          el.style.visibility = 'hidden';
+        }
+        continue;
+      }
+
       const rect = rectsRef.current[paneId];
       const isVisible = isActive && rect != null;
 
@@ -1040,10 +1067,11 @@ export function PersistentLayer() {
       el.style.left = `${(rect?.left ?? 0) + OVERLAY_INSET}px`;
       el.style.width = `${(rect?.width ?? 0) - OVERLAY_INSET * 2}px`;
       el.style.height = `${(rect?.height ?? 0) - OVERLAY_INSET * 2}px`;
+      el.style.zIndex = '';
       el.style.display = isVisible ? 'flex' : 'none';
       el.style.visibility = isVisible ? 'visible' : 'hidden';
     }
-  }, [placements]);
+  }, [fullscreenArtifactTabId, leftFullscreenInset, placements, viewportSize.height, viewportSize.width]);
 
   useLayoutEffect(() => {
     rectsRef.current = paneRects;
@@ -1087,10 +1115,18 @@ export function PersistentLayer() {
       }}
     >
       {placements.map(({ tab, paneId, isActive }) => {
-        const rect = paneRects[paneId];
-        const isVisible = isActive && rect != null;
+        const isFullscreenTarget = fullscreenArtifactTabId === tab.id;
+        const rect = isFullscreenTarget
+          ? {
+              top: 0,
+              left: leftFullscreenInset,
+              width: Math.max(0, viewportSize.width - leftFullscreenInset),
+              height: viewportSize.height,
+            }
+          : paneRects[paneId];
+        const isVisible = fullscreenArtifactTabId ? isFullscreenTarget : (isActive && rect != null);
         const isSidebar = sidebarPane != null && paneId === sidebarPane.id;
-        const allowsVerticalOverflow = tab.type === 'agent' && !isSidebar;
+        const allowsVerticalOverflow = tab.type === 'agent' && !isSidebar && !isFullscreenTarget;
 
         return (
           <div
@@ -1104,6 +1140,7 @@ export function PersistentLayer() {
             data-persistent-pane={paneId}
             data-persistent-region={isSidebar ? 'sidebar' : 'pane'}
             data-persistent-visible={isVisible || undefined}
+            data-persistent-fullscreen={isFullscreenTarget ? 'true' : undefined}
             onMouseDownCapture={() => {
               if (!isVisible) return;
               if (isSidebar) {
@@ -1122,10 +1159,12 @@ export function PersistentLayer() {
             }}
             style={{
               position: 'absolute',
-              top: (rect?.top ?? 0) + OVERLAY_INSET,
-              left: (rect?.left ?? 0) + OVERLAY_INSET,
-              width: (rect?.width ?? 0) - OVERLAY_INSET * 2,
-              height: (rect?.height ?? 0) - OVERLAY_INSET * 2,
+              top: (rect?.top ?? 0) + (isFullscreenTarget ? 0 : OVERLAY_INSET),
+              left: (rect?.left ?? 0) + (isFullscreenTarget ? 0 : OVERLAY_INSET),
+              width: (rect?.width ?? 0) - (isFullscreenTarget ? 0 : OVERLAY_INSET * 2),
+              height: (rect?.height ?? 0) - (isFullscreenTarget ? 0 : OVERLAY_INSET * 2),
+              zIndex: isFullscreenTarget ? 35 : undefined,
+              backgroundColor: isFullscreenTarget ? 'var(--background)' : undefined,
               '--persistent-pane-top': `${rect?.top ?? 0}px`,
               minHeight: 0,
               display: isVisible ? 'flex' : 'none',
@@ -1134,7 +1173,7 @@ export function PersistentLayer() {
               overflowX: 'hidden',
               overflowY: allowsVerticalOverflow ? 'visible' : 'hidden',
               flexDirection: 'column',
-              ...(isSidebar ? {} : {
+              ...(isSidebar || isFullscreenTarget ? {} : {
                 borderRadius: 'var(--control-radius-lg)',
               }),
             }}
