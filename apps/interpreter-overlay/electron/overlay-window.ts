@@ -228,6 +228,10 @@ export class OverlayWindow {
       && currentBounds.height === display.bounds.height
     );
     if (window.isVisible() && alreadyCoversDisplay) {
+      if (window.getOpacity() < 1) {
+        window.setOpacity(1);
+      }
+      window.moveTop();
       return;
     }
     window.setBounds(display.bounds);

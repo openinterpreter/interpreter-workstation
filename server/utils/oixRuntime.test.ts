@@ -17,6 +17,8 @@ import {
   getOixRuntimeCommandDir,
   getOixStandalonePaths,
   linkOixRuntimeCommandDir,
+  renameDirectoryWithWindowsRetry,
+  replaceSymlink,
   resolveOrInstallOixRuntime,
 } from "./oixRuntime";
 
@@ -548,5 +550,78 @@ describe("OIX shared runtime resolution", () => {
       }),
     ).rejects.toThrow("No valid bundled Open Interpreter runtime was found");
     expect(existsSync(path.join(homeDir, "outside"))).toBe(false);
+  });
+
+  test("retries transient EPERM/EBUSY renames on Windows and rethrows non-retryable or non-Windows errors", async () => {
+    const retryPauses: number[] = [];
+    let transientAttempts = 0;
+    await renameDirectoryWithWindowsRetry(
+      "C:\\tmp\\staging",
+      "C:\\tmp\\release",
+      "win32",
+      () => {
+        transientAttempts += 1;
+        if (transientAttempts === 1) {
+          throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+        }
+        if (transientAttempts === 2) {
+          throw Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });
+        }
+      },
+      async (ms) => {
+        retryPauses.push(ms);
+      },
+    );
+    expect(transientAttempts).toBe(3);
+    expect(retryPauses).toEqual([50, 100]);
+
+    let nonRetryAttempts = 0;
+    await expect(
+      renameDirectoryWithWindowsRetry(
+        "C:\\tmp\\staging",
+        "C:\\tmp\\release",
+        "win32",
+        () => {
+          nonRetryAttempts += 1;
+          throw Object.assign(new Error("ENOENT: missing"), { code: "ENOENT" });
+        },
+        async () => {},
+      ),
+    ).rejects.toThrow("ENOENT");
+    expect(nonRetryAttempts).toBe(1);
+
+    let posixAttempts = 0;
+    await expect(
+      renameDirectoryWithWindowsRetry(
+        "/tmp/staging",
+        "/tmp/release",
+        "darwin",
+        () => {
+          posixAttempts += 1;
+          throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+        },
+        async () => {},
+      ),
+    ).rejects.toThrow("EPERM");
+    expect(posixAttempts).toBe(1);
+  });
+
+  test("replaceSymlink falls back to direct junction symlink when rename fails with EPERM", async () => {
+    const rootDir = await tempDir("oix-junction-fallback-");
+    const targetA = path.join(rootDir, "target-a");
+    const targetB = path.join(rootDir, "target-b");
+    mkdirSync(targetA, { recursive: true });
+    mkdirSync(targetB, { recursive: true });
+    const linkPath = path.join(rootDir, "bin");
+    symlinkSync(targetA, linkPath, "dir");
+
+    replaceSymlink(linkPath, targetB, "junction", () => {
+      throw Object.assign(new Error("EPERM: operation not permitted, rename"), {
+        code: "EPERM",
+      });
+    });
+
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(realpathSync(linkPath)).toBe(realpathSync(targetB));
   });
 });

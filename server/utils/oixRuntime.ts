@@ -25,6 +25,50 @@ import {
 
 const execFileAsync = promisify(execFile);
 const PACKAGE_METADATA_FILE = "codex-package.json";
+const WINDOWS_RETRYABLE_RENAME_ERRORS = new Set(["EACCES", "EPERM", "EBUSY"]);
+const WINDOWS_RENAME_RETRY_BACKOFF_MS = [50, 100, 200, 400, 800, 1200] as const;
+
+export async function renameDirectoryWithWindowsRetry(
+  sourceDir: string,
+  targetDir: string,
+  platform: NodeJS.Platform,
+  renameImpl: (oldPath: string, newPath: string) => void = renameSync,
+  pause: (ms: number) => Promise<void> = (ms) =>
+    new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameImpl(sourceDir, targetDir);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (
+        platform !== "win32" ||
+        !WINDOWS_RETRYABLE_RENAME_ERRORS.has(code ?? "")
+      ) {
+        throw error;
+      }
+      if (attempt >= WINDOWS_RENAME_RETRY_BACKOFF_MS.length) {
+        if (!readPackageMetadata(targetDir, platform)) {
+          try {
+            rmSync(targetDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup of incomplete target dir before fallback copy.
+          }
+          cpSync(sourceDir, targetDir, { recursive: true, force: true });
+          try {
+            rmSync(sourceDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup; Windows Defender or an indexer may still hold a handle.
+          }
+          return;
+        }
+        throw error;
+      }
+      await pause(WINDOWS_RENAME_RETRY_BACKOFF_MS[attempt]);
+    }
+  }
+}
 const WORKSTATION_TERMINAL_OWNER_FILE = "workstation-terminal.json";
 const STANDALONE_SUBDIR = ["packages", "standalone"] as const;
 const PROFILE_BLOCK_BEGIN = "# >>> Open Interpreter installer >>>";
@@ -372,10 +416,11 @@ function bundledOixPackageCandidates(
   });
 }
 
-function replaceSymlink(
+export function replaceSymlink(
   linkPath: string,
   targetPath: string,
   type?: "dir" | "junction",
+  renameImpl: (oldPath: string, newPath: string) => void = renameSync,
 ): void {
   try {
     const linkStat = lstatSync(linkPath);
@@ -398,10 +443,23 @@ function replaceSymlink(
   rmSync(temporaryLink, { recursive: true, force: true });
   symlinkSync(targetPath, temporaryLink, type);
   try {
-    renameSync(temporaryLink, linkPath);
+    renameImpl(temporaryLink, linkPath);
   } catch {
     rmSync(linkPath, { recursive: true, force: true });
-    renameSync(temporaryLink, linkPath);
+    try {
+      renameImpl(temporaryLink, linkPath);
+    } catch (renameError) {
+      try {
+        rmSync(temporaryLink, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of temp junction before direct creation.
+      }
+      if (type === "junction" || process.platform === "win32") {
+        symlinkSync(targetPath, linkPath, type);
+        return;
+      }
+      throw renameError;
+    }
   }
 }
 
@@ -680,9 +738,17 @@ async function installBundledPackageUnlocked(
     rmSync(stagingDir, { recursive: true, force: true });
     cpSync(packageDir, stagingDir, { recursive: true });
     try {
-      renameSync(stagingDir, releaseDir);
+      await renameDirectoryWithWindowsRetry(
+        stagingDir,
+        releaseDir,
+        options.platform,
+      );
     } catch (error) {
-      rmSync(stagingDir, { recursive: true, force: true });
+      try {
+        rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // Ignore secondary staging cleanup errors on locked Windows handles.
+      }
       if (!readPackageMetadata(releaseDir, options.platform)) {
         throw error;
       }
@@ -716,35 +782,44 @@ async function installBundledPackageUnlocked(
   }
 
   if (shouldManageTerminal && options.platform === "win32") {
-    if (existsSync(paths.visibleBinDir)) {
-      const currentVisible = packageForBinary(
-        paths.visibleBinary,
-        options.platform,
-      );
-      if (
-        !currentVisible ||
-        !currentVisible.packageDir.startsWith(paths.standaloneRoot)
-      ) {
-        console.warn(
-          `[oix-runtime] leaving existing non-managed terminal bin directory unchanged: ${paths.visibleBinDir}`,
+    try {
+      if (existsSync(paths.visibleBinDir)) {
+        const currentVisible = packageForBinary(
+          paths.visibleBinary,
+          options.platform,
         );
+        if (
+          !currentVisible ||
+          !currentVisible.packageDir.startsWith(paths.standaloneRoot)
+        ) {
+          console.warn(
+            `[oix-runtime] leaving existing non-managed terminal bin directory unchanged: ${paths.visibleBinDir}`,
+          );
+        } else {
+          replaceSymlink(
+            paths.visibleBinDir,
+            platformPath.join(paths.currentDir, "bin"),
+            "junction",
+          );
+        }
       } else {
+        mkdirSync(platformPath.dirname(paths.visibleBinDir), {
+          recursive: true,
+        });
         replaceSymlink(
           paths.visibleBinDir,
           platformPath.join(paths.currentDir, "bin"),
           "junction",
         );
       }
-    } else {
-      mkdirSync(platformPath.dirname(paths.visibleBinDir), { recursive: true });
-      replaceSymlink(
-        paths.visibleBinDir,
-        platformPath.join(paths.currentDir, "bin"),
-        "junction",
+      if (options.configureTerminalPath) {
+        await ensureWindowsUserPath(paths.visibleBinDir, options.env);
+      }
+    } catch (error) {
+      console.warn(
+        "[oix-runtime] failed to update Windows terminal bin directory:",
+        error,
       );
-    }
-    if (options.configureTerminalPath) {
-      await ensureWindowsUserPath(paths.visibleBinDir, options.env);
     }
   } else if (shouldManageTerminal) {
     ensureUnixVisibleCommands(releaseDir, metadata, paths);

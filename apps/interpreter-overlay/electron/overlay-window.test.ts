@@ -226,6 +226,21 @@ describe('OverlayWindow', () => {
     expect(window.bounds).toEqual(display.bounds);
   });
 
+  test('showOnDisplay restores opacity to 1 after hide keeps window prewarmed', () => {
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
+      return;
+    }
+
+    const overlay = new OverlayWindow();
+    const window = overlay.create() as unknown as FakeBrowserWindow;
+
+    overlay.hide();
+    expect(window.opacity).toBe(0);
+
+    overlay.showOnDisplay(display);
+    expect(window.opacity).toBe(1);
+  });
+
   test('disabled mouse events keep forwarded movement for renderer hover hit testing', () => {
     const overlay = new OverlayWindow();
     const window = overlay.create() as unknown as FakeBrowserWindow;

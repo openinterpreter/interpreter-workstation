@@ -20,10 +20,31 @@ import {
   getInterpreterOverlaySettings,
   getOnboardingState,
   getBooleanUISettingSync,
+  loadConfig,
   setOnboardingState,
   setInterpreterOverlaySettings,
 } from '../../../server/configStore';
 import { createProfile, listProfiles, updateProfile } from '../../../server/handlers/profiles';
+
+async function listOverlayProfilesWithFallback(): Promise<{
+  profiles: Profile[];
+  defaultProfileId: string | null;
+}> {
+  try {
+    const response = await listProfiles();
+    return {
+      profiles: (response.profiles ?? []) as Profile[],
+      defaultProfileId: response.defaultProfileId ?? null,
+    };
+  } catch (error) {
+    console.warn('[InterpreterOverlay] Failed to list profiles dynamically, falling back to saved config:', error);
+    const config = await loadConfig();
+    return {
+      profiles: (config.profiles ?? []) as Profile[],
+      defaultProfileId: config.defaultProfileId ?? null,
+    };
+  }
+}
 import { getSkills } from '../../../server/handlers/skills';
 import { callTool as callInterpreterTool } from '../../../server/handlers/toolServers';
 import { onServerAuthChanged } from '../../../server/lib/auth-events';
@@ -287,7 +308,7 @@ const OVERLAY_RENDERER_BOOT_MOUNT_GRACE_MS = 8000;
 const OVERLAY_RENDERER_IDLE_SILENCE_MS = 10000;
 // At hotkey open, a last report older than this proves the renderer is not
 // running; recover immediately instead of waiting out the wedge grace.
-const OVERLAY_RENDERER_OPEN_STALE_MS = 3000;
+const OVERLAY_RENDERER_OPEN_STALE_MS = 10_000;
 const OVERLAY_VISUAL_HEALTH_RECOVERY_COOLDOWN_MS = 1500;
 const OVERLAY_VISUAL_HEALTH_MAX_RECOVERY_ATTEMPTS = 3;
 const OVERLAY_EMERGENCY_STOP_CHECK_INTERVAL_MS = 16;
@@ -4053,6 +4074,15 @@ export class InterpreterOverlayService {
       return;
     }
 
+    if (!this.baseUrl) {
+      console.warn('[InterpreterOverlay] startVoiceInput skipped: no overlay voice server configured');
+      this.cancelVoiceTimer();
+      this.send({
+        pill: { kind: 'message', message: 'Voice input requires a configured voice server.' },
+      });
+      return;
+    }
+
     this.cancelVoiceTimer();
     this.voiceDraftBase = this.overlayState.transcript;
     this.voiceRecordingTranscript = '';
@@ -4614,9 +4644,9 @@ export class InterpreterOverlayService {
         };
       });
 
-    const profilesResponse = await listProfiles();
+    const profilesResponse = await listOverlayProfilesWithFallback();
     const profiles = addFormTestsOverlayAgentProfile(
-      (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
+      profilesResponse.profiles.filter((profile) => !isTerminalProfile(profile)),
     );
     const profileOptions = buildOverlayProfileOptions(
       profiles,
@@ -4689,13 +4719,24 @@ export class InterpreterOverlayService {
   private async resolveOverlayAgentProfile(profileId: string): Promise<Profile> {
     await ensureFormTestsOverlayAgentProfile();
 
-    const profilesResponse = await listProfiles();
+    const profilesResponse = await listOverlayProfilesWithFallback();
     const profiles = addFormTestsOverlayAgentProfile(
-      (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
+      profilesResponse.profiles.filter((profile) => !isTerminalProfile(profile)),
     );
-    const profile = profiles.find((candidate) => candidate.id === profileId);
+    const trimmedProfileId = profileId.trim();
+    const profile = (
+      (trimmedProfileId ? profiles.find((candidate) => candidate.id === trimmedProfileId) : null)
+      ?? (profilesResponse.defaultProfileId
+        ? profiles.find((candidate) => candidate.id === profilesResponse.defaultProfileId)
+        : null)
+      ?? profiles[0]
+    );
     if (!profile) {
-      throw new Error(`Interpreter profile "${profileId}" is no longer available.`);
+      throw new Error(
+        trimmedProfileId
+          ? `Interpreter profile "${trimmedProfileId}" is no longer available.`
+          : 'No model profile is configured. Add or select a model in Settings > Models.',
+      );
     }
     return profile;
   }
@@ -4706,9 +4747,9 @@ export class InterpreterOverlayService {
   ): Promise<Profile> {
     await ensureFormTestsOverlayAgentProfile();
 
-    const profilesResponse = await listProfiles();
+    const profilesResponse = await listOverlayProfilesWithFallback();
     const profiles = addFormTestsOverlayAgentProfile(
-      (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
+      profilesResponse.profiles.filter((profile) => !isTerminalProfile(profile)),
     );
     const profile = profiles.find((candidate) => candidate.id === requested || candidate.modelId === requested);
     if (profile) {
@@ -4728,9 +4769,9 @@ export class InterpreterOverlayService {
   private async resolveOverlayTextAgentProfileId(): Promise<string> {
     await ensureFormTestsOverlayAgentProfile();
 
-    const profilesResponse = await listProfiles();
+    const profilesResponse = await listOverlayProfilesWithFallback();
     const profiles = addFormTestsOverlayAgentProfile(
-      (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
+      profilesResponse.profiles.filter((profile) => !isTerminalProfile(profile)),
     );
     const profileOptions = buildOverlayProfileOptions(
       profiles,
@@ -5650,19 +5691,9 @@ ${promptBody}
       this.accessState,
       this.benchmarkMode,
     );
-    const simpleMode = !getBooleanUISettingSync('advancedMode');
     const simpleOverlayDisabledForSession =
       process.env.INTERPRETER_DISABLE_SIMPLE_OVERLAY === '1';
     if (simpleOverlayDisabledForSession) {
-      this.effectiveSettings = {
-        ...this.effectiveSettings,
-        enabled: false,
-      };
-    }
-    if (this.effectiveSettings.enabled && !this.baseUrl && !simpleMode) {
-      console.warn(
-        '[InterpreterOverlay] Disabled because this distribution does not configure an overlay server',
-      );
       this.effectiveSettings = {
         ...this.effectiveSettings,
         enabled: false,
@@ -6193,6 +6224,7 @@ ${promptBody}
       return;
     }
 
+    console.log(`[InterpreterOverlay] Registered global hotkey ${nextHotkey}`);
     this.registeredHotkey = nextHotkey;
     this.emitTrayStateChanged();
   }
@@ -6722,7 +6754,7 @@ ${promptBody}
         void this.loadSelectionElementsForDisplay(display);
       }
 
-      if (fromHotkey && !DISABLE_VOICE_TIMER && process.platform !== 'win32') {
+      if (fromHotkey && !DISABLE_VOICE_TIMER && process.platform !== 'win32' && Boolean(this.baseUrl)) {
         const voiceDelayMs = this.effectiveSettings.advancedVoiceEnabled
           ? ADVANCED_VOICE_DELAY_MS
           : VOICE_DELAY_MS;
@@ -7923,7 +7955,14 @@ ${promptBody}
           managedContext: this.overlayTextManagedContext,
         });
         if (textControllerRequest.targetContext) {
-          await this.ensureExecutableContextForTarget(textControllerRequest.targetContext);
+          try {
+            await this.ensureExecutableContextForTarget(textControllerRequest.targetContext);
+          } catch (error) {
+            console.warn(
+              '[InterpreterOverlay] Proceeding without executable target refs for selected scope:',
+              getErrorMessage(error),
+            );
+          }
           textControllerRequest = buildOverlayTextControllerRequest({
             text: action.text,
             serviceContextItems: this.overlayState.contextItems,

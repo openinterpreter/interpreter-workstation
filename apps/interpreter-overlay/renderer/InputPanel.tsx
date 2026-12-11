@@ -57,6 +57,43 @@ const MAX_INPUT_HEIGHT = 220;
 const MEDIUM_SCALE_ENTER_HEIGHT = 112;
 const COMPACT_SCALE_ENTER_HEIGHT = 144;
 const OVERLAY_CONTROL_SIZE_PX = 44;
+const ANCHORED_INPUT_PILL_MAX_WIDTH = 560;
+const ANCHORED_INPUT_PILL_MARGIN = 16;
+const ANCHORED_INPUT_PILL_HEIGHT_ESTIMATE = 52;
+const ANCHORED_INPUT_PILL_TARGET_GAP = 12;
+
+export function getAnchoredInputPillBounds(
+  scopeBounds: { x: number; y: number; width: number; height: number } | null | undefined,
+  viewportSize: { width: number; height: number },
+): { x: number; y: number; width: number; height: number } | null {
+  if (!scopeBounds) {
+    return null;
+  }
+  const vw = viewportSize.width || 1280;
+  const vh = viewportSize.height || 800;
+  const pillWidth = Math.min(
+    ANCHORED_INPUT_PILL_MAX_WIDTH,
+    Math.max(240, vw - ANCHORED_INPUT_PILL_MARGIN * 2),
+  );
+  const minLeft = ANCHORED_INPUT_PILL_MARGIN;
+  const maxLeft = Math.max(minLeft, vw - pillWidth - ANCHORED_INPUT_PILL_MARGIN);
+  const left = Math.min(Math.max(scopeBounds.x + (scopeBounds.width - pillWidth) / 2, minLeft), maxLeft);
+  const belowTop = scopeBounds.y + scopeBounds.height + ANCHORED_INPUT_PILL_TARGET_GAP;
+  const aboveTop = scopeBounds.y - ANCHORED_INPUT_PILL_HEIGHT_ESTIMATE - ANCHORED_INPUT_PILL_TARGET_GAP;
+  const maxTop = Math.max(
+    ANCHORED_INPUT_PILL_MARGIN,
+    vh - ANCHORED_INPUT_PILL_HEIGHT_ESTIMATE - ANCHORED_INPUT_PILL_MARGIN,
+  );
+  const top = belowTop <= maxTop
+    ? belowTop
+    : Math.min(Math.max(aboveTop, ANCHORED_INPUT_PILL_MARGIN), maxTop);
+  return {
+    x: left,
+    y: top,
+    width: pillWidth,
+    height: ANCHORED_INPUT_PILL_HEIGHT_ESTIMATE,
+  };
+}
 
 /**
  * Pick the next text scale given the current scale and the measured editor
@@ -368,27 +405,18 @@ export function InputPanel({
   const buttonMode = isRecording ? 'dismiss' : (hasDraftText ? 'send' : 'voice');
   const fontSize = 15;
   const lineHeight = 22;
-  const pillMaxWidth = 560;
-  const pillMargin = 16;
-  const pillHeightEstimate = 52;
-  const pillTargetGap = 12;
   const anchoredPillPosition = useMemo(() => {
     if (!scopeBounds || typeof window === 'undefined') {
       return null;
     }
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
-    const pillWidth = Math.min(pillMaxWidth, Math.max(240, vw - pillMargin * 2));
-    const minLeft = pillMargin;
-    const maxLeft = Math.max(minLeft, vw - pillWidth - pillMargin);
-    const left = Math.min(Math.max(scopeBounds.x + (scopeBounds.width - pillWidth) / 2, minLeft), maxLeft);
-    const belowTop = scopeBounds.y + scopeBounds.height + pillTargetGap;
-    const aboveTop = scopeBounds.y - pillHeightEstimate - pillTargetGap;
-    const maxTop = Math.max(pillMargin, vh - pillHeightEstimate - pillMargin);
-    const top = belowTop <= maxTop
-      ? belowTop
-      : Math.min(Math.max(aboveTop, pillMargin), maxTop);
-    return { left, top, width: pillWidth };
+    const anchoredBounds = getAnchoredInputPillBounds(scopeBounds, {
+      width: window.innerWidth || 1280,
+      height: window.innerHeight || 800,
+    });
+    if (!anchoredBounds) {
+      return null;
+    }
+    return { left: anchoredBounds.x, top: anchoredBounds.y, width: anchoredBounds.width };
   }, [scopeBounds]);
   useLayoutEffect(() => {
     visibleRef.current = visible;

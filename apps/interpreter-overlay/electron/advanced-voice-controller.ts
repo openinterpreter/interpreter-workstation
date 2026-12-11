@@ -265,6 +265,15 @@ export class AdvancedVoiceController {
       return;
     }
 
+    if (!this.host.baseUrl) {
+      console.warn('[InterpreterOverlay] startAdvancedVoiceInput skipped: no overlay voice server configured');
+      this.host.cancelVoiceTimer();
+      this.host.send({
+        pill: { kind: 'message', message: 'Voice mode requires a configured voice server.' },
+      });
+      return;
+    }
+
     this.host.cancelVoiceTimer();
     this.resetAdvancedVoiceDebug();
     this.advancedVoiceAgent = null;
