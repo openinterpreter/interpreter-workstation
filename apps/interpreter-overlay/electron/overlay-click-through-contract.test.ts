@@ -156,7 +156,7 @@ describe('overlay click-through contract', () => {
   test('captures the mouse for the open input surface and restores click-through outside it', () => {
     const serviceSource = readOverlayService();
     const sendMethod = extractMethod(serviceSource, 'private send');
-    const focusLine = sendMethod.indexOf('this.overlay.setFocusable(isInputMode);');
+    const focusLine = sendMethod.indexOf('this.overlay.setFocusable(isInputMode || hasAgentDashboard || hasStickyChat);');
     const visibilityLine = sendMethod.indexOf('this.syncProgressiveBlurVisibility();');
     expect(focusLine).toBeGreaterThanOrEqual(0);
     expect(visibilityLine).toBeGreaterThan(focusLine);

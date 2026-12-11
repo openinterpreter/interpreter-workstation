@@ -37,33 +37,35 @@ describe('overlay text controller routing contract', () => {
     expect(submitHandler).not.toContain('/realtime/calls');
   });
 
-  test('keeps attached-target typed runs open for overlay tool review', () => {
+  test('keeps sticky overlay runs attached in the background while simple mode activates frontmost', () => {
     const submitHandler = extractSubmitHandler(readOverlayService());
-    const targetBranchStart = submitHandler.indexOf('const session = await this.createAgentToolSession');
-    expect(targetBranchStart).toBeGreaterThanOrEqual(0);
-    const launchRecordStart = submitHandler.indexOf('this.lastWorkspaceAgentLaunch = {', targetBranchStart);
-    expect(launchRecordStart).toBeGreaterThan(targetBranchStart);
-    const launchRecordEnd = submitHandler.indexOf('};', launchRecordStart);
+    const stickyBranchStart = submitHandler.indexOf('await this.createAgentToolSession');
+    expect(stickyBranchStart).toBeGreaterThanOrEqual(0);
+    const launchRecordStart = submitHandler.indexOf('this.lastWorkspaceAgentLaunch = session', stickyBranchStart);
+    expect(launchRecordStart).toBeGreaterThan(stickyBranchStart);
+    const launchRecordEnd = submitHandler.indexOf(': null;', launchRecordStart);
     expect(launchRecordEnd).toBeGreaterThan(launchRecordStart);
-    const afterTargetLaunch = submitHandler.slice(launchRecordEnd, submitHandler.indexOf('showOverlayAgentNotification', launchRecordEnd));
     const targetWindowResolve = submitHandler.slice(
       submitHandler.indexOf('const targetWindow = await this.resolveOverlayTargetWindow'),
-      targetBranchStart,
+      submitHandler.indexOf("if (overlayBehaviorMode === 'simple') {"),
+    );
+    const simpleBranch = submitHandler.slice(
+      submitHandler.indexOf("if (overlayBehaviorMode === 'simple') {"),
+      stickyBranchStart,
     );
 
-    expect(afterTargetLaunch).not.toContain("finishDebugRun('completed', '', 'background_agent_started')");
-    expect(afterTargetLaunch).not.toContain("notePresentationCloseRequested('background_agent_started')");
-    expect(afterTargetLaunch).not.toContain('this.runStartedAt = null');
-    expect(afterTargetLaunch).not.toContain('this.lastRunInputMethod = null');
-    expect(targetWindowResolve).toContain('{ background: !targetContext }');
-    expect(submitHandler.slice(targetBranchStart, launchRecordStart)).toContain('activate: true');
+    expect(targetWindowResolve).toContain("{ background: overlayBehaviorMode !== 'simple' }");
+    expect(simpleBranch).toContain('activate: true');
+    expect(simpleBranch).toContain('this.focusWorkstationWindow(');
+    expect(submitHandler.slice(stickyBranchStart, launchRecordStart)).toContain('activate: false');
+    expect(submitHandler.slice(stickyBranchStart, launchRecordStart)).toContain('this.activeStickyChat = {');
   });
 
   test('hydrates executable selected-target refs before typed prompt and session launch', () => {
     const submitHandler = extractSubmitHandler(readOverlayService());
     const hydrationStart = submitHandler.indexOf('await this.ensureExecutableContextForTarget');
     const promptStart = submitHandler.indexOf('const effectivePrompt = buildOverlayTextControllerContextPrompt');
-    const sessionStart = submitHandler.indexOf('const session = await this.createAgentToolSession');
+    const sessionStart = submitHandler.indexOf('await this.createAgentToolSession');
 
     expect(hydrationStart).toBeGreaterThanOrEqual(0);
     expect(promptStart).toBeGreaterThan(hydrationStart);
@@ -95,28 +97,12 @@ describe('overlay text controller routing contract', () => {
     expect(reuseBranch).toContain("windowSessions.find((record) => record.workspacePath === workspacePath)");
   });
 
-  test('attempts the typed fast path before launching the attached-target agent', () => {
+  test('routes overlay submissions to Sticky or Simple workspace chats without the legacy typed fast path', () => {
     const submitHandler = extractSubmitHandler(readOverlayService());
-
-    const backgroundBranchStart = submitHandler.indexOf('if (!targetContext) {');
-    const fastPathGuardStart = submitHandler.indexOf('if (trimmedText && hasExecutableTargetRefs(targetContext)) {');
-    const fastPathCallStart = submitHandler.indexOf('await this.attemptOverlayTypedFastPathSubmit({');
-    const agentSessionStart = submitHandler.indexOf('const session = await this.createAgentToolSession');
-
-    // No target goes straight to the agent path; the fast path only runs for a
-    // hydrated target with executable refs plus text input, and it runs before
-    // the agent tool session/agent launch.
-    expect(backgroundBranchStart).toBeGreaterThanOrEqual(0);
-    expect(fastPathGuardStart).toBeGreaterThan(backgroundBranchStart);
-    expect(fastPathCallStart).toBeGreaterThan(fastPathGuardStart);
-    expect(agentSessionStart).toBeGreaterThan(fastPathCallStart);
-    const betweenFastPathAndAgent = submitHandler.slice(fastPathCallStart, agentSessionStart);
-    // A handled loop ends the submit; a handoff falls through to the
-    // unchanged agent path with the loop conversation summarized into the
-    // agent prompt.
-    expect(betweenFastPathAndAgent).toContain('if (fastPath.handled) {');
-    expect(betweenFastPathAndAgent).toContain('break;');
-    expect(betweenFastPathAndAgent).toContain('fastPath.handoffSummary');
+    expect(submitHandler).not.toContain('attemptOverlayTypedFastPathSubmit');
+    expect(submitHandler).toContain("const overlayBehaviorMode = this.effectiveSettings.mode === 'simple' ? 'simple' : 'sticky';");
+    expect(submitHandler).toContain('detectSingleWindowForBounds');
+    expect(submitHandler).toContain('await this.beginPinningWorldOverlayToTarget()');
     expect(submitHandler).toContain('agentLaunchPrompt');
   });
 
