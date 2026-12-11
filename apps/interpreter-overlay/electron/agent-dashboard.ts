@@ -1,6 +1,20 @@
 import type { AgentWindowBindingSnapshot } from '../../../server/agentTabManager';
 import type { OverlayRunningAgent } from '../shared/ipc.js';
 
+const OVERLAY_INTERNAL_BLOCK_RE = /<overlay_[a-z0-9_]+>[\s\S]*?(?:<\/overlay_[a-z0-9_]+>|$)/gi;
+const OVERLAY_REGION_MENTION_RE = /@\[(?:Target|Reference) region\]\((?:<[^>]*>|[^)]*)\)/gi;
+
+export function sanitizeOverlayDashboardText(raw: string | null | undefined): string {
+  if (!raw) {
+    return '';
+  }
+  return raw
+    .replace(OVERLAY_INTERNAL_BLOCK_RE, ' ')
+    .replace(OVERLAY_REGION_MENTION_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function buildOverlayRunningAgents(
   bindings: AgentWindowBindingSnapshot[],
 ): OverlayRunningAgent[] {
@@ -13,8 +27,12 @@ export function buildOverlayRunningAgents(
     })
     .map((binding) => {
       const activity = binding.activity;
-      const label = activity?.label.trim() || binding.agentId;
-      const latestAction = activity?.lastMessagePreview.trim() || null;
+      const rawLabel = activity?.label.trim() ?? '';
+      const rawPreview = activity?.lastMessagePreview.trim() ?? '';
+      const cleanedLabel = sanitizeOverlayDashboardText(rawLabel);
+      const cleanedLatest = sanitizeOverlayDashboardText(rawPreview);
+      const label = cleanedLabel || (rawLabel ? (cleanedLatest || 'Overlay task') : binding.agentId);
+      const latestAction = cleanedLatest || null;
       return {
         agentId: binding.agentId,
         threadId: binding.threadId ?? null,
