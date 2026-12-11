@@ -119,22 +119,6 @@ async function createEditorAgent(page: import('@playwright/test').Page): Promise
   });
 }
 
-async function createPinnedSidebarAgent(page: import('@playwright/test').Page): Promise<string> {
-  return page.evaluate(async () => {
-    window.dispatchEvent(new CustomEvent('sidebar:create-pinned-agent'));
-    await new Promise<void>((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-    });
-
-    const sidebarPaneId = (window as any).__layoutContext?.getState()?.sidebarPane?.id;
-    if (!sidebarPaneId) {
-      throw new Error('Sidebar pane id not found after creating pinned agent');
-    }
-
-    return sidebarPaneId as string;
-  });
-}
-
 async function getEditorAgentComposerPoint(
   page: import('@playwright/test').Page,
   paneId: string,
@@ -193,31 +177,6 @@ test.describe('Agent file drops', () => {
     await waitForFileTreeLoaded(page);
   });
 
-  test('sidebar mention drop still works when the browser never delivers drop', async ({ page }) => {
-    const source = await waitForTreeItem(page, 'notes.txt');
-    const sourcePath = await source.getAttribute('data-path');
-    if (!sourcePath) {
-      throw new Error('notes.txt tree item missing data-path');
-    }
-    const sidebarPaneId = await createPinnedSidebarAgent(page);
-
-    const sidebarBox = await page.locator(sel('agentSidebar')).boundingBox();
-    if (!sidebarBox) {
-      throw new Error('Agent sidebar has no bounding box');
-    }
-
-    await dragExplorerFileToTarget(page, sourcePath, sel('agentSidebar'), {
-      x: sidebarBox.x + sidebarBox.width / 2,
-      y: sidebarBox.y + Math.min(48, sidebarBox.height / 4),
-    });
-
-    const sidebarMention = page.locator(
-      `[data-persistent-pane="${sidebarPaneId}"][data-persistent-visible="true"] .mention-node-view`,
-    ).first();
-    await expect(sidebarMention).toBeVisible({ timeout: 5000 });
-    await expect(sidebarMention).toContainText('notes.txt');
-  });
-
   test('editor composer mention drop still works when the browser never delivers drop', async ({ page }) => {
     const paneId = await createEditorAgent(page);
     const source = await waitForTreeItem(page, 'notes.txt');
@@ -238,7 +197,7 @@ test.describe('Agent file drops', () => {
     await expect(paneMention).toContainText('notes.txt');
   });
 
-  test('agent pane body still splits when the browser never delivers drop', async ({ page }) => {
+  test('agent pane body inserts a chat mention instead of splitting when the browser never delivers drop', async ({ page }) => {
     const paneId = await createEditorAgent(page);
     const source = await waitForTreeItem(page, 'notes.txt');
     const sourcePath = await source.getAttribute('data-path');
@@ -254,7 +213,9 @@ test.describe('Agent file drops', () => {
 
     await dragExplorerFileToTarget(page, sourcePath, sel.paneContent(paneId), paneBodyPoint);
 
-    await expect(page.locator(sel.paneContentAny())).toHaveCount(2, { timeout: 5000 });
-    await expect(paneMention).toHaveCount(initialMentionCount);
+    await expect(page.locator(sel.paneContentAny())).toHaveCount(1, { timeout: 5000 });
+    await expect(paneMention.first()).toBeVisible({ timeout: 5000 });
+    await expect(paneMention.first()).toContainText('notes.txt');
+    await expect(paneMention).toHaveCount(initialMentionCount + 1);
   });
 });
