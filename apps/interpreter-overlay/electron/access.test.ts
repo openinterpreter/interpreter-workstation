@@ -91,6 +91,23 @@ describe('overlay access helpers', () => {
     });
   });
 
+  test('resolveOverlaySettingsForCurrentAccount preserves enabled overlay when both account ids are null', async () => {
+    const { resolveOverlaySettingsForCurrentAccount } = await import('./access');
+    const localSettings = { ...settings, accountUserId: null };
+
+    expect(resolveOverlaySettingsForCurrentAccount(localSettings, null)).toEqual(localSettings);
+  });
+
+  test('resolveOverlaySettingsForCurrentAccount disables unowned overlay when signed into an account', async () => {
+    const { resolveOverlaySettingsForCurrentAccount } = await import('./access');
+    const localSettings = { ...settings, accountUserId: null };
+
+    expect(resolveOverlaySettingsForCurrentAccount(localSettings, 'user_123')).toEqual({
+      ...localSettings,
+      enabled: false,
+    });
+  });
+
   test('resolveOverlaySettingsForCurrentAccount preserves settings in form-tests mode', async () => {
     process.env.FORM_TESTS_MODE = 'true';
     const { resolveOverlaySettingsForCurrentAccount } = await import('./access');

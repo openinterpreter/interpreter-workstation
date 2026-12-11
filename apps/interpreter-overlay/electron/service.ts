@@ -4053,6 +4053,15 @@ export class InterpreterOverlayService {
       return;
     }
 
+    if (!this.baseUrl) {
+      console.warn('[InterpreterOverlay] startVoiceInput skipped: no overlay voice server configured');
+      this.cancelVoiceTimer();
+      this.send({
+        pill: { kind: 'message', message: 'Voice input requires a configured voice server.' },
+      });
+      return;
+    }
+
     this.cancelVoiceTimer();
     this.voiceDraftBase = this.overlayState.transcript;
     this.voiceRecordingTranscript = '';
@@ -4693,9 +4702,20 @@ export class InterpreterOverlayService {
     const profiles = addFormTestsOverlayAgentProfile(
       (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
     );
-    const profile = profiles.find((candidate) => candidate.id === profileId);
+    const trimmedProfileId = profileId.trim();
+    const profile = (
+      (trimmedProfileId ? profiles.find((candidate) => candidate.id === trimmedProfileId) : null)
+      ?? (profilesResponse.defaultProfileId
+        ? profiles.find((candidate) => candidate.id === profilesResponse.defaultProfileId)
+        : null)
+      ?? profiles[0]
+    );
     if (!profile) {
-      throw new Error(`Interpreter profile "${profileId}" is no longer available.`);
+      throw new Error(
+        trimmedProfileId
+          ? `Interpreter profile "${trimmedProfileId}" is no longer available.`
+          : 'No model profile is configured. Add or select a model in Settings > Models.',
+      );
     }
     return profile;
   }
@@ -5650,19 +5670,9 @@ ${promptBody}
       this.accessState,
       this.benchmarkMode,
     );
-    const simpleMode = !getBooleanUISettingSync('advancedMode');
     const simpleOverlayDisabledForSession =
       process.env.INTERPRETER_DISABLE_SIMPLE_OVERLAY === '1';
     if (simpleOverlayDisabledForSession) {
-      this.effectiveSettings = {
-        ...this.effectiveSettings,
-        enabled: false,
-      };
-    }
-    if (this.effectiveSettings.enabled && !this.baseUrl && !simpleMode) {
-      console.warn(
-        '[InterpreterOverlay] Disabled because this distribution does not configure an overlay server',
-      );
       this.effectiveSettings = {
         ...this.effectiveSettings,
         enabled: false,
@@ -6193,6 +6203,7 @@ ${promptBody}
       return;
     }
 
+    console.log(`[InterpreterOverlay] Registered global hotkey ${nextHotkey}`);
     this.registeredHotkey = nextHotkey;
     this.emitTrayStateChanged();
   }
@@ -6722,7 +6733,7 @@ ${promptBody}
         void this.loadSelectionElementsForDisplay(display);
       }
 
-      if (fromHotkey && !DISABLE_VOICE_TIMER && process.platform !== 'win32') {
+      if (fromHotkey && !DISABLE_VOICE_TIMER && process.platform !== 'win32' && Boolean(this.baseUrl)) {
         const voiceDelayMs = this.effectiveSettings.advancedVoiceEnabled
           ? ADVANCED_VOICE_DELAY_MS
           : VOICE_DELAY_MS;

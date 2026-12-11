@@ -28,7 +28,7 @@ export function resolveOverlaySettingsForCurrentAccount(
     return settings;
   }
 
-  if (!settings.accountUserId || settings.accountUserId !== currentUserId) {
+  if (settings.accountUserId !== currentUserId) {
     return {
       ...settings,
       enabled: false,

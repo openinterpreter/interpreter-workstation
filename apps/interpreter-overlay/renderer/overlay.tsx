@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { flushSync } from 'react-dom';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
-import { InputPanel } from './InputPanel.js';
+import { getAnchoredInputPillBounds, InputPanel } from './InputPanel.js';
 import { Pill } from './Pill.js';
 import { ReviewPanel } from './ReviewPanel.js';
 import { ScopeSelectionSheen } from './ScopeSelectionSheen.js';
@@ -662,20 +662,36 @@ function resizeScopeBounds(
   };
 }
 
-function getScopeStatusTooltipPosition(bounds: Bounds, viewportSize: Size): Point {
+function getScopeStatusTooltipPosition(
+  bounds: Bounds,
+  viewportSize: Size,
+  pillBounds?: Bounds | null,
+): Point {
   const centeredLeft = bounds.x + (bounds.width / 2) - (SCOPE_STATUS_TOOLTIP_SIZE.width / 2);
   const aboveTop = bounds.y - SCOPE_STATUS_TOOLTIP_SIZE.height - CONTROL_TOOLTIP_GAP;
   const belowTop = bounds.y + bounds.height + CONTROL_TOOLTIP_GAP;
-  const availableAbove = bounds.y - PILL_VIEWPORT_MARGIN;
-  const availableBelow = viewportSize.height - (bounds.y + bounds.height) - PILL_VIEWPORT_MARGIN;
-  const shouldPlaceBelow = availableAbove < SCOPE_STATUS_TOOLTIP_SIZE.height + CONTROL_TOOLTIP_GAP
-    && availableBelow >= availableAbove;
+  const insideBottomTop = bounds.y + bounds.height - SCOPE_STATUS_TOOLTIP_SIZE.height - 12;
+
+  const candidates = [aboveTop, belowTop, insideBottomTop, bounds.y + 12];
+  for (const rawTop of candidates) {
+    const point = clampTooltipPosition(
+      { left: centeredLeft, top: rawTop },
+      SCOPE_STATUS_TOOLTIP_SIZE,
+      viewportSize,
+    );
+    const rect: Bounds = {
+      x: point.left,
+      y: point.top,
+      width: SCOPE_STATUS_TOOLTIP_SIZE.width,
+      height: SCOPE_STATUS_TOOLTIP_SIZE.height,
+    };
+    if (!pillBounds || !boundsIntersect(rect, pillBounds)) {
+      return point;
+    }
+  }
 
   return clampTooltipPosition(
-    {
-      left: centeredLeft,
-      top: shouldPlaceBelow ? belowTop : aboveTop,
-    },
+    { left: centeredLeft, top: insideBottomTop },
     SCOPE_STATUS_TOOLTIP_SIZE,
     viewportSize,
   );
@@ -1775,16 +1791,6 @@ export function Overlay() {
 
   const effectiveScopeBounds = draftScopeBounds ?? liveScopeBounds;
   const scopeVisualBounds = draftScopeBounds ?? renderedScopeBounds ?? effectiveScopeBounds;
-  const scopeStatusTooltipPosition = useMemo<Point | null>(
-    () => {
-      if (!showInput || !effectiveScopeBounds || scopeInteractionActive || !scopeHoverActive) {
-        return null;
-      }
-
-      return getScopeStatusTooltipPosition(effectiveScopeBounds, viewportSize);
-    },
-    [effectiveScopeBounds, scopeHoverActive, scopeInteractionActive, showInput, viewportSize],
-  );
   const scopeMoveEdgeBands = useMemo<Bounds[]>(
     () => (effectiveScopeBounds ? getScopeMoveEdgeBands(effectiveScopeBounds) : []),
     [effectiveScopeBounds],
@@ -2551,6 +2557,28 @@ export function Overlay() {
       ? getInputPillAnchor(pillSize, viewportSize, state.displayWorkArea, effectiveScopeBounds)
       : getBottomPillAnchor(pillSize, viewportSize, state.displayWorkArea),
     [effectiveScopeBounds, pillSize, showPillInput, state.displayWorkArea, viewportSize],
+  );
+
+  const scopeStatusTooltipPosition = useMemo<Point | null>(
+    () => {
+      if (!showInput || !effectiveScopeBounds || scopeInteractionActive || !scopeHoverActive) {
+        return null;
+      }
+
+      const activePillBounds: Bounds | null = showPillInput
+        ? {
+            x: pillAnchor.left,
+            y: pillAnchor.top,
+            width: pillSize.width,
+            height: pillSize.height,
+          }
+        : !usesPillInputDesign
+          ? getAnchoredInputPillBounds(effectiveScopeBounds, viewportSize)
+          : null;
+
+      return getScopeStatusTooltipPosition(effectiveScopeBounds, viewportSize, activePillBounds);
+    },
+    [effectiveScopeBounds, pillAnchor.left, pillAnchor.top, pillSize.height, pillSize.width, scopeHoverActive, scopeInteractionActive, showInput, showPillInput, usesPillInputDesign, viewportSize],
   );
 
   const pillEntryAnchor = pillAnchor;
