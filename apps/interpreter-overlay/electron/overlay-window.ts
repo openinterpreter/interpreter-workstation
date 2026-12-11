@@ -8,7 +8,9 @@ export type OverlayRendererGoneHandler = (details: Electron.RenderProcessGoneDet
 
 const useBuiltRenderer = process.env.INTERPRETER_USE_BUILT_RENDERER === 'true';
 const isDev = !app.isPackaged && process.env.NODE_ENV !== 'test' && !useBuiltRenderer;
-const shouldProtectOverlayContent = process.env.FORM_TESTS_MODE !== 'true';
+const shouldProtectOverlayContent =
+  process.env.FORM_TESTS_MODE !== 'true' &&
+  process.env.INTERPRETER_OVERLAY_DISABLE_CONTENT_PROTECTION !== 'true';
 
 function getOverlayPreloadPath(): string {
   return path.join(__dirname, '..', 'apps', 'interpreter-overlay', 'renderer', 'preload.cjs');

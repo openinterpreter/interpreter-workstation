@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { AgentWindowBindingSnapshot } from '../../../server/agentTabManager';
-import { buildOverlayRunningAgents } from './agent-dashboard';
+import { buildOverlayRunningAgents, sanitizeOverlayDashboardText } from './agent-dashboard';
 
 function binding(overrides: Partial<AgentWindowBindingSnapshot> = {}): AgentWindowBindingSnapshot {
   return {
@@ -80,5 +80,30 @@ describe('buildOverlayRunningAgents', () => {
     expect(agents.map((agent) => agent.agentId)).toEqual(['agent-new', 'agent-old']);
     expect(agents[1]?.label).toBe('agent-old');
     expect(agents[1]?.latestAction).toBeNull();
+  });
+
+  test('strips internal overlay XML and region markdown mentions from labels and previews', () => {
+    expect(
+      sanitizeOverlayDashboardText(
+        '<overlay_whole_computer_state>\n<current_app>Calculator</current_app>\n</overlay_whole_computer_state>\n@[Target region](<C:\\Users\\demo\\capture.png>) Summarize these notes',
+      ),
+    ).toBe('Summarize these notes');
+
+    const agents = buildOverlayRunningAgents([
+      binding({
+        agentId: 'agent-overlay',
+        activity: {
+          label: '<overlay_whole_computer_state>\n<current_cursor',
+          isRunning: true,
+          messageCount: 1,
+          unreadCount: 0,
+          lastMessagePreview: '@[Target region](<C:\\tmp\\shot.png>) Summarize priorities',
+          updatedAt: '2026-06-21T12:00:00.000Z',
+        },
+      }),
+    ]);
+
+    expect(agents[0]?.label).toBe('Summarize priorities');
+    expect(agents[0]?.latestAction).toBe('Summarize priorities');
   });
 });
