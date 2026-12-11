@@ -416,10 +416,11 @@ function bundledOixPackageCandidates(
   });
 }
 
-function replaceSymlink(
+export function replaceSymlink(
   linkPath: string,
   targetPath: string,
   type?: "dir" | "junction",
+  renameImpl: (oldPath: string, newPath: string) => void = renameSync,
 ): void {
   try {
     const linkStat = lstatSync(linkPath);
@@ -442,10 +443,23 @@ function replaceSymlink(
   rmSync(temporaryLink, { recursive: true, force: true });
   symlinkSync(targetPath, temporaryLink, type);
   try {
-    renameSync(temporaryLink, linkPath);
+    renameImpl(temporaryLink, linkPath);
   } catch {
     rmSync(linkPath, { recursive: true, force: true });
-    renameSync(temporaryLink, linkPath);
+    try {
+      renameImpl(temporaryLink, linkPath);
+    } catch (renameError) {
+      try {
+        rmSync(temporaryLink, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of temp junction before direct creation.
+      }
+      if (type === "junction" || process.platform === "win32") {
+        symlinkSync(targetPath, linkPath, type);
+        return;
+      }
+      throw renameError;
+    }
   }
 }
 
@@ -768,35 +782,44 @@ async function installBundledPackageUnlocked(
   }
 
   if (shouldManageTerminal && options.platform === "win32") {
-    if (existsSync(paths.visibleBinDir)) {
-      const currentVisible = packageForBinary(
-        paths.visibleBinary,
-        options.platform,
-      );
-      if (
-        !currentVisible ||
-        !currentVisible.packageDir.startsWith(paths.standaloneRoot)
-      ) {
-        console.warn(
-          `[oix-runtime] leaving existing non-managed terminal bin directory unchanged: ${paths.visibleBinDir}`,
+    try {
+      if (existsSync(paths.visibleBinDir)) {
+        const currentVisible = packageForBinary(
+          paths.visibleBinary,
+          options.platform,
         );
+        if (
+          !currentVisible ||
+          !currentVisible.packageDir.startsWith(paths.standaloneRoot)
+        ) {
+          console.warn(
+            `[oix-runtime] leaving existing non-managed terminal bin directory unchanged: ${paths.visibleBinDir}`,
+          );
+        } else {
+          replaceSymlink(
+            paths.visibleBinDir,
+            platformPath.join(paths.currentDir, "bin"),
+            "junction",
+          );
+        }
       } else {
+        mkdirSync(platformPath.dirname(paths.visibleBinDir), {
+          recursive: true,
+        });
         replaceSymlink(
           paths.visibleBinDir,
           platformPath.join(paths.currentDir, "bin"),
           "junction",
         );
       }
-    } else {
-      mkdirSync(platformPath.dirname(paths.visibleBinDir), { recursive: true });
-      replaceSymlink(
-        paths.visibleBinDir,
-        platformPath.join(paths.currentDir, "bin"),
-        "junction",
+      if (options.configureTerminalPath) {
+        await ensureWindowsUserPath(paths.visibleBinDir, options.env);
+      }
+    } catch (error) {
+      console.warn(
+        "[oix-runtime] failed to update Windows terminal bin directory:",
+        error,
       );
-    }
-    if (options.configureTerminalPath) {
-      await ensureWindowsUserPath(paths.visibleBinDir, options.env);
     }
   } else if (shouldManageTerminal) {
     ensureUnixVisibleCommands(releaseDir, metadata, paths);

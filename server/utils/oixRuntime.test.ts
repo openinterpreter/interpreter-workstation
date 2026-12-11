@@ -18,6 +18,7 @@ import {
   getOixStandalonePaths,
   linkOixRuntimeCommandDir,
   renameDirectoryWithWindowsRetry,
+  replaceSymlink,
   resolveOrInstallOixRuntime,
 } from "./oixRuntime";
 
@@ -603,5 +604,24 @@ describe("OIX shared runtime resolution", () => {
       ),
     ).rejects.toThrow("EPERM");
     expect(posixAttempts).toBe(1);
+  });
+
+  test("replaceSymlink falls back to direct junction symlink when rename fails with EPERM", async () => {
+    const rootDir = await tempDir("oix-junction-fallback-");
+    const targetA = path.join(rootDir, "target-a");
+    const targetB = path.join(rootDir, "target-b");
+    mkdirSync(targetA, { recursive: true });
+    mkdirSync(targetB, { recursive: true });
+    const linkPath = path.join(rootDir, "bin");
+    symlinkSync(targetA, linkPath, "dir");
+
+    replaceSymlink(linkPath, targetB, "junction", () => {
+      throw Object.assign(new Error("EPERM: operation not permitted, rename"), {
+        code: "EPERM",
+      });
+    });
+
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(realpathSync(linkPath)).toBe(realpathSync(targetB));
   });
 });
