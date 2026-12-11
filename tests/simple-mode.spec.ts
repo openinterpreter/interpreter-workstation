@@ -425,6 +425,7 @@ test('Simple first run offers Chrome and optional WhatsApp without Advanced setu
     await expect(page.getByTestId('onboarding-overlay-enable-switch')).toBeVisible({ timeout: 15_000 });
     await page.getByTestId('onboarding-continue-button').click();
 
+    await expect(page.getByTestId('onboarding-overlay-enable-switch')).toHaveCount(0, { timeout: 15_000 });
     await expect(page.getByRole('heading', { name: 'Connect Interpreter to Chrome' })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('button', { name: 'Get the Chrome extension' })).toBeVisible();
     // An isolated first-run machine may not have the optional browser bridge
