@@ -49,6 +49,10 @@ import {
   workspace as workspaceIpc,
 } from '@/ipc';
 
+export function shouldShowSidebarBrandLabel(platform: string): boolean {
+  return platform !== 'win32';
+}
+
 interface SidebarProps {
   onFileOpen: (path: string) => void;
 }
@@ -307,9 +311,13 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
           WebkitAppRegion: 'drag',
         } as CSSProperties}
       >
-        <span className="min-w-0 truncate select-none text-[12px] font-medium leading-none tracking-[-0.01em] text-foreground/80">
-          {ACTIVE_APP_BRAND.appName}
-        </span>
+        {shouldShowSidebarBrandLabel(runtimePlatform) ? (
+          <span className="min-w-0 truncate select-none text-[12px] font-medium leading-none tracking-[-0.01em] text-foreground/80">
+            {ACTIVE_APP_BRAND.appName}
+          </span>
+        ) : (
+          <span className="min-w-0 flex-1" aria-hidden="true" />
+        )}
 
         <div style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}>
           <TooltipButton
