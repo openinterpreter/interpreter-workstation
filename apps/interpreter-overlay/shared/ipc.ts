@@ -203,6 +203,25 @@ export interface OverlayState {
   globalApproval: OverlayGlobalApproval | null;
   runningAgents: OverlayRunningAgent[];
   dashboardApprovals: OverlayDashboardApproval[];
+  stickyChat: OverlayStickyChatState | null;
+}
+
+export interface OverlayStickyChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  streaming?: boolean;
+}
+
+export interface OverlayStickyChatState {
+  agentId: string;
+  threadId: string | null;
+  windowSessionKey: string | null;
+  pinnedToWindow: boolean;
+  anchorBounds: Bounds;
+  status: 'working' | 'idle' | 'error';
+  activitySummary: string;
+  messages: OverlayStickyChatMessage[];
 }
 
 export interface OverlayVisualHealth {
@@ -315,6 +334,9 @@ export type OverlayAction =
   | { type: 'reveal-agent-window'; agentId: string }
   | { type: 'stop-agent-window'; agentId: string }
   | { type: 'send-agent-window-message'; agentId: string; message: string }
+  | { type: 'send-sticky-chat-message'; agentId: string; message: string }
+  | { type: 'reveal-sticky-chat'; agentId: string }
+  | { type: 'detach-sticky-chat'; agentId: string }
   | { type: 'approve-dashboard-approval'; approvalId: string; rememberForSession?: boolean }
   | { type: 'deny-dashboard-approval'; approvalId: string }
   | { type: 'renderer-ready' }
@@ -364,4 +386,5 @@ export const DEFAULT_OVERLAY_STATE: OverlayState = {
   globalApproval: null,
   runningAgents: [],
   dashboardApprovals: [],
+  stickyChat: null,
 };

@@ -494,6 +494,9 @@ export class OverlayWindow {
 
   setFocusable(focusable: boolean): void {
     if (this.win && !this.win.isDestroyed()) {
+      if (this.win.isFocusable() === focusable) {
+        return;
+      }
       console.log('[OverlayWindow] setFocusable', { focusable });
       this.win.setFocusable(focusable);
     }

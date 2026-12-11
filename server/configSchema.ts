@@ -180,6 +180,7 @@ const ReadToolPromptInjectionGuardSchema = z.object({
 const InterpreterOverlaySettingsSchema = z.object({
   accountUserId: z.string().nullable(),
   enabled: z.boolean(),
+  mode: z.enum(['sticky', 'simple']).optional(),
   permissionSetupPending: z.boolean(),
   hotkey: z.string(),
   preferredWorkspacePath: z.string().nullable(),

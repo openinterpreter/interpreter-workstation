@@ -18,6 +18,7 @@ import { ScopeSelectionSheen } from './ScopeSelectionSheen.js';
 import { TraceOverlay } from './TraceOverlay.js';
 import { TypePreviewOverlay } from './TypePreviewOverlay.js';
 import { AgentDashboardTrack } from './AgentDashboardTrack.js';
+import { StickyOverlayPill } from './StickyOverlayPill.js';
 import { getNewContextSourceHighlights, type ContextSourceHighlight } from './context-source-highlight.js';
 import { boundsIntersect, clampBoundsToBounds, hasMeaningfulScope, normalizeDragBounds } from '../shared/scope.js';
 import type {
@@ -2857,27 +2858,46 @@ export function Overlay() {
     <LayoutGroup id="overlay-motion">
       <>
         <AnimatePresence initial={false}>
-          {state.runningAgents.length > 0 ? (
-            <motion.div
-              initial={prefersReducedMotion ? false : { opacity: 0, y: -6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={prefersReducedMotion ? { duration: 0 } : SHARED_OBJECT_OPACITY}
-            >
-              <AgentDashboardTrack
-                agents={state.runningAgents}
-                approvals={state.dashboardApprovals}
-                onReveal={(agentId) => send({ type: 'reveal-agent-window', agentId })}
-                onStop={(agentId) => send({ type: 'stop-agent-window', agentId })}
-                onSendMessage={(agentId, message) => send({ type: 'send-agent-window-message', agentId, message })}
-                onApproveApproval={(approvalId, rememberForSession) => (
-                  send({ type: 'approve-dashboard-approval', approvalId, rememberForSession })
-                )}
-                onDenyApproval={(approvalId) => send({ type: 'deny-dashboard-approval', approvalId })}
-              />
-            </motion.div>
-          ) : null}
+          {(() => {
+            const visibleAgents = state.stickyChat
+              ? state.runningAgents.filter((agent) => agent.agentId !== state.stickyChat?.agentId)
+              : state.runningAgents;
+            if (visibleAgents.length === 0 && state.dashboardApprovals.length === 0) {
+              return null;
+            }
+            return (
+              <motion.div
+                initial={prefersReducedMotion ? false : { opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={prefersReducedMotion ? { duration: 0 } : SHARED_OBJECT_OPACITY}
+              >
+                <AgentDashboardTrack
+                  agents={visibleAgents}
+                  approvals={state.dashboardApprovals}
+                  onReveal={(agentId) => send({ type: 'reveal-agent-window', agentId })}
+                  onStop={(agentId) => send({ type: 'stop-agent-window', agentId })}
+                  onSendMessage={(agentId, message) => send({ type: 'send-agent-window-message', agentId, message })}
+                  onApproveApproval={(approvalId, rememberForSession) => (
+                    send({ type: 'approve-dashboard-approval', approvalId, rememberForSession })
+                  )}
+                  onDenyApproval={(approvalId) => send({ type: 'deny-dashboard-approval', approvalId })}
+                />
+              </motion.div>
+            );
+          })()}
         </AnimatePresence>
+
+        {state.stickyChat && !showInput ? (
+          <StickyOverlayPill
+            stickyChat={state.stickyChat}
+            viewportSize={viewportSize}
+            onSendMessage={(agentId, message) => send({ type: 'send-sticky-chat-message', agentId, message })}
+            onRevealChat={(agentId) => send({ type: 'reveal-sticky-chat', agentId })}
+            onDetach={(agentId) => send({ type: 'detach-sticky-chat', agentId })}
+            onStop={(agentId) => send({ type: 'stop-agent-window', agentId })}
+          />
+        ) : null}
 
         {renderInputOverlay && (
           <div

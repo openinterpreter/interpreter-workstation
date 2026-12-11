@@ -10,6 +10,7 @@ import { trackOverlaySettingChanged, trackSettingChanged } from "@/utils/telemet
 import { isMacPlatform } from "@/utils/platformShortcuts";
 import {
   DEFAULT_INTERPRETER_OVERLAY_SETTINGS,
+  type InterpreterOverlayMode,
   type InterpreterOverlaySettings,
 } from "../../../apps/interpreter-overlay/shared/settings";
 import type { InterpreterOverlayAccessState } from "../../../server/lib/subscriptionStatus";
@@ -137,10 +138,6 @@ function getBillingErrorMessage(defaultMessage: string, error?: unknown): string
   return typeof error === "string" && error.trim() ? error : defaultMessage;
 }
 
-function hasProfileModelValue(profiles: Profile[], value: string): boolean {
-  return profiles.some((profile) => profile.id === value || profile.modelId === value);
-}
-
 function getNextMissingOverlayPermission(
   status: OverlayPermissionStatus,
   options?: { requiresAccessibility: boolean },
@@ -220,8 +217,7 @@ export function OverlaySectionContent() {
   } as const;
   const overlayTextProfileValue = settingsState.preferredProfileId
     ?? OVERLAY_TEXT_DEFAULT_PROFILE_VALUE;
-  const advancedVoiceModelValue = settingsState.advancedVoiceModel;
-  const hiddenAgentModelValue = settingsState.hiddenAgentModel;
+  const overlayMode: InterpreterOverlayMode = settingsState.mode === "simple" ? "simple" : "sticky";
   const advancedVoiceWorkspaceValue = settingsState.advancedVoiceWorkspacePath
     ? settingsState.advancedVoiceWorkspacePath
     : ADVANCED_VOICE_DESKTOP_WORKSPACE_VALUE;
@@ -396,10 +392,10 @@ export function OverlaySectionContent() {
       });
     }
 
-    if (settingsState.advancedVoiceModel !== accountScopedSettings.advancedVoiceModel) {
+    if (settingsState.mode !== accountScopedSettings.mode) {
       trackSettingChanged({
-        settingKey: 'overlay.advancedVoiceModel', tabId: 'overlay', sectionId: 'overlay',
-        valueType: 'string', oldValue: settingsState.advancedVoiceModel, newValue: accountScopedSettings.advancedVoiceModel,
+        settingKey: 'overlay.mode', tabId: 'overlay', sectionId: 'overlay',
+        valueType: 'string', oldValue: settingsState.mode ?? 'sticky', newValue: accountScopedSettings.mode ?? 'sticky',
       });
     }
 
@@ -1142,41 +1138,56 @@ export function OverlaySectionContent() {
             controlsDisabled && "opacity-50",
           )}
           style={controlCardStyle}
+          data-testid="overlay-mode-selector"
         >
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
-            <div className="min-w-0 flex-1">
+          <div className="space-y-3">
+            <div>
               <div className="text-ui-sm font-medium leading-6 text-foreground">
-                Hidden agent model
+                Overlay behavior
               </div>
               <div className="mt-1 max-w-2xl text-ui-sm leading-6 text-muted-foreground text-pretty">
-                Choose the fast model used when Overlay delegates a bounded task to a hidden agent.
+                Choose whether the overlay stays pinned to your selected window in the background or sends a snapshot straight into a new frontmost chat.
               </div>
             </div>
-            <div className="w-full sm:max-w-[20rem]">
-              <Select
-                value={hiddenAgentModelValue}
+            <div className="grid gap-3 md:grid-cols-2" role="radiogroup" aria-label="Overlay behavior">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={overlayMode === "sticky"}
                 disabled={controlsDisabled}
-                onValueChange={(hiddenAgentModel) => void saveSettings({
-                  ...settingsState,
-                  hiddenAgentModel,
-                })}
+                data-testid="overlay-mode-sticky"
+                onClick={() => void saveSettings({ ...settingsState, mode: "sticky" })}
+                className={cn(
+                  "flex flex-col items-start gap-1 rounded-[12px] border px-3.5 py-3 text-left transition-colors",
+                  overlayMode === "sticky"
+                    ? "border-primary bg-primary/8 text-foreground"
+                    : "border-border/60 bg-background/40 text-muted-foreground hover:bg-muted/40",
+                )}
               >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Choose a model" />
-                </SelectTrigger>
-                <SelectContent align="start" position="popper">
-                  {voiceProfiles.map((profile) => (
-                    <SelectItem key={profile.id} value={profile.id}>
-                      {profile.name}
-                    </SelectItem>
-                  ))}
-                  {!hasProfileModelValue(voiceProfiles, hiddenAgentModelValue) && (
-                    <SelectItem value={hiddenAgentModelValue}>
-                      {hiddenAgentModelValue}
-                    </SelectItem>
-                  )}
-                </SelectContent>
-              </Select>
+                <span className="text-ui-sm font-medium text-foreground">Sticky overlay</span>
+                <span className="text-ui-xs leading-5 text-muted-foreground">
+                  Stays pinned to the window or region with a floating chat pill and Reveal Chat button while working in the background.
+                </span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={overlayMode === "simple"}
+                disabled={controlsDisabled}
+                data-testid="overlay-mode-simple"
+                onClick={() => void saveSettings({ ...settingsState, mode: "simple" })}
+                className={cn(
+                  "flex flex-col items-start gap-1 rounded-[12px] border px-3.5 py-3 text-left transition-colors",
+                  overlayMode === "simple"
+                    ? "border-primary bg-primary/8 text-foreground"
+                    : "border-border/60 bg-background/40 text-muted-foreground hover:bg-muted/40",
+                )}
+              >
+                <span className="text-ui-sm font-medium text-foreground">Simple capture</span>
+                <span className="text-ui-xs leading-5 text-muted-foreground">
+                  Captures the screenshot and accessibility elements into a new frontmost chat in Interpreter and closes the overlay.
+                </span>
+              </button>
             </div>
           </div>
         </SettingsCard>
@@ -1192,10 +1203,10 @@ export function OverlaySectionContent() {
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
             <div className="min-w-0 flex-1">
               <div className="text-ui-sm font-medium leading-6 text-foreground">
-                Typed overlay model
+                Overlay model
               </div>
               <div className="mt-1 max-w-2xl text-ui-sm leading-6 text-muted-foreground text-pretty">
-                Choose the model used when you type into the Overlay.
+                Choose the model used when you send a prompt from the Overlay.
               </div>
             </div>
             <div className="w-full sm:max-w-[20rem]">
@@ -1261,36 +1272,7 @@ export function OverlaySectionContent() {
                 />
               </div>
             </div>
-            <div className="grid gap-3 md:grid-cols-2">
-              <div className="min-w-0 space-y-2">
-                <div className="text-ui-sm font-medium leading-6 text-foreground">
-                  Voice agent model
-                </div>
-                <Select
-                  value={advancedVoiceModelValue}
-                  disabled={controlsDisabled || !settingsState.advancedVoiceEnabled}
-                  onValueChange={(advancedVoiceModel) => void saveSettings({
-                    ...settingsState,
-                    advancedVoiceModel,
-                  })}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder="Choose a model" />
-                  </SelectTrigger>
-                  <SelectContent align="start" position="popper">
-                    {voiceProfiles.map((profile) => (
-                      <SelectItem key={profile.id} value={profile.id}>
-                        {profile.name}
-                      </SelectItem>
-                    ))}
-                    {!hasProfileModelValue(voiceProfiles, advancedVoiceModelValue) && (
-                      <SelectItem value={advancedVoiceModelValue}>
-                        {advancedVoiceModelValue}
-                      </SelectItem>
-                    )}
-                  </SelectContent>
-                </Select>
-              </div>
+            <div className="grid gap-3">
               <div className="min-w-0 space-y-2">
                 <div className="text-ui-sm font-medium leading-6 text-foreground">
                   Voice workspace

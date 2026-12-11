@@ -2,8 +2,12 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next';
 import { Check, Monitor, MousePointer2, RefreshCw, Settings } from 'lucide-react';
 
-import { overlaySettings } from '../../../ipc';
+import { DEFAULT_INTERPRETER_OVERLAY_SETTINGS, type InterpreterOverlayMode, type InterpreterOverlaySettings } from '../../../../apps/interpreter-overlay/shared/settings';
+import { getRuntimeSystemInfo, overlaySettings } from '../../../ipc';
+import { cn } from '../../../lib/utils';
+import { isMacPlatform } from '../../../utils/platformShortcuts';
 import { Button } from '../../ui/button';
+import { Switch } from '../../ui/switch';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
 import { useOnboarding } from '../OnboardingContext';
 
@@ -162,13 +166,35 @@ export function OverlayPermissionsScreen({ onNext }: OverlayPermissionsScreenPro
   const [status, setStatus] = useState<OverlayPermissionStatus | null>(null);
   const [activeAction, setActiveAction] = useState<PermissionAction | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadedSettings, setLoadedSettings] = useState<InterpreterOverlaySettings>(DEFAULT_INTERPRETER_OVERLAY_SETTINGS);
+  const [enableOverlay, setEnableOverlay] = useState<boolean>(true);
+  const [overlayMode, setOverlayMode] = useState<InterpreterOverlayMode>('sticky');
+  const userToggledOverlayRef = useRef(false);
+  const platform = typeof getRuntimeSystemInfo === 'function' ? getRuntimeSystemInfo().platform : 'darwin';
+  const shortcutLabel = isMacPlatform(platform) ? 'Control+Space' : 'Ctrl+Space';
 
   const refreshStatus = useCallback(async () => {
     setActiveAction('refresh');
     setError(null);
-    const result = await readPermissionStatus();
-    if (result.status) setStatus(result.status);
-    setError(result.error);
+    const [permResult, settingsResult] = await Promise.all([
+      readPermissionStatus(),
+      typeof overlaySettings.get === 'function'
+        ? overlaySettings.get().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    if (permResult.status) {
+      setStatus(permResult.status);
+    }
+    if (settingsResult?.settings) {
+      setLoadedSettings(settingsResult.settings);
+      setOverlayMode(settingsResult.settings.mode === 'simple' ? 'simple' : 'sticky');
+      if (!userToggledOverlayRef.current && settingsResult.settings.enabled) {
+        setEnableOverlay(true);
+      }
+    } else if (!userToggledOverlayRef.current && permResult.status) {
+      setEnableOverlay(Boolean(permResult.status.accessibilityGranted && permResult.status.screenRecordingGranted) || true);
+    }
+    setError(permResult.error);
     setActiveAction(null);
   }, []);
 
@@ -188,15 +214,29 @@ export function OverlayPermissionsScreen({ onNext }: OverlayPermissionsScreenPro
     setActiveAction(null);
   }, [t]);
 
-  const handleContinue = useCallback(() => {
+  const handleContinue = useCallback(async () => {
+    try {
+      if (typeof overlaySettings.set === 'function') {
+        await overlaySettings.set({
+          ...loadedSettings,
+          enabled: enableOverlay,
+          mode: overlayMode,
+          permissionSetupPending: false,
+        });
+      }
+    } catch (persistError) {
+      console.warn('[OverlayPermissionsScreen] Failed to save overlay onboarding setup:', persistError);
+    }
     onNext();
-  }, [onNext]);
+  }, [enableOverlay, loadedSettings, onNext, overlayMode]);
 
   useEffect(() => {
     setFooterConfig({
       step: stepRef.current,
       continueLabel: t('onboarding.overlayPermissions.continue'),
-      continueAction: handleContinue,
+      continueAction: () => {
+        void handleContinue();
+      },
     });
   }, [handleContinue, setFooterConfig, t]);
 
@@ -242,6 +282,73 @@ export function OverlayPermissionsScreen({ onNext }: OverlayPermissionsScreenPro
             disabled={activeAction !== null}
             onAction={() => void requestPermission('screen-recording')}
           />
+
+          <OnboardingSection tone="muted" padding="md">
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-ui-base font-medium leading-5 text-[var(--oa-text-strong)]">
+                      Enable global Overlay
+                    </h2>
+                    <span className="rounded-md border border-[var(--oa-border)] px-1.5 py-0.5 text-ui-xs font-medium text-[var(--oa-text-muted)] tabular-nums">
+                      {shortcutLabel}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-ui-sm leading-6 text-[var(--oa-text-muted)]">
+                    Press {shortcutLabel} anywhere to select an app or form and send it to Interpreter.
+                  </p>
+                </div>
+                <Switch
+                  data-testid="onboarding-overlay-enable-switch"
+                  checked={enableOverlay}
+                  onCheckedChange={(checked) => {
+                    userToggledOverlayRef.current = true;
+                    setEnableOverlay(checked);
+                  }}
+                />
+              </div>
+
+              <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Overlay mode">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={overlayMode === 'sticky'}
+                  data-testid="onboarding-overlay-mode-sticky"
+                  onClick={() => setOverlayMode('sticky')}
+                  className={cn(
+                    'flex flex-col items-start gap-0.5 rounded-[10px] border px-3 py-2 text-left transition-colors',
+                    overlayMode === 'sticky'
+                      ? 'border-primary bg-primary/10 text-[var(--oa-text-strong)]'
+                      : 'border-[var(--oa-border)] text-[var(--oa-text-muted)] hover:bg-muted/30',
+                  )}
+                >
+                  <span className="text-ui-sm font-medium text-[var(--oa-text-strong)]">Sticky mode</span>
+                  <span className="text-ui-xs leading-5 text-[var(--oa-text-muted)]">
+                    Pins to the selected window in the background with Reveal Chat.
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={overlayMode === 'simple'}
+                  data-testid="onboarding-overlay-mode-simple"
+                  onClick={() => setOverlayMode('simple')}
+                  className={cn(
+                    'flex flex-col items-start gap-0.5 rounded-[10px] border px-3 py-2 text-left transition-colors',
+                    overlayMode === 'simple'
+                      ? 'border-primary bg-primary/10 text-[var(--oa-text-strong)]'
+                      : 'border-[var(--oa-border)] text-[var(--oa-text-muted)] hover:bg-muted/30',
+                  )}
+                >
+                  <span className="text-ui-sm font-medium text-[var(--oa-text-strong)]">Simple mode</span>
+                  <span className="text-ui-xs leading-5 text-[var(--oa-text-muted)]">
+                    Sends snapshot + AX elements into a new frontmost chat.
+                  </span>
+                </button>
+              </div>
+            </div>
+          </OnboardingSection>
         </div>
 
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
