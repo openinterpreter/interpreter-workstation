@@ -25,6 +25,45 @@ import {
 
 const execFileAsync = promisify(execFile);
 const PACKAGE_METADATA_FILE = "codex-package.json";
+const WINDOWS_RETRYABLE_RENAME_ERRORS = new Set(["EACCES", "EPERM", "EBUSY"]);
+const WINDOWS_RENAME_RETRY_BACKOFF_MS = [50, 100, 200, 400, 800, 1200] as const;
+
+export async function renameDirectoryWithWindowsRetry(
+  sourceDir: string,
+  targetDir: string,
+  platform: NodeJS.Platform,
+  renameImpl: (oldPath: string, newPath: string) => void = renameSync,
+  pause: (ms: number) => Promise<void> = (ms) =>
+    new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameImpl(sourceDir, targetDir);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (
+        platform !== "win32" ||
+        !WINDOWS_RETRYABLE_RENAME_ERRORS.has(code ?? "")
+      ) {
+        throw error;
+      }
+      if (attempt >= WINDOWS_RENAME_RETRY_BACKOFF_MS.length) {
+        if (!existsSync(targetDir)) {
+          cpSync(sourceDir, targetDir, { recursive: true });
+          try {
+            rmSync(sourceDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup; Windows Defender or an indexer may still hold a handle.
+          }
+          return;
+        }
+        throw error;
+      }
+      await pause(WINDOWS_RENAME_RETRY_BACKOFF_MS[attempt]);
+    }
+  }
+}
 const WORKSTATION_TERMINAL_OWNER_FILE = "workstation-terminal.json";
 const STANDALONE_SUBDIR = ["packages", "standalone"] as const;
 const PROFILE_BLOCK_BEGIN = "# >>> Open Interpreter installer >>>";
@@ -680,9 +719,17 @@ async function installBundledPackageUnlocked(
     rmSync(stagingDir, { recursive: true, force: true });
     cpSync(packageDir, stagingDir, { recursive: true });
     try {
-      renameSync(stagingDir, releaseDir);
+      await renameDirectoryWithWindowsRetry(
+        stagingDir,
+        releaseDir,
+        options.platform,
+      );
     } catch (error) {
-      rmSync(stagingDir, { recursive: true, force: true });
+      try {
+        rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // Ignore secondary staging cleanup errors on locked Windows handles.
+      }
       if (!readPackageMetadata(releaseDir, options.platform)) {
         throw error;
       }

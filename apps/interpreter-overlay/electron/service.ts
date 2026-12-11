@@ -20,10 +20,31 @@ import {
   getInterpreterOverlaySettings,
   getOnboardingState,
   getBooleanUISettingSync,
+  loadConfig,
   setOnboardingState,
   setInterpreterOverlaySettings,
 } from '../../../server/configStore';
 import { createProfile, listProfiles, updateProfile } from '../../../server/handlers/profiles';
+
+async function listOverlayProfilesWithFallback(): Promise<{
+  profiles: Profile[];
+  defaultProfileId: string | null;
+}> {
+  try {
+    const response = await listProfiles();
+    return {
+      profiles: (response.profiles ?? []) as Profile[],
+      defaultProfileId: response.defaultProfileId ?? null,
+    };
+  } catch (error) {
+    console.warn('[InterpreterOverlay] Failed to list profiles dynamically, falling back to saved config:', error);
+    const config = await loadConfig();
+    return {
+      profiles: (config.profiles ?? []) as Profile[],
+      defaultProfileId: config.defaultProfileId ?? null,
+    };
+  }
+}
 import { getSkills } from '../../../server/handlers/skills';
 import { callTool as callInterpreterTool } from '../../../server/handlers/toolServers';
 import { onServerAuthChanged } from '../../../server/lib/auth-events';
@@ -4623,9 +4644,9 @@ export class InterpreterOverlayService {
         };
       });
 
-    const profilesResponse = await listProfiles();
+    const profilesResponse = await listOverlayProfilesWithFallback();
     const profiles = addFormTestsOverlayAgentProfile(
-      (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
+      profilesResponse.profiles.filter((profile) => !isTerminalProfile(profile)),
     );
     const profileOptions = buildOverlayProfileOptions(
       profiles,
@@ -4698,9 +4719,9 @@ export class InterpreterOverlayService {
   private async resolveOverlayAgentProfile(profileId: string): Promise<Profile> {
     await ensureFormTestsOverlayAgentProfile();
 
-    const profilesResponse = await listProfiles();
+    const profilesResponse = await listOverlayProfilesWithFallback();
     const profiles = addFormTestsOverlayAgentProfile(
-      (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
+      profilesResponse.profiles.filter((profile) => !isTerminalProfile(profile)),
     );
     const trimmedProfileId = profileId.trim();
     const profile = (
@@ -4726,9 +4747,9 @@ export class InterpreterOverlayService {
   ): Promise<Profile> {
     await ensureFormTestsOverlayAgentProfile();
 
-    const profilesResponse = await listProfiles();
+    const profilesResponse = await listOverlayProfilesWithFallback();
     const profiles = addFormTestsOverlayAgentProfile(
-      (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
+      profilesResponse.profiles.filter((profile) => !isTerminalProfile(profile)),
     );
     const profile = profiles.find((candidate) => candidate.id === requested || candidate.modelId === requested);
     if (profile) {
@@ -4748,9 +4769,9 @@ export class InterpreterOverlayService {
   private async resolveOverlayTextAgentProfileId(): Promise<string> {
     await ensureFormTestsOverlayAgentProfile();
 
-    const profilesResponse = await listProfiles();
+    const profilesResponse = await listOverlayProfilesWithFallback();
     const profiles = addFormTestsOverlayAgentProfile(
-      (profilesResponse.profiles as Profile[]).filter((profile) => !isTerminalProfile(profile)),
+      profilesResponse.profiles.filter((profile) => !isTerminalProfile(profile)),
     );
     const profileOptions = buildOverlayProfileOptions(
       profiles,
