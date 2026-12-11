@@ -1,10 +1,13 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import type { ElectronApplication, Page } from '@playwright/test';
 
 import { test, expect } from './fixtures';
 import { setupPageLogging, waitForAppReady } from './helpers';
-import { sel } from './selectors';
 
 const MODIFIER = process.platform === 'darwin' ? 'Meta' : 'Control';
+const SHORTCUT_PREFIX = process.platform === 'darwin' ? '⌘' : 'Ctrl+';
 
 interface LayoutSnapshot {
   activePaneId: string | null;
@@ -12,6 +15,7 @@ interface LayoutSnapshot {
   panes: Array<{ id: string; tabIds: string[]; activeTabId: string | null }>;
   sidebarTabIds: string[];
   sidebarActiveTabId: string | null;
+  leftSidebarOpen: boolean;
   rightSidebarOpen: boolean;
 }
 
@@ -24,6 +28,7 @@ async function getLayoutSnapshot(page: Page): Promise<LayoutSnapshot> {
           activeTabRegion: 'main' | 'sidebar';
           tree: any;
           sidebarPane?: { tabIds?: string[] | null; activeTabId?: string | null } | null;
+          leftSidebar: { isOpen: boolean };
           rightSidebar: { isOpen: boolean };
         };
       };
@@ -60,39 +65,62 @@ async function getLayoutSnapshot(page: Page): Promise<LayoutSnapshot> {
       panes,
       sidebarTabIds: [...(state.sidebarPane?.tabIds ?? [])],
       sidebarActiveTabId: state.sidebarPane?.activeTabId ?? null,
+      leftSidebarOpen: state.leftSidebar.isOpen,
       rightSidebarOpen: state.rightSidebar.isOpen,
     };
   });
-}
-
-function getOrderedTabIds(snapshot: LayoutSnapshot): string[] {
-  return [
-    ...snapshot.panes.flatMap((pane) => pane.tabIds),
-    ...snapshot.sidebarTabIds,
-  ];
 }
 
 function getMainActiveTabId(snapshot: LayoutSnapshot): string | null {
   return snapshot.panes.find((pane) => pane.id === snapshot.activePaneId)?.activeTabId ?? null;
 }
 
-async function clickPaneTab(page: Page, paneId: string, tabId: string): Promise<void> {
-  await page.locator(`[data-testid="pane-tab-${paneId}-${tabId}"]`).click();
+async function openRightPanelFileTabs(page: Page, count: number): Promise<() => void> {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-shortcuts-'));
+  const filePaths = Array.from({ length: count }, (_, idx) => {
+    const filePath = path.join(tempDir, `note-${idx + 1}.md`);
+    fs.writeFileSync(filePath, `# Note ${idx + 1}\n`);
+    return filePath;
+  });
+
+  await page.evaluate((paths) => {
+    const ctx = (window as typeof window & {
+      __layoutContext?: {
+        openFile: (path: string) => void;
+      };
+    }).__layoutContext;
+    if (!ctx) {
+      throw new Error('__layoutContext is not available');
+    }
+    for (const filePath of paths) {
+      ctx.openFile(filePath);
+    }
+  }, filePaths);
+
+  await expect.poll(async () => {
+    const snapshot = await getLayoutSnapshot(page);
+    return snapshot.sidebarTabIds.length;
+  }, { timeout: 10000 }).toBe(count);
+
+  return () => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  };
 }
 
-async function clickSidebarTab(page: Page, tabId: string): Promise<void> {
-  await page.locator(sel.agentTab(tabId)).click();
+async function clickRightPanelTab(page: Page, tabId: string): Promise<void> {
+  await page.locator(`[data-testid="right-panel-tab-${tabId}"]`).click();
 }
 
 async function setCommandOverlayVisible(page: Page, visible: boolean): Promise<void> {
-  await page.evaluate((nextVisible) => {
+  await page.evaluate(({ nextVisible, modifierKey }) => {
     window.dispatchEvent(new KeyboardEvent(nextVisible ? 'keydown' : 'keyup', {
-      key: 'Meta',
-      metaKey: nextVisible,
+      key: modifierKey,
+      metaKey: modifierKey === 'Meta' ? nextVisible : false,
+      ctrlKey: modifierKey === 'Control' ? nextVisible : false,
       bubbles: true,
       cancelable: true,
     }));
-  }, visible);
+  }, { nextVisible: visible, modifierKey: MODIFIER });
 
   await page.waitForTimeout(120);
 }
@@ -223,11 +251,11 @@ test.describe('Keyboard Shortcuts', () => {
     await waitForAppReady(page);
   });
 
-  test(`${MODIFIER}+T creates a new main-area agent`, async ({ page, electronApp }) => {
+  test(`${MODIFIER}+N starts a new session in the main workspace`, async ({ page, electronApp }) => {
     const before = await getLayoutSnapshot(page);
     const beforeTabIds = new Set(before.panes.flatMap((pane) => pane.tabIds));
 
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+T');
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+N');
 
     await expect.poll(async () => {
       const snapshot = await getLayoutSnapshot(page);
@@ -235,7 +263,6 @@ test.describe('Keyboard Shortcuts', () => {
     }, { timeout: 10000 }).toBe(1);
 
     const afterSnapshot = await getLayoutSnapshot(page);
-
     const newTabId = afterSnapshot.panes
       .flatMap((pane) => pane.tabIds)
       .find((tabId) => !beforeTabIds.has(tabId));
@@ -245,35 +272,42 @@ test.describe('Keyboard Shortcuts', () => {
     expect(activePane?.activeTabId).toBe(newTabId);
   });
 
-  test(`${MODIFIER}+Shift+L creates pinned sidebar agents`, async ({ page, electronApp }) => {
+  test(`${MODIFIER}+T opens a new panel tab in the right workspace panel`, async ({ page, electronApp }) => {
     const before = await getLayoutSnapshot(page);
-    expect(before.sidebarTabIds).toEqual([]);
     expect(before.rightSidebarOpen).toBe(false);
 
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+L');
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+T');
 
     await expect.poll(async () => {
       const snapshot = await getLayoutSnapshot(page);
-      return {
-        sidebarTabCount: snapshot.sidebarTabIds.length,
-        rightSidebarOpen: snapshot.rightSidebarOpen,
-      };
-    }, { timeout: 10000 }).toEqual({
-      sidebarTabCount: 1,
-      rightSidebarOpen: true,
-    });
+      return snapshot.rightSidebarOpen;
+    }, { timeout: 10000 }).toBe(true);
 
-    await expect(page.locator(sel('newAgentButton'))).toBeVisible({ timeout: 10000 });
-
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+L');
-
-    await expect.poll(async () => {
-      const snapshot = await getLayoutSnapshot(page);
-      return snapshot.sidebarTabIds.length;
-    }, { timeout: 10000 }).toBe(2);
+    await expect(page.locator('[data-testid="right-panel-new-tab-pill"]')).toBeVisible({ timeout: 10000 });
   });
 
-  test(`${MODIFIER}+N creates a new window`, async ({ page, electronApp }) => {
+  test(`${MODIFIER}+\\ toggles the left sidebar and ${MODIFIER}+E / ${MODIFIER}+L toggle Files and Panel`, async ({ page, electronApp }) => {
+    const initial = await getLayoutSnapshot(page);
+    const expectedAfterSidebarToggle = !initial.leftSidebarOpen;
+
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+\\');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).leftSidebarOpen, { timeout: 10000 }).toBe(expectedAfterSidebarToggle);
+
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+\\');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).leftSidebarOpen, { timeout: 10000 }).toBe(initial.leftSidebarOpen);
+
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+E');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).rightSidebarOpen, { timeout: 10000 }).toBe(true);
+    await expect(page.locator('[data-testid="right-panel-files-tab"]')).toBeVisible({ timeout: 10000 });
+
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+L');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).rightSidebarOpen, { timeout: 10000 }).toBe(false);
+
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+L');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).rightSidebarOpen, { timeout: 10000 }).toBe(true);
+  });
+
+  test(`${MODIFIER}+Shift+N creates a new window`, async ({ page, electronApp }) => {
     const existingWindows = await getRendererWindows(electronApp);
     const existingSessionKeys = new Set(
       (
@@ -281,7 +315,7 @@ test.describe('Keyboard Shortcuts', () => {
       ).filter((sessionKey): sessionKey is string => Boolean(sessionKey)),
     );
 
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+N');
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+N');
 
     const windows = await waitForRendererWindowCount(electronApp, existingWindows.length + 1);
     let newWindow: Page | null = null;
@@ -312,138 +346,210 @@ test.describe('Keyboard Shortcuts', () => {
     }, { timeout: 10000 }).toBe(existingWindows.length);
   });
 
-  test(`${MODIFIER}+W closes the active sidebar tab when the sidebar is active`, async ({ page, electronApp }) => {
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+L');
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+L');
+  test(`${MODIFIER}+W closes the active right-panel tab when the panel is open`, async ({ page, electronApp }) => {
+    const cleanup = await openRightPanelFileTabs(page, 2);
+    try {
+      const snapshot = await getLayoutSnapshot(page);
+      expect(snapshot.sidebarTabIds).toHaveLength(2);
 
-    const snapshot = await getLayoutSnapshot(page);
-    expect(snapshot.sidebarTabIds.length).toBe(2);
+      const tabToClose = snapshot.sidebarTabIds[0];
+      await clickRightPanelTab(page, tabToClose);
 
-    const tabToClose = snapshot.sidebarTabIds[0];
-    await clickSidebarTab(page, tabToClose);
+      await expect.poll(async () => {
+        const next = await getLayoutSnapshot(page);
+        return {
+          activeTabRegion: next.activeTabRegion,
+          activeSidebarTabId: next.sidebarActiveTabId,
+        };
+      }, { timeout: 10000 }).toEqual({
+        activeTabRegion: 'sidebar',
+        activeSidebarTabId: tabToClose,
+      });
 
-    await expect.poll(async () => {
-      const next = await getLayoutSnapshot(page);
-      return {
-        activeTabRegion: next.activeTabRegion,
-        activeSidebarTabId: next.sidebarActiveTabId,
-      };
-    }, { timeout: 10000 }).toEqual({
-      activeTabRegion: 'sidebar',
-      activeSidebarTabId: tabToClose,
-    });
+      await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+W');
 
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+W');
-
-    await expect.poll(async () => {
-      const next = await getLayoutSnapshot(page);
-      return {
-        sidebarTabIds: next.sidebarTabIds,
-        mainActiveTabId: getMainActiveTabId(next),
-      };
-    }, { timeout: 10000 }).toEqual({
-      sidebarTabIds: [snapshot.sidebarTabIds[1]],
-      mainActiveTabId: getMainActiveTabId(snapshot),
-    });
-  });
-
-  test(`${MODIFIER}+Shift+[ and ${MODIFIER}+Shift+] follow the combined main and sidebar tab order`, async ({ page, electronApp }) => {
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+T');
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+L');
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+L');
-
-    const snapshot = await getLayoutSnapshot(page);
-    const orderedTabIds = getOrderedTabIds(snapshot);
-    expect(orderedTabIds).toHaveLength(4);
-
-    const mainTargetTabId = orderedTabIds[1];
-    const sidebarTargetTabId = orderedTabIds[2];
-    const mainPane = snapshot.panes.find((pane) => pane.tabIds.includes(mainTargetTabId));
-    if (!mainPane) {
-      throw new Error(`Failed to resolve pane for main tab ${mainTargetTabId}`);
+      await expect.poll(async () => {
+        const next = await getLayoutSnapshot(page);
+        return {
+          sidebarTabIds: next.sidebarTabIds,
+          mainActiveTabId: getMainActiveTabId(next),
+        };
+      }, { timeout: 10000 }).toEqual({
+        sidebarTabIds: [snapshot.sidebarTabIds[1]],
+        mainActiveTabId: getMainActiveTabId(snapshot),
+      });
+    } finally {
+      cleanup();
     }
-
-    await clickPaneTab(page, mainPane.id, mainTargetTabId);
-
-    await expect.poll(async () => {
-      const next = await getLayoutSnapshot(page);
-      return {
-        activeTabRegion: next.activeTabRegion,
-        activeTabId: getMainActiveTabId(next),
-      };
-    }, { timeout: 10000 }).toEqual({
-      activeTabRegion: 'main',
-      activeTabId: mainTargetTabId,
-    });
-
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+]');
-
-    await expect.poll(async () => {
-      const next = await getLayoutSnapshot(page);
-      return {
-        activeTabRegion: next.activeTabRegion,
-        activeSidebarTabId: next.sidebarActiveTabId,
-        rightSidebarOpen: next.rightSidebarOpen,
-      };
-    }, { timeout: 10000 }).toEqual({
-      activeTabRegion: 'sidebar',
-      activeSidebarTabId: sidebarTargetTabId,
-      rightSidebarOpen: true,
-    });
-
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+[');
-
-    await expect.poll(async () => {
-      const next = await getLayoutSnapshot(page);
-      return {
-        activeTabRegion: next.activeTabRegion,
-        activeTabId: getMainActiveTabId(next),
-      };
-    }, { timeout: 10000 }).toEqual({
-      activeTabRegion: 'main',
-      activeTabId: mainTargetTabId,
-    });
   });
 
-  test(`${MODIFIER}+1-9 includes sidebar tabs in the global numbering`, async ({ page, electronApp }) => {
+  test(`${MODIFIER}+Shift+[ and ${MODIFIER}+Shift+] cycle right-panel tabs`, async ({ page, electronApp }) => {
+    const cleanup = await openRightPanelFileTabs(page, 2);
+    try {
+      const snapshot = await getLayoutSnapshot(page);
+      expect(snapshot.sidebarTabIds).toHaveLength(2);
+      const [firstTabId, secondTabId] = snapshot.sidebarTabIds;
+
+      await clickRightPanelTab(page, firstTabId);
+
+      await expect.poll(async () => (await getLayoutSnapshot(page)).sidebarActiveTabId, { timeout: 10000 }).toBe(firstTabId);
+
+      await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+]');
+
+      await expect.poll(async () => {
+        const next = await getLayoutSnapshot(page);
+        return {
+          activeTabRegion: next.activeTabRegion,
+          activeSidebarTabId: next.sidebarActiveTabId,
+          rightSidebarOpen: next.rightSidebarOpen,
+        };
+      }, { timeout: 10000 }).toEqual({
+        activeTabRegion: 'sidebar',
+        activeSidebarTabId: secondTabId,
+        rightSidebarOpen: true,
+      });
+
+      await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+[');
+
+      await expect.poll(async () => {
+        const next = await getLayoutSnapshot(page);
+        return {
+          activeTabRegion: next.activeTabRegion,
+          activeSidebarTabId: next.sidebarActiveTabId,
+        };
+      }, { timeout: 10000 }).toEqual({
+        activeTabRegion: 'sidebar',
+        activeSidebarTabId: firstTabId,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  test(`${MODIFIER}+1-9 shows held-key badges on right-panel tabs and switches tabs directly`, async ({ page, electronApp }) => {
+    const cleanup = await openRightPanelFileTabs(page, 2);
+    try {
+      const snapshot = await getLayoutSnapshot(page);
+      expect(snapshot.sidebarTabIds).toHaveLength(2);
+      const [firstTabId, secondTabId] = snapshot.sidebarTabIds;
+
+      await expect.poll(async () => (await getLayoutSnapshot(page)).sidebarActiveTabId, { timeout: 10000 }).toBe(secondTabId);
+
+      await setCommandOverlayVisible(page, true);
+
+      await expect.poll(async () => {
+        return page.evaluate(({ tabId, expectedBadge }) => {
+          const overlay = document.querySelector<HTMLElement>(
+            `[data-testid="right-panel-tab-${tabId}"] [data-command-overlay-shortcut]`,
+          );
+          if (!overlay) return null;
+          return {
+            text: overlay.textContent?.trim() ?? '',
+            opacity: window.getComputedStyle(overlay).opacity,
+            expectedBadge,
+          };
+        }, { tabId: firstTabId, expectedBadge: `${SHORTCUT_PREFIX}1` });
+      }, { timeout: 10000 }).toEqual({
+        text: `${SHORTCUT_PREFIX}1`,
+        opacity: '1',
+        expectedBadge: `${SHORTCUT_PREFIX}1`,
+      });
+
+      await setCommandOverlayVisible(page, false);
+
+      await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+1');
+
+      await expect.poll(async () => {
+        const next = await getLayoutSnapshot(page);
+        return {
+          activeTabRegion: next.activeTabRegion,
+          activeSidebarTabId: next.sidebarActiveTabId,
+          rightSidebarOpen: next.rightSidebarOpen,
+        };
+      }, { timeout: 10000 }).toEqual({
+        activeTabRegion: 'sidebar',
+        activeSidebarTabId: firstTabId,
+        rightSidebarOpen: true,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  test(`sidebar/panel tooltips use canonical labels and shortcuts, and Settings renders the Keyboard Shortcuts reference`, async ({ page, electronApp }) => {
+    const screenshotDir = process.env.VERIFY_SCREENSHOT_DIR?.trim();
+    const saveScreenshot = async (name: string) => {
+      if (!screenshotDir) return;
+      fs.mkdirSync(screenshotDir, { recursive: true });
+      await page.screenshot({ path: path.join(screenshotDir, name) });
+    };
+
+    const tooltip = page.locator('[role="tooltip"]').first();
+
+    const closeSidebarBtn = page.getByRole('button', { name: 'Close sidebar' });
+    const openSidebarBtn = page.getByRole('button', { name: 'Open sidebar' });
+
+    // Open left sidebar -> Close button shows "Close sidebar" + Cmd/Ctrl+\ (never "explorer")
+    await page.mouse.move(640, 400);
+    await closeSidebarBtn.hover();
+    await expect(tooltip).toBeVisible({ timeout: 5000 });
+    const closeSidebarTooltipText = (await tooltip.innerText()).trim();
+    expect(closeSidebarTooltipText).toContain('Close sidebar');
+    expect(closeSidebarTooltipText).toContain(`${SHORTCUT_PREFIX}\\`);
+    expect(closeSidebarTooltipText.toLowerCase()).not.toContain('explorer');
+    await saveScreenshot('1_sidebar_close_tooltip.png');
+
+    // Close left sidebar via CmdOrCtrl+\ -> Titlebar button shows "Open sidebar" + Cmd/Ctrl+\
+    await page.mouse.move(640, 400);
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+\\');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).leftSidebarOpen, { timeout: 10000 }).toBe(false);
+
+    await expect(openSidebarBtn).toBeVisible({ timeout: 5000 });
+    await openSidebarBtn.hover();
+    await expect(tooltip).toContainText('Open sidebar', { timeout: 5000 });
+    const openSidebarTooltipText = (await tooltip.innerText()).trim();
+    expect(openSidebarTooltipText).toContain(`${SHORTCUT_PREFIX}\\`);
+    expect(openSidebarTooltipText.toLowerCase()).not.toContain('explorer');
+    await saveScreenshot('2_sidebar_open_tooltip.png');
+
+    // Restore left sidebar, then check closed Right Panel toggle ("Open panel" + Cmd/Ctrl+L)
+    await page.mouse.move(640, 400);
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+\\');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).leftSidebarOpen, { timeout: 10000 }).toBe(true);
+
+    await page.locator('[data-testid="chat-button"]').hover();
+    await expect(tooltip).toContainText('Open panel', { timeout: 5000 });
+    expect((await tooltip.innerText()).trim()).toContain(`${SHORTCUT_PREFIX}L`);
+    await saveScreenshot('3_panel_open_tooltip.png');
+
+    // Open Right Panel via CmdOrCtrl+T -> Close button shows "Close panel" + Cmd/Ctrl+L
+    await page.mouse.move(640, 400);
     await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+T');
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+L');
-    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+Shift+L');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).rightSidebarOpen, { timeout: 10000 }).toBe(true);
 
-    const snapshot = await getLayoutSnapshot(page);
-    const orderedTabIds = getOrderedTabIds(snapshot);
-    expect(orderedTabIds).toHaveLength(4);
+    await page.locator('[data-testid="chat-button"]').hover();
+    await expect(tooltip).toContainText('Close panel', { timeout: 5000 });
+    expect((await tooltip.innerText()).trim()).toContain(`${SHORTCUT_PREFIX}L`);
+    await saveScreenshot('4_panel_new_tab.png');
 
-    const sidebarShortcutTabId = orderedTabIds[2];
-    const sidebarShortcutNumber = 3;
+    // Close Right Panel, then open Settings -> General -> Keyboard Shortcuts card
+    await page.mouse.move(640, 400);
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+L');
+    await expect.poll(async () => (await getLayoutSnapshot(page)).rightSidebarOpen, { timeout: 10000 }).toBe(false);
 
-    await setCommandOverlayVisible(page, true);
+    await triggerMenuShortcut(electronApp, page, 'CmdOrCtrl+,');
+    const shortcutsSection = page.locator('[data-settings-section="shortcuts"]');
+    await expect(shortcutsSection).toBeVisible({ timeout: 10000 });
+    await shortcutsSection.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(200);
 
-    await expect.poll(async () => {
-      return page.evaluate((tabId) => {
-        const overlay = document.querySelector<HTMLElement>(
-          `[data-testid="agent-tab-${tabId}"] [data-command-overlay-shortcut="⌘3"]`,
-        );
-        if (!overlay) return null;
-        return window.getComputedStyle(overlay).opacity;
-      }, sidebarShortcutTabId);
-    }, { timeout: 10000 }).toBe('1');
-
-    await setCommandOverlayVisible(page, false);
-
-    await triggerMenuShortcut(electronApp, page, `CmdOrCtrl+${sidebarShortcutNumber}`);
-
-    await expect.poll(async () => {
-      const next = await getLayoutSnapshot(page);
-      return {
-        activeTabRegion: next.activeTabRegion,
-        activeSidebarTabId: next.sidebarActiveTabId,
-        rightSidebarOpen: next.rightSidebarOpen,
-      };
-    }, { timeout: 10000 }).toEqual({
-      activeTabRegion: 'sidebar',
-      activeSidebarTabId: sidebarShortcutTabId,
-      rightSidebarOpen: true,
-    });
+    const layoutMetrics = await shortcutsSection.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      rowCount: el.querySelectorAll('[data-shortcut-id]').length,
+    }));
+    expect(layoutMetrics.rowCount).toBeGreaterThanOrEqual(15);
+    expect(layoutMetrics.scrollWidth).toBeLessThanOrEqual(layoutMetrics.clientWidth);
+    await saveScreenshot('5_settings_shortcuts.png');
   });
 });

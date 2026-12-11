@@ -33,6 +33,7 @@ import { buildVerticalEdgeMask } from './ui/ProgressiveBlurOverlay';
 import { AppBehaviorSectionContent } from './settings/AppBehaviorSection';
 import { ExperienceSectionContent } from './settings/ExperienceSection';
 import { CustomInstructionsSectionContent } from './settings/CustomInstructionsSection';
+import { ShortcutsSectionContent } from './settings/ShortcutsSection';
 import { OverlaySectionContent, OverlaySectionIntroContent } from './settings/OverlaySection';
 import { BrowserSectionContent } from './settings/BrowserSection';
 import {
@@ -363,6 +364,7 @@ export function GlobalSettings({
             className="min-h-0 flex-1 overflow-y-auto pr-1 max-[900px]:pr-0"
             style={{
               paddingTop: SETTINGS_HEADER_INSET,
+              scrollPaddingTop: SETTINGS_HEADER_INSET,
               maskImage: settingsViewportMask,
               WebkitMaskImage: settingsViewportMask,
               willChange: "transform",
@@ -387,7 +389,17 @@ export function GlobalSettings({
                       <EditorSectionContent />
                     </SettingsSection>
 
-                    <SettingsSection title={t("settings.general.accountSection")}>
+                    <SettingsSection
+                      title={t("settings.general.shortcutsSection")}
+                      description={t("settings.general.shortcutsDescription")}
+                      sectionId="shortcuts"
+                    >
+                      <ShortcutsSectionContent />
+                    </SettingsSection>
+
+                    <SettingsSection
+                      title={t("settings.general.accountSection")}
+                    >
                       <AccountSectionContent />
                     </SettingsSection>
 

@@ -189,11 +189,20 @@ export function useLayoutIpcListeners({
       if (activeTarget.activeTabId) closeTab(activeTarget.activeTabId);
     }));
 
-    // CMD+T: New chat session
+    // CMD+N: New chat session
     unsubs.push(tabsIpc.onNew(() => {
-      trackShortcutInvoked({ shortcut: 'CmdOrCtrl+T', action: 'new_tab', source: 'menu' });
+      trackShortcutInvoked({ shortcut: 'CmdOrCtrl+N', action: 'new_session', source: 'menu' });
       openNewTab();
     }));
+
+    // CMD+T: New right-panel tab
+    if (typeof tabsIpc.onNewPanel === 'function') {
+      unsubs.push(tabsIpc.onNewPanel(() => {
+        trackShortcutInvoked({ shortcut: 'CmdOrCtrl+T', action: 'new_panel_tab', source: 'menu' });
+        setRightSidebarOpen(true);
+        dispatchRightPanelTab('new-tab');
+      }));
+    }
 
     // CMD+Shift+]: Next Right Sidebar tab when present, otherwise ordered fallback
     unsubs.push(tabsIpc.onNext(() => {

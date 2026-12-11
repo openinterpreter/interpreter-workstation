@@ -29,8 +29,12 @@ import { ConversationHistoryPanel, type ConversationPreview } from './Conversati
 import { ContextMenu } from './ContextMenu';
 import { InboxSidebar } from './InboxSidebar';
 import { dispatchRightPanelTab } from './RightPanel';
+import { KeyboardShortcutHint } from './ui/keyboard-shortcut-hint';
 import { TooltipButton } from './ui/tooltip-button';
-import { formatPrimaryShortcut } from '../utils/platformShortcuts';
+import { TooltipWrapper } from './ui/tooltip-wrapper';
+import { useCommandOverlay } from '../contexts/CommandOverlayContext';
+import { formatPrimaryShortcut, formatShortcut } from '../utils/platformShortcuts';
+import { WORKSTATION_SHORTCUTS } from '../../shared/shortcuts';
 import { getRevealInFileManagerLabel, buildWorkspacePickerMenuItems } from '../utils/workspacePickerMenu';
 import { findPaneById, getAllPanes } from '../utils/treeOperations';
 import { focusComposer } from '../../agent/utils/focusComposer';
@@ -80,8 +84,13 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
   const [workspaceMenuPos, setWorkspaceMenuPos] = useState<{ x: number; y: number } | null>(null);
 
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
+  const { isCommandHeld, activatedKey } = useCommandOverlay();
 
-  const primaryModifier = isMac ? '⌘' : 'Ctrl+';
+  const sidebarShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.toggleSidebar.tokens, runtimePlatform);
+  const newSessionShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.newSession.tokens, runtimePlatform);
+  const filesShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.toggleFiles.tokens, runtimePlatform);
+  const openFolderShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.openFolder.tokens, runtimePlatform);
+  const settingsShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.openSettings.tokens, runtimePlatform);
 
   useEffect(() => {
     let alive = true;
@@ -310,10 +319,22 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
             data-testid={EXPLORER_BUTTON_ID}
             tooltip={t('help.sidebar.explorer.closeTitle')}
             helpDescription={t('help.sidebar.explorer.description')}
+            shortcut={sidebarShortcutLabel}
             tooltipSide="bottom"
-            className="oa-hover-chip titlebar-button size-7 min-w-0 border border-transparent bg-transparent text-muted-foreground/80 shadow-none hover:text-foreground"
+            className="oa-hover-chip titlebar-button relative size-7 min-w-0 border border-transparent bg-transparent text-muted-foreground/80 shadow-none hover:text-foreground"
           >
-            <PanelLeft className="size-[15px]" />
+            <span className="transition-opacity duration-150 ease-out" style={{ opacity: isCommandHeld ? 0 : 1 }}>
+              <PanelLeft className="size-[15px]" />
+            </span>
+            <KeyboardShortcutHint
+              shortcut={WORKSTATION_SHORTCUTS.toggleSidebar.hintKey ?? '\\'}
+              isCommandHeld={isCommandHeld}
+              activatedKey={activatedKey}
+              className="absolute inset-0 justify-center text-[10px]"
+              activeClassName="text-foreground/60"
+              inactiveClassName="text-muted-foreground/50"
+              heldClassName="text-muted-foreground/50"
+            />
           </TooltipButton>
         </div>
       </div>
@@ -336,23 +357,30 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
         <div className="flex min-h-0 flex-1 flex-col px-2.5 pt-1">
           {/* Primary action: New Session */}
           {!readOnlyWorkstation ? (
-            <button
-              type="button"
-              onClick={handleNewSession}
-              className="mb-2.5 flex h-[var(--oa-control-h-md)] w-full shrink-0 items-center justify-between rounded-[10px] px-3 text-ui-sm font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
-              style={{
-                border: 'var(--border-width) solid color-mix(in srgb, var(--border) 88%, transparent)',
-                background: 'color-mix(in srgb, var(--foreground) 3.5%, transparent)',
-              }}
+            <TooltipWrapper
+              tooltip={WORKSTATION_SHORTCUTS.newSession.label}
+              helpDescription={WORKSTATION_SHORTCUTS.newSession.description}
+              shortcut={newSessionShortcutLabel}
+              tooltipSide="right"
             >
-              <span className="flex items-center gap-2">
-                <SquarePen className="size-3.5 text-muted-foreground" />
-                <span>New Session</span>
-              </span>
-              <span className="text-ui-xs font-normal text-muted-foreground/65">
-                {primaryModifier}N
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={handleNewSession}
+                className="mb-2.5 flex h-[var(--oa-control-h-md)] w-full shrink-0 items-center justify-between rounded-[10px] px-3 text-ui-sm font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
+                style={{
+                  border: 'var(--border-width) solid color-mix(in srgb, var(--border) 88%, transparent)',
+                  background: 'color-mix(in srgb, var(--foreground) 3.5%, transparent)',
+                }}
+              >
+                <span className="flex items-center gap-2">
+                  <SquarePen className="size-3.5 text-muted-foreground" />
+                  <span>New Session</span>
+                </span>
+                <span className="font-mono text-ui-xs font-normal text-muted-foreground/65">
+                  {newSessionShortcutLabel}
+                </span>
+              </button>
+            </TooltipWrapper>
           ) : null}
 
           {/* Concise primary navigation */}
@@ -378,14 +406,21 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
                 <span className="flex-1 truncate">Plugins</span>
               </button>
 
-              <button
-                type="button"
-                onClick={handleToggleFilesPanel}
-                className={navRowClass(rightSidebarOpen)}
+              <TooltipWrapper
+                tooltip="Files"
+                helpDescription={t('help.sidebar.panel.description')}
+                shortcut={filesShortcutLabel}
+                tooltipSide="right"
               >
-                <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="flex-1 truncate">Files</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={handleToggleFilesPanel}
+                  className={navRowClass(rightSidebarOpen)}
+                >
+                  <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="flex-1 truncate">Files</span>
+                </button>
+              </TooltipWrapper>
             </nav>
           ) : null}
 
@@ -396,54 +431,74 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
                 Workspaces
               </span>
               <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => setSessionSearchOpen(prev => !prev)}
-                  aria-label="Search sessions"
-                  title="Search sessions"
-                  className={`flex size-6 items-center justify-center rounded-[6px] transition-colors ${
-                    sessionSearchOpen
-                      ? 'bg-foreground/[0.08] text-foreground'
-                      : 'text-muted-foreground/75 hover:bg-foreground/[0.05] hover:text-foreground'
-                  }`}
+                <TooltipWrapper
+                  tooltip="Search sessions"
+                  tooltipSide="bottom"
                 >
-                  <Search className="size-3.5" />
-                </button>
-                {!readOnlyWorkstation ? (
                   <button
                     type="button"
-                    onClick={handleOpenWorkspaceMenu}
-                    aria-label="Switch workspace"
-                    title="Switch or open workspace"
-                    className="flex size-6 items-center justify-center rounded-[6px] text-muted-foreground/75 transition-colors hover:bg-foreground/[0.05] hover:text-foreground"
+                    onClick={() => setSessionSearchOpen(prev => !prev)}
+                    aria-label="Search sessions"
+                    className={`flex size-6 items-center justify-center rounded-[6px] transition-colors ${
+                      sessionSearchOpen
+                        ? 'bg-foreground/[0.08] text-foreground'
+                        : 'text-muted-foreground/75 hover:bg-foreground/[0.05] hover:text-foreground'
+                    }`}
                   >
-                    <FolderPlus className="size-3.5" />
+                    <Search className="size-3.5" />
                   </button>
+                </TooltipWrapper>
+                {!readOnlyWorkstation ? (
+                  <TooltipWrapper
+                    tooltip="Switch or open workspace"
+                    shortcut={openFolderShortcutLabel}
+                    tooltipSide="bottom"
+                  >
+                    <button
+                      type="button"
+                      onClick={handleOpenWorkspaceMenu}
+                      aria-label="Switch workspace"
+                      className="flex size-6 items-center justify-center rounded-[6px] text-muted-foreground/75 transition-colors hover:bg-foreground/[0.05] hover:text-foreground"
+                    >
+                      <FolderPlus className="size-3.5" />
+                    </button>
+                  </TooltipWrapper>
                 ) : null}
               </div>
             </div>
 
             {/* Active workspace row */}
             <div className="group mb-1 flex h-[var(--oa-control-h-sm)] shrink-0 items-center gap-1.5 rounded-[8px] px-2.5 text-ui-sm font-medium text-foreground/90 transition-colors hover:bg-foreground/[0.05]">
-              <button
-                type="button"
-                onClick={readOnlyWorkstation ? undefined : handleOpenWorkspaceMenu}
-                className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                title={workspacePath ?? 'Default workspace'}
+              <TooltipWrapper
+                tooltip={workspacePath ?? 'Default workspace'}
+                helpDescription="Click to switch workspace folder"
+                shortcut={openFolderShortcutLabel}
+                tooltipSide="right"
               >
-                <Folder className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="truncate">{workspaceLabel}</span>
-              </button>
-              {!readOnlyWorkstation ? (
                 <button
                   type="button"
-                  onClick={handleNewSession}
-                  aria-label={`New session in ${workspaceLabel}`}
-                  title={`New session in ${workspaceLabel}`}
-                  className="flex size-5 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground opacity-0 transition-opacity hover:bg-foreground/[0.08] hover:text-foreground group-hover:opacity-100"
+                  onClick={readOnlyWorkstation ? undefined : handleOpenWorkspaceMenu}
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
-                  <Plus className="size-3.5" />
+                  <Folder className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">{workspaceLabel}</span>
                 </button>
+              </TooltipWrapper>
+              {!readOnlyWorkstation ? (
+                <TooltipWrapper
+                  tooltip={`New session in ${workspaceLabel}`}
+                  shortcut={newSessionShortcutLabel}
+                  tooltipSide="right"
+                >
+                  <button
+                    type="button"
+                    onClick={handleNewSession}
+                    aria-label={`New session in ${workspaceLabel}`}
+                    className="flex size-5 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground opacity-0 transition-opacity hover:bg-foreground/[0.08] hover:text-foreground group-hover:opacity-100"
+                  >
+                    <Plus className="size-3.5" />
+                  </button>
+                </TooltipWrapper>
               ) : null}
             </div>
 
@@ -471,23 +526,30 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
             borderTop: 'var(--border-width) solid color-mix(in srgb, var(--border) 60%, transparent)',
           }}
         >
-          <button
-            type="button"
-            onClick={() => toggleSettings()}
-            className={`flex h-8 w-full items-center justify-between rounded-[8px] px-2.5 text-[13px] transition-colors ${
-              activeCenterTab?.type === 'settings'
-                ? 'bg-foreground/[0.08] font-medium text-foreground'
-                : 'text-foreground/80 hover:bg-foreground/[0.05] hover:text-foreground'
-            }`}
+          <TooltipWrapper
+            tooltip={WORKSTATION_SHORTCUTS.openSettings.label}
+            helpDescription={WORKSTATION_SHORTCUTS.openSettings.description}
+            shortcut={settingsShortcutLabel}
+            tooltipSide="right"
           >
-            <span className="flex min-w-0 items-center gap-2">
-              <Settings className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="truncate">Settings</span>
-            </span>
-            <span className="text-[11px] text-muted-foreground/55">
-              {primaryModifier},
-            </span>
-          </button>
+            <button
+              type="button"
+              onClick={() => toggleSettings()}
+              className={`flex h-8 w-full items-center justify-between rounded-[8px] px-2.5 text-[13px] transition-colors ${
+                activeCenterTab?.type === 'settings'
+                  ? 'bg-foreground/[0.08] font-medium text-foreground'
+                  : 'text-foreground/80 hover:bg-foreground/[0.05] hover:text-foreground'
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Settings className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="truncate">Settings</span>
+              </span>
+              <span className="font-mono text-[11px] text-muted-foreground/55">
+                {settingsShortcutLabel}
+              </span>
+            </button>
+          </TooltipWrapper>
         </div>
       ) : null}
 

@@ -2,13 +2,14 @@ import { Menu, shell, dialog, BrowserWindow, app, type BaseWindow, type MenuItem
 import {
   emitTabClose,
   emitTabNew,
+  emitTabNewPanel,
   emitTabNext,
   emitTabPrevious,
   emitTabGoTo,
   emitQuickOpen,
+  emitToggleLeftSidebar,
   emitToggleExplorer,
   emitFocusAgent,
-  emitNewSidebarAgent,
   emitOpenInbox,
   emitOpenSettings,
   emitOpenFeedback,
@@ -25,6 +26,7 @@ import { t } from './i18n';
 import { checkForUpdatesManually } from './autoUpdater';
 import { clampZoomFactor } from './utils/zoom';
 import { ACTIVE_BRAND } from '../shared/branding';
+import { WORKSTATION_SHORTCUTS } from '../shared/shortcuts';
 
 const MIN_ZOOM_LEVEL = -6;
 const MAX_ZOOM_LEVEL = 9;
@@ -216,8 +218,18 @@ export async function buildApplicationMenu(): Promise<void> {
       label: t('menu.file.label'),
       submenu: advancedMode ? [
         {
+          label: t('menu.file.newSession', { defaultValue: 'New Session' }),
+          accelerator: WORKSTATION_SHORTCUTS.newSession.accelerator,
+          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitTabNew(toBrowserWindow(browserWindow)),
+        },
+        {
+          label: t('menu.file.newPanelTab', { defaultValue: 'New Panel Tab' }),
+          accelerator: WORKSTATION_SHORTCUTS.newPanelTab.accelerator,
+          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitTabNewPanel(toBrowserWindow(browserWindow)),
+        },
+        {
           label: t('menu.file.newWindow'),
-          accelerator: 'CmdOrCtrl+N',
+          accelerator: WORKSTATION_SHORTCUTS.newWindow.accelerator,
           click: () => {
             if (!createWindowHandler) {
               console.warn('[Menu] New window requested before handler registration');
@@ -229,20 +241,10 @@ export async function buildApplicationMenu(): Promise<void> {
             });
           },
         },
-        {
-          label: t('menu.file.newAgent'),
-          accelerator: 'CmdOrCtrl+T',
-          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitTabNew(toBrowserWindow(browserWindow)),
-        },
-        {
-          label: t('menu.file.newSidebarAgent'),
-          accelerator: 'CmdOrCtrl+Shift+L',
-          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitNewSidebarAgent(toBrowserWindow(browserWindow)),
-        },
         { type: 'separator' },
         {
           label: t('menu.file.openFolder'),
-          accelerator: 'CmdOrCtrl+O',
+          accelerator: WORKSTATION_SHORTCUTS.openFolder.accelerator,
           click: () => handleOpenFolder(),
         },
         {
@@ -251,20 +253,20 @@ export async function buildApplicationMenu(): Promise<void> {
         },
         {
           label: t('menu.file.closeFolder'),
-          accelerator: 'CmdOrCtrl+Shift+W',
+          accelerator: WORKSTATION_SHORTCUTS.closeFolder.accelerator,
           click: () => handleCloseFolder(),
           enabled: true,
         },
         { type: 'separator' },
         {
           label: t('menu.file.quickOpen'),
-          accelerator: 'CmdOrCtrl+K',
+          accelerator: WORKSTATION_SHORTCUTS.quickOpen.accelerator,
           click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitQuickOpen(toBrowserWindow(browserWindow)),
         },
         { type: 'separator' },
         {
           label: t('menu.file.closeTab'),
-          accelerator: 'CmdOrCtrl+W',
+          accelerator: WORKSTATION_SHORTCUTS.closeTab.accelerator,
           click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitTabClose(toBrowserWindow(browserWindow)),
         },
         ...(isDev
@@ -355,14 +357,19 @@ export async function buildApplicationMenu(): Promise<void> {
       submenu: [
         ...(advancedMode ? [
         {
-          label: t('menu.view.toggleExplorer'),
-          accelerator: 'CmdOrCtrl+E',
-          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitToggleExplorer(toBrowserWindow(browserWindow)),
+          label: t('menu.view.toggleSidebar', { defaultValue: 'Toggle Sidebar' }),
+          accelerator: WORKSTATION_SHORTCUTS.toggleSidebar.accelerator,
+          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitToggleLeftSidebar(toBrowserWindow(browserWindow)),
         },
         {
-          label: t('menu.view.toggleAgent'),
-          accelerator: 'CmdOrCtrl+L',
+          label: t('menu.view.togglePanel', { defaultValue: 'Toggle Panel' }),
+          accelerator: WORKSTATION_SHORTCUTS.togglePanel.accelerator,
           click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitFocusAgent(toBrowserWindow(browserWindow)),
+        },
+        {
+          label: t('menu.view.toggleFiles', { defaultValue: 'Toggle Files' }),
+          accelerator: WORKSTATION_SHORTCUTS.toggleFiles.accelerator,
+          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) => emitToggleExplorer(toBrowserWindow(browserWindow)),
         },
         { type: 'separator' },
         ] satisfies Electron.MenuItemConstructorOptions[] : []),
@@ -372,21 +379,21 @@ export async function buildApplicationMenu(): Promise<void> {
         { type: 'separator' },
         {
           label: 'Actual Size',
-          accelerator: 'CmdOrCtrl+0',
+          accelerator: WORKSTATION_SHORTCUTS.zoomReset.accelerator,
           click: () => {
             void resetWindowZoom();
           },
         },
         {
           label: 'Zoom In',
-          accelerator: 'CmdOrCtrl+=',
+          accelerator: WORKSTATION_SHORTCUTS.zoomIn.accelerator,
           click: () => {
             void changeWindowZoom(1);
           },
         },
         {
           label: 'Zoom Out',
-          accelerator: 'CmdOrCtrl+-',
+          accelerator: WORKSTATION_SHORTCUTS.zoomOut.accelerator,
           click: () => {
             void changeWindowZoom(-1);
           },

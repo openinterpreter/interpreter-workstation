@@ -1,7 +1,8 @@
 import { getRuntimeSystemInfo } from '@/ipc';
+import { formatShortcutTokens, type ShortcutKeyToken } from '../../shared/shortcuts';
 
 export type ShortcutPlatform = ReturnType<typeof getRuntimeSystemInfo>['platform'];
-export type ShortcutToken = 'primary' | 'shift' | 'alt' | 'control' | string;
+export type ShortcutToken = ShortcutKeyToken;
 
 export function getShortcutPlatform(): ShortcutPlatform {
   return getRuntimeSystemInfo().platform;
@@ -26,31 +27,11 @@ export function getPrimaryModifierLabel(platform: ShortcutPlatform = getShortcut
   return isMacPlatform(platform) ? '⌘' : 'Ctrl';
 }
 
-function formatLiteralKey(token: string): string {
-  return token.length === 1 && /[a-z0-9]/i.test(token) ? token.toUpperCase() : token;
-}
-
-function formatShortcutToken(token: ShortcutToken, platform: ShortcutPlatform): string {
-  switch (token) {
-    case 'primary':
-      return isMacPlatform(platform) ? '⌘' : 'Ctrl';
-    case 'shift':
-      return isMacPlatform(platform) ? '⇧' : 'Shift';
-    case 'alt':
-      return isMacPlatform(platform) ? '⌥' : 'Alt';
-    case 'control':
-      return isMacPlatform(platform) ? '⌃' : 'Ctrl';
-    default:
-      return formatLiteralKey(token);
-  }
-}
-
 export function formatShortcut(
-  tokens: ShortcutToken[],
+  tokens: readonly ShortcutToken[],
   platform: ShortcutPlatform = getShortcutPlatform(),
 ): string {
-  const resolvedTokens = tokens.map((token) => formatShortcutToken(token, platform));
-  return isMacPlatform(platform) ? resolvedTokens.join('') : resolvedTokens.join('+');
+  return formatShortcutTokens(tokens, platform);
 }
 
 export function formatPrimaryShortcut(

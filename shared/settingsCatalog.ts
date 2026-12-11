@@ -16,6 +16,7 @@ export type SettingsSectionId =
   | 'privacy'
   | 'telemetry'
   | 'onboarding'
+  | 'shortcuts'
   | 'customInstructions'
   | 'models'
   | 'mcpPermissions'
@@ -120,6 +121,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionCatalogEntry[] = [
   { id: 'privacy', tabId: 'general', defaultLabel: 'Privacy' },
   { id: 'telemetry', tabId: 'general', defaultLabel: 'Telemetry' },
   { id: 'onboarding', tabId: 'general', defaultLabel: 'Onboarding' },
+  { id: 'shortcuts', tabId: 'general', defaultLabel: 'Keyboard Shortcuts' },
   { id: 'customInstructions', tabId: 'general', defaultLabel: 'Custom Instructions' },
   { id: 'models', tabId: 'models', defaultLabel: 'Models' },
   { id: 'mcpPermissions', tabId: 'permissions', defaultLabel: 'Plugin Permissions' },

@@ -169,6 +169,7 @@ export const IPC_CHANNELS = {
   // Tab Navigation (menu shortcuts) - plural 'tabs:' for browser proxy: tabs.onClose()
   TAB_CLOSE: 'tabs:close',
   TAB_NEW: 'tabs:new',
+  TAB_NEW_PANEL: 'tabs:new-panel',
   TAB_NEXT: 'tabs:next',
   TAB_PREVIOUS: 'tabs:previous',
   TAB_GO_TO: 'tabs:go-to',

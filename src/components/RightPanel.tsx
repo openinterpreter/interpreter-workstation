@@ -14,6 +14,10 @@ import {
 } from '../utils/paneTabDrag';
 import { AGENT_SIDEBAR_ID, EXPLORER_SIDEBAR_ID } from '../../shared/element-ids';
 import type { Tab } from '../../shared/types/layout';
+import { WORKSTATION_SHORTCUTS } from '../../shared/shortcuts';
+import { useCommandOverlay } from '../contexts/CommandOverlayContext';
+import { formatPrimaryShortcut, formatShortcut } from '../utils/platformShortcuts';
+import { TooltipWrapper } from './ui/tooltip-wrapper';
 
 export type RightPanelTab = 'new-tab' | 'files' | 'viewer';
 
@@ -107,6 +111,9 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
   const readOnlyWorkstation = isWorkstationReadOnly();
   const canUseNativeFileManager = canUseHostNativeFileManager();
   const runtimePlatform = getRuntimeSystemInfo().platform;
+  const { isCommandHeld } = useCommandOverlay();
+  const closeTabShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.closeTab.tokens, runtimePlatform);
+  const newPanelTabShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.newPanelTab.tokens, runtimePlatform);
 
   const effectiveMode: RightPanelTab =
     activeMode === 'viewer' && (sidebarTabCount === 0 || !activeSidebarTabId)
@@ -296,12 +303,13 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
           role="tablist"
           aria-label="Workspace panel tabs"
         >
-          {sidebarTabIds.map((tabId) => {
+          {sidebarTabIds.map((tabId, tabIndex) => {
             const tab = state.tabs[tabId];
             if (!tab) return null;
             const isTabActive = effectiveMode === 'viewer' && activeSidebarTabId === tabId;
             const showDropLeft = dragDropIndicator?.tabId === tabId && dragDropIndicator.side === 'left';
             const showDropRight = dragDropIndicator?.tabId === tabId && dragDropIndicator.side === 'right';
+            const tabShortcutLabel = tabIndex < 9 ? formatPrimaryShortcut(String(tabIndex + 1), runtimePlatform) : undefined;
 
             return (
               <div
@@ -340,7 +348,8 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
                 }}
                 onDragLeave={() => setDragDropIndicator((prev) => (prev?.tabId === tabId ? null : prev))}
                 onDrop={(e) => handleTabDrop(e, tabId)}
-                title={tab.path || tab.url || tab.label}
+                data-help-title={tab.label}
+                data-help-description={tab.path || tab.url || tab.label}
                 className={`group relative flex h-7 max-w-[175px] shrink-0 cursor-default select-none items-center gap-1.5 rounded-[8px] pl-2 pr-1.5 text-ui-sm transition-colors ${
                   isTabActive
                     ? 'bg-[var(--oa-surface-center)] font-medium text-foreground shadow-2xs'
@@ -356,38 +365,57 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
                 ) : null}
 
                 {renderSidebarTabIcon(tab)}
-                <span className="min-w-0 flex-1 truncate">{tab.label}</span>
+                <TooltipWrapper
+                  tooltip={tab.path || tab.url || tab.label}
+                  shortcut={tabShortcutLabel}
+                  tooltipSide="bottom"
+                >
+                  <span className="min-w-0 flex-1 truncate">{tab.label}</span>
+                </TooltipWrapper>
+
+                {isCommandHeld && tabShortcutLabel ? (
+                  <span
+                    aria-hidden="true"
+                    data-command-overlay-shortcut
+                    className="shrink-0 rounded bg-foreground/[0.08] px-1 py-0.5 font-mono text-[10px] font-medium leading-none text-foreground/75"
+                  >
+                    {tabShortcutLabel}
+                  </span>
+                ) : null}
 
                 {tab.type === 'browser' && tab.url ? (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void openExternal(tab.url!);
-                    }}
-                    title="Open in external browser"
-                    aria-label="Open in external browser"
-                    className="hidden size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground group-hover:flex"
-                  >
-                    <ExternalLink className="size-2.5" />
-                  </button>
+                  <TooltipWrapper tooltip="Open in external browser" tooltipSide="bottom">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openExternal(tab.url!);
+                      }}
+                      aria-label="Open in external browser"
+                      className="hidden size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground group-hover:flex"
+                    >
+                      <ExternalLink className="size-2.5" />
+                    </button>
+                  </TooltipWrapper>
                 ) : null}
 
                 {!readOnlyWorkstation ? (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      closeTab(tabId);
-                    }}
-                    aria-label={`Close ${tab.label}`}
-                    data-testid={`right-panel-tab-close-${tabId}`}
-                    className={`size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground ${
-                      isTabActive ? 'flex' : 'hidden group-hover:flex'
-                    }`}
-                  >
-                    <X className="size-3" />
-                  </button>
+                  <TooltipWrapper tooltip="Close tab" shortcut={closeTabShortcutLabel} tooltipSide="bottom">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeTab(tabId);
+                      }}
+                      aria-label={`Close ${tab.label}`}
+                      data-testid={`right-panel-tab-close-${tabId}`}
+                      className={`size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground ${
+                        isTabActive ? 'flex' : 'hidden group-hover:flex'
+                      }`}
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </TooltipWrapper>
                 ) : null}
               </div>
             );
@@ -403,14 +431,16 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
             >
               <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
               <span>Files</span>
-              <button
-                type="button"
-                onClick={() => setActiveMode(sidebarTabCount > 0 ? 'viewer' : 'new-tab')}
-                aria-label="Close Files view"
-                className="flex size-4 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
-              >
-                <X className="size-3" />
-              </button>
+              <TooltipWrapper tooltip="Close Files" tooltipSide="bottom">
+                <button
+                  type="button"
+                  onClick={() => setActiveMode(sidebarTabCount > 0 ? 'viewer' : 'new-tab')}
+                  aria-label="Close Files view"
+                  className="flex size-4 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
+                >
+                  <X className="size-3" />
+                </button>
+              </TooltipWrapper>
             </div>
           ) : null}
 
@@ -425,43 +455,51 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
               <Plus className="size-3.5 shrink-0 text-muted-foreground" />
               <span>New Tab</span>
               {sidebarTabCount > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveMode('viewer')}
-                  aria-label="Close New Tab"
-                  className="flex size-4 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
-                >
-                  <X className="size-3" />
-                </button>
+                <TooltipWrapper tooltip="Close New Tab" tooltipSide="bottom">
+                  <button
+                    type="button"
+                    onClick={() => setActiveMode('viewer')}
+                    aria-label="Close New Tab"
+                    className="flex size-4 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </TooltipWrapper>
               ) : null}
             </div>
           ) : null}
 
           {!readOnlyWorkstation && !showNewTabPage ? (
-            <button
-              type="button"
-              onClick={handleOpenNewTabSurface}
-              data-testid="right-panel-new-tab-btn"
-              title="New tab"
-              aria-label="New tab"
-              className="flex size-7 shrink-0 items-center justify-center rounded-[8px] text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground"
-            >
-              <Plus className="size-3.5" />
-            </button>
+            <TooltipWrapper tooltip={WORKSTATION_SHORTCUTS.newPanelTab.label} shortcut={newPanelTabShortcutLabel} tooltipSide="bottom">
+              <button
+                type="button"
+                onClick={handleOpenNewTabSurface}
+                data-testid="right-panel-new-tab-btn"
+                aria-label="New tab"
+                className="flex size-7 shrink-0 items-center justify-center rounded-[8px] text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground"
+              >
+                <Plus className="size-3.5" />
+              </button>
+            </TooltipWrapper>
           ) : null}
         </div>
 
         {effectiveMode === 'viewer' && activeSidebarTabId ? (
-          <button
-            type="button"
-            onClick={() => setFullscreenArtifactTabId(activeSidebarTabId)}
-            data-testid="right-panel-fullscreen-btn"
-            title="Expand artifact fullscreen"
-            aria-label="Expand artifact fullscreen"
-            className="flex size-7 shrink-0 items-center justify-center rounded-[8px] text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+          <TooltipWrapper
+            tooltip="Expand fullscreen"
+            helpDescription="View the active panel item fullscreen with quick chat"
+            tooltipSide="bottom"
           >
-            <Maximize2 className="size-3.5" />
-          </button>
+            <button
+              type="button"
+              onClick={() => setFullscreenArtifactTabId(activeSidebarTabId)}
+              data-testid="right-panel-fullscreen-btn"
+              aria-label="Expand artifact fullscreen"
+              className="flex size-7 shrink-0 items-center justify-center rounded-[8px] text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+            >
+              <Maximize2 className="size-3.5" />
+            </button>
+          </TooltipWrapper>
         ) : null}
       </div>
 

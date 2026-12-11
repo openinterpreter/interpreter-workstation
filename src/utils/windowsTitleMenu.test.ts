@@ -16,7 +16,7 @@ describe('windowsTitleMenu', () => {
       .filter(item => !item.separator)
       .map(item => item.action);
 
-    expect(fileMenu).toEqual(['new-tab', 'open-folder', 'open-settings']);
+    expect(fileMenu).toEqual(['new-session', 'new-panel-tab', 'open-folder', 'open-settings']);
   });
 
   test('edit menu includes core text editing commands', () => {
@@ -40,8 +40,9 @@ describe('windowsTitleMenu', () => {
       .map(item => item.action);
 
     expect(viewMenu).toEqual([
-      'toggle-explorer',
-      'toggle-agent',
+      'toggle-sidebar',
+      'toggle-panel',
+      'toggle-files',
       'actual-size',
       'zoom-in',
       'zoom-out',

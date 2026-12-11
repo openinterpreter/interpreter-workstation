@@ -29,9 +29,11 @@ function TooltipWrapper({
   children,
 }: TooltipWrapperProps) {
   const tooltipContent = shortcut ? (
-    <span className="flex items-center gap-1.5">
+    <span className="inline-flex items-center gap-1.5">
       <span>{tooltip}</span>
-      <span className="opacity-60">{shortcut}</span>
+      <kbd className="inline-flex items-center rounded bg-white/12 px-1 py-0.5 font-mono text-[10px] font-medium leading-none text-white/85">
+        {shortcut}
+      </kbd>
     </span>
   ) : tooltip
 

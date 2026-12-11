@@ -3,6 +3,7 @@ import { useScheduledTasksPolling } from '../hooks/useScheduledTasksPolling';
 import { CalendarClock, Clock, MessageSquare, Pause, Play, Plus, Trash2, X } from 'lucide-react';
 import { getApiUrl } from '@/ipc';
 import { Button } from './ui/button';
+import { TooltipWrapper } from './ui/tooltip-wrapper';
 
 export interface ScheduledTaskItem {
   id: string;
@@ -514,46 +515,49 @@ export function ScheduledTasksView({ onAfterOpenThread }: { onAfterOpenThread?: 
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => handleOpenThread(item)}
-                    title="Open session"
-                    aria-label="Open session"
-                    className="text-muted-foreground hover:text-foreground"
-                  >
-                    <MessageSquare className="size-3.5" />
-                    <span className="hidden sm:inline">Session</span>
-                  </Button>
+                  <TooltipWrapper tooltip="Open session" tooltipSide="top">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => handleOpenThread(item)}
+                      aria-label="Open session"
+                      className="text-muted-foreground hover:text-foreground"
+                    >
+                      <MessageSquare className="size-3.5" />
+                      <span className="hidden sm:inline">Session</span>
+                    </Button>
+                  </TooltipWrapper>
 
                   {item.status === 'waiting' || item.status === 'running' || item.paused ? (
+                    <TooltipWrapper tooltip={item.paused ? 'Resume schedule' : 'Pause schedule'} tooltipSide="top">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        disabled={isBusy}
+                        onClick={() => void handleTogglePause(item)}
+                        aria-label={item.paused ? 'Resume schedule' : 'Pause schedule'}
+                        className="text-muted-foreground hover:text-foreground"
+                      >
+                        {item.paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                      </Button>
+                    </TooltipWrapper>
+                  ) : null}
+
+                  <TooltipWrapper tooltip="Cancel schedule" tooltipSide="top">
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon-xs"
                       disabled={isBusy}
-                      onClick={() => void handleTogglePause(item)}
-                      title={item.paused ? 'Resume schedule' : 'Pause schedule'}
-                      aria-label={item.paused ? 'Resume schedule' : 'Pause schedule'}
-                      className="text-muted-foreground hover:text-foreground"
+                      onClick={() => void handleDelete(item)}
+                      aria-label="Cancel schedule"
+                      className="text-muted-foreground hover:bg-[var(--oa-danger-soft)] hover:text-destructive"
                     >
-                      {item.paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                      <Trash2 className="size-3.5" />
                     </Button>
-                  ) : null}
-
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    disabled={isBusy}
-                    onClick={() => void handleDelete(item)}
-                    title="Cancel schedule"
-                    aria-label="Cancel schedule"
-                    className="text-muted-foreground hover:bg-[var(--oa-danger-soft)] hover:text-destructive"
-                  >
-                    <Trash2 className="size-3.5" />
-                  </Button>
+                  </TooltipWrapper>
                 </div>
               </div>
             );

@@ -6,6 +6,10 @@ import { useLayout, useLayoutActions } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
 import { findPaneById, getAllPanes } from '../utils/treeOperations';
 import { FloatingChatPill } from './FloatingChatPill';
+import { TooltipWrapper } from './ui/tooltip-wrapper';
+import { WORKSTATION_SHORTCUTS } from '../../shared/shortcuts';
+import { formatShortcut } from '../utils/platformShortcuts';
+import { getRuntimeSystemInfo } from '@/ipc';
 
 export function FullscreenArtifactOverlay() {
   const { state } = useLayout();
@@ -131,17 +135,22 @@ export function FullscreenArtifactOverlay() {
         <span className="max-w-[200px] truncate pl-1 text-[12px] font-medium text-foreground">
           {fullscreenTab.label}
         </span>
-        <button
-          type="button"
-          onClick={() => setFullscreenArtifactTabId(null)}
-          data-testid="fullscreen-artifact-exit-btn"
-          title="Exit fullscreen"
-          aria-label="Exit fullscreen"
-          className="inline-flex items-center gap-1 rounded-full bg-foreground/[0.07] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-foreground/[0.12]"
+        <TooltipWrapper
+          tooltip="Exit fullscreen"
+          shortcut={formatShortcut(WORKSTATION_SHORTCUTS.exitFullscreen.tokens, getRuntimeSystemInfo().platform)}
+          tooltipSide="bottom"
         >
-          <Minimize2 className="size-3" />
-          <span>Exit fullscreen</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => setFullscreenArtifactTabId(null)}
+            data-testid="fullscreen-artifact-exit-btn"
+            aria-label="Exit fullscreen"
+            className="inline-flex items-center gap-1 rounded-full bg-foreground/[0.07] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-foreground/[0.12]"
+          >
+            <Minimize2 className="size-3" />
+            <span>Exit fullscreen</span>
+          </button>
+        </TooltipWrapper>
       </div>
 
       {/* Bottom centered floating chat pill (no settings cog in Advanced Mode) */}
