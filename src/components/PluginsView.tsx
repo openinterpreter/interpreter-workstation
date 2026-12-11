@@ -31,6 +31,7 @@ import {
 } from '../utils/pluginsCatalog';
 import { Button } from './ui/button';
 import { Switch } from './ui/switch';
+import { TooltipWrapper } from './ui/tooltip-wrapper';
 import { cn } from '@/lib/utils';
 
 type PluginFilter = 'all' | 'installed' | 'connectors' | 'skills' | 'builtin' | 'bundled';
@@ -537,16 +538,17 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
                           <Play className="size-3" />
                           <span>Run</span>
                         </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => openFile(skill.filePath)}
-                          title="Open SKILL.md"
-                        >
-                          <FileText className="size-3" />
-                          <span>Open</span>
-                        </Button>
+                        <TooltipWrapper tooltip="Open SKILL.md" tooltipSide="top">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => openFile(skill.filePath)}
+                          >
+                            <FileText className="size-3" />
+                            <span>Open</span>
+                          </Button>
+                        </TooltipWrapper>
                       </>
                     ) : null}
 
@@ -591,17 +593,18 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
                   </div>
 
                   {connector && !isBuiltin ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      onClick={() => void handleDeleteConnector(plugin)}
-                      title={`Remove ${plugin.name}`}
-                      aria-label={`Remove ${plugin.name}`}
-                      className="text-muted-foreground hover:bg-[var(--oa-danger-soft)] hover:text-destructive"
-                    >
-                      <Trash2 className="size-3.5" />
-                    </Button>
+                    <TooltipWrapper tooltip={`Remove ${plugin.name}`} tooltipSide="top">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        onClick={() => void handleDeleteConnector(plugin)}
+                        aria-label={`Remove ${plugin.name}`}
+                        className="text-muted-foreground hover:bg-[var(--oa-danger-soft)] hover:text-destructive"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </TooltipWrapper>
                   ) : null}
                 </div>
               </div>

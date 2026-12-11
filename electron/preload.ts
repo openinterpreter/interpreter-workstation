@@ -674,6 +674,7 @@ export interface ElectronAPI {
   tabs: {
     onClose: (callback: () => void) => () => void;
     onNew: (callback: () => void) => () => void;
+    onNewPanel: (callback: () => void) => () => void;
     onNext: (callback: () => void) => () => void;
     onPrevious: (callback: () => void) => () => void;
     onGoTo: (callback: (index: number) => void) => () => void;
@@ -1649,6 +1650,11 @@ contextBridge.exposeInMainWorld('electron', {
       const listener = () => callback();
       ipcRenderer.on(IPC_CHANNELS.TAB_NEW, listener);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.TAB_NEW, listener);
+    },
+    onNewPanel: (callback: () => void) => {
+      const listener = () => callback();
+      ipcRenderer.on(IPC_CHANNELS.TAB_NEW_PANEL, listener);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.TAB_NEW_PANEL, listener);
     },
     onNext: (callback: () => void) => {
       const listener = () => callback();

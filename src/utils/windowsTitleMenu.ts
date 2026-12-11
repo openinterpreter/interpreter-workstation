@@ -1,9 +1,11 @@
 import type { ContextMenuItem } from '@/ipc';
+import { WORKSTATION_SHORTCUTS } from '../../shared/shortcuts';
 
 export type WindowsTitleMenu = 'file' | 'edit' | 'view' | 'help';
 
 export type WindowsTitleMenuAction =
-  | 'new-tab'
+  | 'new-session'
+  | 'new-panel-tab'
   | 'open-folder'
   | 'open-settings'
   | 'undo'
@@ -12,8 +14,9 @@ export type WindowsTitleMenuAction =
   | 'copy'
   | 'paste'
   | 'select-all'
-  | 'toggle-explorer'
-  | 'toggle-agent'
+  | 'toggle-sidebar'
+  | 'toggle-panel'
+  | 'toggle-files'
   | 'actual-size'
   | 'zoom-in'
   | 'zoom-out'
@@ -28,10 +31,11 @@ export const WINDOWS_TITLE_MENUS: ReadonlyArray<{ id: WindowsTitleMenu; label: s
 
 const MENU_ITEMS: Record<WindowsTitleMenu, ContextMenuItem[]> = {
   file: [
-    { label: 'New Tab', action: 'new-tab', accelerator: 'Ctrl+T' },
-    { label: 'Open Folder...', action: 'open-folder', accelerator: 'Ctrl+O' },
+    { label: WORKSTATION_SHORTCUTS.newSession.label, action: 'new-session', accelerator: 'Ctrl+N' },
+    { label: WORKSTATION_SHORTCUTS.newPanelTab.label, action: 'new-panel-tab', accelerator: 'Ctrl+T' },
+    { label: WORKSTATION_SHORTCUTS.openFolder.label, action: 'open-folder', accelerator: 'Ctrl+O' },
     { separator: true, label: '', action: '' },
-    { label: 'Settings', action: 'open-settings', accelerator: 'Ctrl+,' },
+    { label: WORKSTATION_SHORTCUTS.openSettings.label, action: 'open-settings', accelerator: 'Ctrl+,' },
   ],
   edit: [
     { label: 'Undo', action: 'undo', accelerator: 'Ctrl+Z' },
@@ -44,12 +48,13 @@ const MENU_ITEMS: Record<WindowsTitleMenu, ContextMenuItem[]> = {
     { label: 'Select All', action: 'select-all', accelerator: 'Ctrl+A' },
   ],
   view: [
-    { label: 'Toggle Explorer', action: 'toggle-explorer', accelerator: 'Ctrl+E' },
-    { label: 'Toggle Agent Sidebar', action: 'toggle-agent', accelerator: 'Ctrl+L' },
+    { label: WORKSTATION_SHORTCUTS.toggleSidebar.label, action: 'toggle-sidebar', accelerator: 'Ctrl+\\' },
+    { label: WORKSTATION_SHORTCUTS.togglePanel.label, action: 'toggle-panel', accelerator: 'Ctrl+L' },
+    { label: WORKSTATION_SHORTCUTS.toggleFiles.label, action: 'toggle-files', accelerator: 'Ctrl+E' },
     { separator: true, label: '', action: '' },
-    { label: 'Actual Size', action: 'actual-size', accelerator: 'Ctrl+0' },
-    { label: 'Zoom In', action: 'zoom-in', accelerator: 'Ctrl++' },
-    { label: 'Zoom Out', action: 'zoom-out', accelerator: 'Ctrl+-' },
+    { label: WORKSTATION_SHORTCUTS.zoomReset.label, action: 'actual-size', accelerator: 'Ctrl+0' },
+    { label: WORKSTATION_SHORTCUTS.zoomIn.label, action: 'zoom-in', accelerator: 'Ctrl+=' },
+    { label: WORKSTATION_SHORTCUTS.zoomOut.label, action: 'zoom-out', accelerator: 'Ctrl+-' },
   ],
   help: [
     { label: 'Learn More', action: 'learn-more' },

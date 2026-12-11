@@ -285,11 +285,20 @@ export function emitTabClose(window: BrowserWindow | null): void {
 
 /**
  * Emit tabs:new event
- * Used by CMD+T menu shortcut to open a new main-area agent tab
+ * Used by CMD+N menu shortcut to start a new session in the main workspace
  */
 export function emitTabNew(window: BrowserWindow | null): void {
   emitToRenderer(window, IPC_CHANNELS.TAB_NEW);
   broadcast('tabs:new', {});
+}
+
+/**
+ * Emit tabs:new-panel event
+ * Used by CMD+T menu shortcut to open a new tab in the workspace panel
+ */
+export function emitTabNewPanel(window: BrowserWindow | null): void {
+  emitToRenderer(window, IPC_CHANNELS.TAB_NEW_PANEL);
+  broadcast('tabs:new-panel', {});
 }
 
 /**
@@ -329,8 +338,17 @@ export function emitQuickOpen(window: BrowserWindow | null): void {
 }
 
 /**
+ * Emit toggle-left-sidebar event
+ * Used by CMD+\ menu shortcut to toggle the left sidebar
+ */
+export function emitToggleLeftSidebar(window: BrowserWindow | null): void {
+  emitToRenderer(window, IPC_CHANNELS.WORKSTATION_TOGGLE_SIDEBAR, { side: 'left' });
+  broadcast('workstation:toggle-sidebar', { side: 'left' });
+}
+
+/**
  * Emit toggle-explorer event
- * Used by CMD+E to toggle the explorer sidebar
+ * Used by CMD+E to toggle the Files view in the workspace panel
  */
 export function emitToggleExplorer(window: BrowserWindow | null): void {
   emitToRenderer(window, IPC_CHANNELS.TOGGLE_EXPLORER);
@@ -339,7 +357,7 @@ export function emitToggleExplorer(window: BrowserWindow | null): void {
 
 /**
  * Emit focus-agent event
- * Used by CMD+L to toggle the agent sidebar and focus the input when opened
+ * Used by CMD+L to toggle the right workspace panel
  */
 export function emitFocusAgent(window: BrowserWindow | null): void {
   emitToRenderer(window, IPC_CHANNELS.FOCUS_AGENT);

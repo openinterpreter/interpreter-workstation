@@ -27,7 +27,9 @@ import {
   type WindowsTitleMenuAction,
 } from '../../utils/windowsTitleMenu';
 import { buildWorkspacePickerMenuItems, getRevealInFileManagerLabel } from '../../utils/workspacePickerMenu';
-import { formatPrimaryShortcut } from '../../utils/platformShortcuts';
+import { formatPrimaryShortcut, formatShortcut } from '../../utils/platformShortcuts';
+import { WORKSTATION_SHORTCUTS } from '../../../shared/shortcuts';
+import { dispatchRightPanelTab } from '../RightPanel';
 import { getDragRegionStyle } from '../../utils/titlebarLayout';
 import { usePendingApprovalsByAgent } from '../../hooks/usePendingApprovalsByAgent';
 import { isMarketingDemoMode } from '../../demo/marketingDemo';
@@ -44,7 +46,7 @@ const WINDOWS_TITLE_MENU_ZOOM_STEP = 0.1;
 
 export function CustomTitleBar() {
   const { t } = useTranslation();
-  const { state, setLeftSidebarTab, toggleLeftSidebar, toggleRightSidebar, setActiveTabRegion, openNewTab, openSettings } = useLayout();
+  const { state, setLeftSidebarTab, setRightSidebarOpen, toggleLeftSidebar, toggleRightSidebar, setActiveTabRegion, openNewTab, openSettings } = useLayout();
   const [workspacePath, setWorkspacePath] = useState<string | null>(null);
   const [workspaceMenuPos, setWorkspaceMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [recentFolders, setRecentFolders] = useState<RecentWorkspaceFolder[]>([]);
@@ -272,8 +274,12 @@ export function CustomTitleBar() {
 
     const selectedAction = action as WindowsTitleMenuAction;
     switch (selectedAction) {
-      case 'new-tab':
+      case 'new-session':
         openNewTab();
+        break;
+      case 'new-panel-tab':
+        setRightSidebarOpen(true);
+        dispatchRightPanelTab('new-tab');
         break;
       case 'open-folder':
         await handleChangeFolder();
@@ -281,11 +287,15 @@ export function CustomTitleBar() {
       case 'open-settings':
         openSettings();
         break;
-      case 'toggle-explorer':
+      case 'toggle-sidebar':
         handleLeftTabClick('explorer');
         break;
-      case 'toggle-agent':
+      case 'toggle-panel':
         handleRightSidebarClick();
+        break;
+      case 'toggle-files':
+        setRightSidebarOpen(true);
+        dispatchRightPanelTab('files');
         break;
       case 'actual-size':
         await setWindowsTitleMenuZoom(DEFAULT_ZOOM_FACTOR);
@@ -313,9 +323,9 @@ export function CustomTitleBar() {
   };
 
   const revealWorkspaceLabel = getRevealInFileManagerLabel(runtimePlatform);
-  const explorerShortcutLabel = formatPrimaryShortcut('K', runtimePlatform);
+  const sidebarShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.toggleSidebar.tokens, runtimePlatform);
   const openFolderShortcutLabel = formatPrimaryShortcut('O', runtimePlatform);
-  const agentShortcutLabel = formatPrimaryShortcut('L', runtimePlatform);
+  const panelShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.togglePanel.tokens, runtimePlatform);
   const workspaceMenuItems = buildWorkspacePickerMenuItems({
     workspacePath,
     recentFolders,
@@ -381,14 +391,14 @@ export function CustomTitleBar() {
             data-testid={EXPLORER_BUTTON_ID}
             tooltip={t('help.sidebar.explorer.openTitle')}
             helpDescription={t('help.sidebar.explorer.description')}
-            shortcut={explorerShortcutLabel}
+            shortcut={sidebarShortcutLabel}
             tooltipSide="right"
           >
             <span className="transition-opacity duration-150 ease-out" style={{ opacity: isCommandHeld ? 0 : 1 }}>
               <PanelLeft />
             </span>
             <KeyboardShortcutHint
-              shortcut="K"
+              shortcut={WORKSTATION_SHORTCUTS.toggleSidebar.hintKey ?? '\\'}
               isCommandHeld={isCommandHeld}
               activatedKey={activatedKey}
               className="absolute inset-0 justify-center text-[10px]"
@@ -429,9 +439,9 @@ export function CustomTitleBar() {
             onClick={handleRightSidebarClick}
             onContextMenu={handleAgentContextMenu}
             data-testid={CHAT_BUTTON_ID}
-            tooltip={rightSidebarOpen ? 'Hide workspace panel' : 'Workspace panel (Files & Browser)'}
-            helpDescription="Toggle the workspace panel (Files, opened documents & Browser)"
-            shortcut={agentShortcutLabel}
+            tooltip={rightSidebarOpen ? t('help.sidebar.panel.closeTitle') : t('help.sidebar.panel.openTitle')}
+            helpDescription={t('help.sidebar.panel.description')}
+            shortcut={panelShortcutLabel}
             tooltipSide="bottom"
             className={cn('relative', shellButtonClassName)}
             data-active={rightSidebarOpen || undefined}
@@ -440,7 +450,7 @@ export function CustomTitleBar() {
               <PanelRight />
             </span>
             <KeyboardShortcutHint
-              shortcut="L"
+              shortcut={WORKSTATION_SHORTCUTS.togglePanel.hintKey ?? 'L'}
               isCommandHeld={isCommandHeld}
               activatedKey={activatedKey}
               className="absolute inset-0 justify-center text-[10px]"
