@@ -7955,7 +7955,14 @@ ${promptBody}
           managedContext: this.overlayTextManagedContext,
         });
         if (textControllerRequest.targetContext) {
-          await this.ensureExecutableContextForTarget(textControllerRequest.targetContext);
+          try {
+            await this.ensureExecutableContextForTarget(textControllerRequest.targetContext);
+          } catch (error) {
+            console.warn(
+              '[InterpreterOverlay] Proceeding without executable target refs for selected scope:',
+              getErrorMessage(error),
+            );
+          }
           textControllerRequest = buildOverlayTextControllerRequest({
             text: action.text,
             serviceContextItems: this.overlayState.contextItems,

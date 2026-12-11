@@ -49,8 +49,13 @@ export async function renameDirectoryWithWindowsRetry(
         throw error;
       }
       if (attempt >= WINDOWS_RENAME_RETRY_BACKOFF_MS.length) {
-        if (!existsSync(targetDir)) {
-          cpSync(sourceDir, targetDir, { recursive: true });
+        if (!readPackageMetadata(targetDir, platform)) {
+          try {
+            rmSync(targetDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup of incomplete target dir before fallback copy.
+          }
+          cpSync(sourceDir, targetDir, { recursive: true, force: true });
           try {
             rmSync(sourceDir, { recursive: true, force: true });
           } catch {
