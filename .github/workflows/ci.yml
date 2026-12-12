@@ -44,6 +44,7 @@ jobs:
       - run: node --test scripts/ci/e2e-diagnostics.test.mjs
       - run: node --test scripts/ci/release-workflow.test.mjs
       - run: node --test scripts/ci/release-platform-mode.test.mjs
+      - run: node --test scripts/ci/verify-oix-package-binding.test.mjs
       - run: node --test scripts/ci/write-macos-outcome.test.mjs
       - run: node --test scripts/ci/wait-for-published-manifest.test.mjs
       - run: node --test scripts/electron-builder/startup-url-dependencies.test.cjs
