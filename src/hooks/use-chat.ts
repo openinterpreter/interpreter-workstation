@@ -1059,14 +1059,36 @@ function removeStandaloneOverlayContextMention(
   return source.replace(mentionPattern, "\n");
 }
 
+const OVERLAY_INTERNAL_CONTINUATION_RE =
+  /^The live Interpreter Overlay session is still attached\b/i;
+
+const OVERLAY_SCAFFOLDING_DETECT_RE =
+  /<(?:user_request|overlay_(?:whole_computer_state|available_tools|working_preferences|context_packet)|fast_path_handoff|target_window_closed)(?:\s[^>]*)?>/i;
+
+export function isInternalOverlayContinuationMessage(text: string): boolean {
+  return OVERLAY_INTERNAL_CONTINUATION_RE.test(text.trim());
+}
+
+function stripOverlayScaffoldingTags(source: string): string {
+  return source
+    .replace(/<(overlay_[a-z0-9_]+)(?:\s[^>]*)?>[\s\S]*?(?:<\/\1>|$)/gi, "")
+    .replace(/<window(?:\s[^>]*)?>[\s\S]*?(?:<\/window>|$)/gi, "")
+    .replace(/<fast_path_handoff(?:\s[^>]*)?>[\s\S]*?(?:<\/fast_path_handoff>|$)/gi, "")
+    .replace(/<target_window_closed(?:\s[^>]*)?>[\s\S]*?(?:<\/target_window_closed>|$)/gi, "")
+    .replace(/<\/?user_request>/gi, "");
+}
+
 function buildOverlayUserMessagePreview(message: string): string | null {
   const userRequest = extractTagBody(message, "user_request");
-  if (!userRequest) {
+  if (!userRequest && !OVERLAY_SCAFFOLDING_DETECT_RE.test(message)) {
     return null;
   }
 
-  const selectedContent = extractTagBody(userRequest, "selected_content");
-  let preview = userRequest.trim();
+  const baseText = userRequest ?? message;
+  const selectedContent = extractTagBody(baseText, "selected_content");
+  let preview = stripOverlayScaffoldingTags(baseText)
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 
   if (selectedContent) {
     const trimmedSelection = selectedContent.trim();
@@ -1077,7 +1099,8 @@ function buildOverlayUserMessagePreview(message: string): string | null {
     preview = removeStandaloneOverlayContextMention(preview, "Selection");
   }
 
-  return preview.trim();
+  const cleaned = preview.replace(/\n{3,}/g, "\n\n").trim();
+  return cleaned || null;
 }
 
 export function buildUserMessagePreview(message: string) {

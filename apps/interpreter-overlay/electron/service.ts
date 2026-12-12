@@ -7959,8 +7959,12 @@ ${promptBody}
         break;
 
       case 'reveal-agent-window':
+        this.revealAgentChat(action.agentId);
+        break;
+
       case 'reveal-sticky-chat':
         this.revealAgentChat(action.agentId);
+        this.clearStickyChat({ fadeMs: 120, detachSession: true });
         break;
 
       case 'stop-agent-window':

@@ -1,5 +1,11 @@
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
-import { hasToolCalls, type ChatMessage, type ToolCallInfo } from "../../hooks/use-chat";
+import {
+  buildUserMessagePreview,
+  hasToolCalls,
+  isInternalOverlayContinuationMessage,
+  type ChatMessage,
+  type ToolCallInfo,
+} from "../../hooks/use-chat";
 import { buildToolCallInfoFromItem } from "./tool-call-info";
 import { userInputToText } from "./user-input-to-text";
 
@@ -21,17 +27,22 @@ function mapToolItem(item: v2.ThreadItem): ToolCallInfo {
   });
 }
 
-function mapThreadItem(item: v2.ThreadItem): MappedItem {
+function mapThreadItem(item: v2.ThreadItem): MappedItem | null {
   switch (item.type) {
-    case "userMessage":
+    case "userMessage": {
+      const rawText = userInputToText(item.content);
+      if (isInternalOverlayContinuationMessage(rawText)) {
+        return null;
+      }
       return {
         role: "user",
         message: {
           id: item.id,
           role: "user",
-          parts: [{ kind: 'text' as const, content: userInputToText(item.content) }],
+          parts: [{ kind: 'text' as const, content: buildUserMessagePreview(rawText) }],
         },
       };
+    }
     case "agentMessage":
       return { kind: "text", text: item.text };
     case "contextCompaction":
@@ -64,6 +75,9 @@ export function mapThreadToChatMessages(thread: v2.Thread): ChatMessage[] {
 
     for (const item of turn.items) {
       const mapped = mapThreadItem(item);
+      if (!mapped) {
+        continue;
+      }
 
       if ("role" in mapped && mapped.role === "user") {
         if (currentAssistant) {
