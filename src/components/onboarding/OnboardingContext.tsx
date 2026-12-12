@@ -233,6 +233,16 @@ export function OnboardingProvider({
         return previousConfig;
       }
 
+      if (
+        previousConfig &&
+        previousConfig.step === config.step &&
+        previousConfig.continueLabel === config.continueLabel &&
+        previousConfig.continueDisabled === config.continueDisabled &&
+        previousConfig.continueLoading === config.continueLoading
+      ) {
+        return previousConfig;
+      }
+
       return config;
     });
   }, [currentStep]);

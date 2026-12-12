@@ -20,7 +20,7 @@ import { ProfilesSectionContent } from "./settings/ProfilesSection";
 import { InboxSectionContent } from "./settings/InboxSection";
 import { StyleSectionContent } from "./settings/StyleSection";
 import { TelemetrySectionContent } from "./settings/TelemetrySection";
-import { SettingsPane, SettingsSection } from "./settings/SettingsSection";
+import { SettingsPane, SettingsRow, SettingsSection } from "./settings/SettingsSection";
 import { NativeToolsSection } from "./settings/NativeToolsSection";
 import { EditorSectionContent } from './settings/EditorSection';
 import { LanguageSectionContent } from './settings/LanguageSection';
@@ -29,6 +29,7 @@ import { SoundsSectionContent } from './settings/SoundsSection';
 import { SpeechToTextSectionContent, VoiceModesOverviewCard } from './settings/SpeechToTextSection';
 import { McpSettingsSectionContent } from './settings/McpSettingsSection';
 import { Button } from './ui/button';
+import { openFeedbackPopover } from '../utils/feedback';
 import { buildVerticalEdgeMask } from './ui/ProgressiveBlurOverlay';
 import { AppBehaviorSectionContent } from './settings/AppBehaviorSection';
 import { ExperienceSectionContent } from './settings/ExperienceSection';
@@ -425,6 +426,26 @@ export function GlobalSettings({
                       <div data-settings-section="telemetry">
                         <TelemetrySectionContent />
                       </div>
+                    </SettingsSection>
+
+                    <SettingsSection
+                      title={t("settings.general.feedbackSection", "Feedback")}
+                      sectionId="feedback"
+                    >
+                      <SettingsRow
+                        label={t("settings.general.sendFeedbackLabel", "Send Feedback")}
+                        description={t("settings.general.sendFeedbackDescription", "Share bug reports or feature ideas with our team anytime.")}
+                      >
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          data-testid="settings-send-feedback-button"
+                          onClick={() => openFeedbackPopover()}
+                        >
+                          {t("settings.general.sendFeedback", "Send Feedback")}
+                        </Button>
+                      </SettingsRow>
                     </SettingsSection>
 
                     <SettingsSection

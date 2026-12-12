@@ -8,6 +8,7 @@
 import * as providerStore from '../services/providerStore';
 import type { v2 } from './codex-generated-types/index';
 import { openRouterModelCatalog } from '../utils/openRouterModelCatalog';
+import { getLatestModelsForProvider } from '../utils/liveModelRegistry';
 import type {
   Provider,
   OAuthStatus,
@@ -601,6 +602,27 @@ export async function listInterpreterModels(
     models.push(mapped);
   }
 
+  return { models };
+}
+
+/**
+ * Curated list of latest tool-capable models for a provider, preferring OIX
+ * models enriched with live models.dev freshness and falling back cleanly when
+ * OIX does not yet expose that provider or returns an empty list.
+ */
+export async function listLatestOnboardingModels(
+  providerId: string,
+  limit = 4,
+): Promise<{ models: SupportedOpenAIOAuthModel[] }> {
+  let oixModels: SupportedOpenAIOAuthModel[] = [];
+  try {
+    const result = await listInterpreterModels(providerId);
+    oixModels = result.models;
+  } catch {
+    oixModels = [];
+  }
+
+  const models = await getLatestModelsForProvider(providerId, oixModels, { limit });
   return { models };
 }
 
@@ -1298,6 +1320,7 @@ export function getEnvApiKeys(): EnvApiKeysResult {
   const openrouterKey = process.env.OPENROUTER_API_KEY;
   const groqKey = process.env.GROQ_API_KEY;
   const deepseekKey = process.env.DEEPSEEK_API_KEY;
+  const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
 
   return {
     openai: {
@@ -1320,6 +1343,10 @@ export function getEnvApiKeys(): EnvApiKeysResult {
       found: !!deepseekKey && deepseekKey.length > 0,
       masked: deepseekKey ? maskApiKey(deepseekKey) : undefined,
     },
+    gemini: {
+      found: !!geminiKey && geminiKey.length > 0,
+      masked: geminiKey ? maskApiKey(geminiKey) : undefined,
+    },
   };
 }
 
@@ -1327,7 +1354,7 @@ export function getEnvApiKeys(): EnvApiKeysResult {
  * Get an API key from environment by type
  * Returns the full key (for use when creating profiles)
  */
-export function getEnvApiKey(type: EnvApiKeyType): string | null {
+export function getEnvApiKey(type: EnvApiKeyType | 'gemini'): string | null {
   switch (type) {
     case 'openai':
       return process.env.OPENAI_API_KEY || null;
@@ -1339,6 +1366,8 @@ export function getEnvApiKey(type: EnvApiKeyType): string | null {
       return process.env.GROQ_API_KEY || null;
     case 'deepseek':
       return process.env.DEEPSEEK_API_KEY || null;
+    case 'gemini':
+      return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null;
     default:
       return null;
   }
