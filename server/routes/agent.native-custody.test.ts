@@ -1,13 +1,15 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import express, { type Response } from 'express';
 import request from 'supertest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { getCodexService, NativeCustodyPhaseError, ThreadNotFoundError,
   NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS,
   NATIVE_CUSTODY_GLOBAL_OPERATOR_DEADLINE_MS } from '../../src/lib/codex/service';
-import { NativeSubmissionJournal, nativeSubmissionJournal } from '../utils/nativeSubmissionJournal';
+import { NativeSubmissionJournal, nativeSubmissionJournal, SubmissionClaimUnavailable,
+  type SubmissionClaimStage } from '../utils/nativeSubmissionJournal';
 import { THREAD_INPUT_SOURCE, WakeSources, type WakeEvent, type WakeNative }
   from '../utils/wakeSources';
 import { useWakeSourcesForTest, wakeNative } from '../utils/wakeSourcesRuntime';
@@ -559,7 +561,7 @@ describe('native custody diagnostic authentication', () => {
   test('existing chat streams take one durable claim for concurrent exact inputs without conflating threads', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'stream-submission-race-'));
     const begin = nativeSubmissionJournal.begin;
-    const journalFailures: { code: string; syscall: string }[] = [];
+    const journalFailures: { stage: SubmissionClaimStage | 'unknown'; code: string; syscall: string }[] = [];
     const diagnosticToken = (value: unknown, pattern: RegExp) =>
       typeof value === 'string' && pattern.test(value) ? value : 'unknown';
     try {
@@ -572,6 +574,7 @@ describe('native custody diagnostic authentication', () => {
           // The response intentionally hides filesystem errors. Record only
           // bounded errno/syscall tokens in the fixture, never paths or messages.
           journalFailures.push({
+            stage: failure instanceof SubmissionClaimUnavailable ? failure.stage : 'unknown',
             code: diagnosticToken(error?.code, /^[A-Z][A-Z0-9_]{0,31}$/),
             syscall: diagnosticToken(error?.syscall, /^[a-z][a-z0-9_]{0,31}$/),
           });
@@ -664,12 +667,31 @@ describe('native custody diagnostic authentication', () => {
       expect(repeat.body).toEqual({ code: 'submission_already_recorded' });
       expect(calls).toEqual([[id, clientId]]);
 
-      nativeSubmissionJournal.begin = async () => { throw new Error('private test path'); };
-      const failure = await request(app).post('/api/agent/chat/stream')
-        .send({ ...body, clientUserMessageId: 'stream_reopen_2' });
+      const directory = path.join(root, 'native-submission-receipts');
+      const actualOpen = fs.open;
+      const failDirectoryOpen = spyOn(fs, 'open').mockImplementation(async (filename, flags, mode) => {
+        if (filename === directory) {
+          throw Object.assign(new Error('private test path'), { code: 'ENOENT', syscall: 'open' });
+        }
+        return actualOpen(filename, flags, mode);
+      });
+      const uncertainBody = { ...body, clientUserMessageId: 'stream_reopen_2' };
+      const failure = await (async () => {
+        try { return await request(app).post('/api/agent/chat/stream').send(uncertainBody); }
+        finally { failDirectoryOpen.mockRestore(); }
+      })();
       expect(failure.status).toBe(503);
       expect(failure.headers['cache-control']).toBe('no-store');
       expect(failure.body).toEqual({ code: 'submission_receipt_unavailable' });
+      expect(failure.headers['content-type']).toContain('application/json');
+      const afterFailure = new NativeSubmissionJournal(root);
+      expect(await afterFailure.lookup(id, uncertainBody.clientUserMessageId))
+        .toMatchObject({ phase: 'received', turnId: null });
+      nativeSubmissionJournal.begin = (threadId, inputId) => afterFailure.begin(threadId, inputId);
+      const duplicate = await request(app).post('/api/agent/chat/stream').send(uncertainBody);
+      expect(duplicate.status).toBe(409);
+      expect(duplicate.headers['cache-control']).toBe('no-store');
+      expect(duplicate.body).toEqual({ code: 'submission_already_recorded' });
     } finally {
       nativeSubmissionJournal.begin = begin;
       await rm(root, { recursive: true, force: true });

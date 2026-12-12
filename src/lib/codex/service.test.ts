@@ -881,13 +881,39 @@ describe('native custody metadata', () => {
     client.threadLoadedList = () => new Promise((resolve) => { finish = resolve; });
     let listed = 0;
     client.threadList = async () => { listed++; throw new Error('must not list after timeout'); };
-    await assert.rejects(new CodexService(client).readGlobalNativeCustody(5,
-      (phase, status) => phases.push(`${phase}:${status}`)),
-      { phase: 'loaded_list', category: 'deadline' });
-    assert.equal(listed, 0);
-    finish?.({ data: [], nextCursor: null });
-    await new Promise(resolve => setTimeout(resolve, 0));
-    assert.deepEqual(phases, ['loaded_list:started', 'loaded_list:late_completed']);
+    // Exercise the timer after an RPC starts, not the separate pre-dispatch
+    // deadline branch if a loaded test host stalls before calling the fake.
+    const clock = spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const read = new CodexService(client).readGlobalNativeCustody(5,
+        (phase, status) => phases.push(`${phase}:${status}`));
+      await assert.rejects(read, { phase: 'loaded_list', category: 'deadline' });
+      assert.ok(finish, 'expected one outstanding loaded-list request');
+      finish({ data: [], nextCursor: null });
+      await Promise.resolve();
+      assert.equal(listed, 0);
+      assert.deepEqual(phases, ['loaded_list:started', 'loaded_list:late_completed']);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test('does not dispatch the first global native leg after a pre-dispatch deadline', async () => {
+    const client = createFakeClient({}).client;
+    const phases: string[] = [];
+    client.threadLoadedList = async () => assert.fail('must not dispatch after timeout');
+    client.threadList = async () => assert.fail('must not read the next inventory leg');
+    let now = 0;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      await assert.rejects(new CodexService(client).readGlobalNativeCustody(5, (phase, status) => {
+        phases.push(`${phase}:${status}`);
+        now = 5;
+      }), { phase: 'loaded_list', category: 'deadline' });
+      assert.deepEqual(phases, ['loaded_list:started']);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test('bounds global queue read after exact inventory and preserves late failure category', async () => {

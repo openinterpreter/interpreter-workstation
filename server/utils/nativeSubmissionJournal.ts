@@ -43,9 +43,28 @@ type Entry = { requestId: string; threadId: string; clientUserMessageId: string;
 const THREAD_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const MAX_RECEIPT_BYTES = 16_384;
 
+export type SubmissionClaimStage = 'directory_create' | 'receipt_open' |
+  'receipt_write' | 'receipt_sync' | 'directory_open' | 'directory_sync' | 'directory_close' | 'receipt_close';
+
+/** A diagnostic boundary only. No path, raw message or filesystem cause
+ * crosses it; neither a failed sync nor a failed close authorizes admission. */
+export class SubmissionClaimUnavailable extends Error {
+  readonly code: string;
+  readonly syscall: string;
+
+  constructor(readonly stage: SubmissionClaimStage, error: unknown) {
+    super('Native submission claim unavailable');
+    const errno = error as NodeJS.ErrnoException | null | undefined;
+    this.code = typeof errno?.code === 'string' && /^[A-Z][A-Z0-9_]{0,31}$/.test(errno.code)
+      ? errno.code : 'unknown';
+    this.syscall = typeof errno?.syscall === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(errno.syscall)
+      ? errno.syscall : 'unknown';
+  }
+}
+
 /** An immutable, exclusive per-ID claim and bounded event tail. Two servers
  * cannot claim the same native ID; uncertain claims are never recycled.
- * Only disk exhaustion denies a new ID, before native admission. */
+ * An unavailable claim denies admission before any native work. */
 export class NativeSubmissionJournal {
   private readonly directory: string;
   constructor(root = getInterpreterAppDataDir()) {
@@ -118,23 +137,44 @@ export class NativeSubmissionJournal {
     sender?: SubmissionSender) {
     if (sender !== undefined && !parseSubmissionSender(sender)) throw new Error('Invalid submission sender');
     const filename = this.filename(threadId, clientUserMessageId);
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    let stage: SubmissionClaimStage = 'directory_create';
     let file;
-    try { file = await open(filename,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null;
-      throw error;
-    }
-    const entry: Entry = { requestId: randomUUID(), threadId, clientUserMessageId,
-      phase: 'received', turnId: null, at: new Date().toISOString(), ...(sender && { sender }) };
     try {
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      stage = 'receipt_open';
+      try {
+        file = await open(filename,
+          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code === 'EEXIST') return null;
+        throw error;
+      }
+      const entry: Entry = { requestId: randomUUID(), threadId, clientUserMessageId,
+        phase: 'received', turnId: null, at: new Date().toISOString(), ...(sender && { sender }) };
+      stage = 'receipt_write';
       await file.writeFile(`${JSON.stringify(entry)}\n`);
+      stage = 'receipt_sync';
       await file.sync();
+      stage = 'directory_open';
       const directory = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY);
-      try { await directory.sync(); } finally { await directory.close(); }
-    } finally { await file.close(); }
-    return entry;
+      try {
+        stage = 'directory_sync';
+        await directory.sync();
+      } catch (error) {
+        await directory.close().catch(() => {});
+        throw error;
+      }
+      stage = 'directory_close';
+      await directory.close();
+      stage = 'receipt_close';
+      const completed = file;
+      file = undefined;
+      await completed.close();
+      return entry;
+    } catch (error) {
+      await file?.close().catch(() => {});
+      throw new SubmissionClaimUnavailable(stage, error);
+    }
   }
 
   async advance(entry: Entry, phase: Exclude<SubmissionPhase, 'received'>, turnId: string | null,

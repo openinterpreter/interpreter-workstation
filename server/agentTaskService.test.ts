@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, test } from 'bun:test';
+import { afterEach, beforeEach, describe, spyOn, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -193,7 +193,7 @@ describe('already-bound native caller policy repair', () => {
 });
 import { listNativeCallerScopesForThread, persistNativeCallerBinding } from './utils/persistedCallerBinding';
 import { agentTabManager } from './agentTabManager';
-import { ColdCallerResumeUnconfirmed, getCodexService, type CodexService } from '../src/lib/codex/service';
+import { ColdCallerResumeUnconfirmed, getCodexClient, getCodexService, type CodexService } from '../src/lib/codex/service';
 import { resolveAgentInterpreterCliTransport } from './utils/codexRuntime';
 import {
   buildInterpreterCliServerConnection,
@@ -449,9 +449,25 @@ describe('resumeAgentTaskThread shell environment', () => {
   });
 });
 
+const coldBindGeneration = 7;
+
+function stubConnectedUnloadedThread() {
+  const client = getCodexClient();
+  const generation = spyOn(client, 'connectedRuntimeGeneration').mockReturnValue(coldBindGeneration);
+  const loaded = spyOn(client, 'threadLoadedList').mockImplementation(async (params, expectedGeneration) => {
+    assert.equal(expectedGeneration, coldBindGeneration);
+    assert.equal(params?.cursor, null);
+    return { data: [], nextCursor: null };
+  });
+  return () => {
+    loaded.mockRestore();
+    generation.mockRestore();
+  };
+}
+
 function coldResumeBoundary(service: CodexService) {
   return service as unknown as { resumeAdmittedThread(
-    options: Parameters<CodexService['resumeThread']>[0], beforeDispatch?: () => void,
+    options: Parameters<CodexService['resumeThread']>[0], beforeDispatch?: () => void, generation?: number,
   ): Promise<string> };
 }
 
@@ -477,7 +493,9 @@ describe('coldBindAgentTaskThread caller carrier', () => {
     service.readGlobalNativeCustody = (async () => {
       throw new Error('Unrelated native queues must not be inspected');
     }) as never;
-    boundary.resumeAdmittedThread = async (options, beforeDispatch) => {
+    const restoreConnection = stubConnectedUnloadedThread();
+    boundary.resumeAdmittedThread = async (options, beforeDispatch, generation) => {
+      assert.equal(generation, coldBindGeneration);
       beforeDispatch?.();
       resumes.push(options);
       return options.threadId;
@@ -485,6 +503,7 @@ describe('coldBindAgentTaskThread caller carrier', () => {
     try {
       await coldBindAgentTaskThread({ threadId, workspace });
     } finally {
+      restoreConnection();
       boundary.resumeAdmittedThread = originalResume;
       Object.assign(service, original);
     }
@@ -524,7 +543,9 @@ describe('coldBindAgentTaskThread caller carrier', () => {
     let loseReply = false;
     let arrivingAgent: string | undefined;
     const unrelatedAgent = 'cold-bind-unrelated-agent';
-    boundary.resumeAdmittedThread = async (_options, beforeDispatch) => {
+    const restoreConnection = stubConnectedUnloadedThread();
+    boundary.resumeAdmittedThread = async (_options, beforeDispatch, generation) => {
+      assert.equal(generation, coldBindGeneration);
       resumed++;
       if (!messageQueueStore.hasQueue(unrelatedAgent)) messageQueueStore.add(unrelatedAgent, 'unrelated input');
       if (arrivingAgent) {
@@ -570,6 +591,7 @@ describe('coldBindAgentTaskThread caller carrier', () => {
       assert.equal(messageQueueStore.peek(unrelatedAgent), 'unrelated input');
       assert.equal(agentTabManager.getBindingForThread(threadId)?.callerToken, retained.callerToken);
     } finally {
+      restoreConnection();
       messageQueueStore.clear('original-agent');
       messageQueueStore.clear(unrelatedAgent);
       boundary.resumeAdmittedThread = originalResume;
@@ -728,7 +750,9 @@ describe('unloaded thread carrier keeps the prior caller scope', () => {
     service.readNativeCustody = (async () => ({ status: 'notLoaded', queuedSubmissionCount: 0 })) as never;
     service.readGlobalNativeCustody = (async () => ({ queuedSubmissionCount: 0, loadedThreadIds: [],
       threads: [{ threadId }] })) as never;
-    boundary.resumeAdmittedThread = async (options, beforeDispatch) => {
+    const restoreConnection = stubConnectedUnloadedThread();
+    boundary.resumeAdmittedThread = async (options, beforeDispatch, generation) => {
+      assert.equal(generation, coldBindGeneration);
       beforeDispatch?.();
       return options.threadId;
     };
@@ -736,6 +760,7 @@ describe('unloaded thread carrier keeps the prior caller scope', () => {
       const result = await coldBindAgentTaskThread({ threadId, workspace });
       assert.equal(result.revokedPriorBindings, 1);
     } finally {
+      restoreConnection();
       boundary.resumeAdmittedThread = originalResume;
       Object.assign(service, original);
     }

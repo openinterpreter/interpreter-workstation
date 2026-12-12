@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import * as fs from 'node:fs/promises';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
@@ -13,6 +14,41 @@ describe('forward native submission journal', () => {
     expect(submissionTerminalPhase(false, false)).toBe('terminal_no_turn');
     expect(submissionTerminalPhase(false, true)).toBe('terminal_failure');
     expect(submissionTerminalPhase(true, true)).toBe('terminal_success');
+  });
+  test('distinguishes the same open error before exclusive claim and during directory durability', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'native-receipt-open-'));
+    const directory = path.join(root, 'native-submission-receipts');
+    const actualOpen = fs.open;
+    let fail: 'receipt' | 'directory' | null = 'receipt';
+    const open = spyOn(fs, 'open').mockImplementation(async (filename, flags, mode) => {
+      if ((fail === 'receipt' && typeof filename === 'string' && filename.endsWith('.jsonl')) ||
+          (fail === 'directory' && filename === directory)) {
+        throw Object.assign(new Error('PRIVATE filesystem message'),
+          { code: 'ENOENT', syscall: 'open', path: filename });
+      }
+      return actualOpen(filename, flags, mode);
+    });
+    try {
+      const begin = (id: string) => new NativeSubmissionJournal(root).begin(thread, id);
+      const check = async (id: string, stage: string) => {
+        const error = await begin(id).catch(error => error);
+        expect(error).toMatchObject({ stage, code: 'ENOENT', syscall: 'open',
+          message: 'Native submission claim unavailable' });
+        expect(error).not.toHaveProperty('path');
+        expect(error).not.toHaveProperty('cause');
+      };
+      await check('failed_receipt_open', 'receipt_open');
+      expect(await readdir(directory)).toEqual([]);
+      fail = 'directory';
+      await check('uncertain_directory_open', 'directory_open');
+      expect(await readdir(directory)).toHaveLength(1);
+      fail = null;
+      expect(await begin('uncertain_directory_open')).toBeNull();
+      expect((await begin('independent_input'))?.phase).toBe('received');
+    } finally {
+      open.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
   });
   test('records before acknowledgement, survives restart, rejects concurrent and restarted duplicates', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'native-receipt-'));
