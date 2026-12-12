@@ -1,18 +1,14 @@
 import { approvalManager } from '../approvalManager';
 import { broadcastEvent } from '../handlers/broadcast';
 import { IPC_CHANNELS } from '../../electron/ipc/registry';
-import {
-  getRunningAgentCount,
-  stopAllRunningAgents,
-} from './runningAgentRegistry';
-
-const RUNTIME_RESTART_CLIENT_STOP_GRACE_MS = 500;
+import { getRunningAgentCount } from './runningAgentRegistry';
 
 export type InterpreterRuntimeRestartOutcome = {
   restartRequested: boolean;
   restartPerformed: boolean;
   restartDeclined: boolean;
   stoppedAgentCount?: number;
+  restartBlockReason?: 'active_work' | 'native_custody_unavailable';
 };
 
 export async function requestInterpreterRuntimeRestart(params: {
@@ -31,7 +27,7 @@ export async function requestInterpreterRuntimeRestart(params: {
       ...params.context,
       message: params.message,
       runtimeRestart: true,
-      runtimeRestartNotice: 'Restarting stops running conversations for every agent.',
+      runtimeRestartNotice: 'Restart requires safe native custody and will not stop active conversations.',
     },
     params.timeoutMs ?? 30000,
     params.toolCallId,
@@ -46,29 +42,23 @@ export async function requestInterpreterRuntimeRestart(params: {
     };
   }
 
-  const runningAgentCount = getRunningAgentCount();
-  broadcastEvent(IPC_CHANNELS.RUNTIME_RESTARTING, {
-    requestedAt: Date.now(),
-    runningAgentCount,
-  });
-
-  if (runningAgentCount > 0) {
-    await new Promise((resolve) => setTimeout(resolve, RUNTIME_RESTART_CLIENT_STOP_GRACE_MS));
+  const { tryRestartCodexRuntimeWithoutNativeCustody } = await import('../../src/lib/codex/service');
+  // Check after the approval and import, with no async boundary before reset.
+  const restartBlockReason = getRunningAgentCount() > 0 ? 'active_work'
+    : tryRestartCodexRuntimeWithoutNativeCustody() ? undefined : 'native_custody_unavailable';
+  if (restartBlockReason) {
+    return { restartRequested: true, restartPerformed: false, restartDeclined: false, restartBlockReason };
   }
 
-  const stoppedAgentIds = await stopAllRunningAgents();
-
-  const { restartCodexRuntime } = await import('../../src/lib/codex/service');
-  restartCodexRuntime();
   broadcastEvent(IPC_CHANNELS.RUNTIME_RESTARTED, {
     restartedAt: Date.now(),
-    stoppedAgentCount: stoppedAgentIds.length,
+    stoppedAgentCount: 0,
   });
 
   return {
     restartRequested: true,
     restartPerformed: true,
     restartDeclined: false,
-    stoppedAgentCount: stoppedAgentIds.length,
+    stoppedAgentCount: 0,
   };
 }

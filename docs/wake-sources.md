@@ -66,7 +66,7 @@ For an approved external producer on the same host, configure `WORKSTATION_WAKE_
 
 The producer-neutral mapping is: keep one durable `threadId`; give each upstream input one stable `sourceId`/`eventId` pair; persist or retry that *same* pair until its receipt is `admitted`. A timer, peer or other trusted adapter uses this same route, not a foreground model turn, another agent, or a separate queue consumer. The dispatcher serializes events on that thread, steers the existing active turn using its expected turn ID, and resumes/starts on that same thread when idle. An ambiguous native offer is **not** sent again merely because a connection timed out; it is offered again only on positive native proof that it did not land (see [Unconfirmed offers](#unconfirmed-offers)), or explicitly held under the documented operator procedure. Upstream provider delivery and agent completion require separate receipts. This is a local authenticated host contract, not permission to expose an arbitrary remote sender or provider body directly to the agent.
 
-The interactive `/api/agent/chat/steer` path also accepts an optional bounded `clientUserMessageId`, passed unchanged to native `turn/steer` with the expected turn ID. That direct response only identifies a turn; unlike the wake-event route, it does **not** persist an event before admission or implement external-source retry/ordering. Use the durable event route for infrastructure input. Native command execution is distinct from steer: an agent's supported supervised/background command must retain its process/session ID and eventual output/exit, while another event steers the turn; do not restart or duplicate the command to accept a new input. A unit fixture exercises two inputs during an unfinished command, but installed long-command and post-restart native process acceptance remain separate release checks.
+The interactive `/api/agent/chat/steer` path requires a bounded `clientUserMessageId` (1–160 ASCII letters, digits, underscores or hyphens). Workstation reserves that exact input ID before passing it unchanged to native `turn/steer` with the expected turn ID. A reservation is not admission, and the direct response only identifies a turn. This is not an external-source queue or retry/ordering contract; use the durable event route for infrastructure input. Native command execution is distinct from steer: an agent's supported supervised/background command must retain its process/session ID and eventual output/exit, while another event steers the turn; do not restart or duplicate the command to accept a new input. A unit fixture exercises two inputs during an unfinished command, but installed long-command and post-restart native process acceptance remain separate release checks.
 
 ## Common native input path
 
@@ -78,9 +78,12 @@ active turn uses `turn/steer` with its expected turn ID. A failed resume does
 not substitute a new conversation. Each producer retains its own authentication
 and permissions: this common native path does not make an external sender a
 desktop tool caller or grant access to a different thread. The interactive
-`/api/agent/chat/stream` endpoint may accept a bounded
-`clientUserMessageId` supplied by a caller that already persists that identity;
-the durable wake route derives and stores one from its thread/source/event ID.
+`/api/agent/chat/stream` endpoint requires a `clientUserMessageId` when
+targeting an existing thread (1–160 ASCII letters, digits, underscores or
+hyphens). Generate and retain it before submitting so that a missing response
+can be reconciled against the same input; do not generate a replacement ID
+just because the response was lost. The ID is optional for a fresh chat. The
+durable wake route derives and stores its ID from the thread/source/event ID.
 An RPC turn ID alone is not a durable input receipt. Inspect native history for
 the exact client ID or marker before acknowledging an external source; an
 ambiguous offered input stays in order until it is reconciled, proven absent

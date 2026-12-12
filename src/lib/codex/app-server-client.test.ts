@@ -2010,6 +2010,230 @@ describe("CodexAppServerClient", () => {
     assert.equal(threadId, "thr_existing");
   });
 
+  test("resumeThread rejects a wrong thread receipt without updating either workspace profile", async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null, async () => ({
+      sandboxMode: "read-only",
+      readAccessMode: "full-system",
+      networkAccess: false,
+      macosTempAccess: false,
+      macosScreenshotAccess: false,
+    }));
+    const scoped = client["workspaceScopedThreads"];
+    scoped.add("thr_requested");
+    scoped.add("thr_unrelated");
+    const error = assert.rejects(client.resumeThread("thr_requested"), /Existing thread identity changed/);
+
+    await waitFor(() => transport.sent.length >= 1);
+    completeInitHandshake(transport);
+    await waitFor(() => transport.sent.length >= 3);
+    const request = assertSentRequest(transport, 2, CLIENT_METHOD.threadResume);
+    assert.equal(request.params.threadId, "thr_requested");
+    transport.respond(request, makeThreadResumeResponse("thr_unrelated"));
+
+    await error;
+    assert.deepEqual([...scoped], ["thr_requested", "thr_unrelated"]);
+    assert.equal(transport.sent.length, 3); // initialize, initialized, one resume
+  });
+
+  test("cold caller silent mutation receipts time out and ignore late replies", async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null, async () => ({
+      sandboxMode: "read-only", readAccessMode: "full-system", networkAccess: false,
+      macosTempAccess: false, macosScreenshotAccess: false,
+    }), { nativeCustodyReceiptTimeoutMs: 75 });
+    const initial = client.ensureConnected();
+    await waitFor(() => transport.sent.length === 1);
+    completeInitHandshake(transport);
+    await initial;
+    const generation = client.connectedRuntimeGeneration();
+    assert.notEqual(generation, undefined);
+    const scoped = client["workspaceScopedThreads"];
+    scoped.add("thr_requested");
+    let dispatches = 0;
+    const markDispatch = () => { dispatches += 1; };
+
+    await assert.rejects(client.threadUnsubscribe({ threadId: "thr_requested" }, generation!,
+      markDispatch), /Request timeout/);
+    const unsubscribe = assertSentRequest(transport, 2, CLIENT_METHOD.threadUnsubscribe);
+    transport.respond(unsubscribe, { status: "unsubscribed" });
+    assert.equal(dispatches, 1);
+    assert.equal(transport.sent.length, 3);
+
+    // Independent resume control; an uncertain unsubscribe would not flow here
+    // in the service. Neither late reply can settle the original request.
+    await assert.rejects(client.resumeThread("thr_requested", null, null, null, null, null, null, undefined,
+      { generation: generation!, beforeDispatch: markDispatch }), /Request timeout/);
+    const resume = assertSentRequest(transport, 3, CLIENT_METHOD.threadResume);
+    transport.respond(resume, makeThreadResumeResponse("thr_requested"));
+    assert.equal(dispatches, 2);
+    assert.equal(transport.sent.length, 4);
+    assert.equal(client.connectedRuntimeGeneration(), generation);
+    assert.deepEqual([...scoped], ["thr_requested"]);
+  });
+
+  test("pinned latest-turn preflight retires a silent read without reconnecting", async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null, undefined,
+      { nativeCustodyReceiptTimeoutMs: 100 });
+    const initial = client.ensureConnected();
+    await waitFor(() => transport.sent.length === 1);
+    completeInitHandshake(transport);
+    await initial;
+    const generation = client.connectedRuntimeGeneration()!;
+    const params = { threadId: "thr_requested", limit: 1, sortDirection: "desc", itemsView: "full" } as const;
+
+    await assert.rejects(client.threadTurnsList(params, generation), /Request timeout/);
+    const original = assertSentRequest(transport, 2, CLIENT_METHOD.threadTurnsList);
+    assert.deepEqual(original.params, params);
+    assert.equal(transport.sent.length, 3); // handshake and one observation, no implicit retry
+
+    // A new explicit observation gets its own correlation. A late response to
+    // the retired read cannot impersonate the new observation.
+    const later = client.threadTurnsList(params, generation);
+    const fresh = assertSentRequest(transport, 3, CLIENT_METHOD.threadTurnsList);
+    assert.notEqual(fresh.id, original.id);
+    transport.respond(original, { data: [], nextCursor: "stale" });
+    const response = { data: [], nextCursor: null };
+    transport.respond(fresh, response);
+    assert.deepEqual(await later, response);
+    assert.equal(client.connectedRuntimeGeneration(), generation);
+    assert.equal(transport.sent.length, 4);
+  });
+
+  test("pinned custody rejects an old loaded-list page and does not send the next one", async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null);
+    const initial = client.ensureConnected();
+    await waitFor(() => transport.sent.length === 1);
+    completeInitHandshake(transport);
+    await initial;
+    const generation = client.connectedRuntimeGeneration();
+    assert.notEqual(generation, undefined);
+
+    const pending = assert.rejects(client.threadLoadedList({ limit: 100 }, generation), /custody connection changed/);
+    const page = assertSentRequest(transport, 2, CLIENT_METHOD.threadLoadedList);
+    transport.respond(page, { data: [], nextCursor: 'next' });
+    client.shutdown();
+    await pending;
+    await assert.rejects(client.threadLoadedList({ cursor: 'next', limit: 100 }, generation), /custody connection changed/);
+    assert.equal(transport.sent.length, 3); // one handshake, one read, no reconnect
+  });
+
+  test("cold resume never sends to a replacement connection after access preparation starts", async () => {
+    const transport = new FakeTransport();
+    let releaseAccess!: () => void;
+    const pendingAccess = new Promise<void>(resolve => { releaseAccess = resolve; });
+    const client = new CodexAppServerClient(transport, null, async () => {
+      await pendingAccess;
+      return { sandboxMode: "read-only", readAccessMode: "full-system", networkAccess: false,
+        macosTempAccess: false, macosScreenshotAccess: false };
+    });
+    const initial = client.ensureConnected();
+    await waitFor(() => transport.sent.length === 1);
+    completeInitHandshake(transport);
+    await initial;
+    const generation = client.connectedRuntimeGeneration();
+    assert.notEqual(generation, undefined);
+    let dispatches = 0;
+    const refused = assert.rejects(client.resumeThread("thr_requested",
+      null, null, null, null, null, null, undefined,
+      { generation: generation!, beforeDispatch: () => { dispatches++; } }), /original native connection/);
+
+    client.shutdown();
+    const reconnect = client.ensureConnected();
+    await waitFor(() => transport.sent.length === 3);
+    transport.respond(assertSentRequest(transport, 2, CLIENT_METHOD.initialize), { userAgent: "codex-test" });
+    await reconnect;
+    releaseAccess();
+    await refused;
+    assert.equal(dispatches, 0);
+    assert.equal(transport.sent.length, 4); // two handshakes, no resume
+    const current = client.connectedRuntimeGeneration();
+    assert.notEqual(current, generation);
+
+    const accepted = client.resumeThread("thr_requested", null, null, null, null, null, null, undefined,
+      { generation: current!, beforeDispatch: () => { dispatches++; } });
+    await waitFor(() => transport.sent.length === 5);
+    transport.respond(assertSentRequest(transport, 4, CLIENT_METHOD.threadResume), makeThreadResumeResponse("thr_requested"));
+    assert.equal(await accepted, "thr_requested");
+    assert.equal(dispatches, 1);
+  });
+
+  test("existing-thread turn start never sends to a replacement connection after access preparation starts", async () => {
+    const transport = new FakeTransport();
+    let enteredAccess!: () => void;
+    let releaseAccess!: () => void;
+    const entered = new Promise<void>(resolve => { enteredAccess = resolve; });
+    const pendingAccess = new Promise<void>(resolve => { releaseAccess = resolve; });
+    const client = new CodexAppServerClient(transport, null, async () => {
+      enteredAccess();
+      await pendingAccess;
+      return { sandboxMode: "read-only", readAccessMode: "full-system", networkAccess: false,
+        macosTempAccess: false, macosScreenshotAccess: false };
+    });
+    const initial = client.ensureConnected();
+    await waitFor(() => transport.sent.length === 1);
+    completeInitHandshake(transport);
+    await initial;
+    const generation = client.connectedRuntimeGeneration()!;
+    const params = { threadId: "thr_requested", message: "input", clientUserMessageId: "input-id" };
+    let dispatches = 0;
+    const beforeDispatch = () => { dispatches++; };
+    const refused = assert.rejects(client.startTurn(params, generation, beforeDispatch), /original native connection/);
+    await entered;
+    client.shutdown();
+    const reconnect = client.ensureConnected();
+    await waitFor(() => transport.sent.length === 3);
+    transport.respond(assertSentRequest(transport, 2, CLIENT_METHOD.initialize), { userAgent: "codex-test" });
+    await reconnect;
+    releaseAccess();
+    await refused;
+    assert.equal(dispatches, 0);
+    assert.equal(transport.sent.length, 4); // two handshakes, no turn/start
+
+    const current = client.connectedRuntimeGeneration()!;
+    assert.notEqual(current, generation);
+    const accepted = client.startTurn(params, current, beforeDispatch);
+    await waitFor(() => transport.sent.length === 5);
+    const request = assertSentRequest(transport, 4, CLIENT_METHOD.turnStart);
+    assert.equal((request.params as { clientUserMessageId?: string }).clientUserMessageId, params.clientUserMessageId);
+    transport.respond(request, makeTurnStartResponse("turn_exact"));
+    assert.equal((await accepted).id, "turn_exact");
+    assert.equal(dispatches, 1);
+    assert.equal(transport.sent.length, 5);
+  });
+
+  test("bounded pinned turn start retires a silent receipt without replay", async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null, async () => ({
+      sandboxMode: "read-only", readAccessMode: "full-system", networkAccess: false,
+      macosTempAccess: false, macosScreenshotAccess: false,
+    }), { nativeCustodyReceiptTimeoutMs: 25 });
+    const initial = client.ensureConnected();
+    await waitFor(() => transport.sent.length === 1);
+    completeInitHandshake(transport);
+    await initial;
+    const generation = client.connectedRuntimeGeneration()!;
+    const base = { threadId: "thr_requested", message: "input" };
+    let dispatches = 0;
+    const beforeDispatch = () => { dispatches++; };
+    await assert.rejects(client.startTurn(base, generation, beforeDispatch), /input ID/);
+    assert.equal(dispatches, 0);
+    assert.equal(transport.sent.length, 2);
+
+    const params = { ...base, clientUserMessageId: "silent-start-id" };
+    const refused = assert.rejects(client.startTurn(params, generation, beforeDispatch), /timeout/i);
+    await waitFor(() => transport.sent.length === 3);
+    const original = assertSentRequest(transport, 2, CLIENT_METHOD.turnStart);
+    assert.equal(original.params.clientUserMessageId, params.clientUserMessageId);
+    await refused;
+    transport.respond(original, makeTurnStartResponse("turn_late"));
+    assert.equal(client.connectedRuntimeGeneration(), generation);
+    assert.equal(dispatches, 1);
+    assert.equal(transport.sent.length, 3);
+  });
+
   test("forkThread preserves history through one completed turn", async () => {
     const transport = new FakeTransport();
     const client = new CodexAppServerClient(transport, null);

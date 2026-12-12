@@ -689,6 +689,7 @@ describe("buildStreamRequestBody", () => {
       buildStreamRequestBody({
         profileId: "profile-1",
         threadId: "thr_123",
+        clientUserMessageId: "local-id",
         message: "hello",
         attachments: [],
         skills: [],
@@ -711,6 +712,7 @@ describe("buildStreamRequestBody", () => {
         system: "overlay system prompt",
         skills: [],
         threadId: "thr_123",
+        clientUserMessageId: "local-id",
         workspacePath: "/workspace/demo",
         attachments: [],
         reasoningEffort: "high",
@@ -728,6 +730,7 @@ describe("buildStreamRequestBody", () => {
       buildStreamRequestBody({
         profileId: "",
         threadId: null,
+        clientUserMessageId: "local-id-not-yet-bound-to-thread",
         message: "hello",
         attachments: [],
         skills: [],

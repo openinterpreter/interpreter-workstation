@@ -14,6 +14,8 @@ import type { VerifiedSupervisorGrant } from '../utils/supervisorPeerScope';
 import type { NativeTerminalStatusRequest, NativeTerminalStatusResponse } from '../../src/lib/codex/native-terminal-status';
 import { nativeTurnReceipt } from '../../src/lib/codex/native-turn-receipt';
 import { MAX_THREAD_ARTIFACT_BYTES, ThreadArtifactReceipts } from '../utils/threadArtifactReceipts';
+import { NativeSubmissionJournal } from '../utils/nativeSubmissionJournal';
+import { CodexService } from '../../src/lib/codex/service';
 
 const threadId = '00000000-0000-4000-8000-000000000001';
 const createBody = { creationId: 'unique-supervisor-job', objective: 'managed',
@@ -34,7 +36,8 @@ async function fixture(verified: VerifiedSupervisorGrant | null = grant, altered
   resumeError?: Error, continuation: 'loaded' | 'already_loaded' | 'already_running' |
     'not_started' = 'loaded', readArtifact?: ThreadArtifactReceipts['get'],
     readTerminal?: (input: NativeTerminalStatusRequest) => Promise<NativeTerminalStatusResponse>,
-    readSubmission?: NonNullable<Parameters<typeof createSupervisorPeerRouter>[0]['readSubmission']>) {
+    readSubmission?: NonNullable<Parameters<typeof createSupervisorPeerRouter>[0]['readSubmission']>,
+    readJournal?: NativeSubmissionJournal['lookup']) {
   const calls = { goal: 0, create: 0, resume: 0, update: 0, objective: 0, document: 0,
     terminal: 0, terminalList: 0,
     artifact: 0, journal: 0, submission: 0 };
@@ -75,10 +78,13 @@ async function fixture(verified: VerifiedSupervisorGrant | null = grant, altered
     listTerminalOwners: async () => { calls.terminalList++; return { data: [{ threadId,
       turnId: '00000000-0000-4000-8000-000000000003', itemId: 'item-1',
       nativeProcessId: 'process-1', terminalGeneration: 1 }], nextCursor: null }; },
-    readJournal: async () => { calls.journal++; return { requestId: 'request-1', threadId,
+    readJournal: async (id, clientId) => { calls.journal++;
+      if (readJournal) return readJournal(id, clientId);
+      return { requestId: 'request-1', threadId,
       clientUserMessageId: 'client-1', phase: 'turn_started', turnId: 'turn-1', at: 'now' }; },
-    readSubmission: async (_thread, clientUserMessageId) => { calls.submission++;
-      if (readSubmission) return readSubmission(_thread, clientUserMessageId);
+    readSubmission: async (...args) => { calls.submission++;
+      if (readSubmission) return readSubmission(...args);
+      const [, clientUserMessageId] = args;
       return { threadId, clientUserMessageId, linkage: 'native_user_item',
         nativeMatch: { turnId: 'turn-1', userItemId: 'item-1', status: 'completed', commandSessions: [] },
         queuedSubmissionIds: [], custodyVerified: true,
@@ -726,6 +732,77 @@ describe('enrolled supervisor peer route seam', () => {
     expect((body.journal as Record<string, unknown>).phase).toBe('turn_started');
     expect(JSON.stringify(body)).not.toContain('private command text');
     expect(calls.submission).toBe(1);
+  });
+  it('reconciles a reopened uncertain claim with only connected exact saved evidence and no replay', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'supervisor-submission-reopen-'));
+    try {
+      const clientId = 'uncertain_steer_1';
+      const initial = await new NativeSubmissionJournal(root).begin(threadId, clientId);
+      expect(initial).not.toBeNull();
+      const journal = new NativeSubmissionJournal(root);
+      let generation: number | undefined;
+      let driftOnQueue = false;
+      const reads: Array<[string, number | undefined]> = [];
+      // This stand-in exposes only the native reads. No start, steer or reconnect
+      // implementation is available to make an observation succeed.
+      const client = {
+        subscribe: () => () => {},
+        connectedRuntimeGeneration: () => generation,
+        threadRead: async (params: { threadId: string; includeTurns: boolean }, expected?: number) => {
+          expect(params).toEqual({ threadId, includeTurns: false });
+          reads.push(['shell', expected]);
+          return { thread: { id: threadId, turns: [], status: { type: 'idle' } } };
+        },
+        threadTurnsList: async (_params: unknown, expected?: number) => {
+          reads.push(['turns', expected]);
+          return { data: [{ id: 'saved-turn', status: 'completed', itemsView: 'full', items: [
+            { type: 'userMessage', id: 'saved-user', clientId, content: [{ type: 'text', text: 'private input' }] },
+            { type: 'commandExecution', id: 'saved-exec', processId: 'saved-process',
+              status: 'failed', aggregatedOutput: 'private output', exitCode: 7 },
+          ] }], nextCursor: null, backwardsCursor: null };
+        },
+        threadQueueList: async (_params: unknown, expected?: number) => {
+          reads.push(['queue', expected]);
+          if (driftOnQueue) generation = 5;
+          return { data: [], nextCursor: null };
+        },
+      } as unknown as ConstructorParameters<typeof CodexService>[0];
+      const runtime = new CodexService(client);
+      const { base, calls } = await fixture(grant, false, undefined, 'loaded', undefined, undefined,
+        runtime.readNativeSubmissionCustody.bind(runtime), journal.lookup.bind(journal));
+      const read = () => fetch(`${base}/submissions/${clientId}`);
+      const denied = await fetch(`${base.replace(threadId, '00000000-0000-4000-8000-000000000002')}/submissions/${clientId}`);
+      expect(denied.status).toBe(403);
+      expect([calls.journal, calls.submission]).toEqual([0, 0]);
+      const unavailable = await read();
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.headers.get('cache-control')).toBe('no-store');
+      expect(await unavailable.json()).toEqual({ available: false, category: 'observation_unavailable' });
+      expect(reads).toEqual([]);
+      generation = 4;
+      const saved = await read();
+      expect(saved.status).toBe(200);
+      expect(saved.headers.get('cache-control')).toBe('no-store');
+      const body = await saved.json();
+      expect(body).toMatchObject({ available: true,
+        journal: { requestId: initial!.requestId, phase: 'received', turnId: null },
+        native: { threadId, clientUserMessageId: clientId, linkage: 'native_user_item',
+          nativeMatch: { turnId: 'saved-turn', userItemId: 'saved-user', status: 'completed',
+            commandSessions: [{ itemId: 'saved-exec', processId: 'saved-process', exitCode: 7 }] } } });
+      expect(JSON.stringify(body)).not.toMatch(/private (input|output)/);
+      expect(reads.splice(0)).toEqual([['shell', 4], ['turns', 4], ['queue', 4]]);
+      driftOnQueue = true;
+      expect((await read()).status).toBe(503);
+      expect(reads).toEqual([['shell', 4], ['turns', 4], ['queue', 4]]);
+      expect(await journal.lookup(threadId, clientId)).toMatchObject({ phase: 'received', turnId: null });
+      expect(await journal.begin(threadId, clientId)).toBeNull();
+      driftOnQueue = false;
+      await journal.advance(initial!, 'turn_started', 'different-turn');
+      expect((await read()).status).toBe(503);
+      expect([calls.create, calls.resume, calls.update, calls.document]).toEqual([0, 0, 0, 0]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
   it('answers a queued thread input from its own record by the caller ID, and falls back for other IDs', async () => {
     const reads: string[] = [];

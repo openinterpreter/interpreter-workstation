@@ -988,59 +988,65 @@ function AgentThreadWithRuntime({
 
     const extracted = extractSkillMentionsFromText(runtimeText);
 
-    const handleSteerFailure = (error: unknown) => {
+    const queueUnsentSteer = () => {
       updateAgentPendingInput(agentId, pendingInputId, (input) => ({
         ...input,
         stage: 'endOfTurn',
         afterNextToolState: null,
         submittedText: null,
       }));
-
-      const code = (error as Error & { code?: string }).code;
-      if (code === 'active_turn_not_steerable') {
-        showToast(tr('thread.toast.midTurnFollowUpUnavailable'), 'info', 5000);
-        return;
-      }
-      if (code === 'other') {
-        showToast(tr('thread.toast.afterToolCallSubmitFailed'), 'error', 7000);
-      }
     };
+
+    const holdUnconfirmedSteer = () => {
+      updateAgentPendingInput(agentId, pendingInputId, (input) => ({
+        ...input,
+        afterNextToolState: 'unconfirmed',
+        submittedText: null,
+      }));
+      showToast(tr('thread.toast.afterToolCallSubmitFailed'), 'error', 7000);
+    };
+
+    let steerUrl: string;
+    try {
+      steerUrl = await getApiUrl('/api/agent/chat/steer');
+    } catch {
+      queueUnsentSteer();
+      return;
+    }
 
     let response: Response;
     try {
-      response = await fetch(await getApiUrl('/api/agent/chat/steer'), {
+      response = await fetch(steerUrl, {
         method: 'POST',
         credentials: 'include',
+        signal: AbortSignal.timeout(30_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           threadId,
           turnId: currentTurnId,
-          // Reuse the persisted pending input's identity if transport retries.
-          // A new UUID on each attempt could produce a second native message
-          // after an accepted response was lost.
+          // Reserve the original input ID. A lost reply is not permission to resend.
           clientUserMessageId: pendingInputId,
           message: extracted.text,
           skills: extracted.skills,
         }),
       });
-    } catch (error) {
-      handleSteerFailure(error);
+    } catch {
+      holdUnconfirmedSteer();
       return;
     }
 
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null) as { error?: string; code?: string } | null;
-      let errorMessage = 'Failed to steer turn.';
-      let errorCode: string | undefined;
-      if (payload) {
-        if (payload.error) {
-          errorMessage = payload.error;
-        }
-        errorCode = payload.code;
-      }
-      const error = new Error(errorMessage);
-      (error as Error & { code?: string }).code = errorCode;
-      handleSteerFailure(error);
+    const payload = await response.json().catch(() => null) as {
+      code?: string;
+      ok?: boolean;
+      turnId?: string;
+    } | null;
+    if (response.status === 409 && payload?.code === 'active_turn_not_steerable') {
+      queueUnsentSteer();
+      showToast(tr('thread.toast.midTurnFollowUpUnavailable'), 'info', 5000);
+      return;
+    }
+    if (response.status !== 200 || payload?.ok !== true || payload.turnId !== currentTurnId) {
+      holdUnconfirmedSteer();
       return;
     }
 

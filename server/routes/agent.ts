@@ -46,6 +46,7 @@ import { buildAgentTurnErrorTrace } from '../utils/agentTurnErrorTrace';
 import {
   forkAgentTaskThread,
   coldBindAgentTaskThread,
+  ColdCallerInputPending,
   repairBoundAgentCallerPolicy,
   CallerPolicyRepairRefusal,
   bindLoadedThreadCaller,
@@ -81,6 +82,8 @@ import {
 import {
   NativeCustodyPhaseError,
   NativeGlobalInventoryError,
+  ColdCallerResumeUnconfirmed,
+  ColdCallerUnloadUnconfirmed,
   SavedThreadIdentityError,
   ThreadNotFoundError,
   type ThreadShell,
@@ -89,6 +92,7 @@ import {
   THREAD_LIST_OPERATOR_DEADLINE_MS,
   getCodexService,
   getSteerErrorCode,
+  NativeStartAdmissionUnconfirmed,
   THREAD_LIST_DEFAULTS,
   SUBAGENT_THREAD_SOURCE_KINDS,
   type NativeThreadListParams,
@@ -1372,6 +1376,7 @@ export function toProgrammaticTaskProgressSseEvents(
 export function createAgentStreamErrorPayload(
   message: string,
   additionalDetails: string | null,
+  error?: unknown,
 ): Extract<UiStreamEvent, { event: 'error' }>['payload'] {
   return {
     errorInfo: {
@@ -1379,6 +1384,9 @@ export function createAgentStreamErrorPayload(
       text: message,
     },
     additionalDetails,
+    ...(error instanceof NativeStartAdmissionUnconfirmed && { admission: {
+      status: 'unconfirmed' as const, threadId: error.threadId, clientUserMessageId: error.clientUserMessageId,
+    } }),
   };
 }
 
@@ -1647,6 +1655,7 @@ router.post('/threads/:threadId/resume', async (req: Request, res: Response) => 
 // A saved native thread may acquire a new CLI carrier only while cold. This
 // does not start a user turn or dispose any durable wake event.
 router.post('/threads/:threadId/caller/cold-bind', async (req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
   if (!wakeMutationAllowed(req) ||
       !wakeTokenValid(process.env.WORKSTATION_WAKE_TOKEN, req.header('authorization')?.replace(/^Bearer /i, ''))) {
     return res.status(401).json({ error: 'Authentication required.' });
@@ -1657,16 +1666,22 @@ router.post('/threads/:threadId/caller/cold-bind', async (req: Request, res: Res
       typeof workspace !== 'string') return res.status(400).json({ error: 'Exact thread and workspace required.' });
   try {
     await readyWakeSources();
-    const appQueues = messageQueueStore.getCustodyInventory();
-    const tabs = agentTabManager.getGlobalCustodyInventory();
-    const events = wakeSources.list(threadId).events;
-    if (appQueues.count || tabs.pendingRequestIds.length || tabs.pendingStartupIds.length ||
-        tabs.createdRequestIds.length || approvalManager.getGlobalPendingRequestIds().length ||
-        events.some(event => event.status === 'pending' || event.status === 'offered')) {
-      return res.status(409).json({ error: 'In-process or durable input custody is not idle.' });
+    return res.json(await coldBindAgentTaskThread({ threadId, workspace,
+      hasPendingCustody: () => approvalManager.hasPendingForThread(threadId) ||
+        wakeSources.list(threadId).events.some(event => event.status === 'pending' || event.status === 'offered'),
+    }));
+  } catch (error) {
+    if (error instanceof ColdCallerInputPending) {
+      return res.status(409).json({ category: 'active_or_pending', error: error.message });
     }
-    return res.json(await coldBindAgentTaskThread({ threadId, workspace }));
-  } catch {
+    if (error instanceof ColdCallerUnloadUnconfirmed) {
+      return res.status(503).json({ category: 'unload_unconfirmed',
+        error: 'Native caller unload outcome is unconfirmed; no resume or turn was submitted.' });
+    }
+    if (error instanceof ColdCallerResumeUnconfirmed) {
+      return res.status(503).json({ category: 'resume_unconfirmed',
+        error: 'Native caller resume outcome is unconfirmed; no turn was submitted.' });
+    }
     return res.status(409).json({ error: 'Cold caller custody or native resume failed; no turn was submitted.' });
   }
 });
@@ -2067,10 +2082,23 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Message, skill, or attachment is required.' });
   }
 
+  // The in-memory admission fence cannot reject the same input after restart.
+  // Reserve its exact identity before any native work, without claiming admission.
+  if (request.threadId && request.clientUserMessageId) {
+    try {
+      if (!await nativeSubmissionJournal.begin(request.threadId, request.clientUserMessageId)) {
+        return res.set('Cache-Control', 'no-store').status(409)
+          .json({ code: 'submission_already_recorded' });
+      }
+    } catch {
+      return res.set('Cache-Control', 'no-store').status(503)
+        .json({ code: 'submission_receipt_unavailable' });
+    }
+  }
+
   const abortController = new AbortController();
   let streamClosed = false;
   let turnMessageId: string | null = null;
-  let activeThreadId: string | undefined = request.threadId ?? undefined;
   const runningAgentId = `chat:${request.agentId ?? 'stream'}:${randomUUID()}`;
   let targetThreadId: string | undefined = request.threadId ?? undefined;
 
@@ -2095,12 +2123,9 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     }
   };
 
-  registerRunningAgent(runningAgentId, abortController, null, async () => {
-    if (!activeThreadId) {
-      return;
-    }
-    await getCodexService().interrupt(activeThreadId, turnMessageId ?? undefined);
-  });
+  // The stream's signal is the sole registry-stop path. Only the service can
+  // bind that signal to the acknowledged native turn for this request.
+  registerRunningAgent(runningAgentId, abortController);
 
   try {
     const resolvedRequest = await resolveCodexProfileForStreamRequest(request);
@@ -2118,12 +2143,9 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     if (targetThreadId) {
       try {
         // Only the latest turn decides whether the thread can be resumed.
-        const { thread: existingThread } = await service.readThreadPage(targetThreadId, { limit: 1 });
-        if (requiresFreshThread(existingThread)) {
+        if (requiresFreshThread(await service.readLatestTurnForAdmission(targetThreadId))) {
           console.warn('[Agent API] Blocking resume of known-bad Codex thread.', {
-            threadId: existingThread.id,
-            modelProvider: existingThread.modelProvider,
-            status: existingThread.status.type,
+            threadId: targetThreadId,
           });
           throw new Error(FRESH_THREAD_REQUIRED_MESSAGE);
         }
@@ -2134,13 +2156,11 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
         // The next native resume reports the precise failure. Never replace a
         // supplied saved-thread ID with a new chat merely because preflight
         // could not read it; durable inputs belong to that same thread.
-        console.warn('[Agent API] Existing thread preflight unavailable; retaining thread identity.',
-          error instanceof Error ? error.message : error);
+        console.warn('[Agent API] Existing thread preflight unavailable; retaining thread identity.');
       }
     }
 
     const bindingModelConfig = await resolveAgentModelConfigForStreamRequest(request);
-    activeThreadId = targetThreadId;
     activeProfileProvider = resolvedRequest.profile.modelProvider;
     const turnErrorContext = {
       isChatGptProfile: resolvedRequest.isChatGptProfile,
@@ -2185,17 +2205,14 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
       // mode on its existing account default unless it opts in separately.
       config: getAgentServiceTierConfig(request.agentId),
       signal: abortController.signal,
-      inspectExistingThread: Boolean(targetThreadId),
       turnErrorContext,
       onEvent: (event) => {
         if (event.kind === 'thread') {
-          activeThreadId = event.threadId;
           emit('thread', { threadId: event.threadId });
           return;
         }
         if (event.kind === 'turn') {
           turnMessageId = event.turnId;
-          activeThreadId = event.threadId;
           setCurrentTurnMessageId(turnMessageId);
           emit('turn', {
             threadId: event.threadId,
@@ -2258,7 +2275,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     console.error(
       `[AGENT] turn_error threadId=${targetThreadId ?? request.threadId ?? 'new'} turnId=${turnMessageId ?? 'none'} model=${activeModelId ?? request.model ?? 'unknown'} provider=${activeProfileProvider ?? 'unknown'} durationMs=${durationMs} message=${JSON.stringify(formattedMessage)} trace=${errorTrace}`,
     );
-    emit('error', createAgentStreamErrorPayload(formattedMessage, errorTrace));
+    emit('error', createAgentStreamErrorPayload(formattedMessage, errorTrace, error));
   } finally {
     unregisterRunningAgent(runningAgentId);
     setCurrentTurnMessageId(null);
@@ -2288,42 +2305,47 @@ router.post('/chat/stop', async (req: Request, res: Response) => {
 
 router.post('/chat/steer', async (req: Request, res: Response) => {
   let body: SteerRequestBody;
+  res.set('Cache-Control', 'no-store');
 
   if (!validateSteerRequestBody(req.body)) {
-    return res.status(400).json({ error: 'threadId, turnId, and message, attachments, or skills are required.' });
+    return res.status(400).json({ error: 'threadId, turnId, a bounded clientUserMessageId, and message, attachments, or skills are required.' });
   }
   body = req.body;
 
   // A client ID is a durable reservation even when the HTTP response drops
   // before native queue/user-item observation. Never retry an uncertain steer.
-  let receipt: Awaited<ReturnType<typeof nativeSubmissionJournal.begin>> = null;
-  if (body.clientUserMessageId) {
-    try {
-      receipt = await nativeSubmissionJournal.begin(body.threadId as string, body.clientUserMessageId);
-      if (!receipt) return res.status(409).json({ code: 'submission_already_recorded' });
-    } catch { return res.status(503).json({ code: 'submission_receipt_unavailable' }); }
+  let receipt: Awaited<ReturnType<typeof nativeSubmissionJournal.begin>>;
+  try {
+    receipt = await nativeSubmissionJournal.begin(body.threadId as string, body.clientUserMessageId);
+    if (!receipt) return res.status(409).json({ code: 'submission_already_recorded' });
+  } catch {
+    return res.status(503).json({ code: 'submission_receipt_unavailable' });
   }
 
+  let turnId: string;
   try {
-    const turnId = await getCodexService().steer(body.threadId as string, {
+    turnId = await getCodexService().steer(body.threadId as string, {
       turnId: body.turnId,
       clientUserMessageId: body.clientUserMessageId,
       message: body.message,
       attachments: body.attachments,
       skills: body.skills,
     });
-    if (receipt) await nativeSubmissionJournal.advance(receipt, 'turn_started', turnId);
-    res.json({ ok: true, turnId });
   } catch (error) {
     // A native transport error can follow acceptance. Keep the durable
     // reservation in received state until exact native custody resolves it.
     const code = getSteerErrorCode(error);
-    const status = code === 'other' ? 500 : 409;
-    res.status(status).json({
-      error: error instanceof Error ? error.message : 'Failed to steer turn.',
-      code,
-    });
+    if (code === 'active_turn_not_steerable') return res.status(409).json({ code });
+    return res.status(503).json({ code: 'submission_unconfirmed' });
   }
+  if (turnId !== body.turnId) return res.status(503).json({ code: 'submission_unconfirmed' });
+  try {
+    await nativeSubmissionJournal.advance(receipt, 'turn_started', turnId);
+  } catch {
+    // A failed receipt write is never a native refusal or permission to resend.
+    return res.status(503).json({ code: 'submission_unconfirmed' });
+  }
+  return res.json({ ok: true, turnId });
 });
 
 router.post('/chat/background/stop', async (req: Request, res: Response) => {

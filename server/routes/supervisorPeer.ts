@@ -45,8 +45,7 @@ export function createSupervisorPeerRouter(options: Readonly<{
   readTerminal: (request: NativeTerminalStatusRequest) => Promise<NativeTerminalStatusResponse>;
   listTerminalOwners?: (threadId: string, cursor?: string | null) =>
     ReturnType<ReturnType<typeof getCodexService>['listNativeTerminalOwners']>;
-  readSubmission?: (threadId: string, clientUserMessageId: string) =>
-    ReturnType<ReturnType<typeof getCodexService>['readNativeSubmissionCustody']>;
+  readSubmission?: ReturnType<typeof getCodexService>['readNativeSubmissionCustody'];
   /** The queued input with this client ID, if it was taken through the
    * thread's input queue. Its custody answers the submission read. */
   readThreadInput?: (threadId: string, clientUserMessageId: string) => Promise<ThreadInputCustody | null>;
@@ -281,10 +280,14 @@ export function createSupervisorPeerRouter(options: Readonly<{
       }
       const journal = await (options.readJournal ?? nativeSubmissionJournal.lookup.bind(nativeSubmissionJournal))(
         req.params.threadId, clientId);
-      const native = await (options.readSubmission ?? ((threadId, id) =>
-        getCodexService().readNativeSubmissionCustody(threadId, id)))(req.params.threadId, clientId);
+      // A supervisor asking what happened must not start or reconnect the
+      // runtime. The saved-native evidence must come from one connection.
+      const readSubmission = options.readSubmission ?? ((...args) =>
+        getCodexService().readNativeSubmissionCustody(...args));
+      const native = await readSubmission(req.params.threadId, clientId, undefined, undefined, { connectedOnly: true });
       if (native.threadId !== req.params.threadId || native.clientUserMessageId !== clientId ||
           native.custodyVerified !== true ||
+          (journal?.turnId && native.nativeMatch && journal.turnId !== native.nativeMatch.turnId) ||
           native.queuedSubmissionIds.length > MAX_SAVED_SUBMISSION_QUEUED_IDS ||
           (native.nativeMatch?.commandSessions.length ?? 0) > MAX_SAVED_SUBMISSION_COMMAND_SESSIONS) {
         throw new Error('unavailable');

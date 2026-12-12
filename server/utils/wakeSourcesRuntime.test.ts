@@ -13,7 +13,7 @@ import {
 import { listNativeCallerScopesForThread, persistNativeCallerBinding } from './persistedCallerBinding';
 import { JSONRPCErrorException } from 'json-rpc-2.0';
 import { ThreadNotFoundError } from '../../src/lib/codex/service';
-import { inspectThread, readTurnsSince, startWakeThreadTurn } from './wakeSourcesRuntime';
+import { inspectThread, readTurnsSince, startWakeThreadTurn, wakeNative, withBoundedWakeStart } from './wakeSourcesRuntime';
 import { readEndedTurn } from './outcomeReturnsRuntime';
 import { THREAD_INPUT_SOURCE, WakeAdmissionFailure, WakeSources, wakeClientId, wakeInput,
   type WakeAdmission, type WakeEvent } from './wakeSources';
@@ -48,6 +48,7 @@ function nativeService(threadId: string, status: 'notLoaded' | 'idle', options: 
   const client = {
     subscribe: () => () => {},
     onDisconnect: () => () => {},
+    connectedRuntimeGeneration: () => 1,
     threadRead: async () => ({ thread }),
     threadTurnsList: async () => ({ data: [], nextCursor: null }),
     threadQueueList: async () => ({ data: [], nextCursor: null }),
@@ -57,7 +58,7 @@ function nativeService(threadId: string, status: 'notLoaded' | 'idle', options: 
       config?: Record<string, unknown> | null) => {
       // Like the runtime, a loaded thread refuses a new shell policy and keeps its environment.
       if (status !== 'notLoaded' && config?.shell_environment_policy) {
-        throw new Error('loaded thread may only rotate existing shell environment values');
+        throw new JSONRPCErrorException('loaded thread may only rotate existing shell environment values', -32600);
       }
       resumeConfigs.push(config);
       return id;
@@ -73,10 +74,87 @@ function nativeService(threadId: string, status: 'notLoaded' | 'idle', options: 
       revision: { ...GOAL_BLOCKED, status: 'active', lifecycleRevision: GOAL_BLOCKED.lifecycleRevision + 1 },
     }),
   } as unknown as CodexClient;
-  return { service: new CodexService(client), resumeConfigs, startedTurns: () => startedTurns };
+  return { service: new CodexService(client), client, resumeConfigs, startedTurns: () => startedTurns };
 }
 
 describe('native wake browser-tool bridge', () => {
+  test('pairs exact wake start dispatch and cold receipt without enabling the default adapter', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-paired-start-'));
+    const threadId = crypto.randomUUID();
+    const id = wakeClientId({ threadId, sourceId: 'timer', eventId: 'first' });
+    const native = nativeService(threadId, 'idle');
+    const starts: string[] = [];
+    let generation = 1;
+    let driftDuringShell = false;
+    let savedId: string | undefined;
+    let changeDuringStart = false;
+    let service = native.service;
+    native.client.connectedRuntimeGeneration = () => generation;
+    const threadRead = native.client.threadRead.bind(native.client);
+    native.client.threadRead = async (params, expected) => {
+      expect(expected).toBe(generation);
+      const result = await threadRead(params, expected);
+      if (driftDuringShell) generation++;
+      return result;
+    };
+    native.client.startTurn = async (params, expected, beforeDispatch) => {
+      expect(expected).toBe(generation);
+      expect(beforeDispatch).toBeFunction();
+      if (changeDuringStart) {
+        generation++;
+        throw new Error('fixture: generation changed before send');
+      }
+      beforeDispatch!();
+      starts.push(params.clientUserMessageId!);
+      throw new Error('fixture: sent, reply lost');
+    };
+    native.client.threadTurnsList = async (_params, expected) => {
+      expect(expected).toBe(generation);
+      return { data: savedId ? [{ id: 'exact-turn', itemsView: 'full', status: 'completed',
+        items: [{ type: 'userMessage', id: 'user_exact', clientId: savedId, content: [] }],
+        error: null, startedAt: null, completedAt: null, durationMs: null }] : [],
+        nextCursor: null, backwardsCursor: null };
+    };
+    const adapter = withBoundedWakeStart({
+      inspect: async () => ({ messages: [] }),
+      steer: async () => { throw new Error('unexpected steer'); },
+      start: async () => { throw new Error('unexpected unpaired start'); },
+    }, () => service);
+    const open = () => new WakeSources(adapter, root, 30_000, { intervalMs: 0, followUpMs: 0 });
+    let wake = open();
+    try {
+      expect(wakeNative.readBoundedStartReceipt).toBeUndefined();
+      driftDuringShell = true;
+      await expect(adapter.start(threadId, 'fixture input', id)).rejects.toMatchObject({ phase: 'preflight' });
+      expect(native.resumeConfigs).toHaveLength(0);
+      driftDuringShell = false;
+      changeDuringStart = true;
+      await expect(adapter.start(threadId, 'fixture input', id)).rejects.toMatchObject({ phase: 'resume' });
+      expect(starts).toEqual([]);
+      changeDuringStart = false;
+
+      await wake.initialize();
+      await wake.ingest(threadId, 'timer', 'first', 'fixture input');
+      const now = Date.now();
+      await wake.tick(now);
+      expect(starts).toEqual([id]);
+      expect(wake.find(threadId, 'timer', 'first')).toMatchObject({ status: 'offered', exactStartReceiptPending: true });
+      await wake.stop();
+
+      generation++;
+      service = new CodexService(native.client);
+      wake = open();
+      await wake.initialize();
+      savedId = 'different-input';
+      await wake.tick(now + 240_000);
+      expect(wake.find(threadId, 'timer', 'first')).toMatchObject({ status: 'offered' });
+      expect(starts).toEqual([id]);
+      savedId = id;
+      await wake.tick(now + 360_000);
+      expect(wake.find(threadId, 'timer', 'first')).toMatchObject({ status: 'admitted', turnId: 'exact-turn' });
+      expect(starts).toEqual([id]);
+    } finally { await wake.stop(); await rm(root, { recursive: true, force: true }); }
+  });
   test('reports the native phase without disclosing a rejection or retrying the user message', async () => {
     const threadId = `wake-bridge-${crypto.randomUUID()}`;
     let submissions = 0;
@@ -233,6 +311,27 @@ describe('bounded native history reads', () => {
     const all = pagedHistory(45);
     expect(await readTurnsSince('thread-1', undefined, all.service)).toHaveLength(45);
     expect(all.pages).toEqual([null, '20', '40']);
+  });
+
+  test('expired wake history inspection neither requests a second page nor returns a late final page', async () => {
+    for (const nextCursor of ['20', null]) {
+      let expired = false;
+      let pages = 0;
+      const client = {
+        subscribe: () => () => {},
+        onDisconnect: () => () => {},
+        threadRead: async () => ({ thread: { id: 'thread-1', cwd: '/x', status: { type: 'idle' }, turns: [] } }),
+        threadTurnsList: async () => {
+          pages++;
+          expired = true;
+          return { data: [{ id: 'turn-1', status: 'inProgress', itemsView: 'full', items: [] }], nextCursor };
+        },
+      } as unknown as CodexClient;
+      await expect(inspectThread('thread-1', undefined, new CodexService(client), () => {
+        if (expired) throw new Error('Native inspect timeout');
+      })).rejects.toThrow('Native inspect timeout');
+      expect(pages).toBe(1);
+    }
   });
 
   test('an outcome read pages back only as far as its turn', async () => {

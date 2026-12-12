@@ -2002,6 +2002,32 @@ describe('runCodexAgentTurn idle recovery', () => {
     },
   ];
 
+  test('does not replace an exact existing-thread input on idle without native completion', async () => {
+    const starts: Array<{ threadId?: string; clientUserMessageId?: string }> = [];
+    const idle = new Error(
+      'Codex turn turn-idle-progress-1 went idle for 180000ms after turn/plan/updated without reaching turn/completed.',
+    );
+    const fakeService = {
+      async ensureProvider() {},
+      async runTurn(options: any) {
+        starts.push({ threadId: options.threadId, clientUserMessageId: options.clientUserMessageId });
+        options.onEvent?.(progressNotificationScenarios[0]!.notification);
+        throw idle;
+      },
+    } as any;
+
+    await expect(runCodexAgentTurn({
+      service: fakeService,
+      profile: { modelProvider: 'openai', model: 'gpt-5.4' } as any,
+      workspacePath: '/tmp',
+      message: 'Finish the current artifact.',
+      threadId: progressThreadId,
+      clientUserMessageId: 'exact-input-1',
+      binding: { agentId: 'exact-idle-no-replacement' },
+    })).rejects.toBe(idle);
+    expect(starts).toEqual([{ threadId: progressThreadId, clientUserMessageId: 'exact-input-1' }]);
+  });
+
   for (const scenario of progressNotificationScenarios) {
     test(`retries idle turns after ${scenario.name} protocol progress`, async () => {
       const runTurnCalls: Array<{ threadId?: string; message?: string }> = [];

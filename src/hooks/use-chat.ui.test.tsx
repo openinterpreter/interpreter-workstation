@@ -1,8 +1,9 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { textContent, useChat } from './use-chat';
+import { hasRuntimeRestartContinuation, textContent, useChat } from './use-chat';
 import type { BrowserProjectSession } from '../browser-project/host';
+import { playSound } from '@/utils/sounds';
 
 const telemetryMocks = vi.hoisted(() => ({
   trackMessageSent: vi.fn(),
@@ -19,8 +20,8 @@ const telemetryMocks = vi.hoisted(() => ({
 const ipcMocks = vi.hoisted(() => ({
   getApiUrl: vi.fn(async (path: string) => `http://localhost${path}`),
   runtime: {
-    onRestarting: vi.fn(() => () => {}),
-    onRestarted: vi.fn(() => () => {}),
+    onRestarting: vi.fn((_listener: () => void) => () => {}),
+    onRestarted: vi.fn((_listener: () => void) => () => {}),
   },
   telemetry: {
     track: vi.fn(async () => undefined),
@@ -305,8 +306,181 @@ describe('useChat telemetry', () => {
     });
   });
 
-  test('keeps existing messages when stopping an active turn', async () => {
+  test.each(['exact', 'wrong-message', 'acknowledged', 'exact-then-disconnect', 'wrong-thread', 'eof-before-receipt', 'disconnect-before-receipt', 'disconnect-before-headers', 'http-refusal', 'journal-duplicate', 'journal-unavailable', 'unbound-completion', 'wrong-thread-then-completion', 'eof-after-admission', 'wrong-completion-after-admission', 'exact-completion', 'terminal-receipt'] as const)(
+    'handles %s admission evidence without resubmitting', async (kind) => {
+      vi.clearAllMocks();
+      const threadId = 'thread-1';
+      vi.mocked(fetch).mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.includes(`/api/agent/threads/${threadId}`)) return threadHistoryResponse(threadId);
+        if (url.includes('/api/agent/chat/stream')) {
+          const body = JSON.parse(String(init?.body));
+          expect(body.threadId).toBe(threadId);
+          expect(body.clientUserMessageId).toEqual(expect.any(String));
+          if (kind === 'disconnect-before-headers') throw new TypeError('Failed to fetch');
+          if (kind === 'http-refusal') return new Response(null, { status: 403 });
+          if (kind === 'journal-duplicate' || kind === 'journal-unavailable') {
+            const duplicate = kind === 'journal-duplicate';
+            const receipt = JSON.stringify({ code: duplicate
+              ? 'submission_already_recorded' : 'submission_receipt_unavailable' });
+            return new Response(receipt, { status: duplicate ? 409 : 503,
+              headers: { 'content-type': 'application/json', 'content-length': String(receipt.length) } });
+          }
+          if (kind === 'unbound-completion' || kind === 'wrong-thread-then-completion') {
+            return streamResponse([
+              ...(kind === 'wrong-thread-then-completion'
+                ? [sse('turn', { threadId: 'other-thread', turnId: 'other-turn', status: 'inProgress' })]
+                : []),
+              sse('completed', { turnId: 'other-turn', status: 'completed', error: null }),
+            ]);
+          }
+          if (kind === 'eof-before-receipt') return streamResponse([]);
+          if (kind === 'eof-after-admission' || kind === 'wrong-completion-after-admission' ||
+              kind === 'exact-completion' || kind === 'terminal-receipt') {
+            return streamResponse([
+              sse('turn', { threadId, turnId: 'turn-2', status: kind === 'terminal-receipt' ? 'completed' : 'inProgress' }),
+              ...(kind === 'wrong-completion-after-admission' || kind === 'exact-completion' ? [
+                sse('completed', {
+                  turnId: kind === 'exact-completion' ? 'turn-2' : 'other-turn', status: 'completed', error: null,
+                }),
+              ] : []),
+            ]);
+          }
+          if (kind === 'disconnect-before-receipt') return new Response(new ReadableStream({
+            pull(controller) {
+              controller.error(new Error('stream disconnected before any admission event'));
+            },
+          }));
+          const errorEvent = sse('error', {
+            errorInfo: { kind: 'raw', text: 'Native admission could not be confirmed' },
+            admission: {
+              status: 'unconfirmed',
+              threadId: kind === 'wrong-thread' ? 'other-thread' : threadId,
+              clientUserMessageId: kind === 'wrong-message' ? 'other-input' : body.clientUserMessageId,
+            },
+          });
+          if (kind !== 'exact-then-disconnect') return streamResponse([
+            ...(kind === 'acknowledged' ? [sse('turn', { threadId, turnId: 'turn-2', status: 'inProgress' })] : []),
+            errorEvent,
+          ]);
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(errorEvent));
+            },
+            pull(controller) {
+              controller.error(new Error('stream disconnected after the admission event'));
+            },
+          }));
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const { result } = renderHook(() => useChat('interpreter', {
+        agentId: 'agent-1', callerToken: 'caller-token', model: 'interpreter-smart', initialThreadId: threadId,
+      }));
+      await waitFor(() => expect(result.current.historyLoaded).toBe(true));
+      act(() => result.current.sendMessage('keep this input'));
+      await waitFor(() => {
+        expect(result.current.isStreaming).toBe(false);
+        if (kind === 'http-refusal') {
+          expect(result.current.error).toContain('403');
+        } else if (kind === 'journal-duplicate') {
+          expect(result.current.error).toBe('This input was previously recorded, but its native admission could not be confirmed.');
+        } else if (kind === 'journal-unavailable') {
+          expect(result.current.error).toBe("This input's submission receipt is unavailable; native admission could not be confirmed.");
+        } else if (kind === 'exact-completion' || kind === 'terminal-receipt') {
+          expect(result.current.error).toBeNull();
+        } else if (kind === 'eof-after-admission' || kind === 'wrong-completion-after-admission') {
+          expect(result.current.error).toBe(
+            "This stream ended after admission, but the native turn's outcome could not be confirmed.",
+          );
+        } else {
+          expect(result.current.error).toBe(
+            kind === 'eof-before-receipt' || kind === 'disconnect-before-receipt' || kind === 'disconnect-before-headers'
+              || kind === 'unbound-completion' || kind === 'wrong-thread-then-completion'
+              ? "This stream ended before the input's admission could be confirmed."
+              : 'Native admission could not be confirmed',
+          );
+        }
+      });
+      expect(messageTexts(result.current.messages)).toEqual([
+        'Historical question', 'Historical answer', 'keep this input',
+      ]);
+      expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/api/agent/chat/stream'))).toHaveLength(1);
+      const finished = kind === 'exact-completion' || kind === 'terminal-receipt' ? 1 : 0;
+      const refused = kind === 'http-refusal' ? 1 : 0;
+      expect(telemetryMocks.trackAgentTurnCompleted).toHaveBeenCalledTimes(finished + refused);
+      expect(telemetryMocks.trackResponseReceived).toHaveBeenCalledTimes(finished);
+      expect(telemetryMocks.trackResponseError).toHaveBeenCalledTimes(refused);
+      expect(vi.mocked(playSound).mock.calls.filter(([sound]) => sound === 'agentFinished')).toHaveLength(finished);
+    },
+  );
+
+  test.each(['unacknowledged', 'acknowledged'] as const)(
+    'an %s existing-thread stream does not stop or replace work on restart', async (receipt) => {
+    vi.clearAllMocks();
+    const threadId = 'thread-restart-before-receipt';
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let clientUserMessageId: string | undefined;
+    let requestSignal: AbortSignal | null | undefined;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes(`/api/agent/threads/${threadId}`)) return threadHistoryResponse(threadId);
+      if (url.includes('/api/agent/chat/stream')) {
+        clientUserMessageId = JSON.parse(String(init?.body)).clientUserMessageId;
+        requestSignal = init?.signal;
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }));
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    const { result } = renderHook(() => useChat('interpreter', {
+      agentId: 'agent-1', callerToken: 'caller-token', model: 'interpreter-smart', initialThreadId: threadId,
+    }));
+    await waitFor(() => expect(result.current.historyLoaded).toBe(true));
+    act(() => result.current.sendMessage('one input during restart'));
+    await waitFor(() => {
+      expect(result.current.isStreaming).toBe(true);
+      expect(stream).toBeDefined();
+    });
+    if (receipt === 'acknowledged') {
+      stream!.enqueue(new TextEncoder().encode([
+        sse('turn', { threadId, turnId: 'turn-2', status: 'inProgress' }),
+        sse('delta', { text: 'Original turn still running' }),
+      ].join('')));
+      await waitFor(() => expect(textContent(result.current.streamingMessage!)).toBe('Original turn still running'));
+    }
+    const restarting = ipcMocks.runtime.onRestarting.mock.calls.at(-1)?.[0];
+    const restarted = ipcMocks.runtime.onRestarted.mock.calls.at(-1)?.[0];
+    expect(restarting).toBeTypeOf('function');
+    expect(restarted).toBeTypeOf('function');
+    act(() => restarting?.());
+    expect(result.current.isStreaming).toBe(true);
+    expect(requestSignal?.aborted).toBe(false);
+    expect(hasRuntimeRestartContinuation(threadId)).toBe(false);
+    act(() => restarted?.());
+    stream!.enqueue(new TextEncoder().encode(receipt === 'acknowledged'
+      ? sse('completed', { turnId: 'turn-2', status: 'completed', error: null })
+      : sse('error', {
+        errorInfo: { kind: 'raw', text: 'Native admission could not be confirmed' },
+        admission: { status: 'unconfirmed', threadId, clientUserMessageId },
+      })));
+    stream!.close();
+    await waitFor(() => expect(result.current.isStreaming).toBe(false));
+    if (receipt === 'unacknowledged') {
+      expect(result.current.error).toBe('Native admission could not be confirmed');
+    }
+    expect(messageTexts(result.current.messages)).toEqual([
+      'Historical question', 'Historical answer', 'one input during restart',
+      ...(receipt === 'acknowledged' ? ['Original turn still running'] : []),
+    ]);
+    const chatRequests = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/api/agent/chat/'));
+    expect(chatRequests.map(([url]) => String(url))).toEqual(['http://localhost/api/agent/chat/stream']);
+  });
+
+  test('keeps the existing stream attached before acknowledgement and stops only its exact turn afterward', async () => {
     const threadId = 'thread-1';
+    const turnId = 'turn-stop-exact';
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 
     vi.mocked(fetch).mockImplementation(async (input, init) => {
       const url = String(input);
@@ -316,18 +490,14 @@ describe('useChat telemetry', () => {
       }
 
       if (url.includes('/api/agent/chat/stream')) {
-        return new Promise<Response>((_resolve, reject) => {
-          const signal = init?.signal;
-          if (signal?.aborted) {
-            reject(new DOMException('Aborted', 'AbortError'));
-            return;
-          }
-          signal?.addEventListener(
-            'abort',
-            () => reject(new DOMException('Aborted', 'AbortError')),
-            { once: true },
-          );
-        });
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            init?.signal?.addEventListener('abort', () => {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+            }, { once: true });
+          },
+        }));
       }
 
       if (url.includes('/api/agent/chat/stop')) {
@@ -376,18 +546,44 @@ describe('useChat telemetry', () => {
         'stop this request',
       ]);
     });
+    await waitFor(() => {
+      const sends = vi.mocked(fetch).mock.calls.filter(([input]) =>
+        String(input).includes('/api/agent/chat/stream'),
+      );
+      expect(sends).toHaveLength(1);
+      const inputId = result.current.messages.at(-1)?.id;
+      expect(inputId).toMatch(/^[A-Za-z0-9_-]{1,160}$/);
+      expect(JSON.parse(String(sends[0]?.[1]?.body))).toMatchObject({
+        threadId,
+        clientUserMessageId: inputId,
+      });
+    });
 
     act(() => {
       result.current.stopGeneration();
     });
+    expect(result.current.isStreaming).toBe(true);
+    expect(result.current.error).toBe('Cannot stop this input until its active turn is confirmed.');
+    const stopCalls = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/api/agent/chat/stop'));
+    expect(stopCalls()).toHaveLength(0);
+
+    stream!.enqueue(new TextEncoder().encode([
+      sse('turn', { threadId, turnId, status: 'inProgress' }),
+      sse('delta', { text: 'Output before stop' }),
+    ].join('')));
+    await waitFor(() => expect(textContent(result.current.streamingMessage!)).toBe('Output before stop'));
+    act(() => result.current.stopGeneration());
 
     await waitFor(() => {
       expect(result.current.isStreaming).toBe(false);
+      expect(stopCalls()).toHaveLength(1);
     });
+    expect(JSON.parse(String(stopCalls()[0]?.[1]?.body))).toEqual({ threadId, turnId });
     expect(messageTexts(result.current.messages)).toEqual([
       'Historical question',
       'Historical answer',
       'stop this request',
+      'Output before stop',
     ]);
   });
 });

@@ -1,3 +1,5 @@
+import { JSONRPCErrorCode, JSONRPCErrorException } from 'json-rpc-2.0';
+
 /** Fixed refusal code for input addressed directly to a spawned sub-agent thread. */
 export const SUBAGENT_DIRECT_INPUT_UNSUPPORTED = 'subagent_direct_input_unsupported' as const;
 
@@ -34,4 +36,18 @@ export function isSubagentDirectInputRefusal(error: unknown): boolean {
   if (error instanceof SubagentDirectInputError) return true;
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   return RUNTIME_REFUSALS.some(phrase => message.includes(phrase));
+}
+
+/** The native resume handler's exact refusal of unloaded sub-agents.
+ * Do not classify disconnect, timeout, arbitrary invalid requests, or a
+ * message embedded in another error as proof of no effect. */
+export function isNativeUnloadedSubagentResumeRefusal(error: unknown): boolean {
+  return error instanceof JSONRPCErrorException &&
+    error.code === JSONRPCErrorCode.InvalidRequest && error.message === RUNTIME_REFUSALS[0];
+}
+
+/** Only the exact native turn/start refusal proves no direct input was admitted. */
+export function isNativeSubagentTurnStartRefusal(error: unknown): boolean {
+  return error instanceof JSONRPCErrorException &&
+    error.code === JSONRPCErrorCode.InvalidRequest && error.message === RUNTIME_REFUSALS[1];
 }
