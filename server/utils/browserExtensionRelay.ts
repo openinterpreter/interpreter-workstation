@@ -103,13 +103,85 @@ type RelayRuntimeCdpLogger = {
   logFilePath: string;
 };
 
+export type BrowserWebClipRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+export type BrowserWebClipViewport = {
+  width: number;
+  height: number;
+  scrollX: number;
+  scrollY: number;
+  devicePixelRatio: number;
+};
+
+export type BrowserWebClipInfo = {
+  clipId: string;
+  extensionId: string;
+  chromeTabId: number;
+  sessionId?: string;
+  url: string;
+  title: string;
+  selector?: string;
+  rect: BrowserWebClipRect | null;
+  viewport: BrowserWebClipViewport;
+  transport: 'webrtc' | 'screencast';
+  captureId?: string;
+  latestFrame?: {
+    dataUrl: string;
+    timestamp: number;
+    rect: BrowserWebClipRect | null;
+    viewport: BrowserWebClipViewport;
+  };
+};
+
+export type BrowserWebClipEvent =
+  | {
+      type: 'frame';
+      dataUrl: string;
+      timestamp: number;
+      rect: BrowserWebClipRect | null;
+      viewport: BrowserWebClipViewport;
+    }
+  | {
+      type: 'rect';
+      rect: BrowserWebClipRect | null;
+      viewport: BrowserWebClipViewport;
+    }
+  | {
+      type: 'stopped';
+      reason?: string;
+    };
+
+export type BrowserWebClipInputEvent =
+  | { type: 'click'; x: number; y: number; button?: 'left' | 'right' | 'middle' }
+  | { type: 'move'; x: number; y: number }
+  | { type: 'wheel'; x: number; y: number; deltaX?: number; deltaY?: number };
+
 export type RelayRuntimeServer = {
   close: () => void;
   on: (event: string, listener: (...args: unknown[]) => void) => void;
   off: (event: string, listener: (...args: unknown[]) => void) => void;
-  listTabCaptures?: () => Array<{ captureId: string; tabId: number; title: string; offerSdp: string; createdAt: number }>;
+  listTabCaptures?: () => Array<{ captureId: string; tabId: number; title: string; offerSdp: string; createdAt: number; cropRect?: BrowserWebClipRect }>;
   answerTabCapture?: (captureId: string, answerSdp: string) => boolean;
   stopTabCapture?: (captureId: string) => boolean;
+  startWebClip?: (options: {
+    extensionId?: string;
+    chromeTabId?: number;
+    url?: string;
+    selector?: string;
+    rect?: BrowserWebClipRect;
+    quality?: number;
+    maxWidth?: number;
+    maxHeight?: number;
+  }) => Promise<BrowserWebClipInfo>;
+  getWebClip?: (clipId: string) => BrowserWebClipInfo | null;
+  subscribeWebClip?: (clipId: string, listener: (event: BrowserWebClipEvent) => void) => () => void;
+  dispatchWebClipInput?: (clipId: string, input: BrowserWebClipInputEvent) => Promise<void>;
+  stopWebClip?: (clipId: string) => Promise<boolean>;
 };
 
 export async function listBrowserTabCaptures(): Promise<Array<{ captureId: string; tabId: number; title: string; offerSdp: string; createdAt: number }>> {
@@ -128,6 +200,61 @@ export async function stopBrowserTabCapture(captureId: string): Promise<boolean>
   await ensureBrowserExtensionRelayRunning();
   if (!relayServer?.stopTabCapture) throw new Error('This Chrome relay does not support tab capture yet.');
   return relayServer.stopTabCapture(captureId);
+}
+
+export async function startBrowserWebClip(options: {
+  extensionId?: string;
+  chromeTabId?: number;
+  url?: string;
+  selector?: string;
+  rect?: BrowserWebClipRect;
+  quality?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+}): Promise<BrowserWebClipInfo> {
+  await ensureBrowserExtensionRelayRunning();
+  if (!relayServer?.startWebClip) {
+    throw new Error('This Chrome relay does not support live WebClips yet.');
+  }
+  return await relayServer.startWebClip(options);
+}
+
+export async function getBrowserWebClip(clipId: string): Promise<BrowserWebClipInfo | null> {
+  await ensureBrowserExtensionRelayRunning();
+  if (!relayServer?.getWebClip) {
+    return null;
+  }
+  return relayServer.getWebClip(clipId);
+}
+
+export async function subscribeBrowserWebClip(
+  clipId: string,
+  listener: (event: BrowserWebClipEvent) => void,
+): Promise<() => void> {
+  await ensureBrowserExtensionRelayRunning();
+  if (!relayServer?.subscribeWebClip) {
+    throw new Error('This Chrome relay does not support live WebClip streaming yet.');
+  }
+  return relayServer.subscribeWebClip(clipId, listener);
+}
+
+export async function dispatchBrowserWebClipInput(
+  clipId: string,
+  input: BrowserWebClipInputEvent,
+): Promise<void> {
+  await ensureBrowserExtensionRelayRunning();
+  if (!relayServer?.dispatchWebClipInput) {
+    throw new Error('This Chrome relay does not support live WebClip input yet.');
+  }
+  await relayServer.dispatchWebClipInput(clipId, input);
+}
+
+export async function stopBrowserWebClip(clipId: string): Promise<boolean> {
+  await ensureBrowserExtensionRelayRunning();
+  if (!relayServer?.stopWebClip) {
+    return false;
+  }
+  return await relayServer.stopWebClip(clipId);
 }
 
 export type RelayListenAddressInUseError = Error & NodeJS.ErrnoException & {
@@ -1225,12 +1352,28 @@ function normalizeBrowserControlBrowserWindow(
   }
 
   const rawTabs = Array.isArray(window.tabs) ? window.tabs : [];
+  const rawBounds = window.bounds && typeof window.bounds === 'object'
+    ? (window.bounds as Record<string, unknown>)
+    : null;
+  const bounds = rawBounds
+    && typeof rawBounds.width === 'number'
+    && typeof rawBounds.height === 'number'
+    && rawBounds.width > 0
+    && rawBounds.height > 0
+    ? {
+        left: coerceFiniteNumber(rawBounds.left),
+        top: coerceFiniteNumber(rawBounds.top),
+        width: coerceFiniteNumber(rawBounds.width),
+        height: coerceFiniteNumber(rawBounds.height),
+      }
+    : undefined;
 
   return {
     windowId,
     focused: coerceBoolean(window.focused),
     type: coerceString(window.type) ?? 'unknown',
     state: coerceString(window.state) ?? 'unknown',
+    ...(bounds ? { bounds } : {}),
     tabs: rawTabs
       .map((tab) => normalizeBrowserControlBrowserTab(tab, connection))
       .filter((tab): tab is BrowserControlBrowserTab => tab !== null),
@@ -1535,6 +1678,58 @@ export async function activateBrowserControlTab(input: {
         );
       }
       return { success: true };
+    }
+  }
+  throw new Error(`Browser tab not found for tabRef: ${input.tabRef}`);
+}
+
+export async function evaluateBrowserControlPageScript(input: {
+  tabRef: string;
+  expression: string;
+  returnByValue?: boolean;
+  awaitPromise?: boolean;
+}): Promise<{
+  tabRef: string;
+  chromeTabId: number;
+  type?: string;
+  value?: unknown;
+  description?: string;
+}> {
+  const connections = await getBrowserControlConnections();
+  for (const connection of connections) {
+    for (const browserWindow of connection.browserWindows) {
+      const tab = browserWindow.tabs.find((candidate) => candidate.tabRef === input.tabRef);
+      if (!tab) {
+        continue;
+      }
+      const response = await postRelayJson<{
+        success?: unknown;
+        error?: unknown;
+        chromeTabId?: unknown;
+        type?: unknown;
+        value?: unknown;
+        description?: unknown;
+      }>('/extension/page-eval', {
+        extensionId: connection.stableKey ?? connection.extensionId,
+        chromeTabId: tab.chromeTabId,
+        expression: input.expression,
+        returnByValue: input.returnByValue ?? true,
+        awaitPromise: input.awaitPromise ?? true,
+      }, 15_000);
+      if (response.success !== true) {
+        throw new Error(
+          typeof response.error === 'string'
+            ? response.error
+            : 'Browser page script evaluation failed',
+        );
+      }
+      return {
+        tabRef: tab.tabRef,
+        chromeTabId: coerceNonNegativeInteger(response.chromeTabId) || tab.chromeTabId,
+        type: typeof response.type === 'string' ? response.type : undefined,
+        value: response.value,
+        description: typeof response.description === 'string' ? response.description : undefined,
+      };
     }
   }
   throw new Error(`Browser tab not found for tabRef: ${input.tabRef}`);

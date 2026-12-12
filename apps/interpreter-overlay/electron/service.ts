@@ -70,6 +70,7 @@ import {
   getBrowserControlPageElementInventory,
   getBrowserControlStatus,
 } from '../../../server/utils/browserExtensionRelay';
+import { setDefaultBrowserSessionForThread } from '../../../server/tools/builtin-tools/js-repl/kernelManager';
 import { getWindowSessionByKey, getWindowSessionByWindowId, listWindowSessions } from '../../../server/utils/windowSessions';
 import { callHiddenAgentTool } from '../../../server/tools/builtin-tools/interpreter-overlay/hiddenAgentTool';
 import type { StreamImageAttachment } from '../../../src/lib/codex/api-types';
@@ -236,6 +237,7 @@ import {
   buildBrowserPageClickToolCallForTarget,
   buildBrowserPageOverlayClickToolCall,
   buildBrowserPageOverlayScrollToolCall,
+  buildBrowserPageOverlayTypeToolCall,
   buildBrowserPageSelectToolCallForTarget,
   buildBrowserPageScrollToolCallForTarget,
   buildBrowserPageTypeToolCallForTarget,
@@ -286,7 +288,9 @@ import type {
 } from '../../../shared/types/browserControl';
 import {
   buildOverlayBrowserSelectionElements,
+  computeBrowserViewportRegionBounds,
   mergeBrowserSelectionIntoTargetContextItems,
+  selectActiveBrowserTabForOverlayTarget,
 } from './browser-selection-elements.js';
 
 const VOICE_DELAY_MS = 600;
@@ -1508,37 +1512,6 @@ function toSelectableElement(
 
 function isBrowserControlAppLabel(value: string): boolean {
   return /\b(google chrome|chrome|chromium|brave browser|brave|microsoft edge|edge)\b/i.test(value);
-}
-
-function selectActiveBrowserTabForOverlayTarget(
-  status: BrowserControlStatus,
-  target: WindowInfo,
-): {
-  tabRef: string;
-  chromeTabId: number;
-  profileId: string;
-  windowId: number;
-  url: string;
-  title: string;
-} | null {
-  if (!isBrowserControlAppLabel(`${target.ownerName} ${target.title}`)) {
-    return null;
-  }
-  for (const connection of status.connections) {
-    const tab = connection.focusedWindow?.tabs.find((candidate) => candidate.active)
-      ?? connection.activeTab;
-    if (tab) {
-      return {
-        tabRef: tab.tabRef,
-        chromeTabId: tab.chromeTabId,
-        profileId: connection.profileId,
-        windowId: tab.windowId,
-        url: tab.url,
-        title: tab.title,
-      };
-    }
-  }
-  return null;
 }
 
 export interface InterpreterOverlayServiceOptions {
@@ -2974,8 +2947,25 @@ export class InterpreterOverlayService {
       const normalizedContext = segmentedResult
         ? normalizeStructuredContext(segmentedResult.formattedText, segmentedResult.elements)
         : null;
+      let refreshedBrowserSelection: {
+        selectableElements: OverlaySelectionElement[];
+        browser: OverlayTargetIdentity['browser'];
+      } = { selectableElements: [], browser: null };
+      if (target && isBrowserControlAppLabel(`${target.ownerName} ${target.title}`)) {
+        try {
+          refreshedBrowserSelection = await this.loadBrowserSelectionElementsForTarget({
+            display,
+            absoluteBounds,
+            target,
+          });
+        } catch (error) {
+          console.warn('[InterpreterOverlay] Browser selection refs unavailable while refreshing region evidence', {
+            error: getErrorMessage(error),
+          });
+        }
+      }
       const previewText = browserRegionText ?? normalizedContext?.formattedText ?? null;
-      const contextItems = this.overlayState.contextItems.map((item) => (
+      let contextItems = this.overlayState.contextItems.map((item) => (
         item.kind === 'region' && item.id === contextId
           ? {
               ...item,
@@ -2992,11 +2982,23 @@ export class InterpreterOverlayService {
                       ...item.targetIdentity.window,
                       nativeWindowId: target.cgWindowId,
                     },
+                    ...(refreshedBrowserSelection.browser ? { browser: refreshedBrowserSelection.browser } : {}),
                   }
-                : item.targetIdentity,
+                : refreshedBrowserSelection.browser
+                  ? { ...item.targetIdentity, browser: refreshedBrowserSelection.browser }
+                  : item.targetIdentity,
             }
           : item
       ));
+      if (refreshedBrowserSelection.browser || refreshedBrowserSelection.selectableElements.length > 0) {
+        contextItems = mergeBrowserSelectionIntoTargetContextItems({
+          contextItems,
+          absoluteBounds,
+          browser: refreshedBrowserSelection.browser,
+          selectableElements: refreshedBrowserSelection.selectableElements,
+          previewText: trimInputContextPreviewText(previewText),
+        });
+      }
       this.send({ contextItems });
       console.log('[InterpreterOverlay] Refreshed region context evidence', {
         contextId,
@@ -3143,16 +3145,25 @@ export class InterpreterOverlayService {
       inventory,
       browserWindowId: activeTab.windowId,
     });
+    const viewportRegionBounds = computeBrowserViewportRegionBounds(
+      params.absoluteBounds,
+      inventory.frames[0]?.viewport.screenBounds ?? null,
+    );
     return {
       selectableElements,
       browser: {
         profileId: activeTab.profileId,
+        extensionStableKey: activeTab.extensionStableKey,
         windowId: activeTab.windowId,
         tabId: activeTab.chromeTabId,
+        tabRef: activeTab.tabRef,
+        targetId: activeTab.targetId,
+        controlState: activeTab.controlState,
         frameId: inventory.frames[0]?.frameId ?? null,
         url: activeTab.url,
         title: activeTab.title,
         documentRevision: inventory.frames[0]?.documentRevision ?? null,
+        viewportRegionBounds,
       },
     };
   }
@@ -3406,8 +3417,29 @@ export class InterpreterOverlayService {
         scopeBounds: absoluteBounds,
         displayBounds: display.boundsDIP,
       });
+      const baseContextItems = this.overlayState.contextItems.map((item) => (
+        item.kind === 'region'
+        && item.role === 'target'
+        && boundsApproximatelyEqual(item.bounds, absoluteBounds)
+          ? {
+              ...item,
+              targetIdentity: {
+                ...item.targetIdentity,
+                app: {
+                  name: target.ownerName.trim() || item.targetIdentity.app?.name || 'unknown app',
+                  pid: target.pid,
+                  bundlePath: target.appBundlePath ?? item.targetIdentity.app?.bundlePath ?? null,
+                },
+                window: {
+                  ...item.targetIdentity.window,
+                  nativeWindowId: target.cgWindowId ?? item.targetIdentity.window.nativeWindowId,
+                },
+              },
+            }
+          : item
+      ));
       const contextItems = mergeBrowserSelectionIntoTargetContextItems({
-        contextItems: this.overlayState.contextItems,
+        contextItems: baseContextItems,
         absoluteBounds,
         browser: browserSelection.browser,
         selectableElements,
@@ -4956,11 +4988,27 @@ export class InterpreterOverlayService {
     const userRequest = `<user_request>
 ${promptBody}
 </user_request>`;
+    const browser = initialContext.targetIdentity?.browser;
+    const chromeBindingBlock = browser?.tabRef
+      ? [
+          '<chrome_tab_binding>',
+          `tab_ref: ${browser.tabRef}`,
+          ...(browser.extensionStableKey ? [`extension_stable_key: ${browser.extensionStableKey}`] : []),
+          ...(browser.windowId != null ? [`chrome_window_id: ${browser.windowId}`] : []),
+          ...(browser.tabId != null ? [`chrome_tab_id: ${browser.tabId}`] : []),
+          ...(browser.url ? [`url: ${browser.url}`] : []),
+          ...(browser.title ? [`title: ${browser.title}`] : []),
+          ...(browser.viewportRegionBounds
+            ? [`viewport_region_css_px: x=${browser.viewportRegionBounds.x}, y=${browser.viewportRegionBounds.y}, width=${browser.viewportRegionBounds.width}, height=${browser.viewportRegionBounds.height}`]
+            : []),
+          'guidance: This selection is directly bound to the Chrome tab above (`tab_ref`). Prefer `interpreter_browser_page_inspect`, `interpreter_browser_page_type`, `interpreter_browser_page_click`, `interpreter_browser_page_select`, `interpreter_browser_page_scroll`, `interpreter_browser_page_eval`, or `js_repl` (where `globalThis.selectedBrowserSessionId` is pre-set to this `tab_ref`) instead of blind pixel clicks.',
+          '</chrome_tab_binding>',
+        ].join('\n')
+      : '';
     const contextText = initialContext.formattedText.trim();
-    if (!contextText) {
-      return userRequest;
-    }
-    return `${contextText}\n\n${userRequest}`;
+    return [chromeBindingBlock, contextText, userRequest]
+      .filter((section) => section.length > 0)
+      .join('\n\n');
   }
 
   private buildOverlayScreenshotFileMention(
@@ -6023,6 +6071,9 @@ ${promptBody}
         });
       },
       type: async (session, request): Promise<void> => {
+        if (await this.executeBrowserPageOverlayToolCall(session, buildBrowserPageOverlayTypeToolCall(session, request))) {
+          return;
+        }
         if (await this.executeNativeCuaOverlayToolCall(
           session,
           buildNativeCuaOverlayTypeToolCall(session, request),
@@ -6595,6 +6646,16 @@ ${promptBody}
       shiftPressed: this.overlayState.mode === 'review' && !hideForExecutingAction ? this.overlayState.shiftPressed : false,
     };
     const renderedStateSignature = JSON.stringify(renderedState);
+    const existingWindow = this.overlay.getWindow();
+    if (
+      this.lastSentOverlayStateSignature === renderedStateSignature
+      && existingWindow
+      && !existingWindow.isDestroyed()
+      && !existingWindow.webContents.isDestroyed()
+      && !existingWindow.webContents.isLoading()
+    ) {
+      return;
+    }
     const isInputMode = renderedState.mode === 'input';
     const hasAgentDashboard = renderedState.runningAgents.length > 0 || renderedState.dashboardApprovals.length > 0;
     const hasStickyChat = Boolean(renderedState.stickyChat);
@@ -8366,6 +8427,11 @@ ${promptBody}
                 )
               : prependOverlayMentions(effectivePrompt, imageMentions);
 
+            const boundBrowserTabRef = snapshotContext?.targetIdentity?.browser?.tabRef
+              ?? targetContext?.targetIdentity.browser?.tabRef
+              ?? null;
+            setDefaultBrowserSessionForThread(agentId, boundBrowserTabRef);
+
             await startAgentTask({
               agentId,
               callerToken,
@@ -8445,7 +8511,7 @@ ${promptBody}
           const stickyAddendum = [
             systemAddendum,
             'This conversation was launched from a Sticky Overlay pinned to the selected window or screen region.',
-            'If Chrome extension browser refs (tab_ref / ref_id) are present in the context, prefer builtin-interpreter browser page tools (interpreter_browser_page_inspect, interpreter_browser_page_type, interpreter_browser_page_select, interpreter_browser_page_click) directly.',
+            'If Chrome extension browser refs (tab_ref / ref_id) are present in the context, prefer builtin-interpreter browser page tools (interpreter_browser_page_inspect, interpreter_browser_page_type, interpreter_browser_page_select, interpreter_browser_page_click, interpreter_browser_page_eval) or js_repl (where globalThis.selectedBrowserSessionId is pre-set to the tab_ref) directly instead of blind pixel coordinates.',
             'Keep your response concise for the floating overlay chat pill, and keep the overlay attached after completing unless detaching is explicitly requested.',
           ].filter(Boolean).join('\n\n');
 
@@ -8467,6 +8533,11 @@ ${promptBody}
                 imageMentions,
               )
             : prependOverlayMentions(effectivePrompt, imageMentions);
+
+          const boundBrowserTabRef = session?.initialContext.targetIdentity?.browser?.tabRef
+            ?? targetContext?.targetIdentity.browser?.tabRef
+            ?? null;
+          setDefaultBrowserSessionForThread(agentId, boundBrowserTabRef);
 
           await startAgentTask({
             agentId,

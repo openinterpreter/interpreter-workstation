@@ -35,6 +35,12 @@ export interface BrowserControlBrowserWindow {
   focused: boolean;
   type: string;
   state: string;
+  bounds?: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  };
   tabs: BrowserControlBrowserTab[];
 }
 

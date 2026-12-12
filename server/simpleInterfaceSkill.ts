@@ -56,7 +56,7 @@ Import layout, host capabilities, and durable state from
 
 \`Page\`, \`Stack\`, \`Row\`, \`Grid\`, \`Section\`, \`Card\`, \`Heading\`,
 \`Text\`, \`Badge\`, \`Button\`, \`TextInput\`, \`Image\`, \`ImageGrid\`, \`Markdown\`,
-\`FileViewer\`, \`FolderViewer\`, \`DropZone\`, \`useFilesDropped\`,
+\`FileViewer\`, \`FolderViewer\`, \`WebClip\`, \`DropZone\`, \`useFilesDropped\`,
 \`usePersistentState\`, \`readState\`, \`writeState\`, \`runAgent\`, and
 \`sendMessage\`.
 
@@ -80,15 +80,24 @@ component or expose its caller token. Existing browser permission checks and
 approval prompts still apply. Use ordinary Next.js client/server code to render
 the returned data. The package is not a substitute for editing project files.
 
-For a live Chrome-tab video surface, the user explicitly chooses **Share this
-tab video with Interpreter** from that tab's extension context menu. In client
-code, call \`window.Interpreter.browser.captures.list()\` to find a shared tab,
-then \`connect(videoElement, captureId)\`. The returned handle has \`stop()\`.
-This sends video/audio via local WebRTC, not a web-page iframe. The video
-element can be cropped, masked, filtered, or sampled into a canvas as normal
-browser media. Do not initiate tab capture without the user's explicit share
-action; stop the connection when the UI no longer needs it. Some protected
-video may remain unavailable for capture under browser/DRM rules.
+## Live Chrome Regions (\`<WebClip>\`)
+
+Use \`WebClip\` from \`@interpreter/interface\` whenever the user asks to embed, mirror,
+pin, or "teleport" a live Chrome webpage region—such as a tweet card, live ticker,
+chart, or dashboard widget—directly inside the interface:
+
+- \`<WebClip url="https://..." selector="#live-tweet-card" interactive />\`
+- \`<WebClip chromeTabId={tabId} rect={{ x: 40, y: 120, width: 560, height: 340 }} />\`
+
+\`WebClip\` binds automatically through Interpreter's Chrome extension CDP relay,
+crops live Screencast frames to the target \`selector\` or CSS \`rect\` in real time,
+and forwards clicks/wheel scrolling when \`interactive\` is true—no manual share prompt
+is required. Always build real UI in \`src/App.jsx\` (and CSS in \`src/styles.css\`) or
+server routes under \`app/api/\`.
+
+For explicit audio+video WebRTC sharing triggered by **Share this tab video with
+Interpreter** in Chrome's extension menu, \`WebClip\` also accepts \`captureId\`, or
+client code can use \`window.Interpreter.browser.captures.list()\` and \`connect(videoEl, captureId)\`.
 
 ## Files and selection
 
@@ -108,6 +117,7 @@ spreadsheet viewing, image viewing, or folder search in project React.
 
 Choose the component from the object, not from habit:
 
+- a live Chrome page or specific webpage region/widget: \`WebClip\`;
 - a known file path: \`FileViewer\`;
 - a folder or search/browse task: \`FolderViewer\`;
 - prose generated only for this interface: \`Markdown\`;

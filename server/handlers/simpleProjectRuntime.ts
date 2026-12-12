@@ -85,6 +85,25 @@ const nextConfig = {
 export default nextConfig;
 `;
 
+const PREVIOUS_DEFAULT_NEXT_CONFIG_V2 = `const workstationOrigin = process.env.INTERPRETER_WORKSTATION_ORIGIN;
+
+if (!workstationOrigin) throw new Error('INTERPRETER_WORKSTATION_ORIGIN is required.');
+
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  devIndicators: false,
+  transpilePackages: ['@interpreter/interface', '@interpreter/motion'],
+  async rewrites() {
+    return [
+      { source: '/__interpreter/bridge.js', destination: workstationOrigin + '/api/simple-interface/app/bridge.js' },
+      { source: '/api/simple-interface/assets/:path*', destination: workstationOrigin + '/api/simple-interface/assets/:path*' },
+    ];
+  },
+};
+
+export default nextConfig;
+`;
+
 const DEFAULT_NEXT_CONFIG = `const workstationOrigin = process.env.INTERPRETER_WORKSTATION_ORIGIN;
 
 if (!workstationOrigin) throw new Error('INTERPRETER_WORKSTATION_ORIGIN is required.');
@@ -96,6 +115,8 @@ const nextConfig = {
   async rewrites() {
     return [
       { source: '/__interpreter/bridge.js', destination: workstationOrigin + '/api/simple-interface/app/bridge.js' },
+      { source: '/__interpreter/webclips', destination: workstationOrigin + '/api/simple-interface/app/webclips' },
+      { source: '/__interpreter/webclips/:path*', destination: workstationOrigin + '/api/simple-interface/app/webclips/:path*' },
       { source: '/api/simple-interface/assets/:path*', destination: workstationOrigin + '/api/simple-interface/assets/:path*' },
     ];
   },
@@ -248,7 +269,7 @@ async function ensureScaffold(projectPath: string): Promise<string> {
   await writeIfMissingOrKnown(
     path.join(projectPath, 'next.config.mjs'),
     DEFAULT_NEXT_CONFIG,
-    [LEGACY_NEXT_CONFIG, PREVIOUS_DEFAULT_NEXT_CONFIG],
+    [LEGACY_NEXT_CONFIG, PREVIOUS_DEFAULT_NEXT_CONFIG, PREVIOUS_DEFAULT_NEXT_CONFIG_V2],
   );
   await writeIfMissing(path.join(projectPath, '.gitignore'), '.next/\nnode_modules/\n.interpreter/runtime/\n');
   await writeManaged(path.join(interfacePath, 'package.json'), INTERFACE_PACKAGE);

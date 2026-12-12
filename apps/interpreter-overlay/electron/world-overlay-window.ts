@@ -277,9 +277,8 @@ export class WorldOverlayWindow {
       width: Math.max(1, Math.round(bounds.width)),
       height: Math.max(1, Math.round(bounds.height)),
     });
-    window.setOpacity(1);
-    window.setAlwaysOnTop(true, 'screen-saver');
     if (!window.isVisible()) {
+      window.setOpacity(1);
       window.showInactive();
     }
     this.repinNow();
@@ -300,33 +299,14 @@ export class WorldOverlayWindow {
       return;
     }
 
+    // Let the renderer CSS opacity fade run without fighting DWM via a 16ms
+    // native setOpacity() loop, then hide once at the end.
     this.cancelHideFade();
-    window.setOpacity(1);
-    const startedAt = Date.now();
-    const tick = () => {
-      if (!this.win || this.win.isDestroyed()) {
-        this.cancelHideFade();
-        return;
-      }
-      const progress = Math.min(1, (Date.now() - startedAt) / durationMs);
-      this.win.setOpacity(Math.max(0, 1 - progress));
-      if (progress >= 1) {
-        this.cancelHideFade();
-        this.win.hide();
-        this.win.setOpacity(1);
-      }
-    };
-    tick();
-    this.hideFadeInterval = setInterval(tick, 16);
     this.hideFadeTimer = setTimeout(() => {
-      if (!this.win || this.win.isDestroyed()) {
-        this.cancelHideFade();
-        return;
-      }
       this.cancelHideFade();
+      if (!this.win || this.win.isDestroyed()) return;
       this.win.hide();
-      this.win.setOpacity(1);
-    }, durationMs + 80);
+    }, durationMs);
   }
 
   private cancelHideFade(): void {
@@ -541,7 +521,7 @@ export class WorldOverlayWindow {
 
   private startRepinLoop(): void {
     if (this.repinInterval) return;
-    this.repinInterval = setInterval(() => this.repinNow(), 16);
+    this.repinInterval = setInterval(() => this.repinNow(), 100);
   }
 
   private stopRepinLoop(): void {
@@ -558,10 +538,7 @@ export class WorldOverlayWindow {
     if (!this.currentTarget) return false;
     try {
       const handle = this.win.getNativeWindowHandle();
-      const pinned = this.addon.pinAbove(handle, this.currentTarget.cgWindowId);
-      this.win.setAlwaysOnTop(true, 'screen-saver');
-      this.win.moveTop();
-      return pinned;
+      return this.addon.pinAbove(handle, this.currentTarget.cgWindowId);
     } catch (err) {
       console.warn('[WorldOverlayWindow] pinAbove failed:', err);
       return false;

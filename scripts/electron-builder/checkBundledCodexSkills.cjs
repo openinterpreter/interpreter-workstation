@@ -101,11 +101,18 @@ const REQUIRED_BUNDLED_SKILL_FILES = {
     'SKILL.md',
     'agents/openai.yaml',
     'LICENSE.txt',
+    'references/examples/openpyxl/create_basic_spreadsheet.py',
+    'references/examples/openpyxl/create_spreadsheet_with_styling.py',
+    'references/examples/openpyxl/read_existing_spreadsheet.py',
+    'references/examples/openpyxl/styling_spreadsheet.py',
   ],
   slides: [
     'SKILL.md',
     'agents/openai.yaml',
     'LICENSE.txt',
+    'references/pptxgenjs-helpers.md',
+    'scripts/render_slides.py',
+    'scripts/slides_test.py',
   ],
   'wiki-maintainer': [
     'SKILL.md',
