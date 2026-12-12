@@ -16,6 +16,7 @@ export type AgentPendingInputAfterNextToolState =
   | "local"
   | "submitting"
   | "submitted"
+  | "unconfirmed"
   | null;
 
 /**
@@ -171,7 +172,8 @@ export function findAgentPendingInputBySubmittedText(
   const allowedStages = stages ? new Set(stages) : null;
   const normalizedSubmittedText = normalizeAgentPendingInputSubmittedText(submittedText);
   return getAgentPendingInputs(agentId).find((input) => (
-    input.submittedText !== null
+    input.afterNextToolState !== "unconfirmed"
+    && input.submittedText !== null
     && normalizeAgentPendingInputSubmittedText(input.submittedText) === normalizedSubmittedText
     && (!allowedStages || allowedStages.has(input.stage))
   )) ?? null;
@@ -190,7 +192,9 @@ export function isAgentPendingInputSteerLocked(
   input: AgentPendingInput,
 ): boolean {
   return input.stage === "afterNextTool"
-    && (input.afterNextToolState === "submitting" || input.afterNextToolState === "submitted");
+    && (input.afterNextToolState === "submitting"
+      || input.afterNextToolState === "submitted"
+      || input.afterNextToolState === "unconfirmed");
 }
 
 export function resetAgentPendingInputStoreForTests(): void {

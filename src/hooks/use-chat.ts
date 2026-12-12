@@ -1114,6 +1114,7 @@ export function buildUserMessagePreview(message: string) {
 export function buildStreamRequestBody(params: {
   profileId: string;
   threadId: string | null;
+  clientUserMessageId?: string;
   message: string;
   attachments: StreamImageAttachment[];
   skills: StreamSkillReference[];
@@ -1138,6 +1139,9 @@ export function buildStreamRequestBody(params: {
     system: params.options?.system,
     skills: params.skills,
     threadId: params.threadId,
+    ...(params.threadId && params.clientUserMessageId && {
+      clientUserMessageId: params.clientUserMessageId,
+    }),
     workspacePath: params.options?.workspacePath ?? null,
     attachments: params.attachments,
     reasoningEffort: params.options?.reasoningEffort,
@@ -1212,6 +1216,8 @@ export function useChat(
   // requests. Hold the turn-level lock in a ref so the second activation is
   // rejected immediately.
   const sendInFlightRef = useRef(false);
+  const existingThreadStreamRef = useRef(false);
+  const streamStopTargetRef = useRef<{ threadId: string; turnId: string } | null>(null);
   const draftRef = useRef<ChatMessage | null>(null);
   // Tracks every tool-call id we publish to liveItemsStore during the
   // current stream so we can clear all of them on stream end, regardless
@@ -2129,6 +2135,7 @@ export function useChat(
       const requestBody = buildStreamRequestBody({
         profileId,
         threadId: currentThreadId,
+        clientUserMessageId: userMsg.id,
         message: cleanedMessage,
         attachments: pendingAttachments,
         skills: parsedSkills.skills,
@@ -2140,6 +2147,8 @@ export function useChat(
       });
       const requestEndpointBaseUrl = requestBody.customEndpoint ?? null;
       requestCustomEndpointRef.current = requestEndpointBaseUrl;
+      existingThreadStreamRef.current = !!requestBody.threadId;
+      streamStopTargetRef.current = null;
 
       console.log("[useChat] Sending chat stream request", {
         profileId: requestBody.profileId ?? null,
@@ -2157,6 +2166,28 @@ export function useChat(
       // the success and error paths can flush before snapshotting draft.
       const pendingEvents: SseStreamEvent[] = [];
       let scheduledFrame: number | null = null;
+      let boundTurnId: string | null = null;
+      let sawBoundTurnEnd = false;
+      let sawUnconfirmedAdmission = false;
+      const admissionUnconfirmed = () => sawUnconfirmedAdmission && !boundTurnId;
+      // Until headers arrive a submitted POST might have reached the server.
+      // A submission-journal receipt also leaves admission unknown.
+      let nativeAdmissionMayBePending = false;
+      const isTerminalTurnStatus = (status: unknown) =>
+        status === "completed" || status === "interrupted" || status === "failed";
+      const reportUnconfirmedOutcomeAtStreamEnd = () => {
+        if (admissionUnconfirmed()) return true;
+        if (!nativeAdmissionMayBePending || !requestBody.clientUserMessageId || sawBoundTurnEnd) return false;
+        if (!stateRef.current.error) {
+          showError(
+            boundTurnId
+              ? "This stream ended after admission, but the native turn's outcome could not be confirmed."
+              : "This stream ended before the input's admission could be confirmed.",
+            { endpointBaseUrl: requestEndpointBaseUrl },
+          );
+        }
+        return true;
+      };
       // Reset the published-id tracker for the new stream. Lives in a
       // hook-scope ref so handleParsedEvent (defined as a useCallback at
       // the hook level) can write to it during the stream.
@@ -2167,6 +2198,36 @@ export function useChat(
         const batch = pendingEvents.splice(0, pendingEvents.length);
         for (const event of batch) {
           try {
+            if (event.event === "turn" && event.payload.threadId === requestBody.threadId && event.payload.turnId) {
+              if (boundTurnId !== event.payload.turnId) {
+                boundTurnId = event.payload.turnId;
+                sawBoundTurnEnd = false;
+              }
+              if (isTerminalTurnStatus(event.payload.status)) sawBoundTurnEnd = true;
+              streamStopTargetRef.current = event.payload.status === "inProgress"
+                ? { threadId: event.payload.threadId, turnId: event.payload.turnId }
+                : null;
+            } else if (event.event === "completed") {
+              // Completion carries a turn ID, not proof that this POST was
+              // admitted. Only the stream's thread-bound turn event can bind it.
+              const matches = !!boundTurnId && boundTurnId === event.payload.turnId &&
+                isTerminalTurnStatus(event.payload.status);
+              if (nativeAdmissionMayBePending && requestBody.clientUserMessageId && !matches) {
+                continue; // Do not settle the current draft or its tools on unrelated completion.
+              }
+              if (matches) {
+                sawBoundTurnEnd = true;
+                streamStopTargetRef.current = null;
+              }
+            } else if (event.event === "error") {
+              const admission = event.payload.admission;
+              if (
+                requestBody.threadId && requestBody.clientUserMessageId &&
+                admission?.status === "unconfirmed" &&
+                admission.threadId === requestBody.threadId &&
+                admission.clientUserMessageId === requestBody.clientUserMessageId
+              ) sawUnconfirmedAdmission = true;
+            }
             handleParsedEvent(event);
           } catch (handlerError) {
             console.warn("[useChat] SSE handler threw, continuing batch", handlerError);
@@ -2194,18 +2255,42 @@ export function useChat(
           // handles reconnection/partial chunks/event boundaries for free (battle-tested
           // by Vercel AI SDK, OpenAI SDK), and the real bottleneck is token generation
           // speed, not transport. Electron IPC would add complexity without perceptible gain.
-          const response = options.browserSession
-            ? options.browserSession.stream(requestBody, abortController.signal)
-            : await fetch(
-            await getApiUrl("/api/agent/chat/stream"),
-            {
+          let response: Response;
+          if (options.browserSession) {
+            response = options.browserSession.stream(requestBody, abortController.signal);
+          } else {
+            const url = await getApiUrl("/api/agent/chat/stream");
+            const body = JSON.stringify(requestBody);
+            nativeAdmissionMayBePending = true;
+            response = await fetch(url, {
               method: "POST",
               credentials: "include",
               headers: { "Content-Type": "application/json" },
               signal: abortController.signal,
-              body: JSON.stringify(requestBody),
-            },
-          );
+              body,
+            });
+            if (!response.ok) {
+              nativeAdmissionMayBePending = false;
+              const expectedCode = response.status === 409 ? "submission_already_recorded"
+                : response.status === 503 ? "submission_receipt_unavailable" : undefined;
+              // The local route emits a small fixed JSON response with a known
+              // length; do not consume arbitrary HTTP error bodies.
+              const receiptBytes = Number(response.headers.get("content-length"));
+              if (requestBody.threadId && requestBody.clientUserMessageId && expectedCode &&
+                  Number.isSafeInteger(receiptBytes) && receiptBytes > 0 && receiptBytes <= 128) {
+                const receipt = await response.json().catch(() => null);
+                if (receipt?.code === expectedCode && Object.keys(receipt).length === 1) {
+                  showError(
+                    expectedCode === "submission_already_recorded"
+                      ? "This input was previously recorded, but its native admission could not be confirmed."
+                      : "This input's submission receipt is unavailable; native admission could not be confirmed.",
+                    { endpointBaseUrl: requestEndpointBaseUrl },
+                  );
+                  return;
+                }
+              }
+            }
+          }
 
           if (!response.ok || !response.body) {
             throw new Error(
@@ -2276,6 +2361,8 @@ export function useChat(
             publishedLiveIdsRef.current.clear();
           }
           setMessages((prev) => appendVisibleDraftMessage(prev, finalDraft));
+          // Closing this stream is not evidence that the input ran or failed.
+          if (reportUnconfirmedOutcomeAtStreamEnd()) return;
           playSound("agentFinished");
           const toolCallCount = finalDraft
             ? finalDraft.parts.filter((p) => p.kind === "tool-call").length
@@ -2347,6 +2434,8 @@ export function useChat(
           setStreamingMessage(null);
           setMessages((prev) => appendVisibleDraftMessage(prev, finalDraft));
 
+          // A disconnect before a receipt does not establish a turn outcome.
+          if (reportUnconfirmedOutcomeAtStreamEnd()) return;
           if (abortController.signal.aborted) {
             trackAgentTurnCompleted({
               reason: "user_stopped",
@@ -2405,6 +2494,8 @@ export function useChat(
         } finally {
           abortRef.current = null;
           sendInFlightRef.current = false;
+          existingThreadStreamRef.current = false;
+          streamStopTargetRef.current = null;
           setIsStreaming(false);
         }
       })();
@@ -2427,6 +2518,13 @@ export function useChat(
   );
 
   const stopGeneration = useCallback((threadIdOverride?: string | null) => {
+    const streamStopTarget = existingThreadStreamRef.current ? streamStopTargetRef.current : null;
+    if (existingThreadStreamRef.current && !streamStopTarget) {
+      // Leave the observer attached: a pending submission may still produce
+      // its exact receipt, but it cannot authorize stopping a different turn.
+      setError("Cannot stop this input until its active turn is confirmed.");
+      return;
+    }
     window.dispatchEvent(new Event("assistant-tts:stop"));
     trackResponseStopped();
     sendInFlightRef.current = false;
@@ -2465,7 +2563,7 @@ export function useChat(
 
     abortRef.current?.abort();
 
-    const targetThreadId = threadIdOverride ?? threadId;
+    const targetThreadId = streamStopTarget?.threadId ?? threadIdOverride ?? threadId;
     if (targetThreadId && !options.browserSession) {
       getApiUrl("/api/agent/chat/stop")
         .then((stopUrl) =>
@@ -2473,7 +2571,7 @@ export function useChat(
             method: "POST",
             credentials: "include",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ threadId: targetThreadId }),
+            body: JSON.stringify({ threadId: targetThreadId, ...(streamStopTarget && { turnId: streamStopTarget.turnId }) }),
           }),
         )
         .catch(() => {});
@@ -2498,6 +2596,11 @@ export function useChat(
       if (!isStreaming || stoppedForRuntimeRestartRef.current) {
         return;
       }
+
+      // Runtime restart owns interruption. Neither an open stream nor an
+      // acknowledged active turn proves that the original turn is terminal.
+      // Do not turn the broadcast into a thread-wide stop and replacement.
+      if (existingThreadStreamRef.current) return;
 
       stoppedForRuntimeRestartRef.current = true;
       pendingRuntimeContinuationRef.current = true;

@@ -7,11 +7,12 @@ import path from 'node:path';
 import { getCodexService, NativeCustodyPhaseError, ThreadNotFoundError,
   NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS,
   NATIVE_CUSTODY_GLOBAL_OPERATOR_DEADLINE_MS } from '../../src/lib/codex/service';
-import { nativeSubmissionJournal } from '../utils/nativeSubmissionJournal';
+import { NativeSubmissionJournal, nativeSubmissionJournal } from '../utils/nativeSubmissionJournal';
 import { THREAD_INPUT_SOURCE, WakeSources, type WakeEvent, type WakeNative }
   from '../utils/wakeSources';
 import { useWakeSourcesForTest, wakeNative } from '../utils/wakeSourcesRuntime';
 import agentRouter, { streamThreadInput, threadInputTiming } from './agent';
+import { createSupervisorPeerRouter } from './supervisorPeer';
 
 const app = express();
 app.use(express.json());
@@ -480,6 +481,215 @@ describe('programmatic input to an existing thread', () => {
 });
 
 describe('native custody diagnostic authentication', () => {
+  test('scoped submission read keeps a reopened direct-stream claim distinct from native evidence', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'stream-submission-peer-'));
+    const begin = nativeSubmissionJournal.begin;
+    const clientId = 'stream_peer_readback';
+    const otherThread = '00000000-0000-4000-8000-000000000002';
+    try {
+      nativeSubmissionJournal.begin = (threadId, inputId) =>
+        new NativeSubmissionJournal(root).begin(threadId, inputId);
+      expect((await request(app).post('/api/agent/chat/stream').send({
+        threadId: id, clientUserMessageId: clientId, message: 'synthetic input',
+        workspacePath: path.join(root, 'nonexistent-workspace'),
+      })).status).toBe(200);
+
+      const reopened = new NativeSubmissionJournal(root);
+      const reads: string[][] = [];
+      let nativeState: 'missing' | 'mismatch' | 'matched' = 'missing';
+      const peer = express();
+      peer.use(createSupervisorPeerRouter({
+        targetComputer: 'target-1',
+        verify: async req => req.headers.authorization === 'Bearer synthetic' ? {
+          issuer: 'enrolled-issuer', subject: 'supervisor-1', sourceComputer: 'source-1',
+          targetComputer: 'target-1', threadId: id, capabilities: ['task:read'],
+          expiresAt: Date.now() + 60_000,
+        } : null,
+        readGoal: async () => { throw new Error('Unexpected Goal read'); },
+        resumeGoal: async () => { throw new Error('Unexpected Goal resume'); },
+        readTerminal: async () => { throw new Error('Unexpected terminal read'); },
+        readJournal: async (threadId, inputId) => {
+          reads.push(['journal', threadId, inputId]);
+          return reopened.lookup(threadId, inputId);
+        },
+        readSubmission: async (threadId, inputId) => {
+          reads.push(['native', threadId, inputId]);
+          return {
+            threadId, clientUserMessageId: nativeState === 'mismatch' ? 'different-input' : inputId,
+            linkage: nativeState === 'missing' ? 'not_observed' : 'native_user_item',
+            custodyVerified: true, queuedSubmissionIds: [],
+            nativeMatch: nativeState === 'missing' ? null : {
+              turnId: 'turn-1', userItemId: 'item-1', status: 'completed', commandSessions: [],
+            },
+            commandSessionScope: 'saved-native-turn-only-not-live-process-custody',
+          };
+        },
+      }));
+      const read = (threadId = id) => request(peer).get(`/threads/${threadId}/submissions/${clientId}`);
+      expect((await read()).status).toBe(403);
+      expect((await read(otherThread).set('Authorization', 'Bearer synthetic')).status).toBe(403);
+      expect(reads).toEqual([]);
+
+      const pending = await read().set('Authorization', 'Bearer synthetic');
+      expect(pending.status).toBe(200);
+      expect(pending.headers['cache-control']).toBe('no-store');
+      expect(pending.body.journal).toMatchObject({ phase: 'received', turnId: null });
+      expect(pending.body.native.linkage).toBe('not_observed');
+      expect(pending.body.native.nativeMatch).toBeNull();
+
+      nativeState = 'mismatch';
+      const mismatch = await read().set('Authorization', 'Bearer synthetic');
+      expect(mismatch.status).toBe(503);
+      expect(mismatch.body).toEqual({ available: false, category: 'observation_unavailable' });
+
+      nativeState = 'matched';
+      const matched = await read().set('Authorization', 'Bearer synthetic');
+      expect(matched.status).toBe(200);
+      expect(matched.body.journal).toEqual(pending.body.journal);
+      expect(matched.body.native.nativeMatch).toMatchObject({ turnId: 'turn-1', status: 'completed' });
+      expect(reads).toEqual(Array.from({ length: 3 }, () =>
+        [['journal', id, clientId], ['native', id, clientId]]).flat());
+      expect(await reopened.lookup(id, clientId)).toMatchObject({ phase: 'received', turnId: null });
+    } finally {
+      nativeSubmissionJournal.begin = begin;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('existing chat streams take one durable claim for concurrent exact inputs without conflating threads', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'stream-submission-race-'));
+    const begin = nativeSubmissionJournal.begin;
+    try {
+      // A separate store per request ensures the race is decided on disk.
+      nativeSubmissionJournal.begin = (threadId, clientId) =>
+        new NativeSubmissionJournal(root).begin(threadId, clientId);
+      const clientUserMessageId = 'stream_race_1';
+      const otherThread = '00000000-0000-4000-8000-000000000002';
+      const workspacePath = path.join(root, 'nonexistent-workspace');
+      const submit = (threadId: string | null) => request(app).post('/api/agent/chat/stream')
+        .send({ threadId, clientUserMessageId, workspacePath, message: 'synthetic input' });
+
+      const concurrent = await Promise.all([submit(id), submit(id)]);
+      expect(concurrent.map(result => result.status).sort()).toEqual([200, 409]);
+      const duplicate = concurrent.find(result => result.status === 409);
+      expect(duplicate?.body).toEqual({ code: 'submission_already_recorded' });
+      expect(duplicate?.headers['cache-control']).toBe('no-store');
+      // The winner enters stream preflight but never reaches a native turn.
+      expect(concurrent.find(result => result.status === 200)?.text).toContain('event: error');
+
+      const reopened = new NativeSubmissionJournal(root);
+      const first = await reopened.lookup(id, clientUserMessageId);
+      expect(first).toMatchObject({ threadId: id, clientUserMessageId, phase: 'received', turnId: null });
+      expect(await reopened.lookup(otherThread, clientUserMessageId)).toBeNull();
+      expect((await submit(otherThread)).status).toBe(200);
+      const second = await reopened.lookup(otherThread, clientUserMessageId);
+      expect(second).toMatchObject({
+        threadId: otherThread, clientUserMessageId, phase: 'received', turnId: null,
+      });
+      expect(second?.requestId).not.toBe(first?.requestId);
+      expect(await reopened.lookup(id, clientUserMessageId)).toEqual(first);
+      nativeSubmissionJournal.begin = async () => { throw new Error('fresh thread must not reserve'); };
+      expect((await submit(null)).status).toBe(200);
+    } finally {
+      nativeSubmissionJournal.begin = begin;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('existing chat streams require an exact input ID before reservation or stream preflight', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'stream-input-id-'));
+    const begin = nativeSubmissionJournal.begin;
+    let claims = 0;
+    try {
+      nativeSubmissionJournal.begin = async () => {
+        claims++;
+        throw new Error('invalid or fresh input must not reserve');
+      };
+      const body = { threadId: id, message: 'synthetic input',
+        workspacePath: path.join(root, 'nonexistent-workspace') };
+      const submit = (payload: object) => request(app).post('/api/agent/chat/stream').send(payload);
+      for (const payload of [body, { ...body, clientUserMessageId: '' },
+        { ...body, clientUserMessageId: 'not/an/id' },
+        { ...body, clientUserMessageId: 'x'.repeat(161) }]) {
+        const result = await submit(payload);
+        expect(result.status).toBe(400);
+        expect(result.body).toEqual({ error: 'Invalid request body.' });
+      }
+      const fresh = await submit({ ...body, threadId: null });
+      expect(fresh.status).toBe(200);
+      expect(fresh.text).toContain('event: error');
+      expect(claims).toBe(0);
+    } finally {
+      nativeSubmissionJournal.begin = begin;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('existing chat stream refuses a reopened submission reservation or unavailable journal', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'stream-submission-'));
+    const begin = nativeSubmissionJournal.begin;
+    const clientId = 'stream_reopen_1';
+    try {
+      const original = new NativeSubmissionJournal(root);
+      const reservation = await original.begin(id, clientId);
+      expect(reservation).toMatchObject({ phase: 'received', turnId: null });
+      const reopened = new NativeSubmissionJournal(root);
+      const calls: Array<[string, string | undefined]> = [];
+      nativeSubmissionJournal.begin = (threadId, inputId) => {
+        calls.push([threadId, inputId]);
+        return reopened.begin(threadId, inputId);
+      };
+      // A nonexistent workspace keeps the unpatched route from reaching native work.
+      const body = { threadId: id, clientUserMessageId: clientId, message: 'synthetic input',
+        workspacePath: path.join(root, 'nonexistent-workspace') };
+      const repeat = await request(app).post('/api/agent/chat/stream').send(body);
+      expect(repeat.status).toBe(409);
+      expect(repeat.headers['cache-control']).toBe('no-store');
+      expect(repeat.body).toEqual({ code: 'submission_already_recorded' });
+      expect(calls).toEqual([[id, clientId]]);
+
+      nativeSubmissionJournal.begin = async () => { throw new Error('private test path'); };
+      const failure = await request(app).post('/api/agent/chat/stream')
+        .send({ ...body, clientUserMessageId: 'stream_reopen_2' });
+      expect(failure.status).toBe(503);
+      expect(failure.headers['cache-control']).toBe('no-store');
+      expect(failure.body).toEqual({ code: 'submission_receipt_unavailable' });
+    } finally {
+      nativeSubmissionJournal.begin = begin;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('active steer refuses missing and invalid input IDs before journal or native submission', async () => {
+    const service = getCodexService();
+    const begin = nativeSubmissionJournal.begin;
+    const steer = service.steer;
+    let claims = 0;
+    let submissions = 0;
+    nativeSubmissionJournal.begin = async () => { claims++; return null; };
+    service.steer = async () => { submissions++; return 'turn_1'; };
+    try {
+      const body = { threadId: id, turnId: 'turn_1', message: 'synthetic steer' };
+      const submit = (payload: object) => request(app).post('/api/agent/chat/steer').send(payload);
+      for (const payload of [body, { ...body, clientUserMessageId: 'x/y' },
+        { ...body, clientUserMessageId: 'x'.repeat(161) }]) {
+        expect((await submit(payload)).status).toBe(400);
+      }
+      expect(claims).toBe(0);
+      expect(submissions).toBe(0);
+      // The inclusive boundary reaches the exact reservation, not native steer.
+      const exact = await submit({ ...body, clientUserMessageId: 'x'.repeat(160) });
+      expect(exact.status).toBe(409);
+      expect(exact.body).toEqual({ code: 'submission_already_recorded' });
+      expect(exact.headers['cache-control']).toBe('no-store');
+      expect(claims).toBe(1);
+      expect(submissions).toBe(0);
+    } finally {
+      nativeSubmissionJournal.begin = begin;
+      service.steer = steer;
+    }
+  });
+
   test('active steer reserves its stable client ID before native submission and rejects repeat', async () => {
     const service = getCodexService();
     const begin = nativeSubmissionJournal.begin;
@@ -506,6 +716,44 @@ describe('native custody diagnostic authentication', () => {
       service.steer = steer;
     }
   });
+  test('wrong and missing steer receipts keep the exact durable claim without admitting or replaying input', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'steer-receipt-'));
+    const journal = new NativeSubmissionJournal(root);
+    const service = getCodexService();
+    const begin = nativeSubmissionJournal.begin;
+    const advance = nativeSubmissionJournal.advance;
+    const steer = service.steer;
+    const submissions: string[] = [];
+    nativeSubmissionJournal.begin = journal.begin.bind(journal);
+    nativeSubmissionJournal.advance = journal.advance.bind(journal);
+    service.steer = async (_thread, input) => {
+      submissions.push(input.clientUserMessageId!);
+      if (input.clientUserMessageId === 'steer_lost') throw new Error('private transport trace');
+      return 'replacement_turn';
+    };
+    try {
+      for (const clientUserMessageId of ['steer_wrong', 'steer_lost']) {
+        const body = { threadId: id, turnId: 'original_turn', message: 'synthetic', clientUserMessageId };
+        const receipt = await request(app).post('/api/agent/chat/steer').send(body);
+        expect(receipt.status).toBe(503);
+        expect(receipt.headers['cache-control']).toBe('no-store');
+        expect(receipt.body).toEqual({ code: 'submission_unconfirmed' });
+        const cold = new NativeSubmissionJournal(root);
+        expect(await cold.lookup(id, clientUserMessageId)).toMatchObject({ phase: 'received', turnId: null });
+        nativeSubmissionJournal.begin = cold.begin.bind(cold);
+        const repeat = await request(app).post('/api/agent/chat/steer').send(body);
+        expect(repeat.status).toBe(409);
+        expect(repeat.body).toEqual({ code: 'submission_already_recorded' });
+      }
+      expect(submissions).toEqual(['steer_wrong', 'steer_lost']);
+    } finally {
+      nativeSubmissionJournal.begin = begin;
+      nativeSubmissionJournal.advance = advance;
+      service.steer = steer;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('global native operator route rejects missing bearer and emits only fixed failure metadata', async () => {
     process.env.WORKSTATION_WAKE_TOKEN = 'test-private-token';
     const route = '/api/agent/custody/native-global';

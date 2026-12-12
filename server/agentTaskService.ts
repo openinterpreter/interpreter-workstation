@@ -4,6 +4,7 @@ import { agentTabManager } from './agentTabManager';
 import { broadcastEvent } from './handlers/broadcast';
 import { runCodexSubagent } from './tools/builtin-tools/agents/codexSubagentRunnerBridge';
 import {
+  ColdCallerResumeUnconfirmed,
   getCodexService,
   setScopedShellPolicyProvider,
   setUnloadedThreadCarrierProvider,
@@ -369,8 +370,8 @@ function assertOpenCallerScope(threadId: string, workspace: string, callerToken:
 /** Register a fresh app CLI caller for an exact unloaded idle thread. The
  * caller must resume the thread with `shellPolicy` as its cold shell policy,
  * then `commit` on success or `rollback` on failure. */
-async function assertColdBindCustody(service: CodexService, threadId: string) {
-  const custody = await service.readNativeCustody(threadId);
+async function assertColdBindCustody(service: CodexService, threadId: string, generation: number | undefined) {
+  const custody = await service.readNativeCustody(threadId, undefined, undefined, generation);
   // The subsequent coldShellPolicy resume checks this same target's loaded
   // identity twice. Reading every other thread's queue here would let an
   // unrelated pending input block this owner-bound, exact-thread transition.
@@ -441,8 +442,9 @@ function prepareColdCallerCarrier(
   const { scope, oldBinding } = resolvePriorCallerScope(threadId, workspace, callerToken);
   const shellPolicy = buildCallerShellPolicy(callerToken, workspace);
   const restorePrior = () => {
+    const stillOwnsThread = agentTabManager.getBindingForThread(threadId)?.callerToken === callerToken;
     agentTabManager.disposeBinding(callerToken);
-    if (oldBinding) agentTabManager.bindThread({ ...oldBinding, threadId });
+    if (oldBinding && stillOwnsThread) agentTabManager.bindThread({ ...oldBinding, threadId });
   };
   // Register before native resume so autonomous native turns cannot race the
   // caller binding. The fresh caller carries exactly the prior scope.
@@ -583,25 +585,48 @@ export async function bindLoadedThreadCaller(threadId: string, workspacePath: st
     policyGeneration: readback.policyGeneration };
 }
 
+export class ColdCallerInputPending extends Error {
+  constructor() { super('The target thread has pending input or approval custody'); }
+}
+
 /** Operator-only cold rebind: no input, model change, token export or loaded-shell mutation. */
-export async function coldBindAgentTaskThread(options: { threadId: string; workspace: string }) {
+export async function coldBindAgentTaskThread(options: {
+  threadId: string; workspace: string; hasPendingCustody?: () => boolean;
+}) {
   const workspace = normalizeHeadlessTaskWorkspace(options.workspace);
   if (!workspace) throw new Error(HEADLESS_TASK_WORKSPACE_ERROR);
   const service = getCodexService();
-  const thread = await service.readThread(options.threadId);
-  if (thread.id !== options.threadId || thread.cwd !== workspace) throw new Error(COLD_BIND_CUSTODY_ERROR);
-  await assertColdBindCustody(service, options.threadId);
-  const carrier = prepareColdCallerCarrier(options.threadId, workspace);
-  try {
-    await service.resumeThread({ threadId: options.threadId, model: null, cwd: workspace,
-      config: { mcp_servers: {}, shell_environment_policy: carrier.shellPolicy }, coldShellPolicy: true });
-  } catch (error) {
-    // Restore the prior exact owner.
-    carrier.rollback();
-    throw error;
-  }
-  const revokedPriorBindings = carrier.commit();
-  return { threadId: options.threadId, carrier: 'cold-bound' as const, revokedPriorBindings };
+  return service.withColdCallerTransition(options.threadId, async (resume, generation) => {
+    const prior = agentTabManager.getBindingForThread(options.threadId);
+    let expected = prior;
+    const assertInputIdle = () => {
+      const current = agentTabManager.getBindingForThread(options.threadId);
+      if (current !== expected) throw new Error(COLD_BIND_CUSTODY_ERROR);
+      const keys = new Set([options.threadId, prior?.agentId, current?.agentId]);
+      if (Array.from(keys).some(key => key !== undefined && messageQueueStore.hasQueue(key)) ||
+          agentTabManager.hasPendingInputForThread(options.threadId, prior?.agentId) ||
+          (current !== prior && agentTabManager.hasPendingInputForThread(options.threadId, current?.agentId)) ||
+          options.hasPendingCustody?.()) throw new ColdCallerInputPending();
+    };
+    assertInputIdle();
+    const thread = await service.readColdCallerThread(options.threadId, generation);
+    if (thread.id !== options.threadId || thread.cwd !== workspace) throw new Error(COLD_BIND_CUSTODY_ERROR);
+    await assertColdBindCustody(service, options.threadId, generation);
+    assertInputIdle();
+    const carrier = prepareColdCallerCarrier(options.threadId, workspace);
+    expected = agentTabManager.getBindingForThread(options.threadId);
+    try {
+      await resume({ model: null, cwd: workspace,
+        config: { mcp_servers: {}, shell_environment_policy: carrier.shellPolicy } }, assertInputIdle);
+    } catch (error) {
+      // The new carrier must remain available if the native policy may have
+      // changed. A lost receipt does not authorize restoration or revocation.
+      if (!(error instanceof ColdCallerResumeUnconfirmed)) carrier.rollback();
+      throw error;
+    }
+    const revokedPriorBindings = carrier.commit();
+    return { threadId: options.threadId, carrier: 'cold-bound' as const, revokedPriorBindings };
+  });
 }
 
 /** Preserve the source thread and continue its native OIX state from a completed turn. */

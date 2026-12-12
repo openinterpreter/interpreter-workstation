@@ -11,8 +11,9 @@ import { ManagedGoalDocumentError, validateGoalDocumentInput, verifyGoalDocument
 import type { CallerPolicyReadResponse, CallerPolicyRepairValues } from './protocol';
 import { GoalMutationUnconfirmedError, GoalRevisionConflictError, GoalRevisionUnavailableError, goalCasExpectedParams,
   verifyThreadGoalRevision, type ThreadGoalRevision } from './goal-revision';
-import { JSONRPCErrorException } from "json-rpc-2.0";
-import { isSubagentDirectInputRefusal, SubagentDirectInputError } from './subagent-input';
+import { JSONRPCErrorCode, JSONRPCErrorException } from "json-rpc-2.0";
+import { isNativeSubagentTurnStartRefusal, isNativeUnloadedSubagentResumeRefusal, isSubagentDirectInputRefusal, SubagentDirectInputError } from './subagent-input';
+import { ThreadAdmissionConflict, ThreadAdmissionFence, type ThreadAdmissionLease } from './thread-admission-fence';
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
 import type { JsonValue } from "../../../server/handlers/codex-generated-types/serde_json/JsonValue";
 import {
@@ -45,8 +46,6 @@ import {
   SERVER_METHOD,
 } from "./protocol";
 
-const ACTIVE_TURN_MISMATCH_PREFIX = "expected active turn id `";
-const ACTIVE_TURN_MISMATCH_SEPARATOR = "` but found `";
 const DEFAULT_RUN_TURN_IDLE_TIMEOUT_MS = 3 * 60 * 1000;
 const NATIVE_CUSTODY_PHASE_DEADLINE_MS = 12_000;
 export const THREAD_LIST_OPERATOR_DEADLINE_MS = 12_000;
@@ -95,29 +94,39 @@ export class NativeGlobalInventoryError extends Error {
 
 async function nativeCustodyPhase<T>(
   phase: NativeCustodyPhase,
-  operation: () => Promise<T>,
+  operation: (beforeNextRequest: () => void) => Promise<T>,
   deadlineMs: number,
   onLate?: (phase: NativeCustodyPhase, status: 'completed' | 'failed') => void,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  const expiresAt = performance.now() + deadlineMs;
+  const expired = () => timedOut || performance.now() >= expiresAt;
+  const requireTime = () => {
+    if (expired()) throw new NativeCustodyPhaseError(phase, 'deadline');
+  };
   try {
-    const pending = operation();
+    const pending = operation(requireTime);
     if (onLate) void pending.then(() => {
-      if (timedOut) onLate(phase, 'completed');
+      if (expired()) onLate(phase, 'completed');
     }, () => {
-      if (timedOut) onLate(phase, 'failed');
+      if (expired()) onLate(phase, 'failed');
     });
-    return await Promise.race([
+    const result = await Promise.race([
       pending,
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
           timedOut = true;
           reject(new NativeCustodyPhaseError(phase, 'deadline'));
-        }, deadlineMs);
+        }, Math.max(0, expiresAt - performance.now()));
       }),
     ]);
+    // Promise microtasks can run after expiry but before the timeout callback.
+    // In that ordering the result is still late, not a usable custody receipt.
+    requireTime();
+    return result;
   } catch (error) {
+    requireTime();
     if (error instanceof NativeCustodyPhaseError) throw error;
     // Neither native exception text nor a late RPC result is an operator receipt.
     throw new NativeCustodyPhaseError(phase, 'native_unavailable');
@@ -164,20 +173,6 @@ function extractCodexErrorInfo(error: unknown): v2.CodexErrorInfo | null {
     return null;
   }
   return (data.codexErrorInfo as v2.CodexErrorInfo | null | undefined) ?? null;
-}
-
-function extractSteerMismatchActualTurnId(error: unknown): string | null {
-  const message = extractJsonRpcErrorMessage(error);
-  if (!message?.startsWith(ACTIVE_TURN_MISMATCH_PREFIX)) {
-    return null;
-  }
-
-  const actualTurnId = message
-    .slice(ACTIVE_TURN_MISMATCH_PREFIX.length)
-    .split(ACTIVE_TURN_MISMATCH_SEPARATOR)[1]
-    ?.slice(0, -1);
-
-  return actualTurnId?.trim() || null;
 }
 
 function isNoActiveTurnSteerError(error: unknown): boolean {
@@ -314,6 +309,27 @@ type ResumeThreadOptions = {
   requireUnloadedShellPolicy?: boolean;
 };
 
+export class NativeStartAdmissionUnconfirmed extends Error {
+  constructor(readonly threadId: string, readonly clientUserMessageId: string) {
+    super('Native input admission could not be confirmed. Check the exact submission before sending again.');
+    this.name = 'NativeStartAdmissionUnconfirmed';
+  }
+}
+
+export class ColdCallerResumeUnconfirmed extends Error {
+  constructor() {
+    super('Cold caller resume outcome is unconfirmed');
+    this.name = 'ColdCallerResumeUnconfirmed';
+  }
+}
+
+export class ColdCallerUnloadUnconfirmed extends Error {
+  constructor() {
+    super('Cold caller unload outcome is unconfirmed');
+    this.name = 'ColdCallerUnloadUnconfirmed';
+  }
+}
+
 /** Whether a live thread owns an active Goal after it was resumed.
  * - `loaded`: the thread was not loaded and has now been loaded; the runtime
  *   starts the Goal's continuation turn once the thread is idle.
@@ -335,6 +351,7 @@ type ExistingThreadResumeOptions = {
   developerInstructions?: string | null;
   additionalWritableRoots?: string[];
   coldShellPolicy?: boolean;
+  coldDispatch?: { generation: number; beforeDispatch(): void };
   /** Keep the shell policy when the exact thread is verified not loaded. */
   unloadedShellPolicy?: boolean;
   /** The caller just read the thread's load state. Not loaded: it gets the
@@ -389,6 +406,7 @@ function describeTurnActivity(notification: AppServerNotification): string {
 
 export type CodexClient = {
   ensureConnected(): Promise<void>;
+  connectedRuntimeGeneration?(): number | undefined;
   subscribe(handler: (notification: AppServerNotification) => void): () => void;
   onDisconnect(handler: (reason: string) => void): () => void;
   startThread(
@@ -422,6 +440,7 @@ export type CodexClient = {
     baseInstructions?: string | null,
     developerInstructions?: string | null,
     additionalWritableRoots?: string[],
+    coldDispatch?: { generation: number; beforeDispatch(): void },
   ): Promise<string>;
   forkThread(
     threadId: string,
@@ -443,7 +462,7 @@ export type CodexClient = {
     effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
     summary?: "auto" | "concise" | "detailed" | "none" | null;
     additionalWritableRoots?: string[];
-  }): Promise<v2.Turn>;
+  }, expectedGeneration?: number, beforeBoundedDispatch?: () => void): Promise<v2.Turn>;
   steerTurn(params: {
     threadId: string;
     turnId: string;
@@ -508,9 +527,11 @@ export type CodexClient = {
     params: v2.WindowsSandboxSetupStartParams,
   ): Promise<v2.WindowsSandboxSetupStartResponse>;
   threadList(params?: v2.ThreadListParams): Promise<v2.ThreadListResponse>;
-  threadLoadedList(params?: v2.ThreadLoadedListParams): Promise<v2.ThreadLoadedListResponse>;
-  threadRead(params: v2.ThreadReadParams): Promise<v2.ThreadReadResponse>;
-  threadTurnsList(params: v2.ThreadTurnsListParams): Promise<v2.ThreadTurnsListResponse>;
+  threadLoadedList(params?: v2.ThreadLoadedListParams, generation?: number): Promise<v2.ThreadLoadedListResponse>;
+  threadUnsubscribe?(params: v2.ThreadUnsubscribeParams, generation: number,
+    beforeDispatch: () => void): Promise<v2.ThreadUnsubscribeResponse>;
+  threadRead(params: v2.ThreadReadParams, generation?: number): Promise<v2.ThreadReadResponse>;
+  threadTurnsList(params: v2.ThreadTurnsListParams, generation?: number): Promise<v2.ThreadTurnsListResponse>;
   threadSupervisorSnapshot(threadId: string): Promise<v2.Thread>;
   threadBackgroundTerminalsStatus?(params: Omit<NativeTerminalStatusRequest, 'terminalGeneration'>): Promise<NativeTerminalStatusResponse>;
   threadBackgroundTerminalsList?(params: { threadId: string; cursor?: string | null; limit?: number | null }): Promise<{
@@ -518,7 +539,7 @@ export type CodexClient = {
       terminalGeneration?: number | null; [key: string]: unknown }>;
     nextCursor: string | null;
   }>;
-  threadQueueList(params: { threadId: string; cursor?: string | null; limit?: number | null }): Promise<{
+  threadQueueList(params: { threadId: string; cursor?: string | null; limit?: number | null }, generation?: number): Promise<{
     data: Array<{ id: string; clientUserMessageId: string; input: unknown[] }>;
     nextCursor: string | null;
   }>;
@@ -817,6 +838,7 @@ function savedRolloutNameMatches(sessionPath: string, threadId: string): boolean
 
 export class CodexService {
   private readonly activeTurns = new Map<string, string | null>();
+  private readonly threadAdmissions = new ThreadAdmissionFence();
   /** Threads this runtime loaded with the scoped policy and no caller. Only
    * these may later gain a caller in place (see `bindLoadedThreadCaller`). */
   private readonly scopedWithoutCarrier = new Map<string, string | null>();
@@ -891,7 +913,11 @@ export class CodexService {
    * turn/steer submission. This is an RPC receipt, not durable admission:
    * durable producers must still reconcile their client ID in native history.
    */
-  private async submitNativeInput(
+  private submitNativeInput(input: Parameters<CodexService['submitAdmittedNativeInput']>[0]) {
+    return this.threadAdmissions.admit(input.params.threadId, lease => this.submitAdmittedNativeInput(input, lease));
+  }
+
+  private async submitAdmittedNativeInput(
     input: { kind: 'start'; params: Parameters<CodexClient['startTurn']>[0];
       existingThread?: { config?: Record<string, JsonValue>;
         model?: string | null; modelProvider?: string | null;
@@ -901,18 +927,29 @@ export class CodexService {
         callerBoundShellPolicy?: boolean;
         /** UI observers already own the null reservation before turn/start. */
         preReserved?: boolean;
+        /** An exact input ID with a producer equipped to reconcile uncertainty. */
+        boundedStart?: boolean;
+        /** A producer already read the target shell on this connection. */
+        observedGeneration?: number;
         onPhase?: (phase: 'resume' | 'start') => void } }
       | { kind: 'steer'; params: Parameters<CodexClient['steerTurn']>[0] },
+    admission: ThreadAdmissionLease,
   ): Promise<{ turnId: string; status?: v2.TurnStatus }> {
     if (input.kind === 'start') {
       const { threadId } = input.params;
+      const connectedGeneration = input.existingThread ? this.client.connectedRuntimeGeneration?.() : undefined;
+      const generation = input.existingThread?.observedGeneration ?? connectedGeneration;
       if (input.existingThread) {
+        // No reconnecting read under existing-thread admission custody.
+        if (generation === undefined || generation !== connectedGeneration) {
+          throw new CarrierCustodyRejection('read_failed', null);
+        }
         if (input.existingThread.preReserved) {
           if (!this.activeTurns.has(threadId) || this.activeTurns.get(threadId) !== null) {
             throw new Error('Existing input reservation changed before admission');
           }
         } else {
-          await this.reconcileTerminalTurn(threadId);
+          await this.reconcileTerminalTurn(threadId, generation);
           this.assertNoActiveTurn(threadId);
           this.activeTurns.set(threadId, null);
         }
@@ -927,14 +964,43 @@ export class CodexService {
             baseInstructions: input.existingThread.baseInstructions,
             developerInstructions: input.existingThread.developerInstructions,
             additionalWritableRoots: input.existingThread.additionalWritableRoots },
-          input.existingThread.callerBoundShellPolicy === true);
-          input.existingThread.onPhase?.('start');
+          admission, generation!, input.existingThread.callerBoundShellPolicy === true);
+          if (!input.existingThread.boundedStart) input.existingThread.onPhase?.('start');
         }
         let turn: Awaited<ReturnType<CodexClient['startTurn']>>;
         const skippedResume = this.loadedWithoutResume.delete(threadId);
         try {
-          turn = await this.client.startTurn(input.params);
+          if (input.existingThread?.boundedStart) {
+            const clientId = input.params.clientUserMessageId!;
+            turn = await admission.protectCallerMutation(async lease => {
+              let possiblySent = false;
+              try {
+                const result = await this.client.startTurn(input.params, generation, () => {
+                  input.existingThread?.onPhase?.('start');
+                  lease.requireReconciliation(clientId);
+                  possiblySent = true;
+                });
+                lease.settle();
+                return result;
+              } catch (error) {
+                if (possiblySent) {
+                  // The same connected turn/start correlation can give an
+                  // authoritative refusal. Everything else stays in custody.
+                  if (this.client.connectedRuntimeGeneration?.() === generation &&
+                      isNativeSubagentTurnStartRefusal(error)) {
+                    lease.settle();
+                    throw error;
+                  }
+                  throw new NativeStartAdmissionUnconfirmed(threadId, clientId);
+                }
+                throw error;
+              }
+            });
+          } else {
+            turn = await this.client.startTurn(input.params, generation);
+          }
         } catch (error) {
+          if (error instanceof NativeStartAdmissionUnconfirmed) throw error;
           // The thread was unloaded or the runtime restarted after it refused
           // the policy: nothing was admitted or loaded; the input is offered
           // again and its next resume loads the thread scoped.
@@ -949,11 +1015,15 @@ export class CodexService {
         return { turnId: turn.id, status: turn.status };
       } catch (error) {
         if (this.activeTurns.get(threadId) === null) this.activeTurns.delete(threadId);
-        throw input.existingThread ? await this.subagentInputRefusal(error, threadId) : error;
+        throw input.existingThread ? await this.subagentInputRefusal(error, threadId, generation) : error;
       }
     }
     const response = await this.client.steerTurn(input.params);
-    this.activeTurns.set(input.params.threadId, response.turnId);
+    if (response?.turnId !== input.params.turnId) {
+      throw new Error('Exact native steer receipt could not be verified');
+    }
+    // A steer receipt is not a lifecycle observation. Its reply may arrive
+    // after completion or after another turn became active.
     return { turnId: response.turnId };
   }
 
@@ -968,10 +1038,12 @@ export class CodexService {
       // Cold binding needs only this thread's loaded identity. A full global
       // inventory also reads every other queue twice; unrelated useful work
       // must not become a prerequisite for this exact-thread transition.
-      const loadedBefore = await this.threadIsListedLoaded(options.threadId);
-      const custody = await this.readNativeCustody(options.threadId);
-      const loadedAfter = await this.threadIsListedLoaded(options.threadId);
-      if (!['idle', 'notLoaded'].includes(custody.status) || custody.queuedSubmissionCount !== 0 ||
+      const generation = options.coldDispatch?.generation;
+      if (generation === undefined) throw new Error('Cold caller custody requires the original native connection');
+      const loadedBefore = await this.threadIsListedLoaded(options.threadId, generation);
+      const custody = await this.readNativeCustody(options.threadId, undefined, undefined, generation, true);
+      const loadedAfter = await this.threadIsListedLoaded(options.threadId, generation);
+      if (custody.status !== 'notLoaded' || custody.queuedSubmissionCount !== 0 ||
           loadedBefore || loadedAfter ||
           !options.config?.shell_environment_policy) {
         throw new Error('Cold caller bind requires an unloaded idle thread and empty native queues');
@@ -983,7 +1055,12 @@ export class CodexService {
       if (!options.config?.shell_environment_policy) {
         throw new Error('Thread is loaded; its shell environment is kept');
       }
-      await this.assertUnloadedForShellPolicy(options.threadId);
+      const expectedCwd = options.coldDispatch ? options.cwd : undefined;
+      if (options.coldDispatch && !expectedCwd) {
+        throw new CarrierCustodyRejection('read_failed', null);
+      }
+      await this.assertUnloadedForShellPolicy(options.threadId, options.coldDispatch?.generation,
+        expectedCwd ?? undefined);
     }
     let config = options.coldShellPolicy || options.unloadedShellPolicy
       ? options.config : configForExistingThread(options.config);
@@ -1025,10 +1102,16 @@ export class CodexService {
             options.threadId, options.modelProvider, options.model, options.cwd,
             config, options.baseInstructions,
             options.developerInstructions, options.additionalWritableRoots,
+            options.coldDispatch,
           );
         } catch (error) {
           const message = error instanceof Error ? error.message : '';
-          if (!LOADED_POLICY_REFUSALS.some(refusal => message.includes(refusal))) throw error;
+          const keptLivePolicy = options.coldDispatch
+            ? this.client.connectedRuntimeGeneration?.() === options.coldDispatch.generation &&
+              error instanceof JSONRPCErrorException && error.code === JSONRPCErrorCode.InvalidRequest &&
+              LOADED_POLICY_REFUSALS.includes(message)
+            : LOADED_POLICY_REFUSALS.some(refusal => message.includes(refusal));
+          if (!keptLivePolicy) throw error;
           console.info('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
             carrier: 'not_given', check: 'loaded', custodyStatus: status, next: 'live_environment_kept' }));
           this.loadedWithoutResume.add(options.threadId);
@@ -1042,7 +1125,7 @@ export class CodexService {
     const resumedId = await this.client.resumeThread(
       options.threadId, options.modelProvider, options.model, options.cwd,
       config, options.baseInstructions,
-      options.developerInstructions, options.additionalWritableRoots,
+      options.developerInstructions, options.additionalWritableRoots, options.coldDispatch,
     );
     if (resumedId !== options.threadId) throw new Error('Existing thread identity changed');
     if (scopedWithoutCarrier) this.scopedWithoutCarrier.set(options.threadId, options.cwd ?? null);
@@ -1052,13 +1135,13 @@ export class CodexService {
 
   /** Whether the runtime lists `threadId` as loaded. Bounded; an incomplete
    * or malformed listing throws rather than reporting it absent. */
-  private async threadIsListedLoaded(threadId: string): Promise<boolean> {
+  private async threadIsListedLoaded(threadId: string, generation?: number): Promise<boolean> {
     let cursor: string | null = null;
     const seen = new Set<string>();
     let count = 0;
     do {
       const page = await nativeCustodyPhase('loaded_list',
-        () => this.client.threadLoadedList({ cursor, limit: 100 }),
+        () => this.client.threadLoadedList({ cursor, limit: 100 }, generation),
         NATIVE_CUSTODY_PHASE_DEADLINE_MS);
       if (!Array.isArray(page.data) || page.data.length > 100 ||
           page.data.some(id => typeof id !== 'string' ||
@@ -1084,7 +1167,7 @@ export class CodexService {
    * the thread's status is read, never its turns: the last turn of a saved
    * thread does not decide whether a shell exists, and a long or interrupted
    * last turn must not keep the thread from its carrier. */
-  private async observeUnloadedCustody(threadId: string):
+  private async observeUnloadedCustody(threadId: string, generation?: number, cwd?: string):
     Promise<{ check: CarrierCustodyCheck; status: string | null } | null> {
     const classify = (status: v2.ThreadStatus): CarrierCustodyCheck | null =>
       status.type === 'notLoaded' ? null
@@ -1093,8 +1176,9 @@ export class CodexService {
           : 'loaded';
     const readStatus = async () => {
       const { thread } = await nativeCustodyPhase('thread_read',
-        () => this.client.threadRead({ threadId, includeTurns: false }), NATIVE_CUSTODY_PHASE_DEADLINE_MS);
+        () => this.client.threadRead({ threadId, includeTurns: false }, generation), NATIVE_CUSTODY_PHASE_DEADLINE_MS);
       if (thread.id !== threadId) throw new Error('Native thread identity changed');
+      if (cwd !== undefined && thread.cwd !== cwd) throw new Error('Native thread directory changed');
       return thread.status;
     };
     let before: v2.ThreadStatus;
@@ -1102,7 +1186,7 @@ export class CodexService {
     const first = classify(before);
     if (first) return { check: first, status: before.type };
     let listed: boolean;
-    try { listed = await this.threadIsListedLoaded(threadId); }
+    try { listed = await this.threadIsListedLoaded(threadId, generation); }
     catch { return { check: 'read_failed', status: before.type }; }
     if (listed) return { check: 'status_unstable', status: before.type };
     let after: v2.ThreadStatus;
@@ -1114,9 +1198,12 @@ export class CodexService {
   /** The typed, bounded check before new shell keys reach a thread. Each
    * refusal is logged with the custody status and the check that failed;
    * transient read failures are retried within this resume, never past it. */
-  private async assertUnloadedForShellPolicy(threadId: string): Promise<void> {
+  private async assertUnloadedForShellPolicy(threadId: string, generation?: number, cwd?: string): Promise<void> {
     for (let attempt = 1; ; attempt++) {
-      const refusal = await this.observeUnloadedCustody(threadId);
+      if (generation !== undefined && this.client.connectedRuntimeGeneration?.() !== generation) {
+        throw new CarrierCustodyRejection('read_failed', null);
+      }
+      const refusal = await this.observeUnloadedCustody(threadId, generation, cwd);
       if (!refusal) return;
       const retry = TRANSIENT_CARRIER_CHECKS.includes(refusal.check) && attempt < CARRIER_CUSTODY_ATTEMPTS;
       console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId, carrier: 'custody_rejected',
@@ -1136,12 +1223,40 @@ export class CodexService {
    */
   private async resumeExistingThreadForInput(
     options: ExistingThreadResumeOptions,
+    admission: ThreadAdmissionLease,
+    generation: number,
     callerBoundShellPolicy = false,
     unloaded?: { cwd: string },
   ): Promise<string> {
-    const observed = unloaded ?? await this.observeUnloadedThread(options.threadId);
-    if (observed === 'loaded') return this.resumeExistingInputThread({ ...options, observedStatus: 'loaded' });
-    if (!observed) return this.resumeExistingInputThread(options);
+    if (this.client.connectedRuntimeGeneration?.() !== generation) {
+      throw new CarrierCustodyRejection('read_failed', null);
+    }
+    const observed = unloaded ?? await this.observeUnloadedThread(options.threadId, generation);
+    if (!observed || this.client.connectedRuntimeGeneration?.() !== generation) {
+      throw new CarrierCustodyRejection('read_failed', null);
+    }
+    const resumeWithoutCarrier = (observedStatus: 'loaded' | 'notLoaded') =>
+      admission.protectCallerMutation(async lease => {
+        let dispatched = false;
+        try {
+          const id = await this.resumeExistingInputThread({ ...options, observedStatus,
+            coldDispatch: { generation, beforeDispatch: () => {
+              lease.requireReconciliation();
+              dispatched = true;
+            } } });
+          lease.settle();
+          return id;
+        } catch (error) {
+          if (dispatched && (this.client.connectedRuntimeGeneration?.() !== generation ||
+              !isNativeUnloadedSubagentResumeRefusal(error))) throw new ColdCallerResumeUnconfirmed();
+          lease.settle();
+          if (this.client.connectedRuntimeGeneration?.() !== generation) {
+            throw new CarrierCustodyRejection('read_failed', null);
+          }
+          throw error;
+        }
+      });
+    if (observed === 'loaded') return resumeWithoutCarrier('loaded');
     // A runtime sub-agent refusal is final; a second resume would be refused
     // again. Each outcome is logged with its cause (never the error text).
     const rejected = (error: unknown): never => {
@@ -1151,41 +1266,50 @@ export class CodexService {
         next: 'not_resumed' }));
       throw new CarrierCustodyRejection('resume_rejected', 'notLoaded');
     };
-    if (callerBoundShellPolicy && options.config?.shell_environment_policy) {
+    const boundPolicy = callerBoundShellPolicy && options.config?.shell_environment_policy;
+    const provider = unloadedThreadCarrierProvider;
+    if (!provider && !boundPolicy) return resumeWithoutCarrier('notLoaded');
+    return admission.protectCallerMutation(async lease => {
+      let carrier: UnloadedThreadCarrier | undefined;
+      let dispatched = false;
       try {
-        return await this.resumeExistingInputThread({ ...options, unloadedShellPolicy: true });
+        if (!boundPolicy && provider) {
+          try {
+            carrier = await provider({ service: this, threadId: options.threadId, cwd: observed.cwd });
+          } catch {
+            console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
+              carrier: 'not_given', cause: 'carrier_refused' }));
+          }
+        }
+        const config = carrier ? { ...configForExistingThread(options.config),
+          shell_environment_policy: carrier.shellPolicy } : boundPolicy ? options.config : {
+          ...configForExistingThread(options.config), shell_environment_policy: scopedShellPolicyFor(options.threadId, observed.cwd),
+        };
+        const id = await this.resumeExistingInputThread({ ...options, cwd: observed.cwd, config,
+          unloadedShellPolicy: true, coldDispatch: { generation, beforeDispatch: () => {
+            lease.requireReconciliation();
+            dispatched = true;
+          } } });
+        carrier?.commit();
+        if (!carrier && !boundPolicy) this.scopedWithoutCarrier.set(options.threadId, observed.cwd);
+        lease.settle();
+        return id;
       } catch (error) {
+        // Only the exact native pre-effect refusal on the original connection
+        // can settle a dispatched failure. Wrong IDs and silence cannot.
+        if (dispatched && (this.client.connectedRuntimeGeneration?.() !== generation ||
+            !isNativeUnloadedSubagentResumeRefusal(error))) throw new ColdCallerResumeUnconfirmed();
+        carrier?.rollback();
+        lease.settle();
+        if (error instanceof ScopedShellPolicyUnavailableError) throw error;
         return rejected(error);
       }
-    }
-    const provider = unloadedThreadCarrierProvider;
-    if (!provider) return this.resumeExistingInputThread({ ...options, observedStatus: 'notLoaded' });
-    let carrier: UnloadedThreadCarrier;
-    try {
-      carrier = await provider({ service: this, threadId: options.threadId, cwd: observed.cwd });
-    } catch {
-      // The thread's prior caller scope does not allow a fresh caller. It
-      // resumes with the scoped policy, without the app CLI.
-      console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
-        carrier: 'not_given', cause: 'carrier_refused' }));
-      return this.resumeExistingInputThread({ ...options, observedStatus: 'notLoaded' });
-    }
-    let resumedId: string;
-    try {
-      resumedId = await this.resumeExistingInputThread({ ...options,
-        config: { ...configForExistingThread(options.config), shell_environment_policy: carrier.shellPolicy },
-        unloadedShellPolicy: true });
-    } catch (error) {
-      carrier.rollback();
-      return rejected(error);
-    }
-    carrier.commit();
-    return resumedId;
+    });
   }
 
-  private async observeUnloadedThread(threadId: string): Promise<{ cwd: string } | 'loaded' | null> {
+  private async observeUnloadedThread(threadId: string, generation: number): Promise<{ cwd: string } | 'loaded' | null> {
     try {
-      const { thread } = await this.client.threadRead({ threadId, includeTurns: false });
+      const { thread } = await this.client.threadRead({ threadId, includeTurns: false }, generation);
       if (thread.id !== threadId) return null;
       return thread.status.type === 'notLoaded' ? { cwd: thread.cwd } : 'loaded';
     } catch {
@@ -1196,15 +1320,19 @@ export class CodexService {
   /** The runtime's own sub-agent input refusal, with the parent thread when it
    * can be read; every other failure is returned unchanged. The thread is read
    * only after such a refusal, so ordinary input makes no extra request. */
-  private async subagentInputRefusal(error: unknown, threadId: string): Promise<unknown> {
+  private async subagentInputRefusal(error: unknown, threadId: string, generation: number | undefined): Promise<unknown> {
     if (error instanceof SubagentDirectInputError || !isSubagentDirectInputRefusal(error)) return error;
     let parentThreadId: string | null = null;
-    try {
-      const { thread } = await this.client.threadRead({ threadId, includeTurns: false });
-      if (thread.id === threadId && typeof thread.parentThreadId === 'string' && thread.parentThreadId) {
-        parentThreadId = thread.parentThreadId;
-      }
-    } catch { /* The refusal stands without a parent ID. */ }
+    // The refusal is sufficient on its own. Never reconnect just to enrich it.
+    if (generation !== undefined && this.client.connectedRuntimeGeneration?.() === generation) {
+      try {
+        const thread = await this.readColdCallerThread(threadId, generation);
+        if (this.client.connectedRuntimeGeneration?.() === generation &&
+            typeof thread.parentThreadId === 'string' && thread.parentThreadId) {
+          parentThreadId = thread.parentThreadId;
+        }
+      } catch { /* The refusal stands without a parent ID. */ }
+    }
     return new SubagentDirectInputError(threadId, parentThreadId);
   }
 
@@ -1220,13 +1348,13 @@ export class CodexService {
     throw new Error(`Interpreter is already responding in this thread.${suffix}`);
   }
 
-  private async reconcileTerminalTurn(threadId: string): Promise<void> {
+  private async reconcileTerminalTurn(threadId: string, generation?: number): Promise<void> {
     const activeTurnId = this.activeTurns.get(threadId);
     if (!activeTurnId) return; // A turn still starting cannot be reconciled.
     try {
       const terminal = await nativeTerminalOwnerObserved(threadId, activeTurnId,
-        () => this.client.threadRead({ threadId, includeTurns: false }),
-        params => this.client.threadTurnsList(params));
+        () => this.client.threadRead({ threadId, includeTurns: false }, generation),
+        params => this.client.threadTurnsList(params, generation));
       if (terminal && this.activeTurns.get(threadId) === activeTurnId) this.activeTurns.delete(threadId);
     } catch {
       // A failed or ambiguous authoritative read must not clear the guard.
@@ -1369,8 +1497,115 @@ export class CodexService {
    * OIX extensions (including Goal) receive their normal thread/resume lifecycle;
    * callers must not synthesize a user message merely to restore a runtime.
    */
-  async resumeThread(options: ResumeThreadOptions): Promise<string> {
-    await this.reconcileTerminalTurn(options.threadId);
+  resumeThread(options: ResumeThreadOptions): Promise<string> {
+    const { threadId } = options;
+    return options.coldShellPolicy
+      ? this.withColdCallerTransition(threadId, resume => resume(options))
+      : this.threadAdmissions.admit(threadId, admission => this.resumeAdmittedThread(options, undefined, undefined, admission));
+  }
+
+  /** Own the target before the caller reads custody or prepares a replacement.
+   * Do not release the fence on a missing or malformed native resume receipt. */
+  async withColdCallerTransition<T>(threadId: string, work: (
+    resume: (options: Omit<ResumeThreadOptions, 'threadId' | 'coldShellPolicy'>,
+      assertInputIdle?: () => void) => Promise<string>,
+    generation: number | undefined,
+  ) => Promise<T>): Promise<T> {
+    return this.threadAdmissions.transition(threadId, async lease => {
+      const generation = this.client.connectedRuntimeGeneration?.();
+      let attempted = false;
+      let dispatchPossible = false;
+      let confirmed = false;
+      let open = true;
+      try {
+        const result = await work(async (options, assertInputIdle) => {
+          if (!open || attempted) throw new Error('Cold caller resume already requested');
+          attempted = true;
+          try {
+            if (generation === undefined || options.requireUnloadedShellPolicy || !options.config?.shell_environment_policy) {
+              throw new Error('Cold caller custody requires the original native connection and cold policy');
+            }
+            await this.unloadForColdCaller(threadId, generation, () => {
+              if (!open) throw new Error('Cold caller transition ended before unsubscribe');
+              assertInputIdle?.();
+              lease.requireReconciliation();
+            }, lease.settle);
+            const id = await this.resumeAdmittedThread({ ...options, threadId, coldShellPolicy: true }, () => {
+              if (!open) throw new Error('Cold caller transition ended before dispatch');
+              assertInputIdle?.();
+              lease.requireReconciliation();
+              dispatchPossible = true;
+            }, generation);
+            confirmed = true;
+            return id;
+          } catch (error) {
+            if (dispatchPossible) throw new ColdCallerResumeUnconfirmed();
+            throw error;
+          }
+        }, generation);
+        if (confirmed) lease.settle();
+        return result;
+      } finally {
+        open = false;
+      }
+    });
+  }
+
+  private async unloadForColdCaller(threadId: string, generation: number,
+    beforeDispatch: () => void, confirmUnload: () => void): Promise<void> {
+    await this.reconcileTerminalTurn(threadId, generation);
+    this.assertNoActiveTurn(threadId);
+    const listedBefore = await this.threadIsListedLoaded(threadId, generation);
+    if (!listedBefore) return; // The dependent resume still checks exact unloaded custody.
+    const custody = await this.readNativeCustody(threadId, undefined, undefined, generation, true);
+    if (custody.status !== 'idle' || custody.queuedSubmissionCount !== 0 ||
+        !await this.threadIsListedLoaded(threadId, generation) || !this.client.threadUnsubscribe) {
+      throw new Error('Cold caller unsubscribe requires an idle loaded thread with no pending work');
+    }
+    let dispatched = false;
+    try {
+      const result = await this.client.threadUnsubscribe({ threadId }, generation, () => {
+        beforeDispatch();
+        dispatched = true;
+      });
+      if (result?.status !== 'unsubscribed') throw new Error('Native unsubscribe was not confirmed');
+      const deadline = performance.now() + 75_000;
+      for (;;) {
+        if (this.client.connectedRuntimeGeneration?.() !== generation || performance.now() >= deadline) {
+          throw new Error('Native unload was not confirmed on the original connection');
+        }
+        const refusal = await this.observeUnloadedCustody(threadId, generation);
+        if (!refusal && performance.now() < deadline &&
+            this.client.connectedRuntimeGeneration?.() === generation) {
+          confirmUnload();
+          return;
+        }
+        if (refusal?.check !== 'loaded' && refusal?.check !== 'status_unstable') {
+          throw new Error('Native unload custody changed');
+        }
+        await new Promise(resolve => setTimeout(resolve, CARRIER_CUSTODY_RETRY_MS));
+      }
+    } catch (error) {
+      // No blind repeat, restoration or resume on a lost unsubscribe receipt.
+      // A replacement connection cannot settle the retained admission fence.
+      if (dispatched) throw new ColdCallerUnloadUnconfirmed();
+      throw error;
+    }
+  }
+
+  private async resumeAdmittedThread(options: ResumeThreadOptions, beforeColdResume?: () => void,
+    generation?: number, admission?: ThreadAdmissionLease): Promise<string> {
+    if (options.coldShellPolicy && (generation === undefined || !beforeColdResume ||
+        this.client.connectedRuntimeGeneration?.() !== generation || options.requireUnloadedShellPolicy)) {
+      throw new Error('Cold caller resume requires the original native connection and cold policy');
+    }
+    const usesCarrierCustody = options.callerBoundShellPolicy && !options.coldShellPolicy &&
+      isJsonObject(options.config?.shell_environment_policy);
+    const carrierGeneration = usesCarrierCustody ? this.client.connectedRuntimeGeneration?.() : undefined;
+    if (usesCarrierCustody && carrierGeneration === undefined) {
+      throw new CarrierCustodyRejection('read_failed', null);
+    }
+    await this.reconcileTerminalTurn(options.threadId, generation ?? carrierGeneration);
     this.assertNoActiveTurn(options.threadId);
 
     const runConfig: Record<string, JsonValue> = {
@@ -1401,11 +1636,14 @@ export class CodexService {
     }
     if (options.callerBoundShellPolicy && !options.coldShellPolicy &&
         isJsonObject(runConfig.shell_environment_policy)) {
-      return this.resumeExistingThreadForInput(existing, true);
+      if (!admission) throw new Error('Caller policy requires admission custody');
+      if (carrierGeneration === undefined) throw new CarrierCustodyRejection('read_failed', null);
+      return this.resumeExistingThreadForInput(existing, admission, carrierGeneration, true);
     }
     return this.resumeExistingInputThread({
       ...existing,
       coldShellPolicy: options.coldShellPolicy,
+      coldDispatch: generation !== undefined && beforeColdResume ? { generation, beforeDispatch: beforeColdResume } : undefined,
     });
   }
 
@@ -1445,11 +1683,6 @@ export class CodexService {
   }
 
   async runTurn(options: RunTurnOptions) {
-    if (options.threadId) {
-      await this.reconcileTerminalTurn(options.threadId);
-      this.assertNoActiveTurn(options.threadId);
-    }
-
     const runConfig: Record<string, JsonValue> = {
       ...(options.config ?? {}),
     };
@@ -1473,9 +1706,11 @@ export class CodexService {
       options.dynamicTools,
       options.additionalWritableRoots,
     );
-    await this.reconcileTerminalTurn(threadId);
-    this.assertNoActiveTurn(threadId);
-    this.activeTurns.set(threadId, null);
+    await this.threadAdmissions.admit(threadId, async () => {
+      await this.reconcileTerminalTurn(threadId);
+      this.assertNoActiveTurn(threadId);
+      this.activeTurns.set(threadId, null);
+    });
     // A disconnected progress observer must not prevent native admission or
     // leave the exact thread permanently marked active before turn/start.
     // The durable submission receipt remains the authority after lost output.
@@ -1507,6 +1742,7 @@ export class CodexService {
     let preAckBytes = 0;
     let preAckOverflow = false;
     let drainPreAckNotifications = () => {};
+    let schedulePendingTurnCompletion = () => {};
 
     const clearIdleTimer = () => {
       if (idleTimer) {
@@ -1585,7 +1821,7 @@ export class CodexService {
       turnId: string;
       status: v2.TurnStatus;
     }>((resolve, reject) => {
-      const schedulePendingTurnCompletion = () => {
+      schedulePendingTurnCompletion = () => {
         if (turnSettled || !pendingTurnCompletion || completionQueued) {
           return;
         }
@@ -1596,7 +1832,7 @@ export class CodexService {
             return;
           }
 
-          // `turn/completed` is the terminal protocol signal. Delay settlement
+          // Delay settlement of the terminal native receipt or notification
           // only through the current task so any already-buffered trailing
           // `item/completed` notifications can still be observed.
           const completionEvent = pendingTurnCompletion;
@@ -1647,14 +1883,19 @@ export class CodexService {
           liveTurnBlockingItems.delete(notification.params.item.id);
         }
 
+        if (notification.method === SERVER_METHOD.turnCompleted) {
+          const status = turnEndedOutcome(notification.params.turn.status);
+          if (!status || notification.params.turn.id !== turnId) return;
+          pendingTurnCompletion = {
+            turnId,
+            status,
+          };
+        }
+
         emitEvent({ kind: "notification", notification });
         scheduleIdleTimeout(describeTurnActivity(notification));
 
         if (notification.method === SERVER_METHOD.turnCompleted) {
-          pendingTurnCompletion = {
-            turnId: notification.params.turn.id,
-            status: notification.params.turn.status,
-          };
           schedulePendingTurnCompletion();
           return;
         }
@@ -1713,6 +1954,7 @@ export class CodexService {
         additionalWritableRoots: options.additionalWritableRoots,
       }, ...(options.threadId ? { existingThread: {
         preReserved: true, config: runConfig,
+        boundedStart: /^[A-Za-z0-9_-]{1,160}$/.test(options.clientUserMessageId ?? ''),
         model: options.model, modelProvider: options.modelProvider,
         baseInstructions: options.baseInstructions,
         developerInstructions: options.developerInstructions,
@@ -1728,10 +1970,21 @@ export class CodexService {
         return completion;
       }
       drainPreAckNotifications();
+      // A start receipt can already carry an exact terminal outcome. Do not
+      // wait for another notification (or request an interrupt) in that case.
+      // First drain buffered output and prefer an exact completion event if one
+      // arrived before the RPC acknowledgement.
+      const receiptOutcome = turnEndedOutcome(turn.status);
+      if (receiptOutcome) {
+        pendingTurnCompletion ??= { turnId, status: receiptOutcome };
+        schedulePendingTurnCompletion();
+        return completion;
+      }
       scheduleIdleTimeout("turn started");
 
       if (options.signal) {
         const interruptOnAbort = () => {
+          if (turnSettled || pendingTurnCompletion || turn.status !== "inProgress") return;
           void this.interrupt(threadId, turnId).catch(() => {});
         };
 
@@ -1875,6 +2128,37 @@ export class CodexService {
     return result.thread;
   }
 
+  /** Advisory stream preflight. Never reconnect, hydrate history, or allow a
+   * silent latest-turn reply to block the admission path. */
+  async readLatestTurnForAdmission(threadId: string,
+    deadlineMs = NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS): Promise<v2.Turn | null> {
+    const generation = this.client.connectedRuntimeGeneration?.();
+    if (generation === undefined || !Number.isSafeInteger(deadlineMs) ||
+        deadlineMs < 1 || deadlineMs > NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS) {
+      throw new NativeCustodyPhaseError('thread_read', 'native_unavailable');
+    }
+    return nativeCustodyPhase('thread_read', async () => {
+      const page = await this.client.threadTurnsList({
+        threadId, limit: 1, sortDirection: 'desc', itemsView: 'full',
+      }, generation);
+      if (this.client.connectedRuntimeGeneration?.() !== generation ||
+          !page || !Array.isArray(page.data) || page.data.length > 1 ||
+          page.data.some(turn => !turn || turn.itemsView !== 'full') ||
+          (page.nextCursor !== null && (!page.data.length || !isThreadHistoryCursor(page.nextCursor)))) {
+        throw new NativeCustodyPhaseError('thread_read', 'native_unavailable');
+      }
+      return page.data[0] ?? null;
+    }, deadlineMs);
+  }
+
+  async readColdCallerThread(threadId: string, generation: number | undefined): Promise<v2.Thread> {
+    if (generation === undefined) throw new Error('Cold caller custody requires the original native connection');
+    const { thread } = await nativeCustodyPhase('thread_read',
+      () => this.client.threadRead({ threadId, includeTurns: false }, generation), NATIVE_CUSTODY_PHASE_DEADLINE_MS);
+    if (thread.id !== threadId || thread.turns.length !== 0) throw new Error('Invalid native thread metadata');
+    return thread;
+  }
+
   /** The thread's identity, workspace and status without any turn history.
    * Rejects with ThreadNotFoundError only when the runtime answers that it has
    * no such thread; a timeout or transport failure rejects with another error. */
@@ -1909,19 +2193,26 @@ export class CodexService {
    * items. `visit` returns true to stop; no further page is read after that.
    * Never reads the whole history in one request. */
   async scanTurnsNewestFirst(threadId: string, visit: (turn: v2.Turn) => boolean,
-    pageSize = TURN_SCAN_PAGE_SIZE): Promise<void> {
+    pageSize = TURN_SCAN_PAGE_SIZE, beforePage?: () => void, generation?: number): Promise<void> {
     let cursor: string | null = null;
+    const seen = new Set<string>();
     for (let page = 0; page < TURN_SCAN_MAX_PAGES; page++) {
+      beforePage?.();
       const result: v2.ThreadTurnsListResponse = await this.client.threadTurnsList({ threadId, limit: pageSize,
-        sortDirection: 'desc', itemsView: 'full', ...(cursor ? { cursor } : {}) });
+        sortDirection: 'desc', itemsView: 'full', ...(cursor ? { cursor } : {}) }, generation);
       if (!result || !Array.isArray(result.data) || result.data.length > pageSize ||
-          result.data.some(turn => turn.itemsView !== 'full')) {
+          result.data.some(turn => turn.itemsView !== 'full') ||
+          (result.nextCursor !== null && !isThreadHistoryCursor(result.nextCursor))) {
         throw new Error('Invalid native turn page');
       }
+      const next = result.nextCursor;
+      if (next !== null && (seen.has(next) || !result.data.length)) {
+        throw new Error('Native turn pagination did not advance');
+      }
       for (const turn of result.data) if (visit(turn)) return;
-      if (!result.nextCursor) return;
-      if (result.nextCursor === cursor || !result.data.length) throw new Error('Native turn pagination did not advance');
-      cursor = result.nextCursor;
+      if (next === null) return;
+      seen.add(next);
+      cursor = next;
     }
     throw new Error('Native turn history exceeds the scan bound');
   }
@@ -1984,6 +2275,8 @@ export class CodexService {
     threadId: string,
     deadlineMs = NATIVE_CUSTODY_PHASE_DEADLINE_MS,
     onPhase?: (phase: NativeCustodyPhase, status: 'started' | 'completed' | 'late_completed' | 'late_failed') => void,
+    generation?: number,
+    requireQuiescent = false,
   ) {
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > NATIVE_CUSTODY_PHASE_DEADLINE_MS) {
       throw new Error('Invalid native custody deadline.');
@@ -1993,17 +2286,24 @@ export class CodexService {
     // only its status and the latest full turn; never hydrate its history just
     // to inspect a current command. A missing/mismatched page is unknown, not
     // evidence that the thread has no active work.
-    const readLatest = async () => {
-      const { thread } = await this.client.threadRead({ threadId, includeTurns: false });
+    const readLatest = async (beforeNextRequest: () => void) => {
+      const { thread } = await this.client.threadRead({ threadId, includeTurns: false }, generation);
       if (thread.id !== threadId || thread.turns.length !== 0) throw new Error('Invalid native thread metadata');
+      beforeNextRequest();
       const page = await this.client.threadTurnsList({ threadId, limit: 1,
-        sortDirection: 'desc', itemsView: 'full' });
+        sortDirection: 'desc', itemsView: 'full' }, generation);
       if (page.data.length > 1 || page.data.some(turn => turn.itemsView !== 'full')) {
         throw new Error('Invalid latest native turn page');
       }
       if (page.data.length === 0 && page.nextCursor !== null) throw new Error('Incomplete native turn page');
       if (page.data.length === 0 && thread.status.type === 'active') {
         throw new Error('Active native thread without a saved turn');
+      }
+      if (requireQuiescent && page.data.some(turn =>
+        !['completed', 'failed', 'interrupted'].includes(turn.status) || turn.items.some(item =>
+          (item.type === 'commandExecution' || item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') &&
+          item.status === 'inProgress'))) {
+        throw new Error('Native thread has unfinished work');
       }
       return { thread, lastTurn: page.data[0] };
     };
@@ -2012,7 +2312,7 @@ export class CodexService {
     onPhase?.('thread_read', 'completed');
     onPhase?.('queue_read', 'started');
     const submissions = await nativeCustodyPhase('queue_read',
-      () => this.readNativeQueuedSubmissions(threadId), deadlineMs,
+      beforePage => this.readNativeQueuedSubmissions(threadId, generation, beforePage), deadlineMs,
       (phase, status) => onPhase?.(phase, status === 'completed' ? 'late_completed' : 'late_failed'));
     onPhase?.('queue_read', 'completed');
     // A turn or queue may advance during observation. Do not turn a stale
@@ -2026,7 +2326,7 @@ export class CodexService {
       throw new NativeCustodyPhaseError('thread_read', 'native_unavailable');
     }
     const verifiedQueue = await nativeCustodyPhase('queue_read',
-      () => this.readNativeQueuedSubmissions(threadId), deadlineMs,
+      beforePage => this.readNativeQueuedSubmissions(threadId, generation, beforePage), deadlineMs,
       (phase, status) => onPhase?.(phase, status === 'completed' ? 'late_completed' : 'late_failed'));
     if (JSON.stringify(submissions) !== JSON.stringify(verifiedQueue)) {
       throw new NativeCustodyPhaseError('queue_read', 'native_unavailable');
@@ -2050,28 +2350,39 @@ export class CodexService {
    * Command records describe saved turn state, not live OS process custody. */
   async readNativeSubmissionCustody(threadId: string, clientUserMessageId: string,
     deadlineMs = NATIVE_CUSTODY_PHASE_DEADLINE_MS,
-    onPhase?: (phase: NativeCustodyPhase, status: 'started' | 'completed' | 'late_completed' | 'late_failed') => void) {
+    onPhase?: (phase: NativeCustodyPhase, status: 'started' | 'completed' | 'late_completed' | 'late_failed') => void,
+    options?: { connectedOnly: true }) {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId) ||
         !/^[A-Za-z0-9_-]{1,160}$/.test(clientUserMessageId) ||
         !Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > NATIVE_CUSTODY_PHASE_DEADLINE_MS) {
       throw new Error('Invalid exact submission inspection');
     }
+    const observeSavedAdmission = this.threadAdmissions.observeSavedAdmission(threadId, clientUserMessageId);
+    const connectedOnly = options?.connectedOnly || !!observeSavedAdmission;
+    const observationGeneration = connectedOnly ? this.client.connectedRuntimeGeneration?.() : undefined;
+    // A settling read may inspect saved evidence after a reconnect, but must
+    // not launch a runtime or stitch its proof across two connections.
+    if (connectedOnly && observationGeneration === undefined) {
+      throw new NativeCustodyPhaseError('thread_read', 'native_unavailable');
+    }
     onPhase?.('thread_read', 'started');
     const matches: Array<{ turnId: string; userItemId: string; status: string;
       commandSessions: ReturnType<typeof nativeTurnReceipt>['commandSessions'] }> = [];
-    const expiresAt = Date.now() + deadlineMs;
-    const scan = async () => {
+    const scan = async (beforePage: () => void) => {
       // A full thread/read can hydrate hundreds of megabytes. An incomplete
       // paginated scan is unknown, never a negative or unique admission proof.
-      const { thread } = await this.client.threadRead({ threadId, includeTurns: false });
+      const { thread } = await this.client.threadRead({ threadId, includeTurns: false }, observationGeneration);
       if (thread.id !== threadId || !Array.isArray(thread.turns) || thread.turns.length !== 0) {
         throw new Error('Invalid native thread shell');
       }
-      let turnCount = 0;
+      const seenTurns = new Set<string>();
       await this.scanTurnsNewestFirst(threadId, turn => {
-        if (Date.now() >= expiresAt) throw new Error('Native submission scan deadline exceeded');
-        if (++turnCount > 2000) throw new Error('Native submission scan bound exceeded');
+        if (seenTurns.size >= 2000) throw new Error('Native submission scan bound exceeded');
         const receipt = nativeTurnReceipt(turn);
+        // A moving or malformed paginated snapshot can repeat a turn even
+        // when the cursor advances. It cannot establish unique admission.
+        if (seenTurns.has(receipt.turnId)) throw new Error('Repeated native turn identity');
+        seenTurns.add(receipt.turnId);
         for (const user of receipt.userItems) {
           if (user.clientUserMessageId === clientUserMessageId && matches.length < 2) matches.push({
             turnId: receipt.turnId, userItemId: user.itemId, status: receipt.status,
@@ -2079,22 +2390,41 @@ export class CodexService {
           });
         }
         return false;
-      });
+      }, TURN_SCAN_PAGE_SIZE, beforePage, observationGeneration);
     };
     await nativeCustodyPhase('thread_read', scan, deadlineMs,
       (phase, status) => onPhase?.(phase, status === 'completed' ? 'late_completed' : 'late_failed'));
     onPhase?.('thread_read', 'completed');
     onPhase?.('queue_read', 'started');
     const queue = await nativeCustodyPhase('queue_read',
-      () => this.readNativeQueuedSubmissions(threadId), deadlineMs,
+      beforePage => this.readNativeQueuedSubmissions(threadId, observationGeneration, beforePage), deadlineMs,
       (phase, status) => onPhase?.(phase, status === 'completed' ? 'late_completed' : 'late_failed'));
     onPhase?.('queue_read', 'completed');
-    return { threadId, clientUserMessageId,
+    const evidence = { threadId, clientUserMessageId,
       linkage: matches.length === 1 ? 'native_user_item' : matches.length ? 'ambiguous' : 'not_observed',
       nativeMatch: matches.length === 1 ? matches[0] : null,
       queuedSubmissionIds: queue.filter(item => item.clientUserMessageId === clientUserMessageId).map(item => item.id),
       custodyVerified: matches.length <= 1,
       commandSessionScope: 'saved-native-turn-only-not-live-process-custody' as const };
+    if (observationGeneration !== undefined) {
+      if (this.client.connectedRuntimeGeneration?.() !== observationGeneration) {
+        throw new NativeCustodyPhaseError('queue_read', 'native_unavailable');
+      }
+      observeSavedAdmission?.(evidence);
+    }
+    return evidence;
+  }
+
+  /** Reconcile a durable start offer even after the process-local fence is gone.
+   * No reconnect, message-text match, mutation, or negative admission inference. */
+  async readBoundedStartReceipt(threadId: string, clientUserMessageId: string): Promise<string | null> {
+    const receipt = await this.readNativeSubmissionCustody(threadId, clientUserMessageId,
+      NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS, undefined, { connectedOnly: true });
+    const match = receipt.nativeMatch;
+    return receipt.custodyVerified && receipt.linkage === 'native_user_item' &&
+      receipt.queuedSubmissionIds.length === 0 && match &&
+      (match.status === 'completed' || match.status === 'failed' || match.status === 'interrupted')
+      ? match.turnId : null;
   }
 
   /** Read one saved native turn without exposing its message, command or error text. */
@@ -2159,13 +2489,14 @@ export class CodexService {
     return { data, nextCursor: result.nextCursor };
   }
 
-  private async readNativeQueuedSubmissions(threadId: string) {
+  private async readNativeQueuedSubmissions(threadId: string, generation?: number, beforePage?: () => void) {
     const submissions: Array<{ id: string; clientUserMessageId: string }> = [];
     let cursor: string | null = null;
     const seen = new Set<string>();
     const seenItems = new Set<string>();
     do {
-      const page = await this.client.threadQueueList({ threadId, cursor, limit: 100 });
+      beforePage?.();
+      const page = await this.client.threadQueueList({ threadId, cursor, limit: 100 }, generation);
       if (!Array.isArray(page.data) || page.data.length > 100) throw new Error('Invalid native queue page');
       for (const item of page.data) {
         if (typeof item.id !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(item.id) ||
@@ -2180,7 +2511,9 @@ export class CodexService {
         throw new Error('Invalid native queue cursor');
       }
       cursor = page.nextCursor;
-      if (cursor !== null && (typeof cursor !== 'string' || !/^[0-9]{1,12}$/.test(cursor) || seen.has(cursor))) {
+      // A nonterminal page must prove progress. Skipping an empty page could
+      // incorrectly turn an incomplete queue read into proof of no pending input.
+      if (cursor !== null && (!page.data.length || !/^[0-9]{1,12}$/.test(cursor) || seen.has(cursor))) {
         throw new Error('Invalid native queue cursor');
       }
       if (cursor) seen.add(cursor);
@@ -2202,6 +2535,29 @@ export class CodexService {
     const turn = await this.submitNativeInput({ kind: 'start', params: {
       threadId, message, cwd, clientUserMessageId, ...options,
     }, existingThread: { config, onPhase: onAdmissionPhase } });
+    return turn.turnId;
+  }
+
+  /** A start for an exact-ID producer that durably owns an unresolved offer.
+   * Preflight and dispatch stay on one initialized connection. The producer
+   * must reconcile any possible send with readBoundedStartReceipt, not replay. */
+  async startBoundedExistingThreadTurn(
+    threadId: string,
+    message: string,
+    config: Record<string, JsonValue>,
+    clientUserMessageId: string,
+    onAdmissionPhase: (phase: 'resume' | 'start') => void,
+    options?: NativeInputOptions,
+  ): Promise<string> {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId) ||
+        !/^[A-Za-z0-9_-]{1,160}$/.test(clientUserMessageId)) {
+      throw new Error('Invalid exact start intent');
+    }
+    const observedGeneration = this.client.connectedRuntimeGeneration?.();
+    const thread = await this.readColdCallerThread(threadId, observedGeneration);
+    const turn = await this.submitNativeInput({ kind: 'start', params: {
+      ...options, threadId, message, cwd: thread.cwd, clientUserMessageId,
+    }, existingThread: { config, boundedStart: true, observedGeneration, onPhase: onAdmissionPhase } });
     return turn.turnId;
   }
 
@@ -2430,17 +2786,33 @@ export class CodexService {
    * the thread is idle. A loaded thread is never resumed again, so this never
    * adds a second turn beside one already running. */
   async ensureGoalContinuation(threadId: string): Promise<GoalContinuation> {
+    try {
+      return await this.threadAdmissions.admit(threadId, admission => this.ensureAdmittedGoalContinuation(threadId, admission));
+    } catch (error) {
+      if (!(error instanceof ThreadAdmissionConflict)) throw error;
+      // The Goal CAS is already committed. Do not claim work started, throw
+      // away its revision, or perform a second mutation to start continuation.
+      console.warn('[Goal continuation]', JSON.stringify({ threadId, continuation: 'not_started',
+        cause: 'caller_transition_in_progress', nativeCode: null }));
+      return 'not_started';
+    }
+  }
+
+  private async ensureAdmittedGoalContinuation(threadId: string, admission: ThreadAdmissionLease): Promise<GoalContinuation> {
     const notStarted = (cause: string, nativeCode: number | null = null) => {
       console.warn('[Goal continuation]', JSON.stringify({ threadId, continuation: 'not_started',
         cause, nativeCode }));
       return 'not_started' as const;
     };
     let thread: v2.Thread;
+    const generation = this.client.connectedRuntimeGeneration?.();
+    if (generation === undefined) return notStarted('thread_read_unavailable');
     try {
-      ({ thread } = await this.client.threadRead({ threadId, includeTurns: false }));
+      ({ thread } = await this.client.threadRead({ threadId, includeTurns: false }, generation));
     } catch {
       return notStarted('thread_read_unavailable');
     }
+    if (this.client.connectedRuntimeGeneration?.() !== generation) return notStarted('thread_read_unavailable');
     if (thread.id !== threadId) return notStarted('thread_identity_mismatch');
     if (thread.status.type === 'active') return 'already_running';
     // A thread whose last turn failed (for example on a usage limit) reports
@@ -2451,9 +2823,10 @@ export class CodexService {
     try {
       // The same resume ordinary input to a saved, unloaded thread uses.
       await this.resumeExistingThreadForInput({ threadId, cwd: thread.cwd,
-        config: { mcp_servers: {} } }, false, { cwd: thread.cwd });
+        config: { mcp_servers: {} } }, admission, generation, false, { cwd: thread.cwd });
     } catch (error) {
       if (error instanceof CarrierCustodyRejection) return notStarted(`carrier_custody_${error.check}`);
+      if (error instanceof ColdCallerResumeUnconfirmed) return notStarted('carrier_resume_unconfirmed');
       if (error instanceof ScopedShellPolicyUnavailableError) return notStarted('scoped_policy_unavailable');
       return notStarted('thread_resume_failed',
         error && typeof error === 'object' && 'code' in error && Number.isSafeInteger(error.code)
@@ -2635,40 +3008,23 @@ export class CodexService {
       skills?: StreamSkillReference[];
     } & NativeInputOptions,
   ): Promise<string> {
-    let activeTurnId = params.turnId ?? this.activeTurns.get(threadId);
+    const activeTurnId = params.turnId ?? this.activeTurns.get(threadId);
     if (!activeTurnId) {
       throw new Error("no active turn to steer");
     }
 
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        const response = await this.submitNativeInput({ kind: 'steer', params: {
-          threadId,
-          turnId: activeTurnId,
-          message: params.message,
-          ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
-          attachments: params.attachments,
-          skills: params.skills,
-          ...(params.verbatim && { verbatim: true }),
-          ...(params.additionalContext && { additionalContext: params.additionalContext }),
-        } });
-        return response.turnId;
-      } catch (error) {
-        const actualTurnId = extractSteerMismatchActualTurnId(error);
-        if (attempt === 0 && actualTurnId && actualTurnId !== activeTurnId) {
-          activeTurnId = actualTurnId;
-          this.activeTurns.set(threadId, actualTurnId);
-          continue;
-        }
-
-        if (isNoActiveTurnSteerError(error)) {
-          this.activeTurns.delete(threadId);
-        }
-        throw error;
-      }
-    }
-
-    throw new Error("Failed to steer active turn.");
+    // Never retarget a reserved input using an ID from an error message.
+    const response = await this.submitNativeInput({ kind: 'steer', params: {
+      threadId,
+      turnId: activeTurnId,
+      message: params.message,
+      ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
+      attachments: params.attachments,
+      skills: params.skills,
+      ...(params.verbatim && { verbatim: true }),
+      ...(params.additionalContext && { additionalContext: params.additionalContext }),
+    } });
+    return response.turnId;
   }
 
   async cleanBackgroundTerminals(threadId: string) {
@@ -2820,4 +3176,13 @@ export function shutdownCodexRuntime(): void {
  */
 export function restartCodexRuntime(): void {
   shutdownCodexRuntime();
+}
+
+/** An approval or an empty list of local streams is not native quiescence.
+ * Without a native custody barrier, only a no-runtime reset is safe here.
+ * Do not resolve a client, reconnect, or probe and then race a shutdown. */
+export function tryRestartCodexRuntimeWithoutNativeCustody(): boolean {
+  if (sharedClient || sharedMcpClient || service) return false;
+  restartCodexRuntime();
+  return true;
 }

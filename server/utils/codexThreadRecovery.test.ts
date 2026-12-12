@@ -4,28 +4,6 @@ import { JSONRPCErrorCode, JSONRPCErrorException } from 'json-rpc-2.0';
 import type { v2 } from '../../server/handlers/codex-generated-types/index';
 import { isThreadUnavailableError, requiresFreshThread } from './codexThreadRecovery';
 
-function createThread(overrides: Partial<v2.Thread> = {}): v2.Thread {
-  return {
-    id: 'thread-1',
-    preview: '',
-    ephemeral: false,
-    modelProvider: 'interpreter',
-    createdAt: 0,
-    updatedAt: 0,
-    status: { type: 'idle' },
-    path: null,
-    cwd: '/workspace',
-    cliVersion: 'test',
-    source: 'vscode',
-    agentNickname: null,
-    agentRole: null,
-    gitInfo: null,
-    name: null,
-    turns: [],
-    ...overrides,
-  };
-}
-
 function createTurn(overrides: Partial<v2.Turn> = {}): v2.Turn {
   return {
     id: 'turn-1',
@@ -38,24 +16,20 @@ function createTurn(overrides: Partial<v2.Turn> = {}): v2.Turn {
 
 describe('requiresFreshThread', () => {
   test('returns true when the last turn failed with array_above_max_length', () => {
-    const thread = createThread({
-      turns: [
-        createTurn({
-          status: 'failed',
-          error: {
-            message: 'request failed with code array_above_max_length',
-            codexErrorInfo: 'other',
-            additionalDetails: null,
-          },
-        }),
-      ],
+    const turn = createTurn({
+      status: 'failed',
+      error: {
+        message: 'request failed with code array_above_max_length',
+        codexErrorInfo: 'other',
+        additionalDetails: null,
+      },
     });
-
-    expect(requiresFreshThread(thread)).toBe(true);
+    expect(requiresFreshThread(turn)).toBe(true);
   });
 
   test('returns false for healthy threads', () => {
-    expect(requiresFreshThread(createThread())).toBe(false);
+    expect(requiresFreshThread(null)).toBe(false);
+    expect(requiresFreshThread(createTurn())).toBe(false);
   });
 });
 

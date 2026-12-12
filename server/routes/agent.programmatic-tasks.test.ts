@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import { applyChatEvent, createInitialChatState } from '../../src/hooks/use-chat-reducer';
+import { NativeStartAdmissionUnconfirmed } from '../../src/lib/codex/service';
 import { createdTurnOutcome } from '../utils/outcomeReturnsRuntime';
 import {
   createAgentStreamErrorPayload,
@@ -264,6 +265,16 @@ describe('programmatic task SSE progress mapping', () => {
 });
 
 describe('agent stream errors', () => {
+  test('reports uncertain admission with only the exact reconciliation identity', () => {
+    const error = new NativeStartAdmissionUnconfirmed('thread_a', 'input_1');
+    const payload = createAgentStreamErrorPayload(error.message, null, error);
+    expect(payload.admission).toEqual({
+      status: 'unconfirmed', threadId: 'thread_a', clientUserMessageId: 'input_1',
+    });
+    expect(payload.errorInfo).toEqual({ kind: 'raw', text: error.message });
+    expect(createAgentStreamErrorPayload('refused', null, new Error('refused')).admission).toBeUndefined();
+  });
+
   test('emits reducer-compatible top-level errors', () => {
     const payload = createAgentStreamErrorPayload(
       "codex app-server exited (1): stderr: /opt/Interpreter/resources/interpreter-app-server: /lib/x86_64-linux-gnu/libc.so.6: version 'GLIBC_2.38' not found",

@@ -20,7 +20,7 @@ mock.module('../utils/mcpServiceBridge', () => ({
 
 import JSZip from 'jszip';
 import { agentTabManager } from '../agentTabManager';
-import { getCodexService } from '../../src/lib/codex/service';
+import { getCodexClient, getCodexService } from '../../src/lib/codex/service';
 import { ManagedGoalDocumentError } from '../../src/lib/codex/goal-document';
 import { approvalManager } from '../approvalManager';
 import { clearConfigCache, setConfigOverride } from '../configStore';
@@ -29,6 +29,7 @@ import { ToolManager } from '../tools/toolManager';
 import { setToolManager } from '../tools/toolManagerAccessor';
 import { setReadToolPromptInjectionGuardRunnerForTests } from '../utils/readToolPromptInjectionGuard';
 import { setCurrentWorkspace } from '../utils/workspace';
+import { registerRunningAgent, unregisterRunningAgent } from '../utils/runningAgentRegistry';
 import {
   callInterpreterCliTool,
   describeInterpreterCliTool,
@@ -2048,6 +2049,37 @@ describe('interpreterCli handlers', () => {
       restartDeclined: true,
     });
   });
+
+  for (const activeWork of [true, false]) {
+    test(`approved CLI restart preserves work with ${activeWork ? 'a stream arriving during approval' : 'native custody unavailable'}`, async () => {
+      const agentId = 'agent-config-guarded-restart';
+      const callerToken = 'agtok_config_guarded_restart';
+      agentTabManager.bindThread({ agentId, threadId: 'thr_guarded_restart', callerToken, allowedToolNames: [] });
+      const client = getCodexClient();
+      const pending = restartInterpreterCliRuntime({ callerToken });
+      const request = approvalManager.getRequests()
+        .find(approval => approval.toolName === 'interpreter_config_restart_runtime');
+      expect(request).toBeTruthy();
+      const controller = new AbortController();
+      const cleanup = mock(() => {});
+      if (activeWork) registerRunningAgent(agentId, controller, null, cleanup);
+      try {
+        approvalManager.approve(request!.id);
+        await expect(pending).resolves.toMatchObject({
+          success: false,
+          restartRequested: true,
+          restartPerformed: false,
+          restartDeclined: false,
+          restartBlockReason: activeWork ? 'active_work' : 'native_custody_unavailable',
+        });
+        expect(controller.signal.aborted).toBe(false);
+        expect(cleanup).not.toHaveBeenCalled();
+        expect(getCodexClient()).toBe(client);
+      } finally {
+        unregisterRunningAgent(agentId);
+      }
+    });
+  }
 
   test('calls tools with the bound agent as caller identity', async () => {
     const calls: any[] = [];

@@ -12,13 +12,13 @@ afterEach(async () => {
   for (const child of children.splice(0)) { child.kill(); await child.exited; }
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
-async function start(home: string) {
+async function start(home: string, exact = false) {
   const child = Bun.spawn([process.execPath, join(import.meta.dir, '__tests__',
     'wakeRecovery.fixture.ts')], {
     cwd: join(import.meta.dir, '..'), stdout: 'pipe', stderr: 'pipe',
     env: { ...process.env, HOME: home, INTERPRETER_HOME: home, NODE_ENV: 'test',
       WAKE_FIXTURE_RECEIPT: join(home, 'receipt.json'),
-      INTERPRETER_DISABLE_FILE_WATCHER: '1' },
+      WAKE_FIXTURE_EXACT: exact ? '1' : '0', INTERPRETER_DISABLE_FILE_WATCHER: '1' },
   });
   children.push(child);
   const reader = child.stdout.getReader();
@@ -63,6 +63,42 @@ async function tool(base: string, action: string, fields: Record<string, string>
 const value = (result: { content: Array<{ text: string }> }) => JSON.parse(result.content[0]!.text);
 
 describe('actual standalone own-thread daily recovery tool', () => {
+  test('exact offered receipt with an unsaved admission refuses typed and recovers after cold reopen', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'headless-wake-exact-')); homes.push(home);
+    const eventId = create(home, 23, 'offered');
+    const ledger = join(home, 'wake-sources.json');
+    const state = JSON.parse(readFileSync(ledger, 'utf8'));
+    state.events[0].exactStartReceiptPending = true;
+    writeFileSync(ledger, JSON.stringify(state));
+    const key = wakeClientId({ threadId, sourceId: 'daily', eventId });
+    writeFileSync(join(home, 'receipt.json'), JSON.stringify({ [key]: 'exact-turn' }));
+    let base = await start(home, true);
+    const before = value((await tool(base, 'inspect-recovery')).result);
+    const fields = { eventId, expectedRevision: before.revision };
+    expect(before.events).toEqual([{ eventId, status: 'offered' }]);
+    expect((await tool(base, 'reconcile-offered', fields, { 'content-type': 'application/json' })).status).toBe(403);
+    expect(value((await tool(base, 'reconcile-offered', fields,
+      { ...headers, 'x-fixture-thread': wrongThread })).result).category).toBe('invalid_request');
+    const bytes = readFileSync(ledger, 'utf8');
+    const fault = join(home, 'refuse-wake-save');
+    writeFileSync(fault, '');
+    const unavailable = { available: false, category: 'custody_unavailable' };
+    expect(value((await tool(base, 'reconcile-offered', fields)).result)).toEqual(unavailable);
+    expect(value((await tool(base, 'inspect-recovery')).result)).toEqual(unavailable);
+    expect(readFileSync(ledger, 'utf8')).toBe(bytes);
+    expect((await fetch(`${base}/fixture/native-starts`).then(r => r.json()))).toEqual({ starts: 0 });
+    const old = children.pop()!; old.kill(); await old.exited;
+    rmSync(fault);
+    base = await start(home, true);
+    expect(value((await tool(base, 'inspect-recovery')).result)).toEqual(before);
+    const admitted = value((await tool(base, 'reconcile-offered', fields)).result);
+    expect(admitted.events).toEqual([{ eventId, status: 'admitted', turnId: 'exact-turn' }]);
+    expect(value((await tool(base, 'reconcile-offered', fields)).result).category).toBe('stale_revision');
+    expect((await fetch(`${base}/fixture/native-starts`).then(r => r.json()))).toEqual({ starts: 0 });
+    expect(JSON.parse(readFileSync(ledger, 'utf8')).events[0])
+      .toMatchObject({ eventId, status: 'admitted', turnId: 'exact-turn' });
+  }, 120_000);
+
   test('fixed interval uses own-thread revision; retained event survives restart without native start', async () => {
     const home = mkdtempSync(join(tmpdir(), 'headless-wake-')); homes.push(home);
     const eventId = create(home, 17, 'held', true);

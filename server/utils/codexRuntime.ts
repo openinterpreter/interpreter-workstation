@@ -13,7 +13,6 @@ import { getServerJWT } from '../lib/jwtStore';
 import { getServerPort } from './serverPort';
 import { validateRuntimeModelId } from './runtimeModelValidation';
 import { formatLocalModelToolUseError, resolveLocalModelToolUseSupport, getOllamaVersion } from '../handlers/providers';
-import { requiresFreshThread } from './codexThreadRecovery';
 import { appendCustomInstructionsToPrompt } from './customInstructions';
 import { getCodexService } from './codexSkillsBridge';
 import {
@@ -75,7 +74,6 @@ import {
   type TurnErrorFormattingContext,
 } from '../../src/lib/codex/errors';
 
-export const FRESH_THREAD_REQUIRED_MESSAGE = 'This chat needs a fresh thread. Codex failed while replaying earlier reasoning history. Start a new chat, or use "Start new chat with history".';
 const ATTACHED_OVERLAY_COMPLETION_RETRY_LIMIT = 3;
 const IDLE_TURN_RECOVERY_RETRY_LIMIT = 3;
 const PROMPT_BUNDLED_SKILL_NAMES = [
@@ -328,9 +326,13 @@ function shouldRetryIdleTurn(diagnostics: TurnAttemptDiagnostics): boolean {
 function canRetryIdleTurn(
   diagnostics: TurnAttemptDiagnostics,
   idleRecoveryAttempt: number,
+  hasExactExistingInput: boolean,
 ): boolean {
+  // The idle timeout requests an interrupt, but does not prove the bound turn
+  // stopped. A replacement would submit a different input on the same thread.
   if (
-    idleRecoveryAttempt >= IDLE_TURN_RECOVERY_RETRY_LIMIT
+    hasExactExistingInput
+    || idleRecoveryAttempt >= IDLE_TURN_RECOVERY_RETRY_LIMIT
     || !shouldRetryIdleTurn(diagnostics)
   ) {
     return false;
@@ -380,7 +382,6 @@ export interface RunCodexAgentTurnOptions {
   config?: Record<string, JsonValue> | null;
   idleTimeoutMs?: number | null;
   signal?: AbortSignal;
-  inspectExistingThread?: boolean;
   onEvent?: (event: StreamEvent) => void;
   turnErrorContext?: TurnErrorFormattingContext;
 }
@@ -2084,23 +2085,6 @@ export async function runCodexAgentTurn(
     });
   }
 
-  if (options.threadId && options.inspectExistingThread) {
-    try {
-      const existingThread = await options.service.readThread(options.threadId);
-      if (requiresFreshThread(existingThread)) {
-        throw new Error(FRESH_THREAD_REQUIRED_MESSAGE);
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message === FRESH_THREAD_REQUIRED_MESSAGE) {
-        throw error;
-      }
-      console.warn(
-        '[Agent Runtime] Failed to inspect Codex thread before send; continuing with normal resume flow.',
-        error instanceof Error ? error.message : error,
-      );
-    }
-  }
-
   const runtimeSkills = await loadRuntimeSkillMetadata(
     options.workspacePath,
     'turn context',
@@ -2128,6 +2112,7 @@ export async function runCodexAgentTurn(
 
   let completionStatus: string | null = null;
   const { overlaySessionManager } = await import('../overlaySessionManager');
+  const hasExactExistingInput = Boolean(options.threadId && options.clientUserMessageId);
 
   try {
     let threadId = options.threadId;
@@ -2184,7 +2169,7 @@ export async function runCodexAgentTurn(
       } catch (error) {
         if (
           isIdleTurnError(error)
-          && canRetryIdleTurn(attemptDiagnostics, idleRecoveryAttempt)
+          && canRetryIdleTurn(attemptDiagnostics, idleRecoveryAttempt, hasExactExistingInput)
         ) {
           idleRecoveryAttempt += 1;
           threadId = attemptDiagnostics.threadId ?? threadId;

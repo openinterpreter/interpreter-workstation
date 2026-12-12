@@ -649,7 +649,10 @@ export interface CodexCliRunner {
 
 type CodexAppServerClientOptions = {
   syncMcpServersFromConfigStore?: boolean;
+  nativeCustodyReceiptTimeoutMs?: number;
 };
+
+const NATIVE_CUSTODY_RECEIPT_TIMEOUT_MS = 10_000;
 
 function isCodexCliRunner(value: JsonRpcTransport): value is JsonRpcTransport & CodexCliRunner {
   return typeof (value as Partial<CodexCliRunner>).runCodexCli === "function";
@@ -2177,9 +2180,10 @@ export class CodexAppServerClient {
   }
 
   shutdown(): void {
-    this.transport.stop();
     this.initialized = false;
     this.connectPromise = null;
+    this.disconnectSequence += 1;
+    this.transport.stop();
     this.workspaceScopedThreads.clear();
     this.unsubscribeMcpServerNotifications?.();
     this.unsubscribeMcpServerNotifications = null;
@@ -2304,6 +2308,10 @@ export class CodexAppServerClient {
     return result.thread.id;
   }
 
+  connectedRuntimeGeneration(): number | undefined {
+    return this.initialized ? this.disconnectSequence : undefined;
+  }
+
   async resumeThread(
     threadId: string,
     modelProvider?: string | null,
@@ -2313,6 +2321,7 @@ export class CodexAppServerClient {
     baseInstructions?: string | null,
     developerInstructions?: string | null,
     additionalWritableRoots?: string[],
+    coldDispatch?: { generation: number; beforeDispatch(): void },
   ) {
     const runtimeAccess = await this.getRuntimeAccessSnapshot();
     const workspacePermission = buildCodexWorkspacePermissionSelection({
@@ -2349,14 +2358,27 @@ export class CodexAppServerClient {
           }
         : { sandbox: runtimeAccess.sandboxMode as v2.SandboxMode }),
     };
-    const result = await this.rpcRequest(CLIENT_METHOD.threadResume, request);
+    if (coldDispatch) {
+      if (this.connectedRuntimeGeneration() !== coldDispatch.generation) {
+        throw new Error('Cold caller resume requires the original native connection');
+      }
+      coldDispatch.beforeDispatch();
+    }
+    const result = await this.rpcRequest(CLIENT_METHOD.threadResume, request,
+      coldDispatch ? this.nativeCustodyReceiptOptions() : undefined);
+    if (coldDispatch && this.connectedRuntimeGeneration() !== coldDispatch.generation) {
+      throw new Error('Cold caller resume crossed a native disconnect');
+    }
+    // A malformed or mismatched reply cannot confirm this resume. Do not
+    // apply its workspace permissions to the requested or returned thread.
+    if (result?.thread?.id !== threadId) throw new Error("Existing thread identity changed");
     if (workspacePermission) {
-      this.workspaceScopedThreads.add(result.thread.id);
+      this.workspaceScopedThreads.add(threadId);
     } else {
-      this.workspaceScopedThreads.delete(result.thread.id);
+      this.workspaceScopedThreads.delete(threadId);
     }
 
-    return result.thread.id;
+    return threadId;
   }
 
   async forkThread(
@@ -2411,12 +2433,12 @@ export class CodexAppServerClient {
     return this.rpcRequest(CLIENT_METHOD.threadList, params);
   }
 
-  async threadRead(params: v2.ThreadReadParams): Promise<v2.ThreadReadResponse> {
-    return this.rpcRequest(CLIENT_METHOD.threadRead, params);
+  async threadRead(params: v2.ThreadReadParams, generation?: number): Promise<v2.ThreadReadResponse> {
+    return this.custodyRequest(CLIENT_METHOD.threadRead, params, generation);
   }
 
-  async threadTurnsList(params: v2.ThreadTurnsListParams): Promise<v2.ThreadTurnsListResponse> {
-    return this.rpcRequest(CLIENT_METHOD.threadTurnsList, params);
+  async threadTurnsList(params: v2.ThreadTurnsListParams, generation?: number): Promise<v2.ThreadTurnsListResponse> {
+    return this.custodyRequest(CLIENT_METHOD.threadTurnsList, params, generation);
   }
 
   async threadSupervisorSnapshot(threadId: string): Promise<v2.Thread> {
@@ -2431,12 +2453,38 @@ export class CodexAppServerClient {
     return thread;
   }
 
-  async threadQueueList(params: RequestMap[typeof CLIENT_METHOD.threadQueueList]['params']): Promise<RequestMap[typeof CLIENT_METHOD.threadQueueList]['result']> {
-    return this.rpcRequest(CLIENT_METHOD.threadQueueList, params);
+  async threadQueueList(params: RequestMap[typeof CLIENT_METHOD.threadQueueList]['params'], generation?: number): Promise<RequestMap[typeof CLIENT_METHOD.threadQueueList]['result']> {
+    return this.custodyRequest(CLIENT_METHOD.threadQueueList, params, generation);
   }
 
-  async threadLoadedList(params: v2.ThreadLoadedListParams = {}): Promise<v2.ThreadLoadedListResponse> {
-    return this.rpcRequest(CLIENT_METHOD.threadLoadedList, params);
+  async threadLoadedList(params: v2.ThreadLoadedListParams = {}, generation?: number): Promise<v2.ThreadLoadedListResponse> {
+    return this.custodyRequest(CLIENT_METHOD.threadLoadedList, params, generation);
+  }
+
+  /** Release only this connection's subscription; native owns the later unload. */
+  async threadUnsubscribe(params: v2.ThreadUnsubscribeParams, generation: number,
+    beforeDispatch: () => void): Promise<v2.ThreadUnsubscribeResponse> {
+    if (this.connectedRuntimeGeneration() !== generation) throw new Error('Native custody connection changed');
+    beforeDispatch();
+    const result = await this.rpcRequest(CLIENT_METHOD.threadUnsubscribe, params, this.nativeCustodyReceiptOptions());
+    if (this.connectedRuntimeGeneration() !== generation) throw new Error('Native custody connection changed');
+    return result;
+  }
+
+  private async custodyRequest<M extends typeof CLIENT_METHOD.threadRead | typeof CLIENT_METHOD.threadTurnsList |
+      typeof CLIENT_METHOD.threadQueueList | typeof CLIENT_METHOD.threadLoadedList>(
+    method: M, params: RequestMap[M]['params'], generation: number | undefined,
+  ): Promise<RequestMap[M]['result']> {
+    if (generation === undefined) return this.rpcRequest(method, params);
+    if (this.connectedRuntimeGeneration() !== generation) throw new Error('Native custody connection changed');
+    const result = await this.rpcRequest(method, params, this.nativeCustodyReceiptOptions());
+    if (this.connectedRuntimeGeneration() !== generation) throw new Error('Native custody connection changed');
+    return result;
+  }
+
+  private nativeCustodyReceiptOptions() {
+    return { skipEnsureConnected: true,
+      receiptTimeoutMs: this.options.nativeCustodyReceiptTimeoutMs ?? NATIVE_CUSTODY_RECEIPT_TIMEOUT_MS };
   }
 
   async threadSetName(params: v2.ThreadSetNameParams): Promise<v2.ThreadSetNameResponse> {
@@ -2707,7 +2755,11 @@ export class CodexAppServerClient {
     effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
     summary?: "auto" | "concise" | "detailed" | "none" | null;
     additionalWritableRoots?: string[];
-  } & NativeInputOptions) {
+  } & NativeInputOptions, expectedGeneration?: number, beforeBoundedDispatch?: () => void) {
+    if (beforeBoundedDispatch && (expectedGeneration === undefined ||
+        !/^[A-Za-z0-9_-]{1,160}$/.test(params.clientUserMessageId ?? ''))) {
+      throw new Error('Bounded existing-thread start requires an exact native connection and input ID');
+    }
     const input = buildUserInput(params);
 
     const turnApprovalPolicy = await getConfigApprovalPolicy();
@@ -2763,7 +2815,20 @@ export class CodexAppServerClient {
       ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
       ...(params.additionalContext ? { additionalContext: params.additionalContext } : {}),
     };
-    const result = await this.rpcRequest(CLIENT_METHOD.turnStart, request);
+    if (expectedGeneration !== undefined && this.connectedRuntimeGeneration() !== expectedGeneration) {
+      throw new Error('Existing-thread start requires the original native connection');
+    }
+    // Only a caller that has reserved exact-input custody may opt in. A
+    // timeout after this boundary is not a pre-dispatch refusal.
+    beforeBoundedDispatch?.();
+    const result = await this.rpcRequest(CLIENT_METHOD.turnStart, request,
+      beforeBoundedDispatch ? this.nativeCustodyReceiptOptions() :
+        expectedGeneration === undefined ? undefined : { skipEnsureConnected: true });
+    if (beforeBoundedDispatch && (this.connectedRuntimeGeneration() !== expectedGeneration ||
+        typeof result.turn?.id !== 'string' || result.turn.id.length === 0 ||
+        !['inProgress', 'completed', 'interrupted', 'failed'].includes(result.turn.status))) {
+      throw new Error('Bounded existing-thread start receipt could not be verified');
+    }
 
     console.log(
       `[interpreter-turn] start threadId=${params.threadId} cwd=${params.cwd ?? ""} approvalPolicy=${turnApprovalPolicy} access=${workspacePermission?.permissionProfileId ?? JSON.stringify(sandboxPolicy)}`,
@@ -3262,13 +3327,14 @@ export class CodexAppServerClient {
   private async rpcRequest<M extends keyof RequestMap>(
     method: M,
     params: RequestMap[M]["params"],
-    options?: { skipEnsureConnected?: boolean },
+    options?: { skipEnsureConnected?: boolean; receiptTimeoutMs?: number },
   ) {
     return this.rpcRequestWithReconnect(
       method,
       params,
       1,
       options?.skipEnsureConnected === true,
+      options?.receiptTimeoutMs,
     );
   }
 
@@ -3277,6 +3343,7 @@ export class CodexAppServerClient {
     params: RequestMap[M]["params"],
     remainingReconnectAttempts: number,
     skipEnsureConnected = false,
+    receiptTimeoutMs?: number,
   ): Promise<RequestMap[M]["result"]> {
     // NOTE(victor): Retry only when a real disconnect happened while this RPC
     // was in flight. If the sequence did not change, then the failure came back
@@ -3296,7 +3363,11 @@ export class CodexAppServerClient {
         await this.ensureConnected();
       }
 
-      const result = await this.rpc.request(method, params);
+      // Retire the correlation itself on timeout. A late wire reply cannot
+      // complete the caller's request, change its cache or trigger a retry.
+      const result = receiptTimeoutMs === undefined
+        ? await this.rpc.request(method, params)
+        : await this.rpc.timeout(receiptTimeoutMs).request(method, params, undefined);
       const typedResult = result as RequestMap[M]["result"] | undefined;
       if (typedResult === undefined) {
         throw new Error(`JSON-RPC response missing result for ${method}`);
@@ -3320,6 +3391,7 @@ export class CodexAppServerClient {
         params,
         remainingReconnectAttempts - 1,
         skipEnsureConnected,
+        receiptTimeoutMs,
       );
     }
   }

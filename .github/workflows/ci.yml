@@ -259,7 +259,53 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec bun test --test-name-pattern 'caller policy refuses a late version or repair receipt after disconnect without replay$' src/lib/codex/app-server-client.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'resumeThread rejects a wrong thread receipt without updating either workspace profile$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec bun test --test-name-pattern 'cold caller bind is operator-only and requires exact thread/workspace$' server/routes/agent.global-custody.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'loaded-idle cold caller unsubscribe: ok$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'loaded-idle cold caller unsubscribe: lost$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'loaded-idle cold caller unsubscribe: pre-send$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'unloaded existing-thread input rolls back its fresh carrier on known pre-send failure$' src/lib/codex/service.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'an ordinary unloaded thread retains the carrier fence after an ambiguous resume reply$' src/lib/codex/service.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'a confirmed Goal CAS retains the carrier fence after an ambiguous resume reply$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'cold caller silent mutation receipts time out and ignore late replies$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'same-thread input holds admission before native custody read settles$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'disconnected custody refuses a silent initial read without resume or another Goal CAS$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'caller transition blocks same-thread input and preserves the confirmed Goal revision$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'loaded-idle cold caller unsubscribe: replaced$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'same-thread admission blocks transition before the first async custody check$' src/lib/codex/thread-admission-fence.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'same-thread transition blocks new admission while unrelated work can arrive$' src/lib/codex/thread-admission-fence.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'cold resume never sends to a replacement connection after access preparation starts$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'existing-thread turn start never sends to a replacement connection after access preparation starts$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'bounded pinned turn start retires a silent receipt without replay$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'bounded (stream|wake) settles only the exact same-generation native sub-agent start refusal$' src/lib/codex/service.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'exact saved submission readback releases only the original terminal start fence$' src/lib/codex/service.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'existing chat streams take one durable claim for concurrent exact inputs without conflating threads$' server/routes/agent.native-custody.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'ordinary loaded and callerless resume refuse replacement before dispatch$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'ordinary existing-thread start keeps the resume generation$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'cold bind rechecks exact input custody at both dispatches: 2$' src/lib/codex/goal-continuation.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec bun test --test-name-pattern 'cold uncertainty survives turn starts, thread-only clear, duplicate capacity and shutdown$' src/lib/codex/goal-auto-resume.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

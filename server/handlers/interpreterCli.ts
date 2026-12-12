@@ -1387,7 +1387,7 @@ export async function restartInterpreterCliRuntime(params: {
   const outcome = await requestInterpreterRuntimeRestart({
     approvalToolName: "interpreter_config_restart_runtime",
     approvalServerId: "builtin-interpreter",
-    message: `Interpreter wants to restart its agent runtime. ${reason} Restarting will stop running conversations for every agent.`,
+    message: `Interpreter wants to restart its agent runtime. ${reason} Active work will not be stopped.`,
     agentId: binding.agentId,
     timeoutMs: 120_000,
   });

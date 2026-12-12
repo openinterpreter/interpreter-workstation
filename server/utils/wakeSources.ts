@@ -118,6 +118,9 @@ export type WakeEvent = {
   status: 'pending' | 'offered' | 'admitted' | 'held' | 'refused';
   createdAt: string;
   offeredAt?: string;
+  /** A bounded native start may have been sent. Only its exact input receipt
+   * can resolve this offer; ordinary history/empty-queue proof cannot replay it. */
+  exactStartReceiptPending?: true;
   turnId?: string;
   nextAttemptAt?: string;
   error?: string;
@@ -229,7 +232,7 @@ export class HistoricalHoldConflict extends Error {
 }
 export class WakeRecoveryError extends Error {
   constructor(readonly category: 'invalid_request' | 'stale_revision' | 'refused_ambiguous' |
-    'native_unavailable') {
+    'native_unavailable' | 'custody_unavailable') {
     super(category);
     this.name = 'WakeRecoveryError';
   }
@@ -540,7 +543,7 @@ async function linuxProcessIdentity(pid: number): Promise<LinuxProcessIdentity |
 export interface WakeNative {
   /** Native history from `since` (an ISO time) on, or all of it without one:
    * every turn that may have ended at or after `since`, and the active turn. */
-  inspect(threadId: string, since?: string): Promise<{ activeTurnId?: string; messages: string[]; clientIds?: string[];
+  inspect(threadId: string, since?: string, checkDeadline?: () => void): Promise<{ activeTurnId?: string; messages: string[]; clientIds?: string[];
     /** The native turn holding each persisted client message ID. */
     clientTurns?: Array<{ clientId: string; turnId: string }>;
     /** The native turn of each entry of `messages`, in the same order. */
@@ -554,6 +557,9 @@ export interface WakeNative {
    * context the runtime places beside it outside the user turn. */
   steer(threadId: string, turnId: string, message: string, clientId?: string, context?: string): Promise<string>;
   start(threadId: string, message: string, clientId?: string, context?: string): Promise<string>;
+  /** Opt-in for a bounded start. Returns only a verified terminal turn for
+   * this exact client ID, or null when custody remains unresolved. */
+  readBoundedStartReceipt?(threadId: string, clientId: string): Promise<string | null>;
   /** Called after the admission of a sender-attributed input is saved. Resolve
    * true once its outcome return is durably recorded; false or a rejection
    * leaves it to be offered again on the retry interval and at the next
@@ -603,7 +609,12 @@ export class WakeSources {
   private readonly lock: string;
   private readonly owner = randomUUID();
   /** At most one outstanding native history read per thread, with its window. */
-  private readonly nativeInspections = new Map<string, { since?: string; read: ReturnType<WakeNative['inspect']> }>();
+  private readonly nativeInspections = new Map<string, {
+    since?: string; deadline: number; read: ReturnType<WakeNative['inspect']>;
+  }>();
+  /** A timed-out exact read may still be outstanding; do not layer another
+   * request on that thread until it settles. Never use its late result. */
+  private readonly exactStartReads = new Set<string>();
   /** Operator operations that read the runtime outside the exclusive section; stop() waits for them. */
   private readonly operations = new Set<Promise<unknown>>();
   private handOverTimer?: ReturnType<typeof setInterval>;
@@ -620,6 +631,8 @@ export class WakeSources {
   /** Offered inputs whose turn ID is in memory but not yet on disk: they are
    * not reported accepted until a write succeeds. */
   private readonly turnsUnsaved = new Set<WakeEvent>();
+  // An exact receipt is not public custody until the whole transition is saved.
+  private readonly exactAdmissionsUnsaved = new Map<WakeEvent, WakeEvent>();
   /** Running onAdmitted hand-overs, by thread, source and event. */
   private readonly admissionHandOvers = new Map<string, Promise<void>>();
   private readonly goalInputHandOvers = new Set<string>();
@@ -664,6 +677,10 @@ export class WakeSources {
       if (raw.events.some(event => event?.goalInputCustodyRetry !== undefined &&
           !validCustodyRetry(event.goalInputCustodyRetry))) {
         throw new Error('Invalid wake Goal input custody retry');
+      }
+      if (raw.events.some(event => event?.exactStartReceiptPending !== undefined &&
+          (event.exactStartReceiptPending !== true || event.status !== 'offered' || event.turnId))) {
+        throw new Error('Invalid bounded wake start custody');
       }
       this.state = raw;
     } catch (error) {
@@ -844,7 +861,8 @@ export class WakeSources {
   list(threadId: string): { sources: WakeSource[]; events: WakeEvent[] } {
     return structuredClone({
       sources: this.state.sources.filter(s => s.threadId === threadId),
-      events: this.state.events.filter(e => e.threadId === threadId),
+      events: this.state.events.filter(e => e.threadId === threadId)
+        .map(e => this.exactAdmissionsUnsaved.get(e) ?? e),
     });
   }
 
@@ -927,7 +945,7 @@ export class WakeSources {
 
   /** A copy of an event for a caller, without a turn ID that is not yet on disk. */
   private copy(event: WakeEvent): WakeEvent {
-    const copy = structuredClone(event);
+    const copy = structuredClone(this.exactAdmissionsUnsaved.get(event) ?? event);
     if (this.turnsUnsaved.has(event)) delete copy.turnId;
     return copy;
   }
@@ -1002,7 +1020,7 @@ export class WakeSources {
   private handOverAdmission(event: WakeEvent): Promise<void> | undefined {
     const hook = this.native.onAdmitted;
     if (!hook || this.stopping || event.status !== 'admitted' || !event.sender || !event.turnId ||
-        event.outcomeWatched) return;
+        event.outcomeWatched || this.exactAdmissionsUnsaved.has(event)) return;
     const key = `${event.threadId}:${event.sourceId}:${event.eventId}`;
     if (this.admissionHandOvers.has(key)) return this.admissionHandOvers.get(key);
     const admission: WakeAdmission = { threadId: event.threadId, sourceId: event.sourceId,
@@ -1121,7 +1139,7 @@ export class WakeSources {
   private handOverGoalInput(event: WakeEvent): void {
     const hook = this.native.onGoalInput;
     if (!hook || this.stopping || event.status !== 'admitted' || !event.turnId ||
-        !event.goalInputPending) return;
+        !event.goalInputPending || this.exactAdmissionsUnsaved.has(event)) return;
     // A custody retry waits for its backoff; after its terminal notice the
     // admission stays as it is and its Goal is never checked again.
     if (!goalInputCustodyDue(event.goalInputCustodyRetry, Date.now())) return;
@@ -1154,6 +1172,9 @@ export class WakeSources {
     const source = this.state.sources.find(s => s.threadId === threadId && s.id === id);
     if (!source) throw new WakeRecoveryError('invalid_request');
     const events = this.state.events.filter(e => e.threadId === threadId && e.sourceId === id);
+    if (events.some(e => this.exactAdmissionsUnsaved.has(e))) {
+      throw new WakeRecoveryError('custody_unavailable');
+    }
     const revision = createHash('sha256').update(JSON.stringify({ source, events })).digest('hex');
     return { source: structuredClone(source), events: structuredClone(events), revision };
   }
@@ -1196,8 +1217,8 @@ export class WakeSources {
     });
   }
 
-  /** Explicit own-thread read of an ambiguous offer. A positive native marker
-   * alone establishes admission; absence or a failed read is never replayed. */
+  /** Explicit own-thread read of an ambiguous offer. Bounded starts require
+   * their exact terminal receipt; legacy offers keep their marker contract. */
   async reconcileOffered(threadId: string, id: string, eventId: string,
     expectedRevision: string): Promise<ReturnType<WakeSources['recoverySnapshot']>> {
     if (this.stopping || ![threadId, id, eventId].every(x => ID.test(x)) ||
@@ -1218,10 +1239,15 @@ export class WakeSources {
       throw new WakeRecoveryError('invalid_request');
     const event = before.events.find(e => e.eventId === eventId && e.status === 'offered');
     if (!event) throw new WakeRecoveryError('refused_ambiguous');
-    let native;
-    try { native = await this.inspectWithDeadline(threadId, inspectSince(event.createdAt), true); }
+    let native: NativeView | undefined;
+    let exactTurnId: string | null = null;
+    try {
+      if (event.exactStartReceiptPending) exactTurnId = await this.exactStartTurn(event);
+      else native = await this.inspectWithDeadline(threadId, inspectSince(event.createdAt), true);
+    }
     catch { throw new WakeRecoveryError('native_unavailable'); }
-    if (!this.hasReceipt(event, native)) throw new WakeRecoveryError('refused_ambiguous');
+    if (!exactTurnId && (!native || !this.hasReceipt(event, native)))
+      throw new WakeRecoveryError('refused_ambiguous');
     return this.exclusive(async () => {
       // The revision covers the source and every one of its events: an
       // unchanged revision means the native read above still applies.
@@ -1229,19 +1255,35 @@ export class WakeSources {
       if (current.revision !== expectedRevision) throw new WakeRecoveryError('stale_revision');
       const owned = this.state.events.find(e => e.threadId === threadId && e.sourceId === id &&
         e.eventId === eventId && e.status === 'offered')!;
-      this.receiptTurn(owned, native);
-      this.admitObserved(owned, Date.now());
-      await this.save();
+      if (exactTurnId) this.admitExactStartReceipt(owned, exactTurnId, Date.now());
+      else {
+        this.receiptTurn(owned, native!);
+        this.admitObserved(owned, Date.now());
+      }
+      try { await this.save(); }
+      catch (error) {
+        // Native proof was positive; storage is unavailable, not the runtime.
+        // Leave the staged admission for the ledger pass, with no handover.
+        if (exactTurnId) throw new WakeRecoveryError('custody_unavailable');
+        throw error;
+      }
       this.handOverAdmission(owned);
       this.handOverGoalInput(owned);
       return this.recoverySnapshot(threadId, id);
     });
   }
 
+  private admitExactStartReceipt(event: WakeEvent, turnId: string, now: number): void {
+    this.exactAdmissionsUnsaved.set(event, this.copy(event));
+    event.turnId = turnId;
+    this.admitObserved(event, now);
+  }
+
   private admitObserved(event: WakeEvent, now: number): void {
     this.forgetEvent(event);
     event.status = 'admitted'; event.message = ''; delete event.human; event.admittedAt = new Date().toISOString();
     if (event.turnId) event.goalInputPending = true;
+    delete event.exactStartReceiptPending;
     delete event.error; delete event.failure; delete event.offeredAt; delete event.nextAttemptAt;
     // Without its turn no outcome can be watched: say so instead of staying silent.
     if (event.sender && !event.turnId) event.outcomeReturn = 'turn_unknown';
@@ -1365,7 +1407,10 @@ export class WakeSources {
     catch (error) { this.unsaved = true; throw error; }
     finally { this.writesInFlight -= 1; }
     this.unsaved = false;
-    if (this.writesInFlight === 0) this.turnsUnsaved.clear();
+    if (this.writesInFlight === 0) {
+      this.turnsUnsaved.clear();
+      this.exactAdmissionsUnsaved.clear();
+    }
     for (const waiter of [...this.settleWaiters]) waiter.check();
   }
 
@@ -1656,7 +1701,8 @@ export class WakeSources {
 
   private async holdOfferedOwned(threadId: string, sourceId: string, eventId: string, turnId: string): Promise<WakeEvent> {
     const found = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
-    if (!found || found.status !== 'offered' || (found.turnId && found.turnId !== turnId)) {
+    if (!found || found.status !== 'offered' || found.exactStartReceiptPending ||
+        (found.turnId && found.turnId !== turnId)) {
       throw new Error('Offered event/turn mismatch');
     }
     const event = structuredClone(found);
@@ -1726,7 +1772,7 @@ export class WakeSources {
     expectedClientId: string, expectedLatestTurnId: string, decisionRef: string): Promise<WakeEvent> {
     const found = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
     const custodyOf = this.native.custody;
-    if (!found || found.status !== 'offered' || found.turnId || !found.offeredAt ||
+    if (!found || found.status !== 'offered' || found.exactStartReceiptPending || found.turnId || !found.offeredAt ||
         !Number.isFinite(Date.parse(found.offeredAt)) || Date.now() - Date.parse(found.offeredAt) < 60_000 ||
         wakeClientId(found) !== expectedClientId || !custodyOf)
       throw new HistoricalHoldConflict('CUSTODY_MISMATCH', 'Historical offer custody mismatch');
@@ -1781,8 +1827,10 @@ export class WakeSources {
     try {
     // Memory that is not on disk is never offered: make it durable first.
     if (this.unsaved) {
+      const recoveringExactAdmission = this.exactAdmissionsUnsaved.size > 0;
       try { await this.exclusive(() => this.save()); }
       catch { return; }
+      if (recoveringExactAdmission) this.retryHandOvers();
     }
     for (const source of this.state.sources) {
       if (this.stopping) break;
@@ -1947,6 +1995,22 @@ export class WakeSources {
     return latest?.turnId;
   }
 
+  private async exactStartTurn(event: WakeEvent): Promise<string | null> {
+    const read = this.native.readBoundedStartReceipt;
+    if (!read) return null;
+    const threadId = event.threadId;
+    if (this.exactStartReads.has(threadId)) throw new Error('Native exact start receipt busy');
+    this.exactStartReads.add(threadId);
+    const deadline = performance.now() + this.inspectTimeoutMs;
+    const receipt = Promise.resolve().then(() => {
+      if (performance.now() >= deadline) throw new Error('Native exact start receipt timeout');
+      return read.call(this.native, threadId, wakeClientId(event));
+    }).finally(() => { this.exactStartReads.delete(threadId); });
+    const turnId = await this.withDeadline(receipt, 'Native exact start receipt timeout');
+    if (performance.now() >= deadline) throw new Error('Native exact start receipt timeout');
+    return typeof turnId === 'string' && ID.test(turnId) ? turnId : null;
+  }
+
   /**
    * Reconcile or offer one input; see `Delivery` for what the result means
    * for the later inputs of its thread. The steer target of a new offer is
@@ -1966,6 +2030,21 @@ export class WakeSources {
     const waiting = pass.noOffers || (!!event.nextAttemptAt && Date.parse(event.nextAttemptAt) > now);
     try {
       if (pass.failed) return 'failed';
+      if (event.status === 'offered' && event.exactStartReceiptPending) {
+        let turnId: string | null;
+        try { turnId = await this.exactStartTurn(event); }
+        catch { return 'fence'; }
+        if (!turnId) return 'fence';
+        await this.exclusive(async () => {
+          if (event.status !== 'offered' || !event.exactStartReceiptPending ||
+              !this.state.events.includes(event)) return;
+          this.admitExactStartReceipt(event, turnId, now);
+          await this.saveTransition();
+        });
+        this.handOverAdmission(event);
+        this.handOverGoalInput(event);
+        return 'ok';
+      }
       // A nonterminating native history read must not pin the only durable
       // scheduler tick forever. This is read-only; on expiry the thread waits
       // for a later pass. Never infer an admission receipt or resubmit an
@@ -2024,10 +2103,12 @@ export class WakeSources {
         if (!this.state.events.includes(event) || event.status !== 'pending' ||
             current?.status === 'cancelled' || current?.paused) return false;
         event.status = 'offered'; event.offeredAt = new Date(now).toISOString();
+        if (!target && this.native.readBoundedStartReceipt) event.exactStartReceiptPending = true;
         try { await this.saveTransition(); }
         catch (error) {
           // The RPC was never made: the input is still pending.
           event.status = 'pending'; delete event.offeredAt;
+          delete event.exactStartReceiptPending;
           throw error;
         }
         return true;
@@ -2045,6 +2126,7 @@ export class WakeSources {
       // this write leaves an offer of unknown outcome, which fences; until a
       // write succeeds the turn is not reported (see turnsUnsaved).
       await this.exclusive(async () => {
+        delete event.exactStartReceiptPending;
         event.turnId = turnId; this.turnsUnsaved.add(event);
         await this.saveTransition();
       });
@@ -2069,6 +2151,7 @@ export class WakeSources {
             parentThreadId: original instanceof SubagentDirectInputError ? original.parentThreadId : null };
           event.error = 'The thread takes work only through its parent thread';
           delete event.offeredAt; delete event.nextAttemptAt; delete event.failure;
+          delete event.exactStartReceiptPending;
           const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
           if (source && source.status !== 'cancelled') {
             source.status = 'error'; source.nextAt = undefined; source.error = event.error;
@@ -2118,6 +2201,7 @@ export class WakeSources {
         // and steer failures remain ambiguous and must never replay blindly.
         event.status = 'pending';
         delete event.offeredAt;
+        delete event.exactStartReceiptPending;
       }
       // An ambiguous offer is now one of unknown outcome: no turn is started on
       // the thread until it is resolved.
@@ -2287,30 +2371,41 @@ export class WakeSources {
    * join the outstanding read when its window covers the one asked for;
    * `fresh` never joins, so a proof's reads are made after the call. A read
    * that can be neither joined nor started fails like a timeout.
+   * A join shares the original deadline. The adapter checks it before
+   * requesting more pages; a reply already in flight may still arrive.
    */
   private async inspectWithDeadline(threadId: string, since?: string, fresh = false): ReturnType<WakeNative['inspect']> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const outstanding = this.nativeInspections.get(threadId);
     let inspection: ReturnType<WakeNative['inspect']>;
+    let deadline: number;
     if (outstanding) {
       const covers = outstanding.since === undefined || (since !== undefined && outstanding.since <= since);
       if (fresh || !covers) throw new Error('Native inspect busy; timeout');
       inspection = outstanding.read;
+      deadline = outstanding.deadline;
     } else {
-      inspection = since === undefined ? this.native.inspect(threadId) : this.native.inspect(threadId, since);
-      const entry = { since, read: inspection };
+      deadline = performance.now() + this.inspectTimeoutMs;
+      const checkDeadline = () => {
+        if (performance.now() >= deadline) throw new Error('Native inspect timeout');
+      };
+      inspection = this.native.inspect(threadId, since, checkDeadline);
+      const entry = { since, deadline, read: inspection };
       this.nativeInspections.set(threadId, entry);
       void inspection.finally(() => {
         if (this.nativeInspections.get(threadId) === entry) this.nativeInspections.delete(threadId);
       }).catch(() => undefined);
     }
     try {
-      return await Promise.race([
+      const result = await Promise.race([
         inspection,
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('Native inspect timeout')), this.inspectTimeoutMs);
+          timer = setTimeout(() => reject(new Error('Native inspect timeout')),
+            Math.ceil(Math.max(0, deadline - performance.now())));
         }),
       ]);
+      if (performance.now() >= deadline) throw new Error('Native inspect timeout');
+      return result;
     } finally {
       if (timer) clearTimeout(timer);
     }

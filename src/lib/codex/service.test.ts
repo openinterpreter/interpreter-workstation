@@ -1,4 +1,4 @@
-import { describe, test } from "bun:test";
+import { describe, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { JSONRPCErrorCode, JSONRPCErrorException } from "json-rpc-2.0";
 import {
@@ -15,6 +15,7 @@ import {
   CodexService,
   extractNotificationTurnId,
   NativeCustodyPhaseError,
+  NativeStartAdmissionUnconfirmed,
   onTurnEnded,
   setUnloadedThreadCarrierProvider,
   type StreamEvent,
@@ -135,6 +136,66 @@ describe('bounded thread page', () => {
   });
 });
 
+describe('stream admission preflight', () => {
+  test('bounds a silent connected preflight without a second read', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const client = createFakeClient({}).client;
+    client.connectedRuntimeGeneration = () => 7;
+    let calls = 0;
+    let reply!: (value: v2.ThreadTurnsListResponse) => void;
+    client.threadTurnsList = () => {
+      calls++;
+      return new Promise(resolve => { reply = resolve; });
+    };
+    client.threadRead = async () => assert.fail('must not hydrate thread history');
+    await assert.rejects(new CodexService(client).readLatestTurnForAdmission(id, 15),
+      { phase: 'thread_read', category: 'deadline' });
+    reply({ data: [], nextCursor: null, backwardsCursor: null });
+    await Promise.resolve();
+    assert.equal(calls, 1);
+  });
+
+  test('uses one pinned latest-turn read and refuses a late or replacement-generation response', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const client = createFakeClient({}).client;
+    let generation: number | undefined;
+    let calls = 0;
+    let now = 0;
+    let mode: 'deadline' | 'replaced' | 'healthy' = 'deadline';
+    const turn = { ...createTurn('turn_latest', 'completed'), itemsView: 'full' } as v2.Turn;
+    client.connectedRuntimeGeneration = () => generation;
+    client.threadRead = async () => assert.fail('must not hydrate thread history');
+    client.startTurn = async () => assert.fail('preflight must not dispatch');
+    client.threadTurnsList = async (params, expected) => {
+      calls++;
+      assert.deepEqual(params, { threadId: id, limit: 1, sortDirection: 'desc', itemsView: 'full' });
+      assert.equal(expected, 7);
+      if (mode === 'deadline') now += 10;
+      if (mode === 'replaced') generation = 8;
+      return { data: [turn], nextCursor: 'older_1', backwardsCursor: null };
+    };
+    const service = new CodexService(client);
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const read = () => service.readLatestTurnForAdmission(id, 10);
+      await assert.rejects(read(), { phase: 'thread_read', category: 'native_unavailable' });
+      assert.equal(calls, 0);
+      generation = 7;
+      await assert.rejects(read(), { phase: 'thread_read', category: 'deadline' });
+      assert.equal(calls, 1);
+      mode = 'replaced';
+      await assert.rejects(read(), { phase: 'thread_read', category: 'native_unavailable' });
+      assert.equal(calls, 2);
+      generation = 7;
+      mode = 'healthy';
+      assert.equal(await read(), turn);
+      assert.equal(calls, 3);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
 describe('native custody metadata', () => {
   test('inspects only metadata and the latest full turn, never hydrated history', async () => {
     const client = createFakeClient({}).client;
@@ -234,6 +295,213 @@ describe('native custody metadata', () => {
     assert.equal(receipt.nativeMatch?.commandSessions[0]?.exitCode, 0);
     assert.doesNotMatch(JSON.stringify(receipt), /PRIVATE|OTHER/);
   });
+  test('exact saved submission readback releases only the original terminal start fence', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const readGenerations: Array<number | undefined> = [];
+    const client = createFakeClient({}).client;
+    client.threadRead = async (_params, expected) => {
+      readGenerations.push(expected);
+      return { thread: { id, turns: [], status: { type: 'idle' } } as v2.Thread };
+    };
+    const service = new CodexService(client);
+    const fence = (service as unknown as { threadAdmissions:
+      import('./thread-admission-fence').ThreadAdmissionFence }).threadAdmissions;
+    let generation = 1;
+    let connected = true;
+    client.connectedRuntimeGeneration = () => connected ? generation : undefined;
+    let sends = 0;
+    let loseReceipt = false;
+    client.startTurn = async (params, expectedGeneration, beforeDispatch) => {
+      assert.equal(params.threadId, id);
+      assert.equal(params.clientUserMessageId, 'owned_1');
+      assert.equal(expectedGeneration, generation);
+      if (!loseReceipt) throw new Error('pre-send preparation failed');
+      assert.ok(beforeDispatch);
+      beforeDispatch();
+      sends++;
+      throw new Error('native start receipt deadline');
+    };
+    const run = () => service.runTurn({ threadId: id, clientUserMessageId: 'owned_1',
+      message: 'owned input', model: 'test-model', onEvent: () => {} });
+    await assert.rejects(run(), /pre-send preparation failed/);
+    assert.equal(sends, 0);
+    loseReceipt = true;
+    await assert.rejects(run(), error => error instanceof NativeStartAdmissionUnconfirmed &&
+      error.threadId === id && error.clientUserMessageId === 'owned_1');
+    assert.equal(sends, 1);
+    await assert.rejects(run(), /transition_in_progress/);
+    assert.equal(sends, 1);
+    let status: v2.TurnStatus = 'inProgress';
+    client.threadTurnsList = async (_params, expected) => {
+      readGenerations.push(expected);
+      return { data: [{ ...createTurn('turn_exact', status), itemsView: 'full', items: [
+      { type: 'userMessage', id: 'user_exact', clientId: 'owned_1', content: [] },
+      ] }] as v2.Turn[], nextCursor: null, backwardsCursor: null };
+    };
+    let reconnectDuringRead = false;
+    let queuedClientId = 'owned_1';
+    client.threadQueueList = async (_params, expected) => {
+      readGenerations.push(expected);
+      if (reconnectDuringRead) generation++;
+      return { data: [{ id: 'queue_1', clientUserMessageId: queuedClientId }], nextCursor: null };
+    };
+    assert.equal((await service.readNativeSubmissionCustody(id, 'owned_1')).nativeMatch?.status, 'inProgress');
+    const admit = () => fence.admit(id, async () => 'admitted');
+    await assert.rejects(admit(), /transition_in_progress/);
+    status = 'completed';
+    assert.equal((await service.readNativeSubmissionCustody(id, 'another')).linkage, 'not_observed');
+    await assert.rejects(admit(), /transition_in_progress/);
+    const contradictory = await service.readNativeSubmissionCustody(id, 'owned_1');
+    assert.equal(contradictory.nativeMatch?.status, 'completed');
+    assert.deepEqual(contradictory.queuedSubmissionIds, ['queue_1']);
+    await assert.rejects(admit(), /transition_in_progress/);
+    queuedClientId = 'unrelated';
+    readGenerations.length = 0;
+    connected = false;
+    await assert.rejects(service.readNativeSubmissionCustody(id, 'owned_1'),
+      { phase: 'thread_read', category: 'native_unavailable' });
+    assert.deepEqual(readGenerations, []);
+    await assert.rejects(admit(), /transition_in_progress/);
+    connected = true;
+    reconnectDuringRead = true;
+    await assert.rejects(service.readNativeSubmissionCustody(id, 'owned_1'),
+      { phase: 'queue_read', category: 'native_unavailable' });
+    assert.deepEqual(readGenerations, [1, 1, 1]);
+    await assert.rejects(admit(), /transition_in_progress/);
+    reconnectDuringRead = false;
+    assert.equal((await service.readNativeSubmissionCustody(id, 'owned_1')).nativeMatch?.turnId, 'turn_exact');
+    assert.deepEqual(readGenerations, [1, 1, 1, 2, 2, 2]);
+    assert.equal(await admit(), 'admitted');
+    assert.equal(sends, 1);
+  });
+  test('an empty nonterminal queue page cannot release an exact admission fence', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const client = createFakeClient({ threadRead: async () => ({ thread:
+      { id, turns: [], status: { type: 'idle' } } as v2.Thread }) }).client;
+    client.connectedRuntimeGeneration = () => 7;
+    const service = new CodexService(client);
+    const fence = (service as unknown as { threadAdmissions:
+      import('./thread-admission-fence').ThreadAdmissionFence }).threadAdmissions;
+    await fence.transition(id, async lease => { lease.requireReconciliation('owned_1'); });
+    client.threadTurnsList = async () => ({ data: [{ ...createTurn('turn_exact', 'completed'),
+      itemsView: 'full', items: [{ type: 'userMessage', id: 'user_exact', clientId: 'owned_1', content: [] }],
+    }] as v2.Turn[], nextCursor: null, backwardsCursor: null });
+    const cursors: Array<string | null | undefined> = [];
+    let invalidPage = true;
+    client.threadQueueList = async ({ cursor }) => {
+      cursors.push(cursor);
+      return { data: [], nextCursor: invalidPage && cursor === null ? '1' : null };
+    };
+    await assert.rejects(service.readBoundedStartReceipt(id, 'owned_1'),
+      { phase: 'queue_read', category: 'native_unavailable' });
+    assert.deepEqual(cursors, [null]);
+    const admit = () => fence.admit(id, async () => 'admitted');
+    await assert.rejects(admit(), /transition_in_progress/);
+    invalidPage = false;
+    assert.equal(await service.readBoundedStartReceipt(id, 'owned_1'), 'turn_exact');
+    assert.deepEqual(cursors, [null, null]);
+    assert.equal(await admit(), 'admitted');
+  });
+
+  test('an elapsed custody phase cannot release an exact admission fence before the timer runs', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const client = createFakeClient({ threadRead: async () => ({ thread:
+      { id, turns: [], status: { type: 'idle' } } as v2.Thread }) }).client;
+    client.connectedRuntimeGeneration = () => 7;
+    const service = new CodexService(client);
+    const fence = (service as unknown as { threadAdmissions:
+      import('./thread-admission-fence').ThreadAdmissionFence }).threadAdmissions;
+    await fence.transition(id, async lease => { lease.requireReconciliation('owned_1'); });
+    let now = 0;
+    let expireAt: 'thread_read' | 'queue_read' | null = 'thread_read';
+    let queueReads = 0;
+    client.threadTurnsList = async () => {
+      if (expireAt === 'thread_read') now += 100;
+      return { data: [{ ...createTurn('turn_exact', 'completed'), itemsView: 'full', items: [
+        { type: 'userMessage', id: 'user_exact', clientId: 'owned_1', content: [] },
+      ] }] as v2.Turn[], nextCursor: null, backwardsCursor: null };
+    };
+    client.threadQueueList = async () => {
+      queueReads++;
+      if (expireAt === 'queue_read') now += 100;
+      return { data: [], nextCursor: null };
+    };
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const phases: string[] = [];
+      const read = () => service.readNativeSubmissionCustody(id, 'owned_1', 100,
+        (phase, status) => phases.push(`${phase}:${status}`));
+      const admit = () => fence.admit(id, async () => 'admitted');
+      await assert.rejects(read(), { phase: 'thread_read', category: 'deadline' });
+      assert.deepEqual(phases.splice(0), ['thread_read:started', 'thread_read:late_completed']);
+      assert.equal(queueReads, 0);
+      await assert.rejects(admit(), /transition_in_progress/);
+
+      expireAt = 'queue_read';
+      await assert.rejects(read(), { phase: 'queue_read', category: 'deadline' });
+      assert.deepEqual(phases, ['thread_read:started', 'thread_read:completed',
+        'queue_read:started', 'queue_read:late_completed']);
+      assert.equal(queueReads, 1);
+      await assert.rejects(admit(), /transition_in_progress/);
+
+      expireAt = null;
+      assert.equal((await read()).nativeMatch?.turnId, 'turn_exact');
+      assert.equal(await admit(), 'admitted');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  test('reads a reopened start offer without a process-local fence, reconnect or false terminal receipt', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const client = createFakeClient({}).client;
+    const calls: Array<[string, number | undefined]> = [];
+    let generation: number | undefined;
+    let status: v2.TurnStatus = 'completed';
+    let savedClientId = 'wake_1';
+    let queued = false;
+    let partial = false;
+    let dropGeneration = false;
+    client.connectedRuntimeGeneration = () => generation;
+    client.threadRead = async (_params, expected) => {
+      calls.push(['shell', expected]);
+      return { thread: { id, turns: [], status: { type: 'idle' } } as v2.Thread };
+    };
+    client.threadTurnsList = async (_params, expected) => {
+      calls.push(['turns', expected]);
+      return { data: [{ ...createTurn('turn_exact', status), itemsView: partial ? 'notLoaded' : 'full', items: [
+        { type: 'userMessage', id: 'user_exact', clientId: savedClientId, content: [] },
+      ] }] as v2.Turn[], nextCursor: null, backwardsCursor: null };
+    };
+    client.threadQueueList = async (_params, expected) => {
+      calls.push(['queue', expected]);
+      if (dropGeneration) generation = 8;
+      return { data: queued ? [{ id: 'queue_1', clientUserMessageId: 'wake_1' }] : [], nextCursor: null };
+    };
+    client.startTurn = async () => assert.fail('receipt read must not start a turn');
+    client.resumeThread = async () => assert.fail('receipt read must not resume a thread');
+    const service = new CodexService(client);
+    const read = () => service.readBoundedStartReceipt(id, 'wake_1');
+    await assert.rejects(read(), { phase: 'thread_read', category: 'native_unavailable' });
+    assert.deepEqual(calls, []);
+    generation = 7;
+    assert.equal(await read(), 'turn_exact');
+    assert.deepEqual(calls, [['shell', 7], ['turns', 7], ['queue', 7]]);
+    status = 'inProgress';
+    assert.equal(await read(), null);
+    status = 'failed';
+    queued = true;
+    assert.equal(await read(), null);
+    queued = false;
+    savedClientId = 'different_input';
+    assert.equal(await read(), null);
+    savedClientId = 'wake_1';
+    partial = true;
+    await assert.rejects(read(), { phase: 'thread_read', category: 'native_unavailable' });
+    partial = false;
+    dropGeneration = true;
+    await assert.rejects(read(), { phase: 'queue_read', category: 'native_unavailable' });
+    assert.deepEqual(calls.slice(-3), [['shell', 7], ['turns', 7], ['queue', 7]]);
+  });
   test('pages an exact submission without hydrating the thread and rejects duplicates across pages', async () => {
     const id = '00000000-0000-4000-8000-000000000001';
     const reads: Array<{ includeTurns?: boolean; cursor?: string | null; itemsView?: string }> = [];
@@ -291,7 +559,70 @@ describe('native custody metadata', () => {
     await assert.rejects(new CodexService(client).readNativeSubmissionCustody(id, 'missing_1'),
       { phase: 'thread_read', category: 'native_unavailable' });
   });
-  test('a late thread read cannot turn a deadline into empty custody or stop the RPC', async () => {
+  test('reopened start custody requires an explicit complete, acyclic history', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    for (const cursors of [[undefined], [''], [0], ['older_a', 'older_b', 'older_a', null]]) {
+      const client = createFakeClient({ threadRead: async () => ({ thread:
+        { id, turns: [], status: { type: 'idle' } } as v2.Thread }) }).client;
+      client.connectedRuntimeGeneration = () => 7;
+      let pages = 0;
+      let queueReads = 0;
+      client.threadTurnsList = async (_params, generation) => {
+        assert.equal(generation, 7);
+        const index = pages++;
+        const turn = { ...createTurn(`turn_${index}`, 'completed'), itemsView: 'full',
+          items: index === 0 ? [
+            { type: 'userMessage', id: 'user_exact', clientId: 'wake_1', content: [] },
+          ] : [] } as v2.Turn;
+        return { data: [turn], nextCursor: cursors[index], backwardsCursor: null } as v2.ThreadTurnsListResponse;
+      };
+      client.threadQueueList = async () => {
+        queueReads++;
+        return { data: [], nextCursor: null };
+      };
+      await assert.rejects(new CodexService(client).readBoundedStartReceipt(id, 'wake_1'),
+        { phase: 'thread_read', category: 'native_unavailable' });
+      assert.equal(pages, cursors.length === 4 ? 3 : 1);
+      assert.equal(queueReads, 0);
+    }
+  });
+  test('a repeated native turn across advancing pages cannot settle an uncertain admission', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const client = createFakeClient({ threadRead: async () => ({ thread:
+      { id, turns: [], status: { type: 'idle' } } as v2.Thread }) }).client;
+    client.connectedRuntimeGeneration = () => 7;
+    let repeatTurn = true;
+    let queueReads = 0;
+    client.threadTurnsList = async ({ cursor }, generation) => {
+      assert.equal(generation, 7);
+      const turn = cursor
+        ? { ...createTurn(repeatTurn ? 'turn_exact' : 'turn_older', 'inProgress'), itemsView: 'full', items: [] }
+        : { ...createTurn('turn_exact', 'completed'), itemsView: 'full', items: [
+          { type: 'userMessage', id: 'user_exact', clientId: 'wake_1', content: [] },
+        ] };
+      return { data: [turn as v2.Turn], nextCursor: cursor ? null : 'older_1', backwardsCursor: null };
+    };
+    client.threadQueueList = async () => {
+      queueReads++;
+      return { data: [], nextCursor: null };
+    };
+    client.startTurn = async () => assert.fail('receipt read must not start a turn');
+    client.resumeThread = async () => assert.fail('receipt read must not resume a thread');
+    const service = new CodexService(client);
+    const fence = (service as unknown as { threadAdmissions:
+      import('./thread-admission-fence').ThreadAdmissionFence }).threadAdmissions;
+    await fence.transition(id, async lease => { lease.requireReconciliation('wake_1'); });
+    const read = () => service.readBoundedStartReceipt(id, 'wake_1');
+    const admit = () => fence.admit(id, async () => 'admitted');
+    await assert.rejects(read(), { phase: 'thread_read', category: 'native_unavailable' });
+    assert.equal(queueReads, 0);
+    await assert.rejects(admit(), /transition_in_progress/);
+    repeatTurn = false;
+    assert.equal(await read(), 'turn_exact');
+    assert.equal(queueReads, 1);
+    assert.equal(await admit(), 'admitted');
+  });
+  test('a late thread shell cannot start a history scan or turn a deadline into empty custody', async () => {
     const id = '00000000-0000-4000-8000-000000000001';
     let complete!: (value: { thread: v2.Thread }) => void;
     let calls = 0;
@@ -299,6 +630,11 @@ describe('native custody metadata', () => {
       ? new Promise(resolve => { complete = resolve; })
       : Promise.resolve({ thread: { id, turns: [], status: { type: 'idle' } } as v2.Thread }) }).client;
     client.threadQueueList = async () => ({ data: [], nextCursor: null });
+    let turnPages = 0;
+    client.threadTurnsList = async () => {
+      turnPages++;
+      return { data: [], nextCursor: null, backwardsCursor: null };
+    };
     const service = new CodexService(client);
     const phases: string[] = [];
     await assert.rejects(service.readNativeSubmissionCustody(id, 'known_1', 1,
@@ -306,9 +642,11 @@ describe('native custody metadata', () => {
       (error: unknown) => error instanceof NativeCustodyPhaseError && error.phase === 'thread_read' && error.category === 'deadline');
     complete({ thread: { id, turns: [], status: { type: 'idle' } } as v2.Thread });
     await new Promise(resolve => setTimeout(resolve, 0));
-    assert.deepEqual(phases, ['thread_read:started', 'thread_read:late_completed']);
+    assert.deepEqual(phases, ['thread_read:started', 'thread_read:late_failed']);
+    assert.equal(turnPages, 0);
     const receipt = await service.readNativeSubmissionCustody(id, 'known_1', 100);
     assert.equal(receipt.linkage, 'not_observed');
+    assert.equal(turnPages, 1);
     assert.equal(receipt.commandSessionScope, 'saved-native-turn-only-not-live-process-custody');
   });
   test('an unresolved queue read is unknown, and late native queue completion stays separate', async () => {
@@ -318,13 +656,47 @@ describe('native custody metadata', () => {
     let complete!: (value: { data: []; nextCursor: null }) => void;
     client.threadQueueList = () => new Promise(resolve => { complete = resolve; });
     const phases: string[] = [];
-    await assert.rejects(new CodexService(client).readNativeSubmissionCustody(id, 'owned_2', 1,
+    await assert.rejects(new CodexService(client).readNativeSubmissionCustody(id, 'owned_2', 30,
       (phase, status) => { phases.push(`${phase}:${status}`); }),
       (error: unknown) => error instanceof NativeCustodyPhaseError && error.phase === 'queue_read' && error.category === 'deadline');
     complete({ data: [], nextCursor: null });
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.deepEqual(phases, ['thread_read:started', 'thread_read:completed',
       'queue_read:started', 'queue_read:late_completed']);
+  });
+  test('late exact submission pages never issue another native request', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    for (const delayed of ['thread_read', 'queue_read'] as const) {
+      const client = createFakeClient({ threadRead: async () => ({ thread:
+        { id, turns: [], status: { type: 'idle' } } as v2.Thread }) }).client;
+      let release!: () => void;
+      let sawLate!: (status: string) => void;
+      const late = new Promise<string>(resolve => { sawLate = resolve; });
+      let turnPages = 0;
+      let queuePages = 0;
+      client.threadTurnsList = async () => {
+        turnPages++;
+        if (delayed !== 'thread_read' || turnPages > 1) {
+          return { data: [], nextCursor: null, backwardsCursor: null };
+        }
+        await new Promise<void>(resolve => { release = resolve; });
+        return { data: [{ ...createTurn('turn_one', 'completed'), itemsView: 'full' } as v2.Turn],
+          nextCursor: 'older', backwardsCursor: null };
+      };
+      client.threadQueueList = async () => {
+        queuePages++;
+        if (queuePages > 1) return { data: [], nextCursor: null };
+        await new Promise<void>(resolve => { release = resolve; });
+        return { data: [{ id: 'queued_1', clientUserMessageId: 'exact_1', input: [] }], nextCursor: '1' };
+      };
+      await assert.rejects(new CodexService(client).readNativeSubmissionCustody(id, 'exact_1', 30,
+        (phase, status) => { if (phase === delayed && status.startsWith('late_')) sawLate(status); }),
+      { phase: delayed, category: 'deadline' });
+      release();
+      assert.equal(await late, 'late_failed');
+      assert.equal(turnPages, 1);
+      assert.equal(queuePages, delayed === 'thread_read' ? 0 : 1);
+    }
   });
   test('reads only the exact saved native turn and returns no transcript or process output', async () => {
     const fake = createFakeClient({ threadRead: async () => ({ thread: {
@@ -638,6 +1010,11 @@ describe('native custody metadata', () => {
     let resolveRead: ((value: Awaited<ReturnType<typeof client.threadRead>>) => void) | undefined;
     client.threadRead = () => new Promise((resolve) => { resolveRead = resolve; });
     let queueCalls = 0;
+    let turnCalls = 0;
+    client.threadTurnsList = async () => {
+      turnCalls++;
+      return { data: [], nextCursor: null, backwardsCursor: null };
+    };
     const phases: string[] = [];
     client.threadQueueList = async () => { queueCalls++; throw new Error('must not inspect queue'); };
     const service = new CodexService(client);
@@ -649,7 +1026,28 @@ describe('native custody metadata', () => {
     resolveRead?.({ thread: { id: 'thr_new', status: { type: 'idle' }, turns: [] } as v2.Thread });
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(queueCalls, 0);
-    assert.deepEqual(phases, ['thread_read:started', 'thread_read:late_completed']);
+    assert.equal(turnCalls, 0);
+    assert.deepEqual(phases, ['thread_read:started', 'thread_read:late_failed']);
+  });
+
+  test('late verification queue page cannot issue another native custody request', async () => {
+    const client = createFakeClient({}).client;
+    let release!: () => void;
+    let reportLate!: (status: string) => void;
+    const late = new Promise<string>(resolve => { reportLate = resolve; });
+    const firstCursors: Array<string | null | undefined> = [];
+    client.threadQueueList = async ({ cursor }) => {
+      firstCursors.push(cursor);
+      if (firstCursors.length !== 2) return { data: [], nextCursor: null };
+      await new Promise<void>(resolve => { release = resolve; });
+      return { data: [{ id: 'late', clientUserMessageId: 'late', input: [] }], nextCursor: '1' };
+    };
+    await assert.rejects(new CodexService(client).readNativeCustody('thr_new', 30,
+      (phase, status) => { if (phase === 'queue_read' && status.startsWith('late_')) reportLate(status); }),
+    { phase: 'queue_read', category: 'deadline' });
+    release();
+    assert.equal(await late, 'late_failed');
+    assert.deepEqual(firstCursors, [null, null]);
   });
 
   test('bounds unresolved queue pagination without claiming empty custody', async () => {
@@ -700,6 +1098,7 @@ function createFakeClient(overrides: {
   startTurn?: (params: Parameters<CodexClient["startTurn"]>[0]) => Promise<v2.Turn>;
   steerTurn?: (params: Parameters<CodexClient["steerTurn"]>[0]) => Promise<v2.TurnSteerResponse>;
   resumeThread?: (...args: Parameters<CodexClient["resumeThread"]>) => Promise<string>;
+  beforeResumeDispatch?: () => void;
   forkThread?: (...args: Parameters<CodexClient["forkThread"]>) => Promise<string>;
   threadRead?: (params: Parameters<CodexClient["threadRead"]>[0]) => Promise<v2.ThreadReadResponse>;
   threadTurnsList?: (params: v2.ThreadTurnsListParams) => Promise<v2.ThreadTurnsListResponse>;
@@ -743,6 +1142,7 @@ function createFakeClient(overrides: {
   };
 
   const client: CodexClient = {
+    connectedRuntimeGeneration: () => 1,
     async ensureConnected() { calls.ensureConnected += 1; },
     subscribe(next) {
       handler = next;
@@ -799,7 +1199,14 @@ function createFakeClient(overrides: {
       config?: Record<string, JsonValue> | null,
       baseInstructions?: string | null,
       developerInstructions?: string | null,
+      additionalWritableRoots?: Parameters<CodexClient["resumeThread"]>[7],
+      dispatch?: Parameters<CodexClient["resumeThread"]>[8],
     ) {
+      overrides.beforeResumeDispatch?.();
+      if (dispatch) {
+        assert.equal(dispatch.generation, client.connectedRuntimeGeneration?.());
+        dispatch.beforeDispatch();
+      }
       calls.resumeThread += 1;
       calls.resumeThreadModelProvider.push(modelProvider);
       calls.resumeThreadModel.push(model);
@@ -816,6 +1223,7 @@ function createFakeClient(overrides: {
           config,
           baseInstructions,
           developerInstructions,
+          additionalWritableRoots,
         );
       }
       if (threadId === "missing") {
@@ -1071,6 +1479,9 @@ describe("CodexService", () => {
       fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
         threadId: 'thr_new', turn: createTurn('turn_old', 'failed'),
       } });
+      fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+        threadId: 'thr_new', turn: createTurn('turn_new', 'inProgress'),
+      } });
       fake.emit({ method: SERVER_METHOD.itemCompleted, params: {
         threadId: 'thr_new', turnId: 'turn_new',
         item: { type: 'commandExecution', id: 'cmd_1', processId: 'process_1',
@@ -1091,6 +1502,28 @@ describe("CodexService", () => {
     assert.deepEqual(observed, ['thread', 'turn',
       `${SERVER_METHOD.itemCompleted}:turn_new`, `${SERVER_METHOD.turnCompleted}:turn_new`]);
     assert.equal(fake.calls.startTurn, 1);
+  });
+
+  test('finishes an exact terminal start receipt after draining buffered output without a second completion event', async () => {
+    let fake!: ReturnType<typeof createFakeClient>;
+    fake = createFakeClient({ startTurn: async () => {
+      fake.emit({ method: SERVER_METHOD.itemCompleted, params: {
+        threadId: 'thr_existing', turnId: 'turn_owned',
+        item: { type: 'commandExecution', id: 'cmd_1', processId: 'process_1',
+          status: 'completed', exitCode: 0, aggregatedOutput: 'buffered output' },
+      } });
+      return createTurn('turn_owned', 'completed');
+    } });
+    const observed: StreamEvent[] = [];
+    const result = await new CodexService(fake.client).runTurn({
+      threadId: 'thr_existing', clientUserMessageId: 'input-owned',
+      message: 'owned input', model: 'test-model', idleTimeoutMs: 5,
+      onEvent: (event) => observed.push(event),
+    });
+    assert.deepEqual(result, { threadId: 'thr_existing', turnId: 'turn_owned', status: 'completed' });
+    assert.deepEqual(observed.map(event => event.kind), ['thread', 'turn', 'notification']);
+    assert.equal(fake.calls.startTurn, 1);
+    assert.deepEqual(fake.calls.interruptTurn, []);
   });
 
   test('bounds pre-ack native notifications without cancelling an uncertain admitted turn', async () => {
@@ -1611,6 +2044,48 @@ describe("CodexService", () => {
     assert.equal(result.status, "interrupted");
   });
 
+  for (const completedBeforeAck of [false, true]) {
+    test(`pre-ack stream abort waits for exact native identity (already terminal: ${completedBeforeAck})`, async () => {
+      const start = deferred<ReturnType<typeof createTurn>>();
+      const fake = createFakeClient({ startTurn: () => start.promise });
+      const controller = new AbortController();
+      const observed: string[] = [];
+      const run = new CodexService(fake.client).runTurn({
+        threadId: "thr_existing",
+        message: "owned input",
+        model: "test-model",
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (event.kind === "notification") observed.push(event.notification.method);
+        },
+      });
+      await waitFor(() => fake.calls.startTurn === 1);
+      controller.abort();
+      assert.deepEqual(fake.calls.interruptTurn, []);
+
+      const complete = (turnId: string, status: "completed" | "interrupted") =>
+        fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+          threadId: "thr_existing", turn: createTurn(turnId, status),
+        } });
+      complete("turn_unrelated", "completed");
+      if (completedBeforeAck) complete("turn_owned", "completed");
+      start.resolve(createTurn("turn_owned"));
+      if (!completedBeforeAck) {
+        await waitFor(() => fake.calls.interruptTurn.length === 1);
+        complete("turn_owned", "interrupted");
+      }
+      assert.deepEqual(await run, {
+        threadId: "thr_existing", turnId: "turn_owned",
+        status: completedBeforeAck ? "completed" : "interrupted",
+      });
+      assert.deepEqual(fake.calls.interruptTurn, completedBeforeAck ? [] : [
+        { threadId: "thr_existing", turnId: "turn_owned" },
+      ]);
+      assert.deepEqual(observed, [SERVER_METHOD.turnCompleted]);
+      assert.equal(fake.calls.startTurn, 1);
+    });
+  }
+
   test("rejects an overlapping turn on the same thread before starting another runtime turn", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
@@ -1825,7 +2300,7 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurnCwd.length, 0);
   });
 
-  test("retries steer once when the cached active turn id is stale", async () => {
+  test("does not retarget a reserved steer after a stale-turn refusal", async () => {
     const fake = createFakeClient({
       async steerTurn(params) {
         if (params.turnId === "turn_old") {
@@ -1840,15 +2315,39 @@ describe("CodexService", () => {
     });
     const service = new CodexService(fake.client);
 
-    const turnId = await service.steer("thr_existing", {
+    await assert.rejects(service.steer("thr_existing", {
       message: "follow up",
       turnId: "turn_old",
-    });
+      clientUserMessageId: "steer_exact",
+    }), /expected active turn id/);
 
-    assert.equal(turnId, "turn_new");
-    assert.equal(fake.calls.steerTurn.length, 2);
+    assert.equal(fake.calls.steerTurn.length, 1);
     assert.equal(fake.calls.steerTurn[0]?.turnId, "turn_old");
-    assert.equal(fake.calls.steerTurn[1]?.turnId, "turn_new");
+    assert.equal(fake.calls.steerTurn[0]?.clientUserMessageId, "steer_exact");
+  });
+
+  test("rejects a wrong-turn steer receipt without inferring active turn custody", async () => {
+    const fake = createFakeClient({ async steerTurn() { return { turnId: "wrong_turn" }; } });
+    const service = new CodexService(fake.client);
+    await assert.rejects(service.steer("thr_existing", {
+      message: "follow up", turnId: "expected_turn", clientUserMessageId: "steer_wrong",
+    }), /Exact native steer receipt could not be verified/);
+    await assert.rejects(service.steer("thr_existing", { message: "second" }), /no active turn/);
+    assert.equal(fake.calls.steerTurn.length, 1);
+  });
+
+  test("a delayed exact steer receipt does not establish active turn custody", async () => {
+    const receipt = deferred<{ turnId: string }>();
+    const fake = createFakeClient({ async steerTurn() { return receipt.promise; } });
+    const service = new CodexService(fake.client);
+    const pending = service.steer("thr_existing", {
+      message: "follow up", turnId: "ended_turn", clientUserMessageId: "steer_late",
+    });
+    await waitFor(() => fake.calls.steerTurn.length === 1);
+    receipt.resolve({ turnId: "ended_turn" });
+    assert.equal(await pending, "ended_turn");
+    await assert.rejects(service.steer("thr_existing", { message: "second" }), /no active turn/);
+    assert.equal(fake.calls.steerTurn.length, 1);
   });
 
   test("does not interrupt a settled turn when the abort signal fires later", async () => {
@@ -2110,7 +2609,7 @@ describe("CodexService", () => {
       message: "hello",
       model: "test-model",
       onEvent: () => {},
-    }), /thread not found/);
+    }), { name: 'ColdCallerResumeUnconfirmed' });
     assert.equal(fake.calls.resumeThread, 1);
     assert.equal(fake.calls.startThread, 0);
     assert.equal(fake.calls.startTurn, 0);
@@ -2153,12 +2652,12 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurn, 1);
   });
 
-  test('unloaded existing-thread input rolls back its fresh carrier when the resume fails', async () => {
+  test('unloaded existing-thread input rolls back its fresh carrier on known pre-send failure', async () => {
     const id = '00000000-0000-4000-8000-000000000124';
     const fake = createFakeClient({
       async threadRead() { return { thread: { id, cwd: '/workspace', status: { type: 'notLoaded' },
         turns: [] } as v2.Thread }; },
-      async resumeThread() { throw new Error('native resume rejected'); },
+      beforeResumeDispatch() { throw new Error('locally refused before send'); },
     });
     fake.client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null,
       completeStateDbList: true });
@@ -2176,7 +2675,7 @@ describe("CodexService", () => {
       restore();
     }
     assert.deepEqual(carrierEvents, ['rollback']);
-    assert.equal(fake.calls.resumeThread, 1);
+    assert.equal(fake.calls.resumeThread, 0);
     assert.equal(fake.calls.startTurn, 0);
   });
 
@@ -2267,12 +2766,97 @@ describe("CodexService", () => {
       new Error('cannot resume an unloaded multi-agent v2 sub-agent through its parent')), false);
   });
 
-  test('an ordinary unloaded thread whose carrier resume fails is refused with a typed reason, never resumed unscoped', async () => {
+  for (const producer of ['stream', 'wake'] as const) {
+    test(`bounded ${producer} settles only the exact same-generation native sub-agent start refusal`, async () => {
+      const threadId = '00000000-0000-4000-8000-000000000132';
+      const parentThreadId = '00000000-0000-4000-8000-000000000133';
+      const nativeMessage = 'direct app-server input is not allowed for multi-agent v2 sub-agents';
+      for (const receipt of ['exact', 'wrong-code', 'message-only', 'replacement'] as const) {
+        let generation = 1;
+        const sent: (string | undefined)[] = [];
+        const fake = createFakeClient({
+          async threadRead() {
+            return { thread: { id: threadId, cwd: '/workspace', parentThreadId,
+              status: { type: 'idle' }, turns: [] } as unknown as v2.Thread };
+          },
+        });
+        fake.client.connectedRuntimeGeneration = () => generation;
+        fake.client.startTurn = async (params, expectedGeneration, dispatch) => {
+          assert.equal(expectedGeneration, generation);
+          assert.ok(dispatch);
+          dispatch();
+          sent.push(params.clientUserMessageId);
+          if (sent.length > 1) return createTurn('later-turn');
+          if (receipt === 'replacement') generation++;
+          if (receipt === 'message-only') throw new Error(nativeMessage);
+          throw new JSONRPCErrorException(nativeMessage, receipt === 'wrong-code'
+            ? JSONRPCErrorCode.InternalError : JSONRPCErrorCode.InvalidRequest);
+        };
+        const service = new CodexService(fake.client);
+        const first = producer === 'stream'
+          ? service.runTurn({ threadId, message: 'first', clientUserMessageId: 'first_exact',
+            model: 'test-model', onEvent: () => {} })
+          : service.startBoundedExistingThreadTurn(threadId, 'first', {}, 'first_exact', () => {});
+        const later = () => service.startBoundedExistingThreadTurn(threadId, 'later', {}, 'later_exact', () => {});
+        await assert.rejects(first, error => receipt === 'exact'
+          ? error instanceof SubagentDirectInputError && error.threadId === threadId &&
+            error.parentThreadId === parentThreadId
+          : error instanceof NativeStartAdmissionUnconfirmed);
+        assert.deepEqual(sent, ['first_exact']);
+        if (receipt === 'exact') {
+          assert.equal(await later(), 'later-turn');
+          assert.deepEqual(sent, ['first_exact', 'later_exact']);
+        } else {
+          await assert.rejects(later(), { name: 'ThreadAdmissionConflict', reason: 'transition_in_progress' });
+          assert.deepEqual(sent, ['first_exact']);
+        }
+        assert.equal(fake.calls.ensureConnected, 0);
+      }
+    });
+  }
+
+  test('sub-agent input refusal does not reconnect or use a replacement generation for parent lookup', async () => {
+    const id = '00000000-0000-4000-8000-000000000132';
+    const parent = '00000000-0000-4000-8000-000000000133';
+    for (const timing of ['disconnected-before-lookup', 'replaced-during-lookup'] as const) {
+      let generation: number | undefined = 1;
+      let refused = false;
+      const lookupGenerations: (number | undefined)[] = [];
+      const fake = createFakeClient({
+        async threadRead() { return { thread: { id, cwd: '/workspace', status: { type: 'idle' },
+          parentThreadId: parent, turns: [] } as unknown as v2.Thread }; },
+        async startTurn() {
+          refused = true;
+          if (timing === 'disconnected-before-lookup') generation = undefined;
+          throw new JSONRPCErrorException('direct app-server input is not allowed for multi-agent v2 sub-agents',
+            JSONRPCErrorCode.InvalidRequest);
+        },
+      });
+      fake.client.connectedRuntimeGeneration = () => generation;
+      const read = fake.client.threadRead.bind(fake.client);
+      fake.client.threadRead = async (params, expectedGeneration) => {
+        if (refused) {
+          lookupGenerations.push(expectedGeneration);
+          generation = 2;
+        }
+        return read(params, expectedGeneration);
+      };
+      const service = new CodexService(fake.client);
+      await assert.rejects(service.startExistingThreadTurn(id, 'wake input', '/workspace', { mcp_servers: {} }),
+        (error: unknown) => error instanceof SubagentDirectInputError &&
+          error.threadId === id && error.parentThreadId === null);
+      assert.deepEqual(lookupGenerations, timing === 'disconnected-before-lookup' ? [] : [1]);
+      assert.equal(fake.calls.resumeThread, 1);
+      assert.equal(fake.calls.startTurn, 1);
+    }
+  });
+
+  test('an ordinary unloaded thread retains the carrier fence after an ambiguous resume reply', async () => {
     const id = '00000000-0000-4000-8000-000000000131';
     const fake = createFakeClient({
       async threadRead() { return { thread: { id, cwd: '/workspace', status: { type: 'notLoaded' },
         parentThreadId: null, source: 'appServer', turns: [] } as unknown as v2.Thread }; },
-      async resumeThread() { throw new Error('native resume rejected'); },
+      async resumeThread() { throw new Error('response lost'); },
     });
     fake.client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null });
     const carrierEvents: string[] = [];
@@ -2283,13 +2867,15 @@ describe("CodexService", () => {
     const service = new CodexService(fake.client);
     try {
       await assert.rejects(service.startExistingThreadTurn(id, 'wake input', '/workspace', { mcp_servers: {} }),
-        (error: unknown) => !(error instanceof SubagentDirectInputError) &&
-          (error as { code?: string }).code === 'CARRIER_CUSTODY_RESUME_REJECTED');
+        { name: 'ColdCallerResumeUnconfirmed' });
+      await assert.rejects(service.startExistingThreadTurn(id, 'second input', '/workspace', { mcp_servers: {} }),
+        { name: 'ThreadAdmissionConflict', reason: 'transition_in_progress' });
     } finally {
       restore();
     }
-    assert.deepEqual(carrierEvents, ['rollback']);
+    assert.deepEqual(carrierEvents, []);
     assert.equal(fake.calls.resumeThread, 1);
+    assert.equal(fake.calls.startTurn, 0);
     // Only the load-state read and the carrier resume's custody check; nothing
     // is read for the refusal mapping unless the runtime refuses.
     assert.equal(fake.calls.threadReadParams.length, 3);
@@ -2367,7 +2953,7 @@ describe("CodexService", () => {
       // A rejected policy-bearing resume is refused, never retried unscoped.
       status = 'notLoaded';
       rejectPolicy = true;
-      await assert.rejects(resume(true), { code: 'CARRIER_CUSTODY_RESUME_REJECTED' });
+      await assert.rejects(resume(true), { name: 'ColdCallerResumeUnconfirmed' });
       assert.deepEqual(fake.calls.resumeThreadConfig[3]?.shell_environment_policy, policy);
     } finally {
       restore();
@@ -2412,7 +2998,8 @@ describe("CodexService", () => {
     const fake = createFakeClient({
       async resumeThread(threadId, _provider, _model, _cwd, config) {
         if (config?.shell_environment_policy) {
-          throw new Error('loaded thread may only rotate existing shell environment values');
+          throw new JSONRPCErrorException('loaded thread may only rotate existing shell environment values',
+            JSONRPCErrorCode.InvalidRequest);
         }
         return threadId;
       },
@@ -2435,8 +3022,9 @@ describe("CodexService", () => {
   test('cold carrier requires target queue zero, not unrelated queued work', async () => {
     const id = '00000000-0000-4000-8000-000000000123';
     const fake = createFakeClient({});
+    Object.assign(fake.client, { connectedRuntimeGeneration: () => 1 });
     fake.client.threadRead = async () => ({ thread: {
-      id, cwd: '/workspace', status: { type: 'idle' }, turns: [],
+      id, cwd: '/workspace', status: { type: 'notLoaded' }, turns: [],
     } as v2.Thread });
     fake.client.threadList = async () => ({ data: [{ id } as v2.Thread], nextCursor: null,
       completeStateDbList: true });
@@ -2474,7 +3062,7 @@ describe("CodexService", () => {
     assert.equal(fake.calls.resumeThread, 3);
     fake.client.threadLoadedList = async () => ({ data: [id], nextCursor: null });
     await assert.rejects(service.resumeThread({ threadId: id, model: null, cwd: '/workspace',
-      config: { shell_environment_policy: policy }, coldShellPolicy: true }), /Cold caller bind requires/);
+      config: { shell_environment_policy: policy }, coldShellPolicy: true }), /unsubscribe requires an idle loaded thread/);
     assert.equal(fake.calls.resumeThread, 3);
     fake.client.threadRead = async () => ({ thread: {
       id, cwd: '/workspace', status: { type: 'idle' }, turns: [],
@@ -2503,7 +3091,8 @@ describe("CodexService", () => {
     const fake = createFakeClient({
       async resumeThread(id, _provider, _model, _cwd, config) {
         if (config?.shell_environment_policy) {
-          throw new Error('loaded thread may only rotate existing shell environment values');
+          throw new JSONRPCErrorException('loaded thread may only rotate existing shell environment values',
+            JSONRPCErrorCode.InvalidRequest);
         }
         return id;
       },
@@ -2557,10 +3146,15 @@ describe("CodexService", () => {
     const ordinary = service.runTurn({ threadId: 'thr_existing', message: 'user input',
       clientUserMessageId: 'user_once', model: 'test-model', onEvent: () => {} });
     await waitFor(() => fake.calls.resumeThread === 1);
-    await assert.rejects(service.startExistingThreadTurn('thr_existing', 'timer input',
-      '/workspace', { mcp_servers: {} }, 'timer_once'), /already responding/);
-    assert.equal(fake.calls.startTurn, 0);
-    releaseResume();
+    try {
+      await assert.rejects(service.startExistingThreadTurn('thr_existing', 'timer input',
+        '/workspace', { mcp_servers: {} }, 'timer_once'),
+      { name: 'ThreadAdmissionConflict', reason: 'transition_in_progress' });
+      assert.equal(fake.calls.resumeThread, 1);
+      assert.equal(fake.calls.startTurn, 0);
+    } finally {
+      releaseResume();
+    }
     await waitFor(() => fake.calls.startTurn === 1);
     fake.emit({ method: SERVER_METHOD.turnCompleted,
       params: { threadId: 'thr_existing', turn: createTurn('turn_1', 'completed') } });
@@ -2572,14 +3166,20 @@ describe("CodexService", () => {
   });
 
   test("wake admission never replaces a missing thread", async () => {
-    const fake = createFakeClient();
+    const fake = createFakeClient({
+      async threadRead() {
+        throw new Error("missing thread");
+      },
+    });
     const service = new CodexService(fake.client);
-    await assert.rejects(service.startExistingThreadTurn("missing", "wake input"), /missing thread/);
+    await assert.rejects(service.startExistingThreadTurn("missing", "wake input"),
+      { code: 'CARRIER_CUSTODY_READ_FAILED' });
+    assert.equal(fake.calls.resumeThread, 0);
     assert.equal(fake.calls.startThread, 0);
     assert.equal(fake.calls.startTurn, 0);
   });
 
-  test("rethrows non-stale resumeThread errors instead of starting a fresh thread", async () => {
+  test("classifies an untyped post-dispatch resume error without starting a fresh thread", async () => {
     const fake = createFakeClient({
       async resumeThread() {
         throw new Error("codex app-server exited (1): generic_exit");
@@ -2594,7 +3194,7 @@ describe("CodexService", () => {
         model: "test-model",
         onEvent: () => {},
       }),
-      /codex app-server exited \(1\): generic_exit/,
+      { name: 'ColdCallerResumeUnconfirmed' },
     );
     assert.equal(fake.calls.resumeThread, 1);
     assert.equal(fake.calls.startThread, 0);
@@ -2776,7 +3376,8 @@ describe("CodexService", () => {
     const fake = createFakeClient({
       async resumeThread(threadId, _provider, _model, _cwd, config) {
         if (config?.shell_environment_policy) {
-          throw new Error('loaded thread may only rotate existing shell environment values');
+          throw new JSONRPCErrorException('loaded thread may only rotate existing shell environment values',
+            JSONRPCErrorCode.InvalidRequest);
         }
         return threadId;
       },
@@ -3056,7 +3657,7 @@ describe("CodexService", () => {
     await run;
   });
 
-  test("fails fast when resumeThread fails instead of silently starting a new thread", async () => {
+  test("does not infer a missing thread or retry from post-dispatch resume error text", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
 
@@ -3067,7 +3668,7 @@ describe("CodexService", () => {
         model: "test-model",
         onEvent: () => {},
       }),
-      /missing thread/,
+      { name: 'ColdCallerResumeUnconfirmed' },
     );
 
     assert.equal(fake.calls.resumeThread, 1);
