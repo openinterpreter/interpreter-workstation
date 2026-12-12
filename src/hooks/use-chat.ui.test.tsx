@@ -449,8 +449,8 @@ describe('useChat telemetry', () => {
       ].join('')));
       await waitFor(() => expect(textContent(result.current.streamingMessage!)).toBe('Original turn still running'));
     }
-    const restarting = ipcMocks.runtime.onRestarting.mock.calls.at(-1)?.[0];
-    const restarted = ipcMocks.runtime.onRestarted.mock.calls.at(-1)?.[0];
+    const restarting = ipcMocks.runtime.onRestarting.mock.calls.slice(-1)[0]?.[0];
+    const restarted = ipcMocks.runtime.onRestarted.mock.calls.slice(-1)[0]?.[0];
     expect(restarting).toBeTypeOf('function');
     expect(restarted).toBeTypeOf('function');
     act(() => restarting?.());
@@ -551,7 +551,7 @@ describe('useChat telemetry', () => {
         String(input).includes('/api/agent/chat/stream'),
       );
       expect(sends).toHaveLength(1);
-      const inputId = result.current.messages.at(-1)?.id;
+      const inputId = result.current.messages.slice(-1)[0]?.id;
       expect(inputId).toMatch(/^[A-Za-z0-9_-]{1,160}$/);
       expect(JSON.parse(String(sends[0]?.[1]?.body))).toMatchObject({
         threadId,
