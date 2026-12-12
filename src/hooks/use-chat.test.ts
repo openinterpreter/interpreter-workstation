@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildUserMessagePreview,
   buildStreamRequestBody,
+  isInternalOverlayContinuationMessage,
   clearBackgroundProcessesFromMessage,
   clearBackgroundProcessesFromMessageByProcessIds,
   createMarketingDemoTranscriptMessage,
@@ -654,6 +655,31 @@ describe("buildUserMessagePreview", () => {
       preview,
       `<pasted-content label="Selection">\nFirst line\nSecond line\n</pasted-content>\n\nWork on this.`,
     );
+  });
+
+  test("strips overlay whole-computer-state and tool-catalog tags embedded inside <user_request>", () => {
+    const preview = buildUserMessagePreview(
+      `<window>\n<text>Notes</text>\n</window>\n\n<user_request>\n@[Target region](</tmp/target.png>)\n\n<overlay_whole_computer_state>\n<overlay_context_packet>ctx</overlay_context_packet>\n<browser_tabs><browser_tab url="http://127.0.0.1:18492" /></browser_tabs>\n</overlay_whole_computer_state>\n\n<overlay_working_preferences source="saved">\nBe crisp.\n</overlay_working_preferences>\n\n<overlay_available_tools>\n<tool name="reveal_agent_window" />\n</overlay_available_tools>\n\nTurn these Q4 notes into 3 OKRs.\n</user_request>`,
+    );
+
+    assert.equal(
+      preview,
+      `@[Target region](</tmp/target.png>)\n\nTurn these Q4 notes into 3 OKRs.`,
+    );
+  });
+
+  test("strips overlay scaffolding tags even when <user_request> wrapper is absent and detects continuation reminders", () => {
+    const preview = buildUserMessagePreview(
+      `<overlay_whole_computer_state>\nstate\n</overlay_whole_computer_state>\n\n<overlay_available_tools>\ntools\n</overlay_available_tools>\n\nSubmit the form.`,
+    );
+    assert.equal(preview, "Submit the form.");
+    assert.equal(
+      isInternalOverlayContinuationMessage(
+        "The live Interpreter Overlay session is still attached. Do not finish this turn while the live overlay session remains attached.",
+      ),
+      true,
+    );
+    assert.equal(isInternalOverlayContinuationMessage("Submit the form."), false);
   });
 });
 

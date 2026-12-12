@@ -838,6 +838,69 @@ describe("mapThreadToChatMessages", () => {
     const assistant = result[1];
     assert.equal(msgToolCalls(assistant!)[0]?.state, "error");
   });
+
+  test("should_strip_overlay_scaffolding_and_omit_internal_continuation_turns", () => {
+    const thread = {
+      id: "thr_overlay",
+      turns: [
+        {
+          id: "turn_1",
+          status: "completed",
+          items: [
+            {
+              type: "userMessage",
+              id: "u_1",
+              content: [
+                {
+                  type: "text",
+                  text: "<window>\nChrome\n</window>\n\n<user_request>\n@[Target region](</tmp/target.png>)\n\n<overlay_whole_computer_state>\n<overlay_context_packet>ctx</overlay_context_packet>\n</overlay_whole_computer_state>\n\n<overlay_available_tools>\ntools\n</overlay_available_tools>\n\nSubmit expense.\n</user_request>",
+                },
+              ],
+            },
+            {
+              type: "agentMessage",
+              id: "a_1",
+              text: "Submitted expense.",
+              phase: null,
+            },
+          ],
+        },
+        {
+          id: "turn_2",
+          status: "completed",
+          items: [
+            {
+              type: "userMessage",
+              id: "u_2",
+              content: [
+                {
+                  type: "text",
+                  text: "The live Interpreter Overlay session is still attached. Do not finish this turn.",
+                },
+              ],
+            },
+            {
+              type: "agentMessage",
+              id: "a_2",
+              text: "Expense submitted successfully.",
+              phase: null,
+            },
+          ],
+        },
+      ],
+    } as unknown as v2.Thread;
+
+    const messages = mapThreadToChatMessages(thread);
+    assert.equal(messages.length, 3);
+    assert.equal(messages[0]?.role, "user");
+    assert.equal(messages[0]?.parts[0]?.kind, "text");
+    assert.equal(
+      messages[0]?.parts[0]?.kind === "text" ? messages[0].parts[0].content : "",
+      "@[Target region](</tmp/target.png>)\n\nSubmit expense.",
+    );
+    assert.equal(messages[1]?.role, "assistant");
+    assert.equal(messages[2]?.role, "assistant");
+  });
 });
 
 describe("toolOutputFromItem", () => {

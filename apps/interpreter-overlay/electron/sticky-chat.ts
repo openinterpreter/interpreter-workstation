@@ -2,18 +2,25 @@ import type { Bounds, OverlayStickyChatMessage } from "../shared/ipc.js";
 import type { WindowInfo } from "../runtime/infra/window-tracker.js";
 import { sanitizeOverlayDashboardText } from "./agent-dashboard.js";
 
+const OVERLAY_INTERNAL_CONTINUATION_RE =
+  /^The live Interpreter Overlay session is still attached\b/i;
+
+function stripStickyOverlayScaffolding(source: string): string {
+  return source
+    .replace(/<(overlay_[a-z0-9_]+)(?:\s[^>]*)?>[\s\S]*?(?:<\/\1>|$)/gi, " ")
+    .replace(/<window(?:\s[^>]*)?>[\s\S]*?(?:<\/window>|$)/gi, " ")
+    .replace(/<fast_path_handoff(?:\s[^>]*)?>[\s\S]*?(?:<\/fast_path_handoff>|$)/gi, " ")
+    .replace(/<target_window_closed(?:\s[^>]*)?>[\s\S]*?(?:<\/target_window_closed>|$)/gi, " ")
+    .replace(/<\/?user_request>/gi, " ");
+}
+
 function cleanStickyMessageText(raw: string): string {
   if (!raw) {
     return "";
   }
   const userRequestMatch = raw.match(/<user_request>\s*([\s\S]*?)\s*<\/user_request>/i);
   const extracted = userRequestMatch ? userRequestMatch[1] : raw;
-  return sanitizeOverlayDashboardText(
-    extracted
-      .replace(/<\/?user_request>/gi, " ")
-      .replace(/<fast_path_handoff>[\s\S]*?(?:<\/fast_path_handoff>|$)/gi, " ")
-      .replace(/<target_window_closed>[\s\S]*?(?:<\/target_window_closed>|$)/gi, " "),
-  );
+  return sanitizeOverlayDashboardText(stripStickyOverlayScaffolding(extracted));
 }
 
 export function extractStickyChatMessages(turns: unknown[]): OverlayStickyChatMessage[] {
@@ -47,6 +54,9 @@ export function extractStickyChatMessages(turns: unknown[]): OverlayStickyChatMe
               .map((part) => part.text ?? "")
               .join("\n")
           : "";
+        if (OVERLAY_INTERNAL_CONTINUATION_RE.test(rawText.trim())) {
+          continue;
+        }
         const text = cleanStickyMessageText(rawText);
         if (text) {
           messages.push({
