@@ -2,16 +2,10 @@ import { expect, type Page } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test, pauseErrorChecking, resumeErrorChecking } from './fixtures';
+import { test } from './fixtures';
 import { reloadAndWaitForPageLoadSignals, waitForUiStability } from './helpers';
 import { sel } from './selectors';
 import { createDefaultOnboardingState, type OnboardingState } from '../shared/types/onboardingState';
-import {
-  ENABLED_ONBOARDING_STEP_INDICES,
-  ONBOARDING_STEP_INDEX,
-  ONBOARDING_STEPS,
-} from '../src/components/onboarding/onboardingSteps';
-import { IPC_CHANNELS } from '../electron/ipc/registry';
 import { ElectronInstanceManager } from './electron-instance';
 import {
   applyEnv,
@@ -113,54 +107,20 @@ test('first run is gated by the shared onboarding state contract', async ({ page
   }
 });
 
-test('onboarding voice interview completion fills the real AI setup review fields', async ({ page, electronApp }) => {
+test('streamlined onboarding renders Chrome Extension, Plugins, and Models steps', async ({ page }) => {
   const original = await ipc<{ state: OnboardingState }>(page, 'onboardingState', 'get');
-  const aiSetupStep = ONBOARDING_STEP_INDEX['ai-setup'];
-  const completedBeforeAiSetup = ENABLED_ONBOARDING_STEP_INDICES
-    .filter((stepIndex) => stepIndex < aiSetupStep)
-    .map((stepIndex) => ONBOARDING_STEPS[stepIndex].id);
-
   try {
     await setOnboardingState(page, {
       ...createDefaultOnboardingState(),
       completed: false,
-      completedStepIds: completedBeforeAiSetup,
+      completedStepIds: ['name', 'privacy', 'overlay-permissions'],
     });
     await reloadAndWaitForPageLoadSignals(page);
     await waitForUiStability(page);
 
-    await expect(page.getByText('Tell Interpreter how you use AI')).toBeVisible({ timeout: 15000 });
-
-    pauseErrorChecking(page);
-    try {
-      await page.getByRole('button', { name: 'Start voice interview' }).click();
-      await expect(page.getByRole('button', { name: 'Voice interview running' })).toBeDisabled({ timeout: 15000 });
-    } finally {
-      resumeErrorChecking(page);
-    }
-
-    const answers = {
-      modelsUsed: 'GPT-5 and Claude',
-      aiUseToday: 'coding, research, and form filling',
-      currentSetup: 'ChatGPT desktop, Claude Code, and local Ollama',
-    };
-    await electronApp.evaluate(({ BrowserWindow }, payload: {
-      channel: string;
-      answers: typeof answers;
-    }) => {
-      for (const window of BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) {
-          window.webContents.send(payload.channel, payload.answers);
-        }
-      }
-    }, {
-      channel: IPC_CHANNELS.INTERPRETER_OVERLAY_ONBOARDING_VOICE_INTERVIEW_COMPLETED,
-      answers,
-    });
-
-    await expect(page.getByLabel('Which models do you use now?')).toHaveValue(answers.modelsUsed, { timeout: 15000 });
-    await expect(page.getByLabel('How do you use AI today?')).toHaveValue(answers.aiUseToday);
-    await expect(page.getByLabel('What is your current AI setup?')).toHaveValue(answers.currentSetup);
+    await expect(page.getByRole('heading', { name: 'Chrome Extension', exact: true })).toBeVisible({ timeout: 15000 });
+    await page.getByRole('button', { name: 'Next step' }).click();
+    await expect(page.getByRole('heading', { name: 'Plugins' })).toBeVisible({ timeout: 15000 });
   } finally {
     await setOnboardingState(page, original.state);
     await reloadAndWaitForPageLoadSignals(page).catch(() => {});

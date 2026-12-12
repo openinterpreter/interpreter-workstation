@@ -523,6 +523,10 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { listInterpreterModels } = await import('../handlers/providers');
       return listInterpreterModels(providerId, includeHidden);
     },
+    listLatestOnboardingModels: async ([providerId, limit]: [string, number?]) => {
+      const { listLatestOnboardingModels } = await import('../handlers/providers');
+      return listLatestOnboardingModels(providerId, limit);
+    },
     setInterpreterModel: async ([model, reasoningEffort, profile]: [
       string,
       v2.InterpreterModelSetParams["reasoningEffort"]?,
@@ -667,6 +671,10 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     deepScan: async () => {
       const { deepScanForMcps } = await import('../handlers/mcpDiscovery');
       return deepScanForMcps();
+    },
+    importSkill: async ([skillPath, name]: [string, string]) => {
+      const { importDiscoveredSkill } = await import('../handlers/mcpDiscovery');
+      return importDiscoveredSkill(skillPath, name);
     },
   },
 

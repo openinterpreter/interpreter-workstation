@@ -33,7 +33,6 @@ import { BrowserSplitOfferNotice } from "./components/BrowserSplitOfferNotice";
 import { LowerLeftNoticeViewport } from "./components/LowerLeftNoticeViewport";
 import { WorkspaceConfirmationModalHost } from "./components/WorkspaceConfirmationModalHost";
 import { MarketingDemoShield } from "./components/MarketingDemoShield";
-import { preloadOnboardingTourVideos, disposeOnboardingTourVideos } from "./components/onboarding/tourVideos";
 import { MarketingDemoSurfaceRenderer } from "./demo/MarketingDemoSurfaceRenderer";
 import { getOnboardingState } from "./api";
 import { shouldShowOnboarding } from "./lib/onboardingGate";
@@ -233,18 +232,6 @@ function AppContent() {
 
   // The old feature-tour videos belong to Advanced onboarding. Simple has its
   // own short first-run path and must not download or initialize those assets.
-  useEffect(() => {
-    if (marketingDemoMode || isOnboarding !== true || !showOnboardingOverlay || advancedMode !== true) {
-      return;
-    }
-
-    preloadOnboardingTourVideos();
-
-    return () => {
-      disposeOnboardingTourVideos();
-    };
-  }, [advancedMode, isOnboarding, marketingDemoMode, showOnboardingOverlay]);
-
   useEffect(() => {
     if (!marketingDemoMode || typeof window === 'undefined' || window.parent === window) {
       return;
@@ -1001,7 +988,7 @@ function AppContent() {
         <BrowserSplitOfferNotice />
       )}
       <OnboardingFeedbackToast
-        visible={isOnboarding === true || (advancedMode === false && (showSimpleFeedback || feedbackRequested))}
+        visible={isOnboarding !== true && advancedMode === false && (showSimpleFeedback || feedbackRequested)}
         openRequested={feedbackRequested}
         side={isMac ? 'right' : 'left'}
         onClose={() => setFeedbackRequested(false)}

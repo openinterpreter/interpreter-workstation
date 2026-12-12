@@ -52,6 +52,7 @@ import type { BrowserAccessPolicy } from '../shared/browserAccessPolicy';
 import type { CuaAccessPolicy } from '../shared/cuaAccessPolicy';
 import type { FileThumbnailData } from '../shared/types/fileThumbnail';
 import type { ProjectRunnerState } from '../shared/types/projectRunner';
+import type { McpDiscoveryResult, DiscoveredMcp } from '../shared/types/mcpDiscovery';
 import {
   marketingDemoApprovalsIpc,
   marketingDemoAgentTabsIpc,
@@ -716,6 +717,7 @@ interface ProvidersIpc {
   listInterpreterProviders(includeUnconfigured?: boolean): Promise<{ providers: v2.InterpreterProvider[] }>;
   setInterpreterProvider(providerId: string, profile?: string): Promise<{ success: true }>;
   listInterpreterModels(providerId?: string, includeHidden?: boolean): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
+  listLatestOnboardingModels?(providerId: string, limit?: number): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
   setInterpreterModel(
     model: string,
     reasoningEffort?: v2.InterpreterModelSetParams["reasoningEffort"],
@@ -1069,7 +1071,16 @@ export const quickActions = client.quickActions;
 export const workstation = client.workstation;
 export const appUpdate = client.appUpdate;
 export const toolServers = isMarketingDemoMode() ? marketingDemoToolServersIpc : client.toolServers;
-export const mcpDiscovery = isMarketingDemoMode() ? marketingDemoMcpDiscoveryIpc : client.mcpDiscovery;
+export interface McpDiscoveryIpc {
+  importedSetup?: () => Promise<any>;
+  installImportedCandidate?: (candidateId: string) => Promise<{ serverId: string }>;
+  discover: () => Promise<McpDiscoveryResult>;
+  deepScan: () => Promise<{ discovered: DiscoveredMcp[]; scannedFolders?: string[] }>;
+  importSkill?: (skillPath: string, name: string) => Promise<{ installedPath: string; name: string }>;
+}
+export const mcpDiscovery: McpDiscoveryIpc = (
+  isMarketingDemoMode() ? marketingDemoMcpDiscoveryIpc : client.mcpDiscovery
+) as McpDiscoveryIpc;
 export const subagentTools = client.subagentTools;
 export const providers: ProvidersIpc = isMarketingDemoMode()
   ? marketingDemoProvidersIpc as ProvidersIpc

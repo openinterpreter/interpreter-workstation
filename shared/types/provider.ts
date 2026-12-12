@@ -491,6 +491,7 @@ export interface EnvApiKeysResult {
   openrouter: EnvApiKey;
   groq: EnvApiKey;
   deepseek: EnvApiKey;
+  gemini?: EnvApiKey;
 }
 
 /**

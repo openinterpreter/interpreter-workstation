@@ -31,7 +31,7 @@ export interface OverlayModelTaskProfileIds {
 export const DEFAULT_INTERPRETER_OVERLAY_SETTINGS: InterpreterOverlaySettings = {
   accountUserId: null,
   enabled: false,
-  mode: 'sticky',
+  mode: 'simple',
   permissionSetupPending: false,
   hotkey: 'Control+Space',
   preferredWorkspacePath: null,
@@ -69,7 +69,7 @@ export function sanitizeInterpreterOverlaySettings(
   return {
     accountUserId: typeof settings?.accountUserId === 'string' ? settings.accountUserId : null,
     enabled: settings?.enabled ?? DEFAULT_INTERPRETER_OVERLAY_SETTINGS.enabled,
-    mode: settings?.mode === 'simple' ? 'simple' : 'sticky',
+    mode: settings?.mode === 'sticky' ? 'sticky' : 'simple',
     permissionSetupPending: settings?.permissionSetupPending === true,
     hotkey: normalizeInterpreterOverlayHotkey(
       settings?.hotkey ?? DEFAULT_INTERPRETER_OVERLAY_SETTINGS.hotkey,

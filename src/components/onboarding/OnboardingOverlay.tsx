@@ -1,32 +1,25 @@
 /**
  * OnboardingOverlay
  *
- * Full-screen overlay at z-50 that orchestrates the entire onboarding flow.
- * Renders the correct screen based on the current step from OnboardingContext,
- * animates transitions between screens using AnimatePresence, and includes
- * the ProgressBar and NavigationFooter.
- *
- * Wrapped in OnboardingProvider to supply context to all child components.
+ * Full-screen overlay at z-50 that orchestrates onboarding.
+ * Renders streamlined setup steps: Name, Privacy, Overlay, Chrome Extension,
+ * Plugins, Models, Credits (conditional), Stay Connected, and Feedback.
  */
 
 import { useState, useEffect, useCallback, useMemo, useRef, type MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { Table2, FileDown, FileEdit, FileText } from 'lucide-react';
 
 import { OnboardingProvider, useOnboarding } from './OnboardingContext';
-import type { OnboardingBucket } from './OnboardingContext';
 import { useEnvironmentDetection } from './hooks/useEnvironmentDetection';
 import { useOnboardingNavigation } from './hooks/useOnboardingNavigation';
 import { NavigationFooter } from './components/NavigationFooter';
-import { ONBOARDING_TOUR_VIDEO_URLS } from './tourVideos';
 import {
   ENABLED_ONBOARDING_STEP_INDICES,
   hostOnboardingStepIndices,
   getOnboardingStepId,
   getOnboardingStepTelemetryName,
   ONBOARDING_STEP_INDEX,
-  ONBOARDING_STEPS_WITHOUT_BUCKET_INDICES,
   resolveNextIncompleteOnboardingStepIndex,
   TOTAL_ONBOARDING_STEPS,
 } from './onboardingSteps';
@@ -34,31 +27,22 @@ import {
 // Screens
 import { NameScreen } from './screens/NameScreen';
 import { PrivacyScreen } from './screens/PrivacyScreen';
-import { BucketScreen } from './screens/BucketScreen';
-import { FeatureCardSlide } from './screens/FeatureCardSlide';
-import { ToolAddonsScreen } from './screens/ToolAddonsScreen';
-import { ModelPackReviewScreen } from './screens/ModelPackReviewScreen';
+import { OverlayPermissionsScreen } from './screens/OverlayPermissionsScreen';
+import { ChromeExtensionScreen } from './screens/ChromeExtensionScreen';
+import { PluginsOnboardingScreen } from './screens/PluginsOnboardingScreen';
+import { ModelSetupScreen } from './screens/ModelSetupScreen';
 import { InterpreterCreditsLoadedScreen } from './screens/InterpreterCreditsLoadedScreen';
-import { ModelSetupScreen, type ModelPackReviewState } from './screens/ModelSetupScreen';
 import { StayConnectedScreen } from './screens/StayConnectedScreen';
 import { FeedbackScreen } from './screens/FeedbackScreen';
-import { WorkspaceChoiceScreen } from './screens/WorkspaceChoiceScreen';
 import { SimpleBrowserSetupScreen } from './screens/SimpleBrowserSetupScreen';
 import { SimpleWhatsAppSetupScreen } from './screens/SimpleWhatsAppSetupScreen';
 import { SimpleMcpSetupScreen } from './screens/SimpleMcpSetupScreen';
 import { discoverSimpleMcps, shouldShowSimpleMcpStep, type SimpleMcpSummary } from './simpleSetupDiscovery';
-import { AiSetupScreen } from './screens/AiSetupScreen';
-import { OverlayFirstUseScreen } from './screens/OverlayFirstUseScreen';
-import { OverlayPermissionsScreen } from './screens/OverlayPermissionsScreen';
 import { useInterpreterTokenUsage } from '../../hooks/useInterpreterTokenUsage';
 import type { ProfilesResponse } from '../../api';
 import type { UsageBreakdownSummaryResponse } from '../../../shared/types/usageBreakdown';
 import { INTERPRETER_STARTER_CREDITS } from '../../../shared/constants/interpreter-plans';
-import {
-  buildOnboardingImportedToolSummary,
-  buildOnboardingInterviewResult,
-  type OnboardingInterviewAnswers,
-} from '../../../shared/types/onboardingState';
+import { buildOnboardingImportedToolSummary } from '../../../shared/types/onboardingState';
 
 // API / IPC
 import { getOnboardingState, setOnboardingState, setUserName, getUserName, getProfiles } from '../../api';
@@ -75,42 +59,27 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { distributionProductConfig, hasNewsletter } from '../../../shared/productConfig';
 
-// ============================================================================
-// Constants
-// ============================================================================
-
 const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 
 const STEP_NAME = ONBOARDING_STEP_INDEX.name;
 const STEP_PRIVACY = ONBOARDING_STEP_INDEX.privacy;
-const STEP_BUCKET = ONBOARDING_STEP_INDEX.bucket;
-const STEP_FEATURE_1 = ONBOARDING_STEP_INDEX['feature-1'];
-const STEP_FEATURE_2 = ONBOARDING_STEP_INDEX['feature-2'];
-const STEP_FEATURE_3 = ONBOARDING_STEP_INDEX['feature-3'];
-const STEP_FEATURE_4 = ONBOARDING_STEP_INDEX['feature-4'];
-const STEP_TOOL_ADDONS = ONBOARDING_STEP_INDEX['tool-addons'];
-const STEP_SIMPLE_MCP = ONBOARDING_STEP_INDEX['simple-mcp'];
-const STEP_SIMPLE_WHATSAPP = ONBOARDING_STEP_INDEX['simple-whatsapp'];
-const STEP_OVERLAY_FIRST_USE = ONBOARDING_STEP_INDEX['overlay-first-use'];
 const STEP_OVERLAY_PERMISSIONS = ONBOARDING_STEP_INDEX['overlay-permissions'];
+const STEP_BROWSER_EXTENSION = ONBOARDING_STEP_INDEX['browser-extension'];
+const STEP_PLUGINS = ONBOARDING_STEP_INDEX.plugins;
+const STEP_SIMPLE_MCP = ONBOARDING_STEP_INDEX['simple-mcp'];
 const STEP_MODEL_SETUP = ONBOARDING_STEP_INDEX['model-setup'];
-const STEP_MODEL_REVIEW = ONBOARDING_STEP_INDEX['model-review'];
 const STEP_MODEL_CREDITS = ONBOARDING_STEP_INDEX['model-credits'];
 const STEP_STAY_CONNECTED = ONBOARDING_STEP_INDEX['stay-connected'];
-const STEP_WORKSPACE_CHOICE = ONBOARDING_STEP_INDEX['workspace-choice'];
-const STEP_AI_SETUP = ONBOARDING_STEP_INDEX['ai-setup'];
 const STEP_FEEDBACK = ONBOARDING_STEP_INDEX.feedback;
+const STEP_SIMPLE_WHATSAPP = ONBOARDING_STEP_INDEX['simple-whatsapp'];
 
 const ENABLED_STEPS = ENABLED_ONBOARDING_STEP_INDICES;
-const STEPS_WITHOUT_BUCKET = ONBOARDING_STEPS_WITHOUT_BUCKET_INDICES;
 const SIMPLE_ENABLED_STEPS = [
   STEP_NAME,
   STEP_PRIVACY,
-  STEP_OVERLAY_FIRST_USE,
   STEP_OVERLAY_PERMISSIONS,
-  STEP_TOOL_ADDONS,
+  STEP_BROWSER_EXTENSION,
   STEP_MODEL_SETUP,
-  STEP_MODEL_REVIEW,
   STEP_MODEL_CREDITS,
   STEP_SIMPLE_WHATSAPP,
 ];
@@ -138,12 +107,6 @@ function stepIdsForIndices(stepIndices: number[]): string[] {
   }
   return stepIds;
 }
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 type LoadProfilesFn = () => Promise<ProfilesResponse>;
 
@@ -199,88 +162,6 @@ export async function evaluateOnboardingCompletionGate(
   return { kind: 'require-model-setup', reason: 'profiles-unavailable' };
 }
 
-// ============================================================================
-// Feature card definitions per bucket
-// ============================================================================
-
-interface FeatureCardDef {
-  title: string;
-  description: string;
-  experimental?: boolean;
-  placeholderIcon: React.ReactNode;
-  placeholderColor: string;
-  videoUrl?: string;
-}
-
-const DEVELOPER_FEATURES: FeatureCardDef[] = [
-  {
-    title: 'onboarding.features.markdown.title',
-    description: 'onboarding.features.markdown.description',
-    placeholderIcon: <FileText className="size-12 opacity-30" />,
-    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
-    videoUrl: ONBOARDING_TOUR_VIDEO_URLS[3],
-  },
-  {
-    title: 'onboarding.features.pdf.title',
-    description: 'onboarding.features.pdf.description',
-    placeholderIcon: <FileDown className="size-12 opacity-30" />,
-    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
-    videoUrl: ONBOARDING_TOUR_VIDEO_URLS[1],
-  },
-  {
-    title: 'onboarding.features.spreadsheets.title',
-    description: 'onboarding.features.spreadsheets.description',
-    placeholderIcon: <Table2 className="size-12 opacity-30" />,
-    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
-    videoUrl: ONBOARDING_TOUR_VIDEO_URLS[0],
-  },
-  {
-    title: 'onboarding.features.word.title',
-    description: 'onboarding.features.word.description',
-    placeholderIcon: <FileEdit className="size-12 opacity-30" />,
-    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
-    videoUrl: ONBOARDING_TOUR_VIDEO_URLS[2],
-  },
-];
-
-const NON_DEVELOPER_FEATURES: FeatureCardDef[] = [
-  {
-    title: 'onboarding.features.markdown.title',
-    description: 'onboarding.features.markdown.description',
-    placeholderIcon: <FileText className="size-12 opacity-30" />,
-    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
-    videoUrl: ONBOARDING_TOUR_VIDEO_URLS[3],
-  },
-  {
-    title: 'onboarding.features.pdf.title',
-    description: 'onboarding.features.pdf.description',
-    placeholderIcon: <FileDown className="size-12 opacity-30" />,
-    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
-    videoUrl: ONBOARDING_TOUR_VIDEO_URLS[1],
-  },
-  {
-    title: 'onboarding.features.spreadsheets.title',
-    description: 'onboarding.features.spreadsheets.description',
-    placeholderIcon: <Table2 className="size-12 opacity-30" />,
-    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
-    videoUrl: ONBOARDING_TOUR_VIDEO_URLS[0],
-  },
-  {
-    title: 'onboarding.features.notes.title',
-    description: 'onboarding.features.notes.description',
-    placeholderIcon: <FileText className="size-12 opacity-30" />,
-    placeholderColor: 'bg-[var(--oa-bg-subtle)]',
-    videoUrl: ONBOARDING_TOUR_VIDEO_URLS[3],
-  },
-];
-
-// ============================================================================
-// Transition variants
-//
-// Transitions are embedded in each variant so that exit animations work
-// correctly in motion v12's AnimatePresence.
-// ============================================================================
-
 const SLIDE_DURATION = 0.35;
 const SLIDE_EASE: [number, number, number, number] = [0.4, 0, 0.2, 1];
 
@@ -298,16 +179,14 @@ const SCREEN_VARIANTS = {
   }),
 };
 
-// ============================================================================
-// Inner overlay content (needs to be inside OnboardingProvider)
-// ============================================================================
-
 interface OnboardingOverlayContentProps {
   onComplete: () => void;
   simpleMode: boolean;
 }
 
 type ThemeOption = 'light' | 'dark' | 'system';
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayContentProps) {
   "use no memo";
@@ -331,7 +210,8 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
   const [showInterpreterCreditsStep, setShowInterpreterCreditsStep] = useState(false);
   const [simpleMcpSummary, setSimpleMcpSummary] = useState<SimpleMcpSummary | null>(null);
   const [simpleDiscoveryReady, setSimpleDiscoveryReady] = useState(
-    !simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery);
+    !simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery,
+  );
   const restoredStepFromProgressRef = useRef(false);
 
   useEffect(() => {
@@ -339,54 +219,39 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     let active = true;
     void discoverSimpleMcps()
       .then((summary) => { if (active) setSimpleMcpSummary(summary); })
-      .catch(() => { /* Optional discovery must not show an empty MCP step. */ })
+      .catch(() => {})
       .finally(() => { if (active) setSimpleDiscoveryReady(true); });
     return () => { active = false; };
   }, [simpleMode, hostCapabilities.onboardingSteps.mcpDiscovery]);
 
-  // Track every onboarding step transition
   useEffect(() => {
     const stepName = getOnboardingStepTelemetryName(currentStep);
     telemetryIpc.track('onboarding_step_viewed', { step: stepName, stepIndex: currentStep }, undefined).catch(() => {});
   }, [currentStep]);
 
-  // Kick off silent environment detection
   useEnvironmentDetection();
-
-  // Derive the bucket (from detection or user choice)
-  const bucket: OnboardingBucket = useMemo(() => {
-    if (userChoices.bucket) return userChoices.bucket;
-    if (detectionResults?.bucket) return detectionResults.bucket;
-    return 'non-developer';
-  }, [userChoices.bucket, detectionResults?.bucket]);
-
-  // Feature cards for the current bucket
-  const featureCards = useMemo(
-    () => (bucket === 'non-developer' ? NON_DEVELOPER_FEATURES : DEVELOPER_FEATURES),
-    [bucket],
-  );
 
   const activeStepIndices = useMemo(() => {
     const steps = simpleMode
       ? shouldShowSimpleMcpStep(simpleMcpSummary)
-        ? [...SIMPLE_ENABLED_STEPS.slice(0, 5), STEP_SIMPLE_MCP, ...SIMPLE_ENABLED_STEPS.slice(5)]
+        ? [...SIMPLE_ENABLED_STEPS.slice(0, 4), STEP_SIMPLE_MCP, ...SIMPLE_ENABLED_STEPS.slice(4)]
         : SIMPLE_ENABLED_STEPS
-      : isDetectionComplete && detectionResults?.isConfident
-        ? STEPS_WITHOUT_BUCKET
-        : ENABLED_STEPS;
-    return hostOnboardingStepIndices(withInterpreterCreditsStep(steps, showInterpreterCreditsStep),
-      hostCapabilities);
-  }, [hostCapabilities, detectionResults?.isConfident, isDetectionComplete,
-    showInterpreterCreditsStep, simpleMode, simpleMcpSummary]);
+      : ENABLED_STEPS;
+    return hostOnboardingStepIndices(withInterpreterCreditsStep(steps, showInterpreterCreditsStep), hostCapabilities);
+  }, [hostCapabilities, showInterpreterCreditsStep, simpleMode, simpleMcpSummary]);
 
   useEffect(() => {
     setActiveSteps(activeStepIndices);
   }, [activeStepIndices, setActiveSteps]);
 
   useEffect(() => {
-    if (restoredStepFromProgressRef.current ||
+    if (
+      restoredStepFromProgressRef.current ||
       (hostCapabilities.onboardingSteps.environmentDetection && !isDetectionComplete) ||
-      !simpleDiscoveryReady) return;
+      !simpleDiscoveryReady
+    ) {
+      return;
+    }
     restoredStepFromProgressRef.current = true;
     getOnboardingState()
       .then(({ state }) => {
@@ -402,8 +267,14 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
       .catch((error) => {
         console.error('[Onboarding] Failed to restore onboarding progress:', error);
       });
-  }, [activeStepIndices, currentStep, goToStep, hostCapabilities.onboardingSteps.environmentDetection,
-    isDetectionComplete, simpleDiscoveryReady]);
+  }, [
+    activeStepIndices,
+    currentStep,
+    goToStep,
+    hostCapabilities.onboardingSteps.environmentDetection,
+    isDetectionComplete,
+    simpleDiscoveryReady,
+  ]);
 
   useEffect(() => {
     if (!isDetectionComplete || !detectionResults) return;
@@ -467,9 +338,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
       });
   }, [activeStepIndices, currentStep]);
 
-  // Load initial name for pre-population
   const [initialName, setInitialName] = useState<string>('');
-  const [modelPackReviewState, setModelPackReviewState] = useState<ModelPackReviewState | null>(null);
   useEffect(() => {
     getUserName()
       .then((data) => {
@@ -478,16 +347,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
-    if (currentStep === STEP_MODEL_REVIEW && !modelPackReviewState) {
-      goToStep(STEP_MODEL_SETUP);
-    }
-  }, [currentStep, goToStep, modelPackReviewState]);
-
-  // Right-click anywhere during onboarding to quickly change app theme.
   const handleOverlayContextMenu = useCallback(async (event: MouseEvent<HTMLDivElement>) => {
-    // The browser project host has no native theme/settings capability. Let
-    // the browser handle its own context menu instead of offering dead actions.
     if (!hostCapabilities.nativeContextMenu) return;
     event.preventDefault();
 
@@ -512,14 +372,10 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     ];
 
     const action = await showContextMenu(items, 'onboarding_theme');
-    if (!action || !action.startsWith('theme-')) {
-      return;
-    }
+    if (!action || !action.startsWith('theme-')) return;
 
     const nextTheme = action.replace('theme-', '') as ThemeOption;
-    if (!['light', 'dark', 'system'].includes(nextTheme)) {
-      return;
-    }
+    if (!['light', 'dark', 'system'].includes(nextTheme)) return;
 
     try {
       await themeIpc.set(nextTheme);
@@ -527,8 +383,6 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
       console.error('[Onboarding] Failed to set theme from context menu:', error);
     }
   }, [hostCapabilities.nativeContextMenu, t]);
-
-  // ---- Screen callbacks ----
 
   const handleNameSubmit = useCallback(
     async (name: string) => {
@@ -539,23 +393,11 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     [updateUserChoices, goForward],
   );
 
-  // Privacy + Bucket callbacks include a 300ms delay so the user sees their
-  // selection state before the slide transitions away.
   const handlePrivacySelect = useCallback(
     async (telemetryEnabled: boolean) => {
       await telemetryIpc.set(telemetryEnabled);
       updateUserChoices({ telemetryEnabled });
       telemetryIpc.trackOnboarding('privacy_completed', { telemetryEnabled }).catch(() => {});
-      await delay(300);
-      goForward();
-    },
-    [updateUserChoices, goForward],
-  );
-
-  const handleBucketSelect = useCallback(
-    async (selectedBucket: OnboardingBucket) => {
-      updateUserChoices({ bucket: selectedBucket });
-      telemetryIpc.track('onboarding_bucket_selected', { bucket: selectedBucket }, undefined).catch(() => {});
       await delay(300);
       goForward();
     },
@@ -581,9 +423,16 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
       return false;
     }
 
-    // Provision the private control workspace automatically before the first
-    // Simple conversation. The user can move it later from Settings.
-    if (simpleMode && hostCapabilities.workspace === 'filesystem') await workspaceIpc.getSimple();
+    if (hostCapabilities.workspace === 'filesystem') {
+      if (simpleMode) {
+        await workspaceIpc.getSimple();
+      } else {
+        const currentWorkspace = await workspaceIpc.get().catch(() => null);
+        if (!currentWorkspace?.workspace) {
+          await workspaceIpc.createSample().catch(() => {});
+        }
+      }
+    }
 
     telemetryIpc.trackOnboarding('onboarding_completed', {}).catch(() => {});
     const { state } = await getOnboardingState();
@@ -597,42 +446,9 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     return true;
   }, [activeStepIndices, completeOnboarding, goToStep, hostCapabilities.workspace, onComplete, simpleMode]);
 
-  const handleWorkspaceChoiceFinish = useCallback(async () => {
-    goToStep(STEP_FEEDBACK);
-  }, [goToStep]);
-
-  const handleAiSetupComplete = useCallback(async (answers: OnboardingInterviewAnswers) => {
-    const { interviewDraft, interviewResult } = buildOnboardingInterviewResult(
-      answers,
-      new Date().toISOString(),
-    );
-    const { state } = await getOnboardingState();
-    await setOnboardingState({
-      ...state,
-      interviewDraft,
-      interviewResult,
-    });
-    goToStep(STEP_MODEL_SETUP);
-  }, [goToStep]);
-
-  const handleSkipFeatureOverview = useCallback(() => {
-    const stepName = getOnboardingStepTelemetryName(currentStep);
-    telemetryIpc.track('onboarding_tour_skipped', { skippedAt: stepName, stepIndex: currentStep }, undefined).catch(() => {});
-    goToStep(STEP_TOOL_ADDONS);
-  }, [currentStep, goToStep]);
-
-  const handleOpenModelPackReview = useCallback((nextReviewState: ModelPackReviewState) => {
-    setShowInterpreterCreditsStep(false);
-    setModelPackReviewState(nextReviewState);
-    goToStep(STEP_MODEL_REVIEW);
-  }, [goToStep]);
-
   const resolveInterpreterCreditsIntroEligibility = useCallback(async (): Promise<boolean> => {
     const billingApiBaseUrl = distributionProductConfig.billingApiBaseUrl.trim().replace(/\/+$/, '');
-    if (!billingApiBaseUrl) {
-      return false;
-    }
-    if (!user?.id || !session?.access_token) {
+    if (!billingApiBaseUrl || !user?.id || !session?.access_token) {
       return false;
     }
     if (typeof totalCredits !== 'number' || !Number.isFinite(totalCredits)) {
@@ -652,62 +468,40 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         body: JSON.stringify({ userId: user.id }),
       });
 
-      let payload: UsageBreakdownSummaryResponse | null = null;
-      try {
-        payload = await response.json() as UsageBreakdownSummaryResponse;
-      } catch (parseError) {
-        console.error('[Onboarding] Failed to parse usage breakdown response:', parseError);
-      }
-
-      if (!response.ok) {
-        console.error('[Onboarding] Failed to load usage breakdown for credits intro eligibility:', {
-          status: response.status,
-          payload,
-        });
-        return false;
-      }
-
+      const payload = await response.json().catch(() => null) as UsageBreakdownSummaryResponse | null;
+      if (!response.ok) return false;
       return hasNoChargedTokens(payload);
-    } catch (error) {
-      console.error('[Onboarding] Failed to determine usage breakdown credits intro eligibility:', error);
+    } catch {
       return false;
     }
   }, [session, totalCredits, user]);
 
-  const handleModelPackReviewComplete = useCallback(async (packId: ModelPackReviewState['packId']) => {
-    if (packId === 'hosted') {
+  const handleModelSetupComplete = useCallback(async (selectedPackIds: string[]) => {
+    if (selectedPackIds.includes('hosted')) {
       const canShowInterpreterCreditsIntro = await resolveInterpreterCreditsIntroEligibility();
       if (canShowInterpreterCreditsIntro) {
         setShowInterpreterCreditsStep(true);
-        setModelPackReviewState(null);
         goToStep(STEP_MODEL_CREDITS);
         return;
       }
     }
     setShowInterpreterCreditsStep(false);
-    if (activeStepIndices[activeStepIndices.length - 1] === STEP_MODEL_REVIEW) {
+    if (activeStepIndices[activeStepIndices.length - 1] === STEP_MODEL_SETUP) {
       await handleOnboardingComplete();
-      setModelPackReviewState(null);
       return;
     }
-    setModelPackReviewState(null);
     goForward();
-  }, [activeStepIndices, goForward, goToStep, handleOnboardingComplete,
-    resolveInterpreterCreditsIntroEligibility]);
+  }, [activeStepIndices, goForward, goToStep, handleOnboardingComplete, resolveInterpreterCreditsIntroEligibility]);
 
   const handleInterpreterCreditsContinue = useCallback(() => {
     goForward();
   }, [goForward]);
 
-  // Centralized Enter handling for simple "advance" slides.
   const handleGlobalEnterAdvance = useCallback(() => {
     switch (currentStep) {
-      case STEP_FEATURE_1:
-      case STEP_FEATURE_2:
-      case STEP_FEATURE_3:
-      case STEP_FEATURE_4:
-      case STEP_TOOL_ADDONS:
-      case STEP_OVERLAY_FIRST_USE:
+      case STEP_OVERLAY_PERMISSIONS:
+      case STEP_BROWSER_EXTENSION:
+      case STEP_PLUGINS:
         goForward();
         return;
       case STEP_FEEDBACK:
@@ -720,19 +514,14 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
 
   useOnboardingNavigation({
     enabled: [
-      STEP_FEATURE_1,
-      STEP_FEATURE_2,
-      STEP_FEATURE_3,
-      STEP_FEATURE_4,
-      STEP_TOOL_ADDONS,
-      STEP_OVERLAY_FIRST_USE,
+      STEP_OVERLAY_PERMISSIONS,
+      STEP_BROWSER_EXTENSION,
+      STEP_PLUGINS,
     ].includes(currentStep),
     canAdvance: true,
     onEnter: handleGlobalEnterAdvance,
     allowEnterFromInteractive: false,
   });
-
-  // ---- Render correct screen ----
 
   const renderScreen = (stepToRender: number) => {
     switch (stepToRender) {
@@ -740,83 +529,21 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         return <NameScreen onNext={handleNameSubmit} initialName={initialName} />;
       case STEP_PRIVACY:
         return <PrivacyScreen onNext={handlePrivacySelect} />;
-      case STEP_BUCKET:
-        return <BucketScreen onNext={handleBucketSelect} />;
-
-      // Individual feature card slides
-      case STEP_FEATURE_1:
-        return (
-          <FeatureCardSlide
-            {...featureCards[0]}
-            title={t(featureCards[0].title)}
-            description={t(featureCards[0].description)}
-            onNext={goForward}
-            onSkipTour={handleSkipFeatureOverview}
-          />
-        );
-      case STEP_FEATURE_2:
-        return (
-          <FeatureCardSlide
-            {...featureCards[1]}
-            title={t(featureCards[1].title)}
-            description={t(featureCards[1].description)}
-            onNext={goForward}
-            onSkipTour={handleSkipFeatureOverview}
-          />
-        );
-      case STEP_FEATURE_3:
-        return (
-          <FeatureCardSlide
-            {...featureCards[2]}
-            title={t(featureCards[2].title)}
-            description={t(featureCards[2].description)}
-            onNext={goForward}
-            onSkipTour={handleSkipFeatureOverview}
-          />
-        );
-      case STEP_FEATURE_4:
-        return (
-          <FeatureCardSlide
-            {...featureCards[3]}
-            title={t(featureCards[3].title)}
-            description={t(featureCards[3].description)}
-            onNext={goForward}
-            onSkipTour={handleSkipFeatureOverview}
-          />
-        );
-      case STEP_TOOL_ADDONS:
+      case STEP_OVERLAY_PERMISSIONS:
+        return <OverlayPermissionsScreen onNext={goForward} />;
+      case STEP_BROWSER_EXTENSION:
         if (simpleMode) return <SimpleBrowserSetupScreen onNext={goForward} discoveryReady={simpleDiscoveryReady} />;
-        return (
-          <ToolAddonsScreen
-            onNext={goForward}
-            bucket={bucket}
-          />
-        );
+        return <ChromeExtensionScreen onNext={goForward} />;
+      case STEP_PLUGINS:
+        return <PluginsOnboardingScreen onNext={goForward} />;
       case STEP_SIMPLE_MCP:
         return simpleMode && shouldShowSimpleMcpStep(simpleMcpSummary) && simpleMcpSummary
           ? <SimpleMcpSetupScreen summary={simpleMcpSummary} onNext={goForward} />
           : null;
-      case STEP_SIMPLE_WHATSAPP:
-        return simpleMode ? <SimpleWhatsAppSetupScreen onFinish={handleOnboardingComplete} /> : null;
-      case STEP_OVERLAY_FIRST_USE:
-        return <OverlayFirstUseScreen onNext={goForward} />;
-      case STEP_OVERLAY_PERMISSIONS:
-        return <OverlayPermissionsScreen onNext={goForward} />;
       case STEP_MODEL_SETUP:
-        return <ModelSetupScreen onOpenPackReview={handleOpenModelPackReview} />;
-      case STEP_MODEL_REVIEW:
-        return (
-          <ModelPackReviewScreen
-            reviewState={modelPackReviewState}
-            onReviewComplete={handleModelPackReviewComplete}
-          />
-        );
+        return <ModelSetupScreen onComplete={handleModelSetupComplete} />;
       case STEP_MODEL_CREDITS:
-        return (
-          <InterpreterCreditsLoadedScreen
-            onNext={handleInterpreterCreditsContinue}
-          />
-        );
+        return <InterpreterCreditsLoadedScreen onNext={handleInterpreterCreditsContinue} />;
       case STEP_STAY_CONNECTED:
         return (
           <StayConnectedScreen
@@ -826,17 +553,10 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
             onNext={goForward}
           />
         );
-      case STEP_WORKSPACE_CHOICE:
-        return <WorkspaceChoiceScreen onFinish={handleWorkspaceChoiceFinish} />;
-      case STEP_AI_SETUP:
-        return <AiSetupScreen onComplete={handleAiSetupComplete} />;
       case STEP_FEEDBACK:
-        return (
-          <FeedbackScreen
-            onComplete={handleOnboardingComplete}
-            name={userChoices.name}
-          />
-        );
+        return <FeedbackScreen onComplete={handleOnboardingComplete} name={userChoices.name} />;
+      case STEP_SIMPLE_WHATSAPP:
+        return simpleMode ? <SimpleWhatsAppSetupScreen onFinish={handleOnboardingComplete} /> : null;
       default:
         return null;
     }
@@ -891,10 +611,6 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     </div>
   );
 }
-
-// ============================================================================
-// Public component (wraps content in OnboardingProvider)
-// ============================================================================
 
 interface OnboardingOverlayProps {
   /** Called when onboarding is complete and the overlay should begin its exit */

@@ -11,7 +11,7 @@ describe('interpreter overlay settings', () => {
     expect(DEFAULT_INTERPRETER_OVERLAY_SETTINGS).toEqual({
       accountUserId: null,
       enabled: false,
-      mode: 'sticky',
+      mode: 'simple',
       permissionSetupPending: false,
       hotkey: 'Control+Space',
       preferredWorkspacePath: null,
@@ -32,7 +32,7 @@ describe('interpreter overlay settings', () => {
     expect(sanitizeInterpreterOverlaySettings(undefined)).toEqual({
       accountUserId: null,
       enabled: false,
-      mode: 'sticky',
+      mode: 'simple',
       permissionSetupPending: false,
       hotkey: 'Control+Space',
       preferredWorkspacePath: null,
@@ -52,7 +52,7 @@ describe('interpreter overlay settings', () => {
   test('sanitizes the overlay mode setting', () => {
     expect(sanitizeInterpreterOverlaySettings({ mode: 'simple' }).mode).toBe('simple');
     expect(sanitizeInterpreterOverlaySettings({ mode: 'sticky' }).mode).toBe('sticky');
-    expect(sanitizeInterpreterOverlaySettings({ mode: 'other' as any }).mode).toBe('sticky');
+    expect(sanitizeInterpreterOverlaySettings({ mode: 'other' as any }).mode).toBe('simple');
   });
 
   test('sanitizes the hidden-agent model setting', () => {

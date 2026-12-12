@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test';
 import {
   buildLmStudioPack,
   buildOllamaPack,
-  resolveOnboardingReviewDefaultProfileId,
 } from './ModelSetupScreen';
 
 describe('buildOllamaPack', () => {
@@ -69,42 +68,3 @@ describe('buildLmStudioPack', () => {
   });
 });
 
-describe('resolveOnboardingReviewDefaultProfileId', () => {
-  test('uses explicit setup model mentions when opening a review pack', () => {
-    expect(resolveOnboardingReviewDefaultProfileId(
-      'I mostly use GPT-5.4 mini.',
-      [
-        {
-          id: 'onboarding:openai-gpt-5-4-nano',
-          name: 'GPT 5.4 Nano',
-          modelId: 'gpt-5.4-nano',
-        },
-        {
-          id: 'onboarding:openai-gpt-5-4-mini',
-          name: 'GPT 5.4 Mini',
-          modelId: 'gpt-5.4-mini',
-        },
-      ],
-      'onboarding:openai-gpt-5-4-nano',
-    )).toBe('onboarding:openai-gpt-5-4-mini');
-  });
-
-  test('keeps the pack default when setup text does not name a selectable model', () => {
-    expect(resolveOnboardingReviewDefaultProfileId(
-      'I use OpenAI and Ollama.',
-      [
-        {
-          id: 'onboarding:openai-gpt-5-4-nano',
-          name: 'GPT 5.4 Nano',
-          modelId: 'gpt-5.4-nano',
-        },
-        {
-          id: 'onboarding:openai-gpt-5-4-mini',
-          name: 'GPT 5.4 Mini',
-          modelId: 'gpt-5.4-mini',
-        },
-      ],
-      'onboarding:openai-gpt-5-4-nano',
-    )).toBe('onboarding:openai-gpt-5-4-nano');
-  });
-});

@@ -100,7 +100,7 @@ describe('overlay text controller routing contract', () => {
   test('routes overlay submissions to Sticky or Simple workspace chats without the legacy typed fast path', () => {
     const submitHandler = extractSubmitHandler(readOverlayService());
     expect(submitHandler).not.toContain('attemptOverlayTypedFastPathSubmit');
-    expect(submitHandler).toContain("const overlayBehaviorMode = this.effectiveSettings.mode === 'simple' ? 'simple' : 'sticky';");
+    expect(submitHandler).toContain("const overlayBehaviorMode = this.effectiveSettings.mode === 'sticky' ? 'sticky' : 'simple';");
     expect(submitHandler).toContain('detectSingleWindowForBounds');
     expect(submitHandler).toContain('await this.beginPinningWorldOverlayToTarget()');
     expect(submitHandler).toContain('agentLaunchPrompt');

@@ -173,7 +173,7 @@ const READ_ONLY_IPC_OPERATIONS = new Set([
   'providers.list', 'providers.get', 'providers.getOAuthStatus',
   'providers.listOpenAIOAuthModels', 'providers.listOpenRouterModels',
   'providers.listDeepSeekModels', 'providers.listInterpreterProviders',
-  'providers.listInterpreterModels', 'providers.listInterpreterHarnesses',
+  'providers.listInterpreterModels', 'providers.listLatestOnboardingModels', 'providers.listInterpreterHarnesses',
   'providers.getOllamaStatus', 'providers.getLmStudioStatus',
   'providers.getEnvApiKeys', 'providers.getEnvApiKey', 'providers.getClaudeCodeStatus',
   'providers.getCodexStatus', 'providers.getGitHubCliAuth',
