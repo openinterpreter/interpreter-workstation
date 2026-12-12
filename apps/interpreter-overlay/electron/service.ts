@@ -5366,16 +5366,21 @@ ${promptBody}
     if (mode === 'deny') {
       throw new Error(`Cannot refresh selected native CUA target refs for ${nativeRefresh.appName}: inspect policy is ${mode}`);
     }
-    return await loadCuaRegionSelectionElements({
-      agentId: createOverlayAgentId(),
-      workspacePath: getCurrentWorkspace(),
-      profileId: null,
-      appName: nativeRefresh.appName,
-      targetIdentity: nativeRefresh.targetIdentity,
-      regionBounds: input.targetBounds,
-      display: input.display,
-      overlayUserSelectedRegion: true,
-    });
+    try {
+      return await loadCuaRegionSelectionElements({
+        agentId: createOverlayAgentId(),
+        workspacePath: getCurrentWorkspace(),
+        profileId: null,
+        appName: nativeRefresh.appName,
+        targetIdentity: nativeRefresh.targetIdentity,
+        regionBounds: input.targetBounds,
+        display: input.display,
+        overlayUserSelectedRegion: true,
+      });
+    } catch (error) {
+      console.warn('[InterpreterOverlay] Failed to refresh attached target native CUA refs; falling back to captured target context:', getErrorMessage(error));
+      return null;
+    }
   }
 
   private async writeContextScreenshotToTmp(base64: string): Promise<string> {
