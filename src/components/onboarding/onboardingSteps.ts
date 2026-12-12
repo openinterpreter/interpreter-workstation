@@ -10,26 +10,13 @@ export interface OnboardingStepDefinition {
 export const ONBOARDING_STEPS = [
   { id: 'name', telemetryName: 'name', enabled: true, includeWhenBucketDetected: true },
   { id: 'privacy', telemetryName: 'privacy', enabled: true, includeWhenBucketDetected: true },
-  { id: 'bucket', telemetryName: 'bucket', enabled: true, includeWhenBucketDetected: false },
-  { id: 'feature-1', telemetryName: 'feature_1', enabled: true, includeWhenBucketDetected: true },
-  { id: 'feature-2', telemetryName: 'feature_2', enabled: true, includeWhenBucketDetected: true },
-  { id: 'feature-3', telemetryName: 'feature_3', enabled: true, includeWhenBucketDetected: true },
-  { id: 'feature-4', telemetryName: 'feature_4', enabled: false, includeWhenBucketDetected: true },
-  { id: 'feature-anatomy', telemetryName: 'feature_anatomy', enabled: false, includeWhenBucketDetected: true },
-  { id: 'feature-markdown', telemetryName: 'feature_markdown', enabled: false, includeWhenBucketDetected: true },
-  { id: 'tools-card', telemetryName: 'tools_card', enabled: false, includeWhenBucketDetected: true },
-  { id: 'tool-setup', telemetryName: 'tool_setup', enabled: false, includeWhenBucketDetected: true },
-  { id: 'overlay-first-use', telemetryName: 'overlay_first_use', enabled: true, includeWhenBucketDetected: true },
   { id: 'overlay-permissions', telemetryName: 'overlay_permissions', enabled: true, includeWhenBucketDetected: true },
-  { id: 'tool-addons', telemetryName: 'tool_addons', enabled: true, includeWhenBucketDetected: true },
+  { id: 'browser-extension', telemetryName: 'browser_extension', enabled: true, includeWhenBucketDetected: true },
+  { id: 'plugins', telemetryName: 'plugins', enabled: true, includeWhenBucketDetected: true },
   { id: 'simple-mcp', telemetryName: 'simple_mcp', enabled: false, includeWhenBucketDetected: false },
-  { id: 'models-card', telemetryName: 'models_card', enabled: false, includeWhenBucketDetected: true },
-  { id: 'ai-setup', telemetryName: 'ai_setup', enabled: true, includeWhenBucketDetected: true },
   { id: 'model-setup', telemetryName: 'model_setup', enabled: true, includeWhenBucketDetected: true },
-  { id: 'model-review', telemetryName: 'model_review', enabled: true, includeWhenBucketDetected: true },
   { id: 'model-credits', telemetryName: 'model_credits', enabled: true, includeWhenBucketDetected: true },
   { id: 'stay-connected', telemetryName: 'stay_connected', enabled: true, includeWhenBucketDetected: true },
-  { id: 'workspace-choice', telemetryName: 'workspace_choice', enabled: true, includeWhenBucketDetected: true },
   { id: 'feedback', telemetryName: 'feedback', enabled: true, includeWhenBucketDetected: true },
   { id: 'simple-whatsapp', telemetryName: 'simple_whatsapp', enabled: false, includeWhenBucketDetected: false },
 ] as const satisfies readonly OnboardingStepDefinition[];
@@ -46,22 +33,17 @@ export const ENABLED_ONBOARDING_STEP_INDICES = ONBOARDING_STEPS
   .map((step, index) => (step.enabled ? index : null))
   .filter((index): index is number => index !== null);
 
-export const ONBOARDING_STEPS_WITHOUT_BUCKET_INDICES = ONBOARDING_STEPS
-  .map((step, index) => (step.enabled && step.includeWhenBucketDetected ? index : null))
-  .filter((index): index is number => index !== null);
+export const ONBOARDING_STEPS_WITHOUT_BUCKET_INDICES = ENABLED_ONBOARDING_STEP_INDICES;
 
-/** Browser-local setup uses the normal overlay, without desktop-only steps. */
-/** Filter the ordinary step sequence by host capabilities, never by a model kind. */
+/** Filter onboarding steps by host capabilities. */
 export function hostOnboardingStepIndices(steps: readonly number[], host: HostCapabilities): number[] {
-  return steps.filter(step => {
+  return steps.filter((step) => {
     const id = getOnboardingStepId(step);
-    if (id === 'tool-addons') return host.onboardingSteps.browserExtension;
-    if (id === 'simple-mcp') return host.onboardingSteps.mcpDiscovery;
+    if (id === 'overlay-permissions') return host.workspace === 'filesystem';
+    if (id === 'browser-extension') return host.onboardingSteps.browserExtension;
+    if (id === 'plugins' || id === 'simple-mcp') return host.onboardingSteps.mcpDiscovery;
     if (id === 'simple-whatsapp') return host.onboardingSteps.whatsapp;
     if (id === 'model-credits') return host.modelSetup.hostedAccount;
-    if (id === 'workspace-choice') return host.workspace === 'filesystem';
-    if (id === 'ai-setup') return host.onboardingSteps.environmentDetection;
-    if (id === 'overlay-first-use' || id === 'overlay-permissions') return host.workspace === 'filesystem';
     return true;
   });
 }

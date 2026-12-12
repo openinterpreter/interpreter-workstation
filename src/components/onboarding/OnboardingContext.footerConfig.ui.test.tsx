@@ -9,8 +9,8 @@ import { ONBOARDING_STEP_INDEX, TOTAL_ONBOARDING_STEPS } from './onboardingSteps
 import { NavigationFooter } from './components/NavigationFooter';
 
 const STEP_FEEDBACK = ONBOARDING_STEP_INDEX.feedback;
-const STEP_AI_SETUP = ONBOARDING_STEP_INDEX['ai-setup'];
-const STEP_TOOL_ADDONS = ONBOARDING_STEP_INDEX['tool-addons'];
+const STEP_PLUGINS = ONBOARDING_STEP_INDEX.plugins;
+const STEP_BROWSER_EXTENSION = ONBOARDING_STEP_INDEX['browser-extension'];
 const STEP_MODEL_SETUP = ONBOARDING_STEP_INDEX['model-setup'];
 
 function FooterConfigHarness() {
@@ -21,8 +21,8 @@ function FooterConfigHarness() {
       <button type="button" onClick={() => goToStep(STEP_FEEDBACK)}>
         goto-feedback
       </button>
-      <button type="button" onClick={() => goToStep(STEP_TOOL_ADDONS)}>
-        goto-tool-addons
+      <button type="button" onClick={() => goToStep(STEP_BROWSER_EXTENSION)}>
+        goto-browser-extension
       </button>
       <button type="button" onClick={() => goToStep(STEP_MODEL_SETUP)}>
         goto-model-setup
@@ -35,7 +35,7 @@ function FooterConfigHarness() {
       </button>
       <button
         type="button"
-        onClick={() => setFooterConfig({ step: STEP_AI_SETUP, continueLabel: 'Continue', continueAction: () => {} })}
+        onClick={() => setFooterConfig({ step: STEP_PLUGINS, continueLabel: 'Continue', continueAction: () => {} })}
       >
         set-stale-footer
       </button>
@@ -54,7 +54,7 @@ describe('OnboardingContext footer config ownership', () => {
       </OnboardingProvider>,
     );
 
-    await user.click(screen.getByRole('button', { name: 'goto-tool-addons' }));
+    await user.click(screen.getByRole('button', { name: 'goto-browser-extension' }));
 
     expect(screen.getByRole('button', { name: 'Next step' })).toBeEnabled();
 

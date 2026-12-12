@@ -34,7 +34,7 @@ export interface OnboardingImportedToolSummaryInput {
 
 export interface OnboardingImportedMcpSummaryInput {
   name: string;
-  source: 'claude-code' | 'cursor';
+  source: 'claude-desktop' | 'claude-code' | 'codex' | 'cursor';
   transport: string;
 }
 
@@ -139,7 +139,9 @@ const DETECTED_APP_LABELS: Record<string, string> = {
 };
 
 const DISCOVERED_MCP_SOURCE_LABELS: Record<OnboardingImportedMcpSummaryInput['source'], string> = {
+  'claude-desktop': 'Claude Desktop',
   'claude-code': 'Claude Code',
+  codex: 'Codex',
   cursor: 'Cursor',
 };
 

@@ -8314,7 +8314,7 @@ ${promptBody}
         this.lastWorkspaceAgentLaunch = null;
         this.beginDebugRun();
 
-        const overlayBehaviorMode = this.effectiveSettings.mode === 'simple' ? 'simple' : 'sticky';
+        const overlayBehaviorMode = this.effectiveSettings.mode === 'sticky' ? 'sticky' : 'simple';
         this.stopStickyChatPoller();
         this.activeStickyChat = null;
 

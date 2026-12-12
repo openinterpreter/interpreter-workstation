@@ -39,9 +39,9 @@ export interface MarketingDemoFileTreeNode {
 }
 
 export type MarketingDemoSurface =
-  | 'onboarding-interpreter-managed-review'
-  | 'onboarding-tool-addons'
-  | 'onboarding-workspace-choice';
+  | 'onboarding-models'
+  | 'onboarding-chrome-extension'
+  | 'onboarding-plugins';
 
 export type MarketingDemoUseCaseId =
   | 'research-synthesis'
@@ -303,9 +303,9 @@ export function getMarketingDemoSurface(): MarketingDemoSurface | null {
   const surface = getSearchParams().get(DEMO_SURFACE_PARAM);
 
   switch (surface) {
-    case 'onboarding-interpreter-managed-review':
-    case 'onboarding-tool-addons':
-    case 'onboarding-workspace-choice':
+    case 'onboarding-models':
+    case 'onboarding-chrome-extension':
+    case 'onboarding-plugins':
       return surface;
     default:
       return null;
@@ -2900,13 +2900,20 @@ export const marketingDemoMcpDiscoveryIpc = {
   },
   discover: async () => ({
     discovered: structuredClone(MARKETING_DEMO_DISCOVERED_MCPS),
+    discoveredSkills: [],
     sources: {
+      claudeDesktop: { found: false, path: '/Users/demo/Library/Application Support/Claude/claude_desktop_config.json' },
       claudeCode: { found: true, path: '/Users/demo/.claude/mcp.json' },
+      codex: { found: false, path: '/Users/demo/.codex/config.toml' },
       cursor: { found: true, path: '/Users/demo/.cursor/mcp.json' },
     },
   }),
   deepScan: async () => ({
     discovered: structuredClone(MARKETING_DEMO_DEEP_SCAN_MCPS),
+  }),
+  importSkill: async (_skillPath: string, name: string) => ({
+    installedPath: `/Users/demo/.interpreter/skills/${name}`,
+    name,
   }),
 };
 
@@ -2931,6 +2938,10 @@ export const marketingDemoProvidersIpc = {
     providers: structuredClone(MARKETING_DEMO_INTERPRETER_PROVIDERS),
   }),
   setInterpreterProvider: async () => ({ success: true as const }),
+  listLatestOnboardingModels: async (providerId: string, limit = 4) => {
+    const res = await marketingDemoProvidersIpc.listInterpreterModels(providerId);
+    return { models: res.models.slice(0, limit) };
+  },
   listInterpreterModels: async (providerId?: string) => ({
     models:
       providerId === 'openrouter'

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { OnboardingProvider, useOnboarding } from '../OnboardingContext';
 
+const runtimeState = vi.hoisted(() => ({ platform: 'darwin' as 'darwin' | 'win32' }));
 const overlaySettingsMock = vi.hoisted(() => ({
   get: vi.fn(),
   set: vi.fn(),
@@ -13,43 +14,21 @@ const overlaySettingsMock = vi.hoisted(() => ({
   openScreenRecordingSettings: vi.fn(),
 }));
 
-const i18nMocks = vi.hoisted(() => {
-  const labels: Record<string, string> = {
-    'onboarding.overlayPermissions.title': 'Set up overlay permissions',
-    'onboarding.overlayPermissions.description': 'Interpreter can work with the current app when these permissions are ready.',
-    'onboarding.overlayPermissions.accessibilityTitle': 'Accessibility',
-    'onboarding.overlayPermissions.accessibilityDescription': 'Lets Interpreter inspect app controls.',
-    'onboarding.overlayPermissions.accessibilityAction': 'Request Accessibility',
-    'onboarding.overlayPermissions.screenRecordingTitle': 'Screen Recording',
-    'onboarding.overlayPermissions.screenRecordingDescription': 'Lets Interpreter verify what is visible.',
-    'onboarding.overlayPermissions.screenRecordingAction': 'Request Screen Recording',
-    'onboarding.overlayPermissions.statusGranted': 'Granted',
-    'onboarding.overlayPermissions.statusNotGranted': 'Not granted',
-    'onboarding.overlayPermissions.statusNotRequested': 'Not requested yet',
-    'onboarding.overlayPermissions.statusDenied': 'Denied',
-    'onboarding.overlayPermissions.statusRestricted': 'Restricted',
-    'onboarding.overlayPermissions.statusUnknown': 'Unknown',
-    'onboarding.overlayPermissions.canContinue': 'You can continue and finish this later in Settings.',
-    'onboarding.overlayPermissions.checkAgain': 'Check again',
-    'onboarding.overlayPermissions.checking': 'Checking...',
-    'onboarding.overlayPermissions.opening': 'Opening...',
-    'onboarding.overlayPermissions.continue': 'Set up AI',
-    'onboarding.overlayPermissions.permissionStillNeeded': 'Permission is still needed.',
-  };
-
-  return {
-    t: (key: string) => labels[key] ?? key,
-  };
-});
-
+const mockTranslate = (_key: string, defaultOrOpts?: string | Record<string, unknown>, opts?: Record<string, unknown>) => {
+  const template = typeof defaultOrOpts === 'string' ? defaultOrOpts : _key;
+  const params = typeof defaultOrOpts === 'object' ? defaultOrOpts : opts;
+  if (params && typeof template === 'string') {
+    return template.replace(/\{\{(\w+)\}\}/g, (_, k) => String(params[k] ?? ''));
+  }
+  return template;
+};
+const mockTranslationResult = { t: mockTranslate };
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: i18nMocks.t,
-  }),
+  useTranslation: () => mockTranslationResult,
 }));
 
 vi.mock('../../../ipc', () => ({
-  getRuntimeSystemInfo: () => ({ platform: 'darwin' }),
+  getRuntimeSystemInfo: () => ({ platform: runtimeState.platform }),
   overlaySettings: overlaySettingsMock,
 }));
 
@@ -57,7 +36,6 @@ import { OverlayPermissionsScreen } from './OverlayPermissionsScreen';
 
 function ContinueHarness() {
   const { footerConfig } = useOnboarding();
-
   return (
     <button
       type="button"
@@ -69,14 +47,15 @@ function ContinueHarness() {
   );
 }
 
-describe('OverlayPermissionsScreen', () => {
+describe('OverlayPermissionsScreen (single card, simple default)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    runtimeState.platform = 'darwin';
     overlaySettingsMock.get.mockResolvedValue({
       settings: {
         accountUserId: null,
         enabled: false,
-        mode: 'sticky',
+        mode: 'simple',
         permissionSetupPending: false,
         hotkey: 'Control+Space',
         preferredWorkspacePath: null,
@@ -98,107 +77,73 @@ describe('OverlayPermissionsScreen', () => {
       },
     });
     overlaySettingsMock.requestAccessibilityPermission.mockResolvedValue({
-      success: false,
+      success: true,
       status: {
-        accessibilityGranted: false,
+        accessibilityGranted: true,
         screenRecordingGranted: false,
         screenRecordingStatus: 'not-determined',
       },
-      error: 'Approve Interpreter in System Settings.',
     });
     overlaySettingsMock.requestScreenRecordingPermission.mockResolvedValue({
       success: true,
       status: {
-        accessibilityGranted: false,
+        accessibilityGranted: true,
         screenRecordingGranted: true,
         screenRecordingStatus: 'granted',
       },
     });
-    overlaySettingsMock.openAccessibilitySettings.mockResolvedValue({ success: true });
-    overlaySettingsMock.openScreenRecordingSettings.mockResolvedValue({ success: true });
   });
 
-  test('renders current permission status and advances through footer config', async () => {
+  test('renders a single unified card with no mode picker and defaults mode to simple', async () => {
     const onNext = vi.fn();
-
     render(
-      <OnboardingProvider totalSteps={22}>
+      <OnboardingProvider totalSteps={5}>
         <OverlayPermissionsScreen onNext={onNext} />
         <ContinueHarness />
       </OnboardingProvider>,
     );
 
-    expect(screen.getByRole('heading', { name: 'Set up overlay permissions' })).toBeInTheDocument();
+    expect(await screen.findByText('Global Overlay')).toBeVisible();
+    expect(screen.queryByTestId('onboarding-overlay-mode-sticky')).toBeNull();
+    expect(screen.queryByTestId('onboarding-overlay-mode-simple')).toBeNull();
 
-    await waitFor(() => {
-      expect(overlaySettingsMock.getPermissionStatus).toHaveBeenCalledTimes(1);
-    });
-
-    expect(screen.getByText('Accessibility')).toBeInTheDocument();
-    expect(screen.getByText('Screen Recording')).toBeInTheDocument();
-    expect(screen.getByText('Not granted')).toBeInTheDocument();
-    expect(screen.getByText('Not requested yet')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Set up AI' }));
-
-    await waitFor(() => {
-      expect(overlaySettingsMock.set).toHaveBeenCalledWith(expect.objectContaining({
-        enabled: true,
-        mode: 'sticky',
-      }));
-      expect(onNext).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  test('requests missing permissions through the existing overlay settings IPC', async () => {
-    render(
-      <OnboardingProvider totalSteps={22}>
-        <OverlayPermissionsScreen onNext={vi.fn()} />
-      </OnboardingProvider>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Request Accessibility' })).toBeEnabled();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Request Accessibility' }));
-
-    await waitFor(() => {
-      expect(overlaySettingsMock.requestAccessibilityPermission).toHaveBeenCalledTimes(1);
-      expect(overlaySettingsMock.openAccessibilitySettings).toHaveBeenCalledTimes(1);
-    });
-    expect(screen.getByText('Approve Interpreter in System Settings.')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Request Screen Recording' }));
-
-    await waitFor(() => {
-      expect(overlaySettingsMock.requestScreenRecordingPermission).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  test('allows choosing Simple mode during onboarding setup and persists it', async () => {
-    const onNext = vi.fn();
-
-    render(
-      <OnboardingProvider totalSteps={22}>
-        <OverlayPermissionsScreen onNext={onNext} />
-        <ContinueHarness />
-      </OnboardingProvider>,
-    );
-
-    await waitFor(() => {
-      expect(overlaySettingsMock.get).toHaveBeenCalledTimes(1);
-    });
-
-    fireEvent.click(screen.getByTestId('onboarding-overlay-mode-simple'));
-    fireEvent.click(screen.getByRole('button', { name: 'Set up AI' }));
-
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => {
       expect(overlaySettingsMock.set).toHaveBeenCalledWith(expect.objectContaining({
         enabled: true,
         mode: 'simple',
       }));
       expect(onNext).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  test('supports live permission verification button on Windows', async () => {
+    runtimeState.platform = 'win32';
+    overlaySettingsMock.getPermissionStatus.mockResolvedValue({
+      status: {
+        accessibilityGranted: true,
+        screenRecordingGranted: true,
+        screenRecordingStatus: 'granted',
+      },
+    });
+
+    render(
+      <OnboardingProvider totalSteps={5}>
+        <OverlayPermissionsScreen onNext={vi.fn()} />
+      </OnboardingProvider>,
+    );
+
+    const verifyButton = await screen.findByTestId('onboarding-overlay-verify-button');
+    expect(verifyButton).toBeEnabled();
+    fireEvent.click(verifyButton);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('onboarding-overlay-verify-button')).toBeDisabled();
+      expect(overlaySettingsMock.set).toHaveBeenCalledWith(expect.objectContaining({
+        enabled: true,
+        mode: 'simple',
+        permissionSetupPending: false,
+      }));
     });
   });
 });
