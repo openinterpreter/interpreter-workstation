@@ -66,6 +66,7 @@ export const jsReplTool: BuiltinToolDefinition = {
     try {
       const result = await executeInJsReplKernel({
         key: jsReplKernelKey(context),
+        fallbackKeys: context?.agentId ? [context.agentId] : undefined,
         cwd: workspace,
         code,
         timeoutMs,

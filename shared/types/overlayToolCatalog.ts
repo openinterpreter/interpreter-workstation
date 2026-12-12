@@ -84,6 +84,13 @@ export const OVERLAY_INTERPRETER_TOOL_NAMES = [
   'interpreter_browser_page_type',
   'interpreter_browser_page_select',
   'interpreter_browser_page_scroll',
+  'interpreter_browser_page_eval',
+] as const;
+
+export const JS_REPL_TOOL_SERVER_ID = 'builtin-js-repl';
+export const OVERLAY_JS_REPL_TOOL_NAMES = [
+  'js_repl',
+  'js_repl_reset',
 ] as const;
 
 export const OVERLAY_AGENT_ALLOWED_TOOL_NAMES = [
@@ -98,6 +105,9 @@ export const OVERLAY_AGENT_ALLOWED_TOOL_NAMES = [
   ),
   ...OVERLAY_INTERPRETER_TOOL_NAMES.map((toolName) =>
     prefixToolName(INTERPRETER_TOOL_SERVER_ID, toolName),
+  ),
+  ...OVERLAY_JS_REPL_TOOL_NAMES.map((toolName) =>
+    prefixToolName(JS_REPL_TOOL_SERVER_ID, toolName),
   ),
   ...AGENT_WINDOW_TOOL_NAMES.map((toolName) =>
     prefixToolName(AGENT_WINDOW_TOOL_SERVER_ID, toolName),

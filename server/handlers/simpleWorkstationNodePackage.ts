@@ -67,5 +67,11 @@ export const browser = Object.freeze({
     answer: (captureId, answerSdp) => request('/api/simple-interface/app/tab-captures/' + encodeURIComponent(captureId) + '/answer', 'POST', { answerSdp }),
     stop: (captureId) => request('/api/simple-interface/app/tab-captures/' + encodeURIComponent(captureId) + '/stop', 'POST', {}),
   }),
+  webclips: Object.freeze({
+    start: async (options = {}) => (await request('/api/simple-interface/app/webclips', 'POST', options)).clip,
+    get: async (clipId) => (await request('/api/simple-interface/app/webclips/' + encodeURIComponent(clipId))).clip,
+    input: (clipId, event) => request('/api/simple-interface/app/webclips/' + encodeURIComponent(clipId) + '/input', 'POST', event),
+    stop: (clipId) => request('/api/simple-interface/app/webclips/' + encodeURIComponent(clipId), 'DELETE'),
+  }),
 });
 `;

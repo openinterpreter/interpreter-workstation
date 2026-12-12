@@ -499,9 +499,38 @@ function equalDashboardApprovals(
   });
 }
 
+function equalStickyChat(
+  left: OverlayState['stickyChat'],
+  right: OverlayState['stickyChat'],
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  if (
+    left.agentId !== right.agentId
+    || left.status !== right.status
+    || left.activitySummary !== right.activitySummary
+    || left.messages.length !== right.messages.length
+  ) {
+    return false;
+  }
+  const lastIdx = left.messages.length - 1;
+  if (lastIdx >= 0) {
+    const lm = left.messages[lastIdx];
+    const rm = right.messages[lastIdx];
+    if (lm?.id !== rm?.id || lm?.text !== rm?.text || lm?.role !== rm?.role) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function equalOverlayState(left: OverlayState, right: OverlayState): boolean {
   return (
     left.mode === right.mode
+    && left.simpleMode === right.simpleMode
+    && left.inputReady === right.inputReady
+    && left.worldPinClosing === right.worldPinClosing
+    && equalStickyChat(left.stickyChat, right.stickyChat)
     && equalPill(left.pill, right.pill)
     && equalReviewAction(left.action, right.action)
     && equalReviewActions(left.ghosts, right.ghosts)
@@ -512,6 +541,7 @@ function equalOverlayState(left: OverlayState, right: OverlayState): boolean {
     && left.ctrlPressed === right.ctrlPressed
     && left.shiftPressed === right.shiftPressed
     && equalBounds(left.scopeBounds, right.scopeBounds)
+    && equalBounds(left.draftScopeBounds, right.draftScopeBounds)
     && equalSelectionElements(left.selectableElements, right.selectableElements)
     && equalContextItems(left.contextItems, right.contextItems)
     && left.activeRegionRole === right.activeRegionRole
@@ -932,10 +962,34 @@ export function Overlay() {
   const [hoverTooltip, setHoverTooltip] = useState<HoverTooltipState | null>(null);
   const [contextSourceHighlights, setContextSourceHighlights] = useState<ContextSourceHighlight[]>([]);
   const [scopeHoverActive, setScopeHoverActive] = useState(false);
-  const [scopeTooltipPosition, setScopeTooltipPosition] = useState<Point>(() => ({
+  const pillSizeRef = useRef<Size>(pillSize);
+  pillSizeRef.current = pillSize;
+  const liveScopeBoundsRef = useRef<Bounds | null>(liveScopeBounds);
+  liveScopeBoundsRef.current = liveScopeBounds;
+  const lastIgnoreMouseRef = useRef<{ ignore: boolean; forward: boolean } | null>(null);
+  const shouldApplyIgnoreMouse = useCallback((ignore: boolean, forward = false) => {
+    const prev = lastIgnoreMouseRef.current;
+    if (prev && prev.ignore === ignore && prev.forward === forward) {
+      return false;
+    }
+    lastIgnoreMouseRef.current = { ignore, forward };
+    return true;
+  }, []);
+  const scopeTooltipElementRef = useRef<HTMLDivElement | null>(null);
+  const scopeTooltipPositionRef = useRef<Point>({
     left: Math.max(PILL_VIEWPORT_MARGIN, (window.innerWidth - SCOPE_TOOLTIP_SIZE.width) / 2),
     top: Math.max(PILL_VIEWPORT_MARGIN, window.innerHeight * 0.18),
-  }));
+  });
+  const setScopeTooltipPositionDom = useCallback((next: Point) => {
+    const prev = scopeTooltipPositionRef.current;
+    if (prev.left === next.left && prev.top === next.top) {
+      return;
+    }
+    scopeTooltipPositionRef.current = next;
+    if (scopeTooltipElementRef.current) {
+      scopeTooltipElementRef.current.style.transform = `translate3d(${next.left}px, ${next.top}px, 0)`;
+    }
+  }, []);
   const pillContainerRef = useRef<HTMLDivElement | null>(null);
   const pillInputRef = useRef<HTMLTextAreaElement | null>(null);
   const scopeDragPreviewRef = useRef<HTMLDivElement | null>(null);
@@ -1310,7 +1364,7 @@ export function Overlay() {
   useEffect(() => {
     window.overlay.send({ type: 'renderer-ready' });
     return window.overlay.onRequestInputFocus(() => {
-      window.overlay.send({ type: 'request-state-sync', reason: 'input-focus-request' });
+      pillInputRef.current?.focus({ preventScroll: true });
     });
   }, []);
 
@@ -1486,8 +1540,8 @@ export function Overlay() {
   }, []);
 
   useEffect(() => {
-    setScopeTooltipPosition((current) => clampTooltipPosition(current, SCOPE_TOOLTIP_SIZE, viewportSize));
-  }, [viewportSize]);
+    setScopeTooltipPositionDom(clampTooltipPosition(scopeTooltipPositionRef.current, SCOPE_TOOLTIP_SIZE, viewportSize));
+  }, [setScopeTooltipPositionDom, viewportSize]);
 
   useEffect(() => {
     draftScopeBoundsRef.current = draftScopeBounds;
@@ -1503,7 +1557,7 @@ export function Overlay() {
       const width = element.offsetWidth;
       const height = element.offsetHeight;
       if (width > 0 && height > 0) {
-        setPillSize({ width, height });
+        setPillSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
       }
     };
 
@@ -1545,8 +1599,10 @@ export function Overlay() {
     // session to whichever app received the mousedown).
     const inputModeCaptured = state.mode === 'input';
     if (inputModeCaptured) {
-      window.overlay.setIgnoreMouse(false);
-    } else {
+      if (shouldApplyIgnoreMouse(false, false)) {
+        window.overlay.setIgnoreMouse(false);
+      }
+    } else if (shouldApplyIgnoreMouse(true, true)) {
       window.overlay.setIgnoreMouse(true, { forward: true });
     }
     const isInteractiveTarget = (target: EventTarget | null): boolean => (
@@ -1556,15 +1612,6 @@ export function Overlay() {
         '[data-overlay-editor-area="true"]',
       ].join(',')) !== null
     );
-    // A drag that begins over an interactive overlay control (e.g. selecting
-    // text inside the input panel) must keep window mouse capture for the
-    // whole drag; releasing capture mid-drag leaks the rest of the drag into
-    // the app underneath. The renderer only ever sees the mousedown when the
-    // window is already capturing, so tracking it here is safe. Drags that
-    // begin while the window is click-through never reach this renderer;
-    // those are observed by the service global mouse hook, which owns
-    // capture for region-selection drags — so while any button is down we
-    // must not force the capture state one way or the other.
     let interactiveDragActive = false;
     const onMouseDown = (event: MouseEvent) => {
       if (event.button === 0 && isInteractiveTarget(event.target)) {
@@ -1576,18 +1623,24 @@ export function Overlay() {
     };
     const onMove = (event: MouseEvent) => {
       if (inputModeCaptured) {
-        window.overlay.setIgnoreMouse(false);
+        if (shouldApplyIgnoreMouse(false, false)) {
+          window.overlay.setIgnoreMouse(false);
+        }
         return;
       }
       if (event.buttons !== 0) {
         if (interactiveDragActive) {
-          window.overlay.setIgnoreMouse(false);
+          if (shouldApplyIgnoreMouse(false, false)) {
+            window.overlay.setIgnoreMouse(false);
+          }
         }
         return;
       }
       interactiveDragActive = false;
       const interactive = isInteractiveTarget(event.target);
-      window.overlay.setIgnoreMouse(!interactive, { forward: true });
+      if (shouldApplyIgnoreMouse(!interactive, true)) {
+        window.overlay.setIgnoreMouse(!interactive, { forward: true });
+      }
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mousedown', onMouseDown, true);
@@ -1596,9 +1649,11 @@ export function Overlay() {
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mousedown', onMouseDown, true);
       document.removeEventListener('mouseup', onMouseUp, true);
-      window.overlay.setIgnoreMouse(true, { forward: true });
+      if (shouldApplyIgnoreMouse(true, true)) {
+        window.overlay.setIgnoreMouse(true, { forward: true });
+      }
     };
-  }, [state.advancedVoiceActive, state.dashboardApprovals.length, state.mode, state.pill.kind, state.runningAgents.length]);
+  }, [shouldApplyIgnoreMouse, state.advancedVoiceActive, state.dashboardApprovals.length, state.mode, state.pill.kind, state.runningAgents.length]);
 
   const send = useCallback((action: OverlayAction) => window.overlay.send(action), []);
   const reportInputFocusChange = useCallback(
@@ -1729,7 +1784,12 @@ export function Overlay() {
       return;
     }
 
-    const handlePointerMove = (event: PointerEvent) => {
+    let rafId: number | null = null;
+    let latestEvent: PointerEvent | null = null;
+    const processPointerMove = () => {
+      rafId = null;
+      const event = latestEvent;
+      if (!event) return;
       const pointerTarget = document.elementFromPoint(event.clientX, event.clientY);
       const suppressSelectionTooltip = pointerTarget instanceof Element
         && Boolean(pointerTarget.closest('[data-overlay-selection-tooltip-suppress="true"]'));
@@ -1737,13 +1797,16 @@ export function Overlay() {
       const tooltipTarget = pointerTarget instanceof Element
         ? pointerTarget.closest<HTMLElement>('[data-overlay-hover-tooltip]')
         : null;
-      const hoveringScope = liveScopeBounds
-        ? isPointInsideBounds({ x: event.clientX, y: event.clientY }, liveScopeBounds)
+      const currentLiveScopeBounds = liveScopeBoundsRef.current;
+      const hoveringScope = currentLiveScopeBounds
+        ? isPointInsideBounds({ x: event.clientX, y: event.clientY }, currentLiveScopeBounds)
         : false;
 
-      setHasScopeTooltipPointerMoved(true);
-      setSelectionTooltipSuppressed(suppressSelectionTooltip || suppressForInputZone);
-      setScopeHoverActive(hoveringScope && !scopeInteractionActive);
+      setHasScopeTooltipPointerMoved((prev) => (prev ? prev : true));
+      const nextSuppressed = suppressSelectionTooltip || suppressForInputZone;
+      setSelectionTooltipSuppressed((prev) => (prev === nextSuppressed ? prev : nextSuppressed));
+      const nextHoverActive = hoveringScope && !scopeInteractionActive;
+      setScopeHoverActive((prev) => (prev === nextHoverActive ? prev : nextHoverActive));
       if (tooltipTarget) {
         const label = tooltipTarget.dataset.overlayHoverTooltip?.trim();
         if (label) {
@@ -1756,20 +1819,21 @@ export function Overlay() {
             shortcut,
             shortcutPrefix,
           );
-          setHoverTooltip({
-            id: `${label}-${shortcut ?? ''}-${Math.round(position.left)}-${Math.round(position.top)}`,
+          const nextId = `${label}-${shortcut ?? ''}-${Math.round(position.left)}-${Math.round(position.top)}`;
+          setHoverTooltip((prev) => (prev?.id === nextId ? prev : {
+            id: nextId,
             label,
             shortcut,
             shortcutPrefix,
             position,
-          });
+          }));
         } else {
-          setHoverTooltip(null);
+          setHoverTooltip((prev) => (prev === null ? prev : null));
         }
       } else {
-        setHoverTooltip(null);
+        setHoverTooltip((prev) => (prev === null ? prev : null));
       }
-      setScopeTooltipPosition(
+      setScopeTooltipPositionDom(
         clampTooltipPosition(
           {
             left: event.clientX + SCOPE_TOOLTIP_OFFSET_X,
@@ -1781,14 +1845,34 @@ export function Overlay() {
       );
     };
 
+    const handlePointerMove = (event: PointerEvent) => {
+      latestEvent = event;
+      setScopeTooltipPositionDom(
+        clampTooltipPosition(
+          {
+            left: event.clientX + SCOPE_TOOLTIP_OFFSET_X,
+            top: event.clientY + SCOPE_TOOLTIP_OFFSET_Y,
+          },
+          SCOPE_TOOLTIP_SIZE,
+          viewportSize,
+        ),
+      );
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(processPointerMove);
+      }
+    };
+
     window.addEventListener('pointermove', handlePointerMove);
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       setHoverTooltip(null);
       setSelectionTooltipSuppressed(false);
       setScopeHoverActive(false);
     };
-  }, [liveScopeBounds, scopeInteractionActive, showInput, viewportSize]);
+  }, [scopeInteractionActive, setScopeTooltipPositionDom, showInput, viewportSize]);
 
   const effectiveScopeBounds = draftScopeBounds ?? liveScopeBounds;
   const scopeVisualBounds = draftScopeBounds ?? renderedScopeBounds ?? effectiveScopeBounds;
@@ -2160,13 +2244,14 @@ export function Overlay() {
     const previousKey = previousPillVisualKeyRef.current;
     previousPillVisualKeyRef.current = pillVisualKey;
 
+    const measuredPillSize = pillSizeRef.current;
     if (
       previousKey !== null
       && previousKey !== pillVisualKey
-      && pillSize.width > 0
-      && pillSize.height > 0
+      && measuredPillSize.width > 0
+      && measuredPillSize.height > 0
     ) {
-      setFixedPillShellSize({ ...pillSize });
+      setFixedPillShellSize({ ...measuredPillSize });
       pillShellLockTimeoutRef.current = window.setTimeout(() => {
         pillShellLockTimeoutRef.current = null;
         setFixedPillShellSize(null);
@@ -2175,7 +2260,7 @@ export function Overlay() {
     }
 
     setFixedPillShellSize(null);
-  }, [pillSize, pillVisualKey, showPill]);
+  }, [pillVisualKey, showPill]);
 
   useEffect(() => () => {
     if (pillShellLockTimeoutRef.current !== null) {
@@ -2363,7 +2448,7 @@ export function Overlay() {
       return;
     }
 
-    setScopeTooltipPosition(
+    setScopeTooltipPositionDom(
       clampTooltipPosition(
         {
           left: event.clientX + SCOPE_TOOLTIP_OFFSET_X,
@@ -2390,7 +2475,7 @@ export function Overlay() {
       return;
     }
 
-    setScopeTooltipPosition(
+    setScopeTooltipPositionDom(
       clampTooltipPosition(
         {
           left: event.clientX + SCOPE_TOOLTIP_OFFSET_X,
@@ -2774,7 +2859,7 @@ export function Overlay() {
       visualHealthFrameRef.current = window.setTimeout(() => {
         visualHealthFrameRef.current = null;
         reportHealth();
-      }, 0);
+      }, 250);
     };
 
     scheduleVisualHealthReportRef.current = scheduleReport;
@@ -2804,13 +2889,8 @@ export function Overlay() {
 
     window.addEventListener('resize', handleViewportChange);
     document.addEventListener('visibilitychange', handleViewportChange);
-    root?.addEventListener('transitionstart', handleMotionSettled, true);
-    root?.addEventListener('transitionrun', handleMotionSettled, true);
     root?.addEventListener('transitionend', handleMotionSettled, true);
-    root?.addEventListener('transitioncancel', handleMotionSettled, true);
-    root?.addEventListener('animationstart', handleMotionSettled, true);
     root?.addEventListener('animationend', handleMotionSettled, true);
-    root?.addEventListener('animationcancel', handleMotionSettled, true);
 
     scheduleReport();
 
@@ -2839,13 +2919,8 @@ export function Overlay() {
       mutationObserver?.disconnect();
       window.removeEventListener('resize', handleViewportChange);
       document.removeEventListener('visibilitychange', handleViewportChange);
-      root?.removeEventListener('transitionstart', handleMotionSettled, true);
-      root?.removeEventListener('transitionrun', handleMotionSettled, true);
       root?.removeEventListener('transitionend', handleMotionSettled, true);
-      root?.removeEventListener('transitioncancel', handleMotionSettled, true);
-      root?.removeEventListener('animationstart', handleMotionSettled, true);
       root?.removeEventListener('animationend', handleMotionSettled, true);
-      root?.removeEventListener('animationcancel', handleMotionSettled, true);
       if (visualHealthFrameRef.current !== null) {
         window.clearTimeout(visualHealthFrameRef.current);
         visualHealthFrameRef.current = null;
@@ -2936,15 +3011,17 @@ export function Overlay() {
             <AnimatePresence initial={false}>
               {showSelectionHintTooltip && (
                 <motion.div
+                  ref={scopeTooltipElementRef}
                   key="scope-selection-hint"
                   className="scope-selection-tooltip"
-                  initial={prefersReducedMotion ? false : { opacity: 0, y: 4 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+                  initial={prefersReducedMotion ? false : { opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
                   transition={prefersReducedMotion ? { duration: 0 } : SHARED_OBJECT_OPACITY}
                   style={{
-                    left: scopeTooltipPosition.left,
-                    top: scopeTooltipPosition.top,
+                    left: 0,
+                    top: 0,
+                    transform: `translate3d(${scopeTooltipPositionRef.current.left}px, ${scopeTooltipPositionRef.current.top}px, 0)`,
                   }}
                   aria-hidden="true"
                 >
@@ -3065,11 +3142,49 @@ export function Overlay() {
                     )}
                   </div>
                 )}
-                {showScopeFill && !showScopeDarkScrim && (
-                  // Input-mode selection look: everything outside the selected
-                  // box is dimmed, the inside stays untouched, and the colored
-                  // frame marks the edge.
-                  <div className="scope-selection-outside-scrim" aria-hidden="true" />
+                {showScopeFill && !showScopeDarkScrim && scopeVisualBounds && (
+                  <>
+                    <div
+                      className="scope-selection-outside-scrim-band"
+                      style={{
+                        top: -Math.max(0, scopeVisualBounds.y),
+                        left: -Math.max(0, scopeVisualBounds.x),
+                        width: '100vw',
+                        height: Math.max(0, scopeVisualBounds.y),
+                      }}
+                      aria-hidden="true"
+                    />
+                    <div
+                      className="scope-selection-outside-scrim-band"
+                      style={{
+                        top: '100%',
+                        left: -Math.max(0, scopeVisualBounds.x),
+                        width: '100vw',
+                        height: '100vh',
+                      }}
+                      aria-hidden="true"
+                    />
+                    <div
+                      className="scope-selection-outside-scrim-band"
+                      style={{
+                        top: 0,
+                        left: -Math.max(0, scopeVisualBounds.x),
+                        width: Math.max(0, scopeVisualBounds.x),
+                        height: '100%',
+                      }}
+                      aria-hidden="true"
+                    />
+                    <div
+                      className="scope-selection-outside-scrim-band"
+                      style={{
+                        top: 0,
+                        left: '100%',
+                        width: '100vw',
+                        height: '100%',
+                      }}
+                      aria-hidden="true"
+                    />
+                  </>
                 )}
                 <div
                   className={`scope-selection-frame ${draftScopeBounds ? 'scope-selection-frame-draft' : 'scope-selection-frame-active'}`}

@@ -81,12 +81,10 @@ export function StickyOverlayPill({
           flexDirection: 'column',
           borderTopLeftRadius: 14,
           borderTopRightRadius: 14,
-          background: 'rgba(18, 18, 20, 0.92)',
+          background: 'rgba(18, 18, 20, 0.95)',
           borderTop: '1px solid rgba(255, 255, 255, 0.14)',
           borderLeft: '1px solid rgba(255, 255, 255, 0.14)',
           borderRight: '1px solid rgba(255, 255, 255, 0.14)',
-          backdropFilter: 'blur(24px)',
-          WebkitBackdropFilter: 'blur(24px)',
           overflow: 'hidden',
         }}
       >
@@ -190,11 +188,9 @@ export function StickyOverlayPill({
           gap: 8,
           padding: '6px 8px 6px 14px',
           borderRadius: 999,
-          background: 'rgba(16, 16, 18, 0.94)',
+          background: 'rgba(16, 16, 18, 0.96)',
           border: '1px solid rgba(255, 255, 255, 0.16)',
           boxShadow: '0 14px 36px rgba(0, 0, 0, 0.42)',
-          backdropFilter: 'blur(28px)',
-          WebkitBackdropFilter: 'blur(28px)',
         }}
       >
         <input

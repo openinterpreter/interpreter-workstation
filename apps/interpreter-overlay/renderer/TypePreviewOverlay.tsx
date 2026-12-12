@@ -213,7 +213,7 @@ export function TypePreviewOverlay({
     '--ghost-text-display': isMultiline ? 'block' : 'flex',
     '--ghost-text-align-items': isMultiline ? 'flex-start' : 'center',
     '--trace-index': String(traceIndex),
-    transition: 'left 180ms cubic-bezier(0.22, 1, 0.36, 1), top 180ms cubic-bezier(0.22, 1, 0.36, 1), width 180ms cubic-bezier(0.22, 1, 0.36, 1), height 180ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, box-shadow 75ms ease-out, background-color 75ms ease-out',
+    transition: 'opacity 140ms ease, box-shadow 75ms ease-out, background-color 75ms ease-out',
   };
 
   return (

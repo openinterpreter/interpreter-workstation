@@ -35,6 +35,9 @@ export class OverlayWindow {
   private win: BrowserWindow | null = null;
   private isReady = false;
   private currentDisplay: Electron.Display | null = null;
+  private lastAppliedDisplayId: number | null = null;
+  private lastAppliedBounds: Electron.Rectangle | null = null;
+  private lastIgnoreMouse: { ignore: boolean; forward: boolean } | null = null;
   private mode: OverlayMode = 'production';
   private shouldRemainVisible = false;
   private visibilityKeepalive: NodeJS.Timeout | null = null;
@@ -73,7 +76,7 @@ export class OverlayWindow {
       title: 'Interpreter Overlay',
       frame: false,
       transparent: mode === 'production',
-      backgroundColor: mode === 'debug' ? '#FFFFFF' : undefined,
+      backgroundColor: mode === 'debug' ? '#FFFFFF' : '#00000000',
       opacity: mode === 'debug' ? 1.0 : undefined,
       alwaysOnTop: true,
       acceptFirstMouse: true,
@@ -196,7 +199,16 @@ export class OverlayWindow {
     if (!OverlayWindow.ipcHandlersRegistered) {
       ipcMain.on(CHANNELS.SET_IGNORE_MOUSE_EVENTS, (event, ignore: boolean, options?: { forward?: boolean }) => {
         const window = BrowserWindow.fromWebContents(event.sender);
-        window?.setIgnoreMouseEvents(ignore, options);
+        if (!window || window.isDestroyed()) return;
+        const forward = Boolean(options?.forward);
+        const owner = this.win === window ? this : null;
+        if (owner && owner.lastIgnoreMouse?.ignore === ignore && owner.lastIgnoreMouse?.forward === forward) {
+          return;
+        }
+        if (owner) {
+          owner.lastIgnoreMouse = { ignore, forward };
+        }
+        window.setIgnoreMouseEvents(ignore, options);
       });
 
       OverlayWindow.ipcHandlersRegistered = true;
@@ -206,6 +218,9 @@ export class OverlayWindow {
       if (this.win === window) {
         this.win = null;
         this.isReady = false;
+        this.lastIgnoreMouse = null;
+        this.lastAppliedDisplayId = null;
+        this.lastAppliedBounds = null;
       }
     });
 
@@ -221,22 +236,36 @@ export class OverlayWindow {
 
     this.shouldRemainVisible = true;
     this.startVisibilityKeepalive();
+    const displayChanged = this.lastAppliedDisplayId !== display.id;
     this.currentDisplay = display;
     const currentBounds = window.getBounds();
+    const withinTwoPx = (a: number, b: number) => Math.abs(a - b) <= 2;
+    const matchesDisplayBounds = (
+      a: Electron.Rectangle,
+      b: Electron.Rectangle,
+    ) => (
+      withinTwoPx(a.x, b.x)
+      && withinTwoPx(a.y, b.y)
+      && withinTwoPx(a.width, b.width)
+      && withinTwoPx(a.height, b.height)
+    );
     const alreadyCoversDisplay = (
-      currentBounds.x === display.bounds.x
-      && currentBounds.y === display.bounds.y
-      && currentBounds.width === display.bounds.width
-      && currentBounds.height === display.bounds.height
+      matchesDisplayBounds(currentBounds, display.bounds)
+      || (this.lastAppliedBounds !== null && !displayChanged && matchesDisplayBounds(this.lastAppliedBounds, display.bounds))
     );
     if (window.isVisible() && alreadyCoversDisplay) {
-      if (window.getOpacity() < 1) {
+      if (process.platform !== 'win32' && window.getOpacity() < 1) {
         window.setOpacity(1);
       }
-      window.moveTop();
+      if (displayChanged) {
+        this.lastAppliedDisplayId = display.id;
+        window.moveTop();
+      }
       return;
     }
     window.setBounds(display.bounds);
+    this.lastAppliedDisplayId = display.id;
+    this.lastAppliedBounds = { ...display.bounds };
     console.log('[OverlayWindow] showOnDisplay', {
       displayId: display.id,
       focusable: window.isFocusable(),
@@ -244,7 +273,9 @@ export class OverlayWindow {
     });
 
     if (window.isVisible()) {
-      window.setOpacity(1);
+      if (process.platform !== 'win32' && window.getOpacity() < 1) {
+        window.setOpacity(1);
+      }
       window.moveTop();
       return;
     }
@@ -294,9 +325,18 @@ export class OverlayWindow {
       return;
     }
 
-    if (process.platform === 'darwin' || process.platform === 'win32') {
+    if (process.platform === 'win32') {
+      this.lastIgnoreMouse = { ignore: true, forward: true };
+      this.win.setIgnoreMouseEvents(true, { forward: true });
+      this.win.setFocusable(false);
+      this.win.hide();
+      return;
+    }
+
+    if (process.platform === 'darwin') {
       const display = this.currentDisplay ?? screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
       this.win.setBounds(display.bounds);
+      this.lastIgnoreMouse = { ignore: true, forward: true };
       this.win.setIgnoreMouseEvents(true, { forward: true });
       this.win.setFocusable(false);
       this.win.setOpacity(0);
@@ -504,16 +544,24 @@ export class OverlayWindow {
 
   enableMouseEvents(): void {
     if (this.win && !this.win.isDestroyed()) {
-      if (this.captureSuppressionDepth === 0 && this.win.getOpacity() === 0) {
+      if (process.platform !== 'win32' && this.captureSuppressionDepth === 0 && this.win.getOpacity() === 0) {
         this.win.setOpacity(this.captureRestoreOpacity ?? 1);
         this.captureRestoreOpacity = null;
       }
+      if (this.lastIgnoreMouse?.ignore === false && this.lastIgnoreMouse?.forward === false) {
+        return;
+      }
+      this.lastIgnoreMouse = { ignore: false, forward: false };
       this.win.setIgnoreMouseEvents(false);
     }
   }
 
   disableMouseEvents(): void {
     if (this.win && !this.win.isDestroyed()) {
+      if (this.lastIgnoreMouse?.ignore === true && this.lastIgnoreMouse?.forward === true) {
+        return;
+      }
+      this.lastIgnoreMouse = { ignore: true, forward: true };
       this.win.setIgnoreMouseEvents(true, { forward: true });
     }
   }
@@ -663,7 +711,7 @@ export class OverlayWindow {
       const display = this.currentDisplay ?? screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
       console.log('[OverlayWindow] keepalive re-show', { displayId: display.id });
       this.showOnDisplay(display);
-    }, 16);
+    }, 500);
   }
 
   private stopVisibilityKeepalive(): void {

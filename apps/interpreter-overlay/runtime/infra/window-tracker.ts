@@ -38,6 +38,13 @@ interface WinAddon {
     title: string;
     bounds: { x: number; y: number; width: number; height: number };
   };
+  windowBoundsByCgId?: (cgWindowId: number) => null | {
+    hwnd: number;
+    pid: number;
+    owner: string;
+    title: string;
+    bounds: { x: number; y: number; width: number; height: number };
+  };
   WindowWatcher: new (
     pid: number,
     intervalMs: number,
@@ -259,8 +266,53 @@ export async function windowAtPoint(x: number, y: number): Promise<WindowInfo | 
   return null;
 }
 
+let cachedMacAddon: WinAddon | null | undefined;
+function loadMacAddon(): WinAddon | null {
+  if (cachedMacAddon !== undefined) return cachedMacAddon;
+  if (process.platform !== 'darwin') {
+    cachedMacAddon = null;
+    return null;
+  }
+  const candidates = [
+    path.join(__dirname, '..', 'interpreter-overlay', 'native', 'window_pin.node'),
+    path.join(__dirname, '..', '..', 'interpreter-overlay', 'native', 'window_pin.node'),
+    path.join(process.resourcesPath ?? '', 'interpreter-overlay', 'native', 'window_pin.node'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires, @typescript-eslint/no-require-imports
+      const mod = require(candidate) as WinAddon;
+      if (mod && mod.platform === 'darwin' && typeof mod.windowBoundsByCgId === 'function') {
+        cachedMacAddon = mod;
+        return mod;
+      }
+    } catch {
+      // try next
+    }
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires, @typescript-eslint/no-require-imports
+    const mod = require('interpreter-window-pin') as WinAddon;
+    if (mod && mod.platform === 'darwin' && typeof mod.windowBoundsByCgId === 'function') {
+      cachedMacAddon = mod;
+      return mod;
+    }
+  } catch {}
+  cachedMacAddon = null;
+  return null;
+}
+
 export async function windowBoundsByCgId(cgWindowId: number): Promise<WindowInfo | null> {
   if (process.platform === 'darwin') {
+    const macAddon = loadMacAddon();
+    if (macAddon?.windowBoundsByCgId) {
+      try {
+        const w = macAddon.windowBoundsByCgId(cgWindowId);
+        if (w) return fromAddonWindow(w);
+      } catch {
+        // Fall through to Swift CLI helper only if in-process addon fails.
+      }
+    }
     try {
       const output = await macRunOnce(['bounds', String(cgWindowId)], 1500);
       const parsed = parseLine(output);

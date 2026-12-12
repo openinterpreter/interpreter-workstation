@@ -187,6 +187,7 @@ const TOOL_DISPLAY_INTERNAL = {
   interpreter_browser_page_type: { category: 'workstation', verb: { active: 'Typing browser text', past: 'Typed browser text' } },
   interpreter_browser_page_select: { category: 'workstation', verb: { active: 'Selecting browser option', past: 'Selected browser option' } },
   interpreter_browser_page_scroll: { category: 'workstation', verb: { active: 'Scrolling browser page', past: 'Scrolled browser page' } },
+  interpreter_browser_page_eval: { category: 'workstation', verb: { active: 'Evaluating in browser tab', past: 'Evaluated in browser tab' } },
   interpreter_config_restart_runtime: { category: 'workstation', verb: { active: 'Restarting runtime', past: 'Restarted runtime' } },
   interpreter_usage_get: { category: 'workstation', verb: { active: 'Viewing usage', past: 'Viewed usage' } },
   interpreter_device_connection_create: { category: 'workstation', verb: { active: 'Creating device link', past: 'Created device link' } },

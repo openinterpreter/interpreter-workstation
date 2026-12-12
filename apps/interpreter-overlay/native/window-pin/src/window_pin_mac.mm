@@ -8,6 +8,7 @@
 // target app activation cannot temporarily cover the overlay between repins.
 
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <napi.h>
 
 static NSWindow *NSWindowFromHandleBuffer(const Napi::Buffer<char> &buffer) {
@@ -173,11 +174,54 @@ static Napi::Value DescribeZOrder(const Napi::CallbackInfo &info) {
   return out;
 }
 
+static Napi::Value WindowBoundsByCgId(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsNumber()) {
+    Napi::TypeError::New(env, "windowBoundsByCgId(cgWindowId)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  uint32_t targetId = info[0].As<Napi::Number>().Uint32Value();
+  if (targetId == 0) {
+    return env.Null();
+  }
+  CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)targetId);
+  if (!list) {
+    return env.Null();
+  }
+  Napi::Value result = env.Null();
+  NSArray *arr = (__bridge NSArray *)list;
+  if ([arr count] > 0) {
+    NSDictionary *entry = arr[0];
+    CGRect cgBounds = CGRectZero;
+    NSDictionary *boundsDict = entry[(__bridge NSString *)kCGWindowBounds];
+    if (boundsDict && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &cgBounds)) {
+      Napi::Object out = Napi::Object::New(env);
+      NSNumber *pidNum = entry[(__bridge NSString *)kCGWindowOwnerPID];
+      NSString *owner = entry[(__bridge NSString *)kCGWindowOwnerName];
+      NSString *title = entry[(__bridge NSString *)kCGWindowName];
+      out.Set("hwnd", Napi::Number::New(env, (double)targetId));
+      out.Set("pid", Napi::Number::New(env, pidNum ? [pidNum doubleValue] : 0));
+      out.Set("owner", Napi::String::New(env, owner ? [owner UTF8String] : ""));
+      out.Set("title", Napi::String::New(env, title ? [title UTF8String] : ""));
+      Napi::Object b = Napi::Object::New(env);
+      b.Set("x", Napi::Number::New(env, (double)llround(cgBounds.origin.x)));
+      b.Set("y", Napi::Number::New(env, (double)llround(cgBounds.origin.y)));
+      b.Set("width", Napi::Number::New(env, (double)llround(cgBounds.size.width)));
+      b.Set("height", Napi::Number::New(env, (double)llround(cgBounds.size.height)));
+      out.Set("bounds", b);
+      result = out;
+    }
+  }
+  CFRelease(list);
+  return result;
+}
+
 static Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("pinAbove", Napi::Function::New(env, PinAbove));
   exports.Set("setWindowLevelNormal", Napi::Function::New(env, SetWindowLevelNormal));
   exports.Set("getWindowNumber", Napi::Function::New(env, GetWindowNumber));
   exports.Set("describeZOrder", Napi::Function::New(env, DescribeZOrder));
+  exports.Set("windowBoundsByCgId", Napi::Function::New(env, WindowBoundsByCgId));
   exports.Set("platform", Napi::String::New(env, "darwin"));
   return exports;
 }

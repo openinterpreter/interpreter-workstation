@@ -2,6 +2,7 @@ import type {
   OverlayClickRequest,
   OverlayScrollRequest,
   OverlaySessionRecord,
+  OverlayTypeRequest,
 } from '../../../server/overlaySessionManager';
 import type { BrowserPageElementTarget } from '../shared/ports.js';
 import type { ScrollParams } from '../shared/types.js';
@@ -55,6 +56,19 @@ export function buildBrowserPageOverlayClickToolCall(
         refId: ref.browser.refId,
         targetIdentity: ref.browser.targetIdentity,
       })
+    : null;
+}
+
+export function buildBrowserPageOverlayTypeToolCall(
+  session: OverlaySessionRecord,
+  request: OverlayTypeRequest,
+): BrowserPageOverlayToolCall | null {
+  const ref = browserPageRefForElementId(session, request.element_id);
+  return ref?.browser?.targetIdentity
+    ? buildBrowserPageTypeToolCallForTarget({
+        refId: ref.browser.refId,
+        targetIdentity: ref.browser.targetIdentity,
+      }, request.text)
     : null;
 }
 

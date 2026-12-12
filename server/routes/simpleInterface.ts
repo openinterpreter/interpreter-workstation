@@ -12,6 +12,7 @@ import type { SimpleAppStatus } from "../handlers/simpleApp";
 import { classifySimpleProjectStartError } from "../../shared/simpleInterfaceProblem";
 import { getCurrentWindowSessionKey, getWindowSessionByKey } from "../utils/windowSessions";
 import { answerBrowserTabCapture, listBrowserTabCaptures, stopBrowserTabCapture } from "../utils/browserExtensionRelay";
+import { createSimpleInterfaceWebClipsRouter } from "./simpleInterfaceWebClips";
 import { readSimpleInterfaceAsset } from "../handlers/simpleAssets";
 import {
   readSimpleAppUiState,
@@ -44,16 +45,24 @@ import {
 
 const router = Router();
 
-async function canUseTabCapture(req: { header(name: string): string | undefined }): Promise<boolean> {
+async function canUseTabCapture(req: { header(name: string): string | undefined; query?: Record<string, unknown> }): Promise<boolean> {
   const token = req.header('X-Interpreter-Caller-Token');
   if (token) {
     const binding = agentTabManager.getBindingForCallerToken(token);
     if (!binding?.agentId.startsWith('simple-project:')) return false;
     return binding.workspacePath === (await getActiveSimpleProject()).path;
   }
+  const queryWindowKey = typeof req.query?.windowSessionKey === 'string'
+    ? req.query.windowSessionKey.trim()
+    : '';
+  if (queryWindowKey && getWindowSessionByKey(queryWindowKey)) {
+    return true;
+  }
   const sessionKey = getCurrentWindowSessionKey();
   return Boolean(sessionKey && getWindowSessionByKey(sessionKey));
 }
+
+router.use('/app/webclips', createSimpleInterfaceWebClipsRouter(canUseTabCapture));
 
 router.get('/app/tab-captures', async (req, res) => {
   if (!await canUseTabCapture(req)) return res.status(403).json({ error: 'Interpreter project access required.' });
@@ -339,6 +348,20 @@ router.get("/app/bridge.js", (_req, res) => {
       const task = pending.get(data.id); pending.delete(data.id);
       if (data.ok) task.resolve(data.value); else task.reject(new Error(data.error || 'Interpreter request failed'));
     });
+    const webClipUrl = (pathSuffix) => {
+      const base = '/__interpreter/webclips' + (pathSuffix || '');
+      if (!windowSessionKey) return base;
+      const sep = base.includes('?') ? '&' : '?';
+      return base + sep + 'windowSessionKey=' + encodeURIComponent(windowSessionKey);
+    };
+    const webClipFetch = async (pathSuffix, init) => {
+      const response = await fetch(webClipUrl(pathSuffix), init);
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(typeof payload.error === 'string' ? payload.error : 'WebClip request failed.');
+      }
+      return payload;
+    };
     window.Interpreter = Object.freeze({
       sendMessage: (message) => request('send-message', { message }),
       agents: Object.freeze({ run: (value) => request('run-agent', { value }) }),
@@ -361,6 +384,52 @@ router.get("/app/bridge.js", (_req, res) => {
           list: () => request('tab-captures-list'),
           connect: connectTabCapture,
           stop: (captureId) => request('tab-capture-stop', { captureId }),
+        }),
+        webclips: Object.freeze({
+          start: async (options = {}) => (await webClipFetch('', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(options),
+          })).clip,
+          get: async (clipId) => (await webClipFetch('/' + encodeURIComponent(clipId))).clip,
+          input: async (clipId, event) => await webClipFetch('/' + encodeURIComponent(clipId) + '/input', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(event),
+          }),
+          stop: async (clipId) => await webClipFetch('/' + encodeURIComponent(clipId), {
+            method: 'DELETE',
+            keepalive: true,
+          }),
+          subscribe: (clipId, onEvent) => {
+            const source = new EventSource(webClipUrl('/' + encodeURIComponent(clipId) + '/stream'));
+            const handleJson = (eventName) => (event) => {
+              try {
+                onEvent?.({ event: eventName, ...JSON.parse(event.data) });
+              } catch {}
+            };
+            source.addEventListener('init', (event) => {
+              try {
+                onEvent?.({ type: 'init', clip: JSON.parse(event.data) });
+              } catch {}
+            });
+            source.addEventListener('frame', handleJson('frame'));
+            source.addEventListener('rect', handleJson('rect'));
+            source.addEventListener('stopped', (event) => {
+              try {
+                onEvent?.({ type: 'stopped', ...JSON.parse(event.data) });
+              } catch {
+                onEvent?.({ type: 'stopped' });
+              }
+              source.close();
+            });
+            source.addEventListener('error', () => {
+              if (source.readyState === EventSource.CLOSED) {
+                onEvent?.({ type: 'stopped', reason: 'connection_closed' });
+              }
+            });
+            return () => source.close();
+          },
         }),
       }),
     });

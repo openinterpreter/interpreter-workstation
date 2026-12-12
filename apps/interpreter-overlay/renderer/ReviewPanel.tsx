@@ -54,7 +54,7 @@ export function ReviewPanel({
           borderRadius: `${radius}px`,
           opacity: frameOpacity,
           animation: blink ? 'overlaySoftPulse 180ms ease-out 1' : 'none',
-          transition: 'left 180ms cubic-bezier(0.22, 1, 0.36, 1), top 180ms cubic-bezier(0.22, 1, 0.36, 1), width 180ms cubic-bezier(0.22, 1, 0.36, 1), height 180ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, transform 55ms ease-out, box-shadow 55ms ease-out, background-color 55ms ease-out',
+          transition: 'opacity 140ms ease, transform 55ms ease-out, box-shadow 55ms ease-out, background-color 55ms ease-out',
         }}
       />
     );

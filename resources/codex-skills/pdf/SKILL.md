@@ -1,38 +1,70 @@
 ---
-name: pdf
-description: Read, create, edit, and verify PDFs with local code-execution tools and rendered-page inspection. Use whenever PDF layout, forms, extraction, merging, or final visual quality matters.
-license: Apache-2.0
-metadata:
-  author: OpenAI and Open Interpreter contributors
-  managed-by: interpreter-workstation
+name: "pdf"
+description: "Use when tasks involve reading, creating, or reviewing PDF files where rendering and layout matter; prefer visual checks by rendering pages (Poppler) and use Python tools such as `reportlab`, `pdfplumber`, and `pypdf` for generation and extraction."
 ---
 
-# PDF workflow
 
-This is workflow guidance, not a callable tool. Use the shell or code-execution tool exposed by the active OIX harness. Do not look for a tool named `pdf`.
+# PDF Skill
+
+## When to use
+- Read or review PDF content where layout and visuals matter.
+- Create PDFs programmatically with reliable formatting.
+- Validate final rendering before delivery.
 
 ## Workflow
+1. Prefer visual review: render PDF pages to PNGs and inspect them.
+   - Use `pdftoppm` if available.
+   - If unavailable, install Poppler or ask the user to review the output locally.
+2. Use `reportlab` to generate PDFs when creating new documents.
+3. Use `pdfplumber` (or `pypdf`) for text extraction and quick checks; do not rely on it for layout fidelity.
+4. After each meaningful update, re-render pages and verify alignment, spacing, and legibility.
 
-1. Inspect metadata and text with `pypdf` or `pdfplumber`.
-2. Render pages to PNG with Poppler (`pdftoppm`) before making layout-sensitive decisions.
-3. Use `pypdf` for page operations and forms, `reportlab` for new PDFs, and `pdfplumber` for focused extraction.
-4. After every meaningful write, reopen the file and render all affected pages.
-5. If the file is open in Interpreter, call `interpreter-app tools builtin-interpreter interpreter_refresh_file --json '{"path":"/absolute/path.pdf"}'` once after the final write.
+## Temp and output conventions
+- Use `tmp/pdfs/` for intermediate files; delete when done.
+- Write final artifacts under `output/pdf/` when working in this repo.
+- Keep filenames stable and descriptive.
 
-## Dependencies
+## Dependencies (install if missing)
+Prefer `uv` for dependency management.
 
-```sh
-uv pip install pypdf pdfplumber reportlab
+Python packages:
+```
+uv pip install reportlab pdfplumber pypdf
+```
+If `uv` is unavailable:
+```
+python3 -m pip install reportlab pdfplumber pypdf
+```
+System tools (for rendering):
+```
+# macOS (Homebrew)
+brew install poppler
+
+# Ubuntu/Debian
+sudo apt-get install -y poppler-utils
 ```
 
-Use an existing Python and Poppler installation when available. Install only missing pieces, and request approval for exact system-level installation commands.
+If installation isn't possible in this environment, tell the user which dependency is missing and how to install it locally.
 
-## Quality bar
+## Environment
+No required environment variables.
 
-- No clipped, overlapping, missing, or unreadable content.
-- Preserve page size, rotation, form field identity, and source fidelity.
-- Verify page count and expected text after saving.
-- Inspect the latest rendered pages before delivery.
-- Keep intermediate renders and scripts out of the final deliverable folder.
+## Rendering command
+```
+pdftoppm -png $INPUT_PDF $OUTPUT_PREFIX
+```
 
-Derived from OpenAI's Apache-2.0 `pdf` skill and modified for OIX code execution and Workstation refresh behavior.
+## Quality expectations
+- Maintain polished visual design: consistent typography, spacing, margins, and section hierarchy.
+- Avoid rendering issues: clipped text, overlapping elements, broken tables, black squares, or unreadable glyphs.
+- Charts, tables, and images must be sharp, aligned, and clearly labeled.
+- Use ASCII hyphens only. Avoid U+2011 (non-breaking hyphen) and other Unicode dashes.
+- Citations and references must be human-readable; never leave tool tokens or placeholder strings.
+
+## Final checks
+- Do not deliver until the latest PNG inspection shows zero visual or formatting defects.
+- Confirm headers/footers, page numbering, and section transitions look polished.
+- Keep intermediate files organized or remove them after final approval.
+
+## Workstation Refresh
+- If the document or presentation is open in Interpreter, call `interpreter-app tools builtin-interpreter interpreter_refresh_file --json '{"path":"/absolute/path"}'` once after the final write so the right-hand viewer reloads.

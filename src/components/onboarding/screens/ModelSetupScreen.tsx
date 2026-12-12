@@ -240,8 +240,8 @@ function renderProviderIcon(id: UnifiedProviderId): ReactNode {
 }
 
 function matchExistingProfileForMeta(profile: Profile, meta: ApiProviderMeta): boolean {
-  if (profile.isBuiltin) return false;
-  if (profile.id.startsWith(`onboarding:${meta.id}-`)) return true;
+  if (profile.isBuiltin || profile.provider !== 'api') return false;
+  if (profile.id.startsWith(`onboarding:api-${meta.id}-`) || profile.id.startsWith(`onboarding:${meta.id}-`)) return true;
   if (profile.environmentKey && profile.environmentKey === meta.envVar) return true;
   const base = (profile.baseURL || '').toLowerCase();
   if (meta.id === 'google' && base.includes('generativelanguage.googleapis.com')) return true;
@@ -801,12 +801,12 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         const fastModel = selectedModels.find((m) => m.id === roles.fastModelId) ?? selectedModels[1];
 
         for (const model of selectedModels) {
-          const id = `onboarding:${meta.id}-${toSlug(model.id) || 'default'}`;
+          const id = `onboarding:api-${meta.id}-${toSlug(model.id) || 'default'}`;
           desiredProfiles.push({
             id,
             name: model.name || model.id,
             provider: 'api',
-            providerId: meta.oixProviderId,
+            providerId: undefined,
             modelId: model.id,
             baseURL: meta.baseURL,
             apiFormat: meta.apiFormat,
@@ -851,7 +851,11 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           await deleteProfile(profile.id).catch(() => {});
           continue;
         }
-        const matchedMeta = API_PROVIDER_METAS.find((meta) => profile.id.startsWith(`onboarding:${meta.id}-`));
+        const matchedMeta = profile.provider === 'api'
+          ? API_PROVIDER_METAS.find(
+              (meta) => profile.id.startsWith(`onboarding:api-${meta.id}-`) || profile.id.startsWith(`onboarding:${meta.id}-`),
+            )
+          : undefined;
         if (matchedMeta && !enabledProviders.has(matchedMeta.packId)) {
           await deleteProfile(profile.id).catch(() => {});
           continue;
@@ -870,6 +874,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           await updateProfile(profilePayload.id, { ...profilePayload, isBuiltin: false });
         } else {
           await createProfile({ ...profilePayload, isBuiltin: false });
+          currentIds.add(profilePayload.id);
         }
       }
 

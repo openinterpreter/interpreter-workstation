@@ -87,7 +87,7 @@ export const createInterfaceTool: BuiltinToolDefinition = {
                 opened: shouldOpen,
                 fullscreen: shouldOpen && fullscreen,
                 components_hint:
-                  'Read .interpreter/skills/interface-design/SKILL.md first, build UI in src/app/page.jsx using @interpreter/interface components and theme tokens, and call POST http://127.0.0.1:5177/api/simple-interface/promote?projectPath=... (or rely on auto-promote) to compile and refresh the Right Panel. Do not call builtin-cua-driver on Interpreter itself.',
+                  'Read .interpreter/skills/interface-design/SKILL.md first, build UI in src/App.jsx (or app/api/ routes) using @interpreter/interface components and theme tokens, and call POST http://127.0.0.1:5177/api/simple-interface/promote?projectPath=... (or rely on auto-promote) to compile and refresh the Right Panel. Do not call builtin-cua-driver on Interpreter itself.',
               },
               null,
               2,

@@ -31,6 +31,10 @@ if (typeof addon.describeZOrder === 'function') {
   wrapper.describeZOrder = (handleBuffer) => addon.describeZOrder(handleBuffer);
 }
 
+if (addon.platform === 'darwin' && typeof addon.windowBoundsByCgId === 'function') {
+  wrapper.windowBoundsByCgId = (cgWindowId) => addon.windowBoundsByCgId(cgWindowId);
+}
+
 // Windows-only enumeration / watcher surface. macOS uses a separate Swift CLI
 // for these (see apps/interpreter-overlay/runtime/infra/window-tracker/), so
 // we only expose them when the addon platform is win32.

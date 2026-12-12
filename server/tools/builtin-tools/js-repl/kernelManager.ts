@@ -81,6 +81,7 @@ class JsReplKernel {
   private execCounter = 0;
   private imageCounter = 0;
   private tmpDir: string | null = null;
+  private seededBrowserTabRef: string | null = null;
   lastUsedAt = Date.now();
 
   constructor(
@@ -88,11 +89,15 @@ class JsReplKernel {
     private readonly cwd: string,
   ) {}
 
-  async execute(code: string, timeoutMs: number | undefined): Promise<JsReplExecResult> {
+  async execute(
+    code: string,
+    timeoutMs: number | undefined,
+    fallbackKeys?: readonly string[],
+  ): Promise<JsReplExecResult> {
     this.lastUsedAt = Date.now();
     // Serialize execs per kernel: the kernel evaluates one cell at a time and
     // binding persistence assumes ordered cells.
-    const run = this.execQueue.then(() => this.executeNow(code, timeoutMs));
+    const run = this.execQueue.then(() => this.executeNow(code, timeoutMs, fallbackKeys));
     this.execQueue = run.catch(() => undefined);
     try {
       return await run;
@@ -101,8 +106,18 @@ class JsReplKernel {
     }
   }
 
-  private async executeNow(code: string, timeoutMs: number | undefined): Promise<JsReplExecResult> {
+  private async executeNow(
+    code: string,
+    timeoutMs: number | undefined,
+    fallbackKeys?: readonly string[],
+  ): Promise<JsReplExecResult> {
     const child = this.ensureChild();
+    const defaultBrowserTabRef = resolveDefaultBrowserSession([this.key, ...(fallbackKeys ?? [])]);
+    let effectiveCode = code;
+    if (defaultBrowserTabRef && this.seededBrowserTabRef !== defaultBrowserTabRef) {
+      effectiveCode = `globalThis.selectedBrowserSessionId = ${JSON.stringify(defaultBrowserTabRef)};\n${code}`;
+      this.seededBrowserTabRef = defaultBrowserTabRef;
+    }
     const id = `exec-${++this.execCounter}`;
     const effectiveTimeoutMs = Math.min(
       Math.max(1, Math.floor(timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS)),
@@ -122,7 +137,7 @@ class JsReplKernel {
       this.pendingExecs.set(id, { resolve, reject, imagePaths: [], timer });
     });
 
-    this.writeMessage(child, { type: 'exec', id, code, timeout_ms: effectiveTimeoutMs });
+    this.writeMessage(child, { type: 'exec', id, code: effectiveCode, timeout_ms: effectiveTimeoutMs });
     return result;
   }
 
@@ -139,6 +154,7 @@ class JsReplKernel {
   kill(): void {
     const child = this.child;
     this.child = null;
+    this.seededBrowserTabRef = null;
     if (child) {
       child.kill('SIGKILL');
     }
@@ -337,6 +353,30 @@ function ensureLifecycleHooks(): void {
   }
 }
 
+const defaultBrowserSessions = new Map<string, string>();
+
+/** Pre-seed `globalThis.selectedBrowserSessionId` for a thread's persistent js_repl kernel. */
+export function setDefaultBrowserSessionForThread(key: string, tabRef: string | null | undefined): void {
+  const normalizedKey = key.trim();
+  const normalizedTabRef = typeof tabRef === 'string' ? tabRef.trim() : '';
+  if (!normalizedKey) return;
+  if (!normalizedTabRef) {
+    defaultBrowserSessions.delete(normalizedKey);
+    return;
+  }
+  defaultBrowserSessions.set(normalizedKey, normalizedTabRef);
+}
+
+function resolveDefaultBrowserSession(keys: readonly string[]): string | undefined {
+  for (const candidate of keys) {
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    const hit = defaultBrowserSessions.get(trimmed);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 /** Stable kernel key: one persistent kernel per agent thread. */
 export function jsReplKernelKey(context: { threadId?: string; agentId?: string } | undefined): string {
   return context?.threadId ?? context?.agentId ?? 'default';
@@ -344,6 +384,7 @@ export function jsReplKernelKey(context: { threadId?: string; agentId?: string }
 
 export async function executeInJsReplKernel(params: {
   key: string;
+  fallbackKeys?: readonly string[];
   cwd: string;
   code: string;
   timeoutMs?: number;
@@ -354,7 +395,7 @@ export async function executeInJsReplKernel(params: {
     kernel = new JsReplKernel(params.key, params.cwd);
     kernels.set(params.key, kernel);
   }
-  return await kernel.execute(params.code, params.timeoutMs);
+  return await kernel.execute(params.code, params.timeoutMs, params.fallbackKeys);
 }
 
 /** Returns true when a running kernel existed for this key. */

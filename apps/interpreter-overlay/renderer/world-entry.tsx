@@ -308,7 +308,7 @@ function useWorldVisualHealth(state: OverlayState): void {
     };
 
     schedule();
-    const interval = window.setInterval(schedule, 250);
+    const interval = window.setInterval(schedule, 500);
     return () => {
       cancelled = true;
       window.clearInterval(interval);
@@ -335,14 +335,14 @@ function WorldRoot(): React.ReactElement | null {
     const nextScopeBounds = state.scopeBounds;
     const nextWorldTargetBounds = state.worldTargetBounds;
     if (state.worldPinActive && nextWorldTargetBounds && nextScopeBounds) {
-      setPinnedFrameState((previousPinnedFrame) => ({
-        scopeBounds: previousPinnedFrame?.scopeBounds ?? nextScopeBounds,
-        worldTargetBounds: previousPinnedFrame?.worldTargetBounds ?? nextWorldTargetBounds,
+      setPinnedFrameState({
+        scopeBounds: nextScopeBounds,
+        worldTargetBounds: nextWorldTargetBounds,
         action: state.action,
         ghosts: state.ghosts,
         selectableElements: state.selectableElements,
         debugVisualProbe: state.debugVisualProbe,
-      }));
+      });
     } else if (state.mode === 'idle' && !state.advancedVoiceActive) {
       setPinnedFrameState(null);
       setExecutionSentinelLatched(false);

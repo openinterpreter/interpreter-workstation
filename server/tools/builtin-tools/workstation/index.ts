@@ -36,6 +36,7 @@ import { browserPageClickTool } from './browserPageClickTool';
 import { browserPageTypeTool } from './browserPageTypeTool';
 import { browserPageSelectTool } from './browserPageSelectTool';
 import { browserPageScrollTool } from './browserPageScrollTool';
+import { browserPageEvalTool } from './browserPageEvalTool';
 import { readImageTool } from './readImageTool';
 import { displayInSimpleModeTool } from './displayInSimpleModeTool';
 import { createInterfaceTool, openInterfaceTool } from './interfaceTools';
@@ -87,6 +88,7 @@ export const interpreterServerDefinition: BuiltinServerDefinition = {
     browserPageTypeTool,
     browserPageSelectTool,
     browserPageScrollTool,
+    browserPageEvalTool,
     usageGetTool,
     deviceConnectionCreateTool,
     deviceConnectionsListTool,
