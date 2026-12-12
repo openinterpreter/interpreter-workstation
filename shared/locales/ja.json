@@ -1856,5 +1856,6 @@
   "onboarding.overlayPermissions.verifyAction": "権限を確認",
   "onboarding.overlayPermissions.verifiedLabel": "権限確認済み",
   "onboarding.modelSetup.unifiedDescription": "検出されたアカウントと API キーは最新モデル付きで自動的に追加されます。",
-  "onboarding.modelSetup.chatgptConnected": "ChatGPT にサインイン済み"
+  "onboarding.modelSetup.chatgptConnected": "ChatGPT にサインイン済み",
+  "onboarding.modelSetup.unifiedTitle": "Models"
 }

@@ -1856,5 +1856,6 @@
   "onboarding.overlayPermissions.verifyAction": "Проверить разрешения",
   "onboarding.overlayPermissions.verifiedLabel": "Разрешения подтверждены",
   "onboarding.modelSetup.unifiedDescription": "Обнаруженные аккаунты и API-ключи добавляются автоматически с последними моделями.",
-  "onboarding.modelSetup.chatgptConnected": "Вход выполнен через ChatGPT"
+  "onboarding.modelSetup.chatgptConnected": "Вход выполнен через ChatGPT",
+  "onboarding.modelSetup.unifiedTitle": "Models"
 }

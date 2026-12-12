@@ -420,8 +420,7 @@ test('Simple first run offers Chrome and optional WhatsApp without Advanced setu
     await reloadAndWaitForPageLoadSignals(page);
     await waitForUiStability(page);
 
-    await expect(page.getByRole('heading', { name: 'Start with the overlay' })).toBeVisible({ timeout: 15_000 });
-    await page.getByTestId('onboarding-continue-button').click();
+    await expect(page.getByRole('heading', { name: 'Set up overlay permissions' })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId('onboarding-overlay-enable-switch')).toBeVisible({ timeout: 15_000 });
     await page.getByTestId('onboarding-continue-button').click();
 

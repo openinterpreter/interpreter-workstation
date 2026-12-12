@@ -118,7 +118,7 @@ test('streamlined onboarding renders Chrome Extension, Plugins, and Models steps
     await reloadAndWaitForPageLoadSignals(page);
     await waitForUiStability(page);
 
-    await expect(page.getByRole('heading', { name: 'Chrome Extension' })).toBeVisible({ timeout: 15000 });
+    await expect(page.getByRole('heading', { name: 'Chrome Extension', exact: true })).toBeVisible({ timeout: 15000 });
     await page.getByRole('button', { name: 'Next step' }).click();
     await expect(page.getByRole('heading', { name: 'Plugins' })).toBeVisible({ timeout: 15000 });
   } finally {

@@ -1856,5 +1856,6 @@
   "onboarding.overlayPermissions.verifyAction": "Verifica permessi",
   "onboarding.overlayPermissions.verifiedLabel": "Permessi verificati",
   "onboarding.modelSetup.unifiedDescription": "Account e chiavi API rilevati vengono aggiunti automaticamente con i modelli più recenti.",
-  "onboarding.modelSetup.chatgptConnected": "Accesso effettuato con ChatGPT"
+  "onboarding.modelSetup.chatgptConnected": "Accesso effettuato con ChatGPT",
+  "onboarding.modelSetup.unifiedTitle": "Models"
 }

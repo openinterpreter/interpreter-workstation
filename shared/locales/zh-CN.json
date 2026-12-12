@@ -1856,5 +1856,6 @@
   "onboarding.overlayPermissions.verifyAction": "验证权限",
   "onboarding.overlayPermissions.verifiedLabel": "权限已验证",
   "onboarding.modelSetup.unifiedDescription": "检测到的账号和 API 密钥会自动连同最新模型一起添加，您可取消勾选不需要的项。",
-  "onboarding.modelSetup.chatgptConnected": "已通过 ChatGPT 登录"
+  "onboarding.modelSetup.chatgptConnected": "已通过 ChatGPT 登录",
+  "onboarding.modelSetup.unifiedTitle": "Models"
 }

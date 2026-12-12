@@ -1856,5 +1856,6 @@
   "onboarding.overlayPermissions.verifyAction": "권한 확인",
   "onboarding.overlayPermissions.verifiedLabel": "권한 확인됨",
   "onboarding.modelSetup.unifiedDescription": "감지된 계정과 API 키가 최신 모델과 함께 자동으로 추가됩니다.",
-  "onboarding.modelSetup.chatgptConnected": "ChatGPT에 로그인됨"
+  "onboarding.modelSetup.chatgptConnected": "ChatGPT에 로그인됨",
+  "onboarding.modelSetup.unifiedTitle": "Models"
 }

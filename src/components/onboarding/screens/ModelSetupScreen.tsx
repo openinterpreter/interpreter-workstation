@@ -721,7 +721,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
             const total = progress.total ?? 0;
             const completed = progress.completed ?? 0;
             const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
-            setBrowserDownloadProgress(`Downloading local model (${pct}%)`);
+            setBrowserDownloadProgress(total > 0 ? `Downloading ${pct}%` : 'Downloading...');
           });
         }
         const profile: Profile = {
@@ -945,7 +945,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                 testId={`browser-model-card-${model.id}`}
                 icon={<InterpreterLogoMark className="h-5 w-5 text-foreground" />}
                 title={model.name || model.id}
-                subtitle={browserDownloadProgress || 'Runs locally in this browser.'}
+                subtitle={(browserSelectedModelId === model.id && browserDownloadProgress) || 'Runs locally in this browser.'}
                 badge={t('onboarding.modelSetup.runtimeLocalBadge', 'Browser')}
                 added={browserSelectedModelId === model.id}
                 onToggleOrAction={() => setBrowserSelectedModelId(model.id)}
@@ -963,7 +963,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
     <OnboardingScreenShell size="medium" align="top">
       <div className="mx-auto w-full max-w-[600px] space-y-4">
         <OnboardingHeading
-          title={t('onboarding.modelSetup.chooseProvider', 'Models')}
+          title={t('onboarding.modelSetup.unifiedTitle', 'Models')}
           description={t(
             'onboarding.modelSetup.unifiedDescription',
             'Detected accounts and API keys are added automatically with the latest models. Toggle off anything you do not want.',

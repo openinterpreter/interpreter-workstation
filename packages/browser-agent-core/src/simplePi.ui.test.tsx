@@ -76,7 +76,8 @@ test('fresh browser project mounts the real onboarding overlay before opening an
   await user.click(screen.getByRole('button', { name: 'Start' }));
   await screen.findByText('Privacy');
   fireEvent.click(screen.getByText('Keep everything private'));
-  await screen.findByText('Local browser models');
+  await screen.findByText('First model');
+  await screen.findByText('Second model');
   expect(screen.queryByText('ChatGPT')).toBeNull();
   expect(screen.queryByText('Interpreter')).toBeNull();
   expect(screen.queryByText('Custom model')).toBeNull();
@@ -84,11 +85,7 @@ test('fresh browser project mounts the real onboarding overlay before opening an
   expect(screen.queryByText('Anthropic')).toBeNull();
   expect(screen.queryByText('Ollama')).toBeNull();
   expect(screen.queryByText('LM Studio')).toBeNull();
-  await user.click(screen.getByText('Local browser models'));
-  await screen.findByText('First model');
-  await screen.findByText('Second model');
-  await user.click(screen.getByText('First model'));
-  await user.click(screen.getByText('Second model'));
+  await user.click(screen.getByTestId('browser-model-card-second-toggle'));
   await user.click(screen.getByTestId(ONBOARDING_CONTINUE_BUTTON_ID));
   await waitFor(() => expect(progress).toHaveBeenCalledWith('second'));
   await screen.findByText('Downloading 50%');
@@ -144,8 +141,8 @@ test.each([
         onOpenSettings={() => {}} onCloseSettings={() => {}} onLeaveFeedback={() => {}} />
     </ToastProvider></LowerLeftNoticeProvider>);
     const user = userEvent.setup();
-    await user.click(await screen.findByText('Local browser models'));
     await screen.findByText('Second model');
+    await user.click(screen.getByTestId('browser-model-card-second-toggle'));
     await user.click(screen.getByTestId(ONBOARDING_CONTINUE_BUTTON_ID));
     await waitFor(() => expect(downloadModel).toHaveBeenCalledOnce());
     await screen.findByText(error);
