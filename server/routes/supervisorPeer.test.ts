@@ -742,6 +742,7 @@ describe('enrolled supervisor peer route seam', () => {
       const journal = new NativeSubmissionJournal(root);
       let generation: number | undefined;
       let driftOnQueue = false;
+      let savedTurnId = 'saved-turn';
       const reads: Array<[string, number | undefined]> = [];
       // This stand-in exposes only the native reads. No start, steer or reconnect
       // implementation is available to make an observation succeed.
@@ -755,7 +756,7 @@ describe('enrolled supervisor peer route seam', () => {
         },
         threadTurnsList: async (_params: unknown, expected?: number) => {
           reads.push(['turns', expected]);
-          return { data: [{ id: 'saved-turn', status: 'completed', itemsView: 'full', items: [
+          return { data: [{ id: savedTurnId, status: 'completed', itemsView: 'full', items: [
             { type: 'userMessage', id: 'saved-user', clientId, content: [{ type: 'text', text: 'private input' }] },
             { type: 'commandExecution', id: 'saved-exec', processId: 'saved-process',
               status: 'failed', aggregatedOutput: 'private output', exitCode: 7 },
@@ -798,7 +799,17 @@ describe('enrolled supervisor peer route seam', () => {
       expect(await journal.begin(threadId, clientId)).toBeNull();
       driftOnQueue = false;
       await journal.advance(initial!, 'turn_started', 'different-turn');
+      const fence = (runtime as unknown as { threadAdmissions:
+        import('../../src/lib/codex/thread-admission-fence').ThreadAdmissionFence }).threadAdmissions;
+      await fence.transition(threadId, async lease => lease.requireReconciliation(clientId));
+      const admit = () => fence.admit(threadId, async () => 'admitted');
       expect((await read()).status).toBe(503);
+      await expect(admit()).rejects.toThrow('transition_in_progress');
+      savedTurnId = 'different-turn';
+      const matched = await read();
+      expect(matched.status).toBe(200);
+      expect(await matched.json()).toMatchObject({ native: { nativeMatch: { turnId: savedTurnId } } });
+      expect(await admit()).toBe('admitted');
       expect([calls.create, calls.resume, calls.update, calls.document]).toEqual([0, 0, 0, 0]);
     } finally {
       await rm(root, { recursive: true, force: true });

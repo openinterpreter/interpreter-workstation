@@ -2351,7 +2351,7 @@ export class CodexService {
   async readNativeSubmissionCustody(threadId: string, clientUserMessageId: string,
     deadlineMs = NATIVE_CUSTODY_PHASE_DEADLINE_MS,
     onPhase?: (phase: NativeCustodyPhase, status: 'started' | 'completed' | 'late_completed' | 'late_failed') => void,
-    options?: { connectedOnly: true }) {
+    options?: { connectedOnly: true; journalTurnId?: string }) {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId) ||
         !/^[A-Za-z0-9_-]{1,160}$/.test(clientUserMessageId) ||
         !Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > NATIVE_CUSTODY_PHASE_DEADLINE_MS) {
@@ -2359,6 +2359,7 @@ export class CodexService {
     }
     const observeSavedAdmission = this.threadAdmissions.observeSavedAdmission(threadId, clientUserMessageId);
     const connectedOnly = options?.connectedOnly || !!observeSavedAdmission;
+    const journalTurnId = options?.journalTurnId;
     const observationGeneration = connectedOnly ? this.client.connectedRuntimeGeneration?.() : undefined;
     // A settling read may inspect saved evidence after a reconnect, but must
     // not launch a runtime or stitch its proof across two connections.
@@ -2409,6 +2410,12 @@ export class CodexService {
     if (observationGeneration !== undefined) {
       if (this.client.connectedRuntimeGeneration?.() !== observationGeneration) {
         throw new NativeCustodyPhaseError('queue_read', 'native_unavailable');
+      }
+      // A connected native receipt is not sufficient to release admission if
+      // the caller's durable submission journal binds this input to another turn.
+      if (journalTurnId !== undefined && evidence.nativeMatch &&
+          evidence.nativeMatch.turnId !== journalTurnId) {
+        throw new NativeCustodyPhaseError('thread_read', 'native_unavailable');
       }
       observeSavedAdmission?.(evidence);
     }

@@ -284,7 +284,8 @@ export function createSupervisorPeerRouter(options: Readonly<{
       // runtime. The saved-native evidence must come from one connection.
       const readSubmission = options.readSubmission ?? ((...args) =>
         getCodexService().readNativeSubmissionCustody(...args));
-      const native = await readSubmission(req.params.threadId, clientId, undefined, undefined, { connectedOnly: true });
+      const native = await readSubmission(req.params.threadId, clientId, undefined, undefined,
+        { connectedOnly: true, ...(journal?.turnId && { journalTurnId: journal.turnId }) });
       if (native.threadId !== req.params.threadId || native.clientUserMessageId !== clientId ||
           native.custodyVerified !== true ||
           (journal?.turnId && native.nativeMatch && journal.turnId !== native.nativeMatch.turnId) ||
