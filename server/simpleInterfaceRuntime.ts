@@ -317,6 +317,13 @@ export function Markdown({ children, className = '' }) {
   </div>;
 }
 
+let webClipOpChain = Promise.resolve();
+function enqueueWebClipOp(fn) {
+  const run = webClipOpChain.catch(() => undefined).then(fn);
+  webClipOpChain = run.catch(() => undefined);
+  return run;
+}
+
 export function WebClip({
   chromeTabId,
   url,
@@ -447,7 +454,7 @@ export function WebClip({
         }
 
         if (!api?.webclips) throw new Error('WebClip bridge is unavailable.');
-        const clip = await api.webclips.start({
+        const clip = await enqueueWebClipOp(() => api.webclips.start({
           ...(chromeTabId !== undefined ? { chromeTabId } : {}),
           ...(url ? { url } : {}),
           ...(selector ? { selector } : {}),
@@ -455,9 +462,9 @@ export function WebClip({
           quality,
           maxWidth,
           maxHeight,
-        });
+        }));
         if (cancelled) {
-          void api.webclips.stop(clip.clipId).catch(() => {});
+          void enqueueWebClipOp(() => api.webclips.stop(clip.clipId).catch(() => {}));
           return;
         }
         clipIdRef.current = clip.clipId;
@@ -529,7 +536,7 @@ export function WebClip({
       const activeClipId = clipIdRef.current;
       clipIdRef.current = null;
       if (activeClipId) {
-        void bridge().browser?.webclips?.stop?.(activeClipId).catch(() => {});
+        void enqueueWebClipOp(() => bridge().browser?.webclips?.stop?.(activeClipId).catch(() => {}));
       }
     };
   }, [chromeTabId, url, selector, rectKey, explicitCaptureId, maxWidth, maxHeight, quality, reconnectTick, aspectRatio, drawFrame, updateStatus]);
