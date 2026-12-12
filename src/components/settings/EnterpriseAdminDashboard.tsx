@@ -32,6 +32,35 @@ function validAuditPage(value: unknown, organizationId: string, after: number, l
   return page.nextId === null || (page.events.length > 0 && page.nextId === last && last < page.upperId);
 }
 
+/** A missing or dishonest Content-Length must not let a legacy export allocate
+ * an unbounded renderer response before tenant validation. */
+async function boundedAuditText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.ok || Number(response.headers.get('content-length') ?? 0) > maxBytes) {
+    throw new Error('Audit export unavailable');
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error('Audit export too large');
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > maxBytes) throw new Error('Audit export too large');
+      chunks.push(value);
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
 /** Tenant changes remount the entire view before paint. An old request or
  * mutation may still finish, but cannot write its notice or directory into
  * a newly selected organization's UI. The session stays in HttpOnly cookies. */
@@ -155,9 +184,7 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
       const response = await fetch(`/api/enterprise/organizations/${encodeURIComponent(organizationId)}/activity/export`, {
         credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
       });
-      if (!response.ok || Number(response.headers.get('content-length') ?? 0) > 9_000_000) throw new Error('Unavailable');
-      const body = await response.text();
-      if (body.length > 9_000_000) throw new Error('Export too large');
+      const body = await boundedAuditText(response, 9_000_000);
       const payload = JSON.parse(body);
       if (payload?.organizationId !== organizationId || !Array.isArray(payload.events) ||
           payload.events.some((event: Activity) => event.organizationId !== organizationId ||

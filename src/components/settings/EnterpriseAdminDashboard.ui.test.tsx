@@ -422,6 +422,23 @@ describe('admin dashboard shell', () => {
     download.mockRestore();
   });
 
+  test('legacy export without Content-Length stops an oversized stream before download', async () => {
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/activity/export')
+      ? new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new Uint8Array(9_000_001));
+        controller.close();
+      } }), { status: 200 })
+      : { ok: true, json: async () => url.endsWith('/members')
+        ? { organizationId: 'org-a', members: [] } : overview }));
+    render(<EnterpriseAdminDashboard organizationId="org-a" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Export audit JSON' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be verified');
+    expect(screen.queryByText('Acme')).not.toBeInTheDocument();
+    expect(download).not.toHaveBeenCalled();
+    download.mockRestore();
+  });
+
   test('confirms deactivation, sends no bearer, and refetches the authoritative directory', async () => {
     let active = true;
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
