@@ -15,7 +15,7 @@ const apiMock = vi.hoisted(() => ({
 
 const ipcMock = vi.hoisted(() => ({
   download: vi.fn(() => undefined),
-  oauth: vi.fn(async () => ({ isConnected: false })),
+  oauth: vi.fn(async (): Promise<{ isConnected: boolean; email?: string }> => ({ isConnected: false })),
   env: vi.fn(async () => ({
     openai: { found: true, envVar: 'OPENAI_API_KEY' },
     anthropic: { found: false },
@@ -50,6 +50,9 @@ vi.mock('../../../ipc', async original => {
       listInterpreterProviders: async () => ({ providers: [] }),
       listLatestOnboardingModels: ipcMock.listLatestOnboardingModels,
       getOAuthStatus: ipcMock.oauth,
+      listOpenAIOAuthModels: async () => ({
+        models: [{ id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', isDefault: true }],
+      }),
       getEnvApiKeys: ipcMock.env,
       getOllamaStatus: ipcMock.ollama,
       getLmStudioStatus: ipcMock.lmStudio,
@@ -71,6 +74,7 @@ function FooterBtn() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  ipcMock.oauth.mockResolvedValue({ isConnected: false });
 });
 
 test('desktop onboarding renders unified provider cards with ChatGPT, auto-adds detected env key, and supports un-adding', async () => {
@@ -99,4 +103,47 @@ test('desktop onboarding renders unified provider cards with ChatGPT, auto-adds 
 
   await user.click(screen.getByTestId('provider-card-openai-toggle'));
   expect(screen.getByTestId('provider-card-openai-toggle')).toHaveTextContent('Add');
+});
+
+test('saving both ChatGPT OAuth and OpenAI API produces non-colliding IDs with undefined providerId on API profiles', async () => {
+  const user = userEvent.setup();
+  const onComplete = vi.fn();
+  ipcMock.oauth.mockResolvedValue({ isConnected: true, email: 'k@example.com' });
+
+  render(
+    <OnboardingProvider>
+      <ModelSetupScreen onComplete={onComplete} />
+      <FooterBtn />
+    </OnboardingProvider>,
+  );
+
+  await waitFor(() => {
+    expect(screen.getByTestId('provider-card-chatgpt-toggle')).toHaveTextContent('Added');
+    expect(screen.getByTestId('provider-card-openai-toggle')).toHaveTextContent('Added');
+  });
+
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+
+  await waitFor(() => {
+    expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  const created = apiMock.createProfile.mock.calls.map(([arg]) => arg as {
+    id: string;
+    provider: string;
+    providerId?: string;
+  });
+  const oauthProfiles = created.filter((p) => p.provider === 'openai-oauth');
+  const apiProfiles = created.filter((p) => p.provider === 'api');
+
+  expect(oauthProfiles.length).toBeGreaterThan(0);
+  expect(apiProfiles.length).toBeGreaterThan(0);
+  for (const p of oauthProfiles) {
+    expect(p.id.startsWith('onboarding:openai-')).toBe(true);
+    expect(p.providerId).toBe('builtin:openai-oauth');
+  }
+  for (const p of apiProfiles) {
+    expect(p.id.startsWith('onboarding:api-openai-')).toBe(true);
+    expect(p.providerId).toBeUndefined();
+  }
 });
