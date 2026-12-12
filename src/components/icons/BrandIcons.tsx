@@ -205,6 +205,36 @@ export function GoogleIcon({ className, ...props }: IconProps) {
   );
 }
 
+/**
+ * Official 4-color Google Chrome icon
+ */
+export function ChromeIcon({ className, ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      {...props}
+    >
+      <circle cx="12" cy="12" r="10.5" fill="#FFFFFF" />
+      <path
+        d="M12 1.5C16.12 1.5 19.69 3.87 21.41 7.33H12C9.42 7.33 7.33 9.42 7.33 12C7.33 12.84 7.56 13.63 7.95 14.31L3.7 6.95C5.61 3.69 8.59 1.5 12 1.5Z"
+        fill="#EA4335"
+      />
+      <path
+        d="M3.7 6.95L8.4 15.09C9.24 16.06 10.55 16.67 12 16.67C12.82 16.67 13.59 16.46 14.26 16.08L9.56 22.21C5.01 21.09 1.5 16.96 1.5 12C1.5 10.17 2.29 8.46 3.7 6.95Z"
+        fill="#34A853"
+      />
+      <path
+        d="M12 7.33H21.41C22.11 8.74 22.5 10.32 22.5 12C22.5 17.8 17.8 22.5 12 22.5C11.16 22.5 10.35 22.4 9.56 22.21L14.26 16.08C15.69 15.27 16.67 13.75 16.67 12C16.67 9.42 14.58 7.33 12 7.33Z"
+        fill="#FBBC05"
+      />
+      <circle cx="12" cy="12" r="3.6" fill="#4285F4" />
+    </svg>
+  );
+}
+
 export function QwenIcon({ className }: RasterIconProps) {
   return <img src={OPENROUTER_QWEN_ICON_URL} alt="" aria-hidden="true" className={className} />;
 }

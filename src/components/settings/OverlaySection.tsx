@@ -217,7 +217,7 @@ export function OverlaySectionContent() {
   } as const;
   const overlayTextProfileValue = settingsState.preferredProfileId
     ?? OVERLAY_TEXT_DEFAULT_PROFILE_VALUE;
-  const overlayMode: InterpreterOverlayMode = settingsState.mode === "simple" ? "simple" : "sticky";
+  const overlayMode: InterpreterOverlayMode = settingsState.mode === "sticky" ? "sticky" : "simple";
   const advancedVoiceWorkspaceValue = settingsState.advancedVoiceWorkspacePath
     ? settingsState.advancedVoiceWorkspacePath
     : ADVANCED_VOICE_DESKTOP_WORKSPACE_VALUE;
@@ -395,7 +395,7 @@ export function OverlaySectionContent() {
     if (settingsState.mode !== accountScopedSettings.mode) {
       trackSettingChanged({
         settingKey: 'overlay.mode', tabId: 'overlay', sectionId: 'overlay',
-        valueType: 'string', oldValue: settingsState.mode ?? 'sticky', newValue: accountScopedSettings.mode ?? 'sticky',
+        valueType: 'string', oldValue: settingsState.mode ?? 'simple', newValue: accountScopedSettings.mode ?? 'simple',
       });
     }
 

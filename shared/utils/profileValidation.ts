@@ -17,7 +17,7 @@ function hasResolvedApiKey(profile: Profile, envApiKeys: EnvApiKeysResult | null
   }
 
   const envKeyType = getApiEnvKeyTypeForBaseURL(profile.baseURL);
-  return Boolean(envKeyType && envApiKeys?.[envKeyType].found);
+  return Boolean(envKeyType && envApiKeys?.[envKeyType]?.found);
 }
 
 export function getMissingProfileFields(profile: Profile, envApiKeys: EnvApiKeysResult | null = null): MissingProfileField[] {

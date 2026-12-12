@@ -447,7 +447,7 @@ test('Simple first run offers Chrome and optional WhatsApp without Advanced setu
     await setOnboardingState(page, {
       ...createDefaultOnboardingState(),
       completed: false,
-      completedStepIds: ['name', 'privacy', 'tool-addons', 'overlay-first-use', 'overlay-permissions', 'simple-mcp', 'model-setup', 'model-review', 'model-credits'],
+      completedStepIds: ['name', 'privacy', 'overlay-permissions', 'browser-extension', 'simple-mcp', 'model-setup', 'model-credits'],
     });
     await reloadAndWaitForPageLoadSignals(page);
     await waitForUiStability(page);

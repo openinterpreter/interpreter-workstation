@@ -1,187 +1,366 @@
 /**
- * MCP Discovery Handler
+ * Plugin & MCP Discovery Handler
  *
- * Scans the user's home directory for globally configured MCP servers:
- * - Claude Code: ~/.claude.json (user-scope MCPs)
- * - Cursor: ~/.cursor/mcp.json (global MCPs)
- *
- * Note: Project-scope configs (.mcp.json, .cursor/mcp.json) are not scanned
- * because searching the entire filesystem would be impractical.
+ * Scans local AI tool configurations for importable MCP connectors and skills:
+ * - Claude Desktop: claude_desktop_config.json (per-platform app data directory)
+ * - Claude Code: ~/.claude.json (user-scope and project-scope MCPs), ~/.claude/skills, ~/.claude/settings.json
+ * - Codex: ~/.codex/config.toml ([mcp_servers.*]), ~/.codex/skills, ~/.agents/skills
+ * - Cursor: ~/.cursor/mcp.json
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'fs';
+import { cp, mkdir, readdir } from 'fs/promises';
 import { homedir } from 'os';
-import { join } from 'path';
+import { basename, join, resolve } from 'path';
+import { parse as parseToml } from 'smol-toml';
+import type {
+  DiscoveredMcp,
+  DiscoveredPluginSource,
+  DiscoveredSkill,
+  McpDiscoveryResult,
+} from '../../shared/types/mcpDiscovery';
 import type { McpTransportType } from '../tools/mcpTypes';
+import { getGlobalSkillsRoot } from '../utils/skillsPaths';
+import { invalidateSkillsCache } from './skills';
 
-export interface DiscoveredMcp {
-  id: string;
-  name: string;
-  source: 'claude-code' | 'cursor';
-  transport: McpTransportType;
-  // For stdio
-  command?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  // For http/sse
-  url?: string;
-  headers?: Record<string, string>;
-  oauthResource?: string;
+export type {
+  DiscoveredMcp,
+  DiscoveredPluginSource,
+  DiscoveredSkill,
+  McpDiscoveryResult,
+} from '../../shared/types/mcpDiscovery';
+
+export interface DiscoverMcpsOptions {
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  appDataDir?: string;
 }
 
-export interface McpDiscoveryResult {
-  discovered: DiscoveredMcp[];
-  sources: {
-    claudeCode: { found: boolean; path: string };
-    cursor: { found: boolean; path: string };
+function toStringRecord(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const result: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string') {
+      result[key] = entry;
+    } else if (typeof entry === 'number' || typeof entry === 'boolean') {
+      result[key] = String(entry);
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function toStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+function buildDiscoveredMcp(
+  name: string,
+  serverConfig: unknown,
+  source: DiscoveredPluginSource,
+  idPrefix: string = source,
+): DiscoveredMcp | null {
+  if (!serverConfig || typeof serverConfig !== 'object' || Array.isArray(serverConfig)) {
+    return null;
+  }
+  const server = serverConfig as Record<string, unknown>;
+  if (server.enabled === false) {
+    return null;
+  }
+
+  const rawUrl = typeof server.url === 'string' ? server.url.trim() : '';
+  const rawType = typeof server.type === 'string'
+    ? server.type.toLowerCase()
+    : typeof server.transport === 'string'
+      ? server.transport.toLowerCase()
+      : '';
+
+  let transport: McpTransportType = 'stdio';
+  if (rawType === 'sse') {
+    transport = 'sse';
+  } else if (rawType === 'http' || rawType === 'streamable-http' || rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+    transport = 'http';
+  }
+
+  const mcp: DiscoveredMcp = {
+    id: `${idPrefix}-${name}`,
+    name,
+    source,
+    transport,
   };
+
+  if (transport === 'stdio') {
+    const command = typeof server.command === 'string' ? server.command.trim() : '';
+    if (!command) return null;
+    mcp.command = command;
+    mcp.args = toStringArray(server.args);
+    mcp.env = toStringRecord(server.env) || {};
+  } else {
+    if (!rawUrl) return null;
+    mcp.url = rawUrl;
+    const headers = toStringRecord(server.http_headers) || toStringRecord(server.headers) || {};
+    mcp.headers = headers;
+    if (typeof server.oauthResource === 'string' && server.oauthResource.trim()) {
+      mcp.oauthResource = server.oauthResource.trim();
+    }
+  }
+
+  return mcp;
 }
 
-/**
- * Parse Claude Code config file (.claude.json or ~/.claude.json)
- */
+function collectMcpServersMap(
+  mcpServers: unknown,
+  source: DiscoveredPluginSource,
+  idPrefix: string = source,
+): DiscoveredMcp[] {
+  if (!mcpServers || typeof mcpServers !== 'object' || Array.isArray(mcpServers)) {
+    return [];
+  }
+  const result: DiscoveredMcp[] = [];
+  for (const [name, serverConfig] of Object.entries(mcpServers as Record<string, unknown>)) {
+    const parsed = buildDiscoveredMcp(name, serverConfig, source, idPrefix);
+    if (parsed) {
+      result.push(parsed);
+    }
+  }
+  return result;
+}
+
+function resolveClaudeDesktopConfigPath(
+  home: string,
+  platform: NodeJS.Platform = process.platform,
+  appDataDir?: string,
+): string {
+  if (platform === 'win32') {
+    const appData = appDataDir || process.env.APPDATA || join(home, 'AppData', 'Roaming');
+    return join(appData, 'Claude', 'claude_desktop_config.json');
+  }
+  if (platform === 'darwin') {
+    return join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
+  }
+  return join(home, '.config', 'Claude', 'claude_desktop_config.json');
+}
+
+function parseClaudeDesktopConfig(configPath: string): DiscoveredMcp[] {
+  try {
+    if (!existsSync(configPath)) return [];
+    const config = JSON.parse(readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+    return collectMcpServersMap(config?.mcpServers, 'claude-desktop');
+  } catch (error) {
+    console.error(`[Plugin Discovery] Error parsing Claude Desktop config at ${configPath}:`, error);
+    return [];
+  }
+}
+
 function parseClaudeCodeConfig(configPath: string): DiscoveredMcp[] {
-  const discovered: DiscoveredMcp[] = [];
-
   try {
-    if (!existsSync(configPath)) {
-      return discovered;
-    }
+    if (!existsSync(configPath)) return [];
+    const config = JSON.parse(readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+    const collected: DiscoveredMcp[] = [];
+    collected.push(...collectMcpServersMap(config?.mcpServers, 'claude-code'));
 
-    const content = readFileSync(configPath, 'utf-8');
-    const config = JSON.parse(content);
-
-    // Claude Code stores MCPs under mcpServers key
-    const mcpServers = config.mcpServers || {};
-
-    for (const [name, serverConfig] of Object.entries(mcpServers)) {
-      const server = serverConfig as any;
-
-      // Determine transport type
-      let transport: McpTransportType = 'stdio';
-      if (server.type === 'http' || server.url?.startsWith('http')) {
-        transport = 'http';
-      } else if (server.type === 'sse') {
-        transport = 'sse';
-      }
-
-      const mcp: DiscoveredMcp = {
-        id: `claude-code-${name}`,
-        name,
-        source: 'claude-code',
-        transport,
-      };
-
-      if (transport === 'stdio') {
-        mcp.command = server.command;
-        mcp.args = server.args || [];
-        mcp.env = server.env || {};
-      } else {
-        mcp.url = server.url;
-        mcp.headers = server.headers || {};
-        if (typeof server.oauthResource === 'string') {
-          mcp.oauthResource = server.oauthResource;
+    if (config?.projects && typeof config.projects === 'object' && !Array.isArray(config.projects)) {
+      for (const projectConfig of Object.values(config.projects as Record<string, unknown>)) {
+        if (projectConfig && typeof projectConfig === 'object' && !Array.isArray(projectConfig)) {
+          collected.push(
+            ...collectMcpServersMap((projectConfig as Record<string, unknown>).mcpServers, 'claude-code'),
+          );
         }
       }
-
-      discovered.push(mcp);
     }
+    return collected;
   } catch (error) {
-    console.error(`[MCP Discovery] Error parsing Claude Code config at ${configPath}:`, error);
+    console.error(`[Plugin Discovery] Error parsing Claude Code config at ${configPath}:`, error);
+    return [];
   }
-
-  return discovered;
 }
 
-/**
- * Parse Cursor config file (~/.cursor/mcp.json or .cursor/mcp.json)
- */
+function parseCodexConfig(configPath: string): DiscoveredMcp[] {
+  try {
+    if (!existsSync(configPath)) return [];
+    const parsed = parseToml(readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+    return collectMcpServersMap(parsed?.mcp_servers, 'codex');
+  } catch (error) {
+    console.error(`[Plugin Discovery] Error parsing Codex config at ${configPath}:`, error);
+    return [];
+  }
+}
+
 function parseCursorConfig(configPath: string): DiscoveredMcp[] {
-  const discovered: DiscoveredMcp[] = [];
-
   try {
-    if (!existsSync(configPath)) {
-      return discovered;
-    }
-
-    const content = readFileSync(configPath, 'utf-8');
-    const config = JSON.parse(content);
-
-    // Cursor stores MCPs under mcpServers key
-    const mcpServers = config.mcpServers || {};
-
-    for (const [name, serverConfig] of Object.entries(mcpServers)) {
-      const server = serverConfig as any;
-
-      // Determine transport type
-      let transport: McpTransportType = 'stdio';
-      if (server.transport === 'http' || server.url?.startsWith('http')) {
-        transport = 'http';
-      } else if (server.transport === 'sse') {
-        transport = 'sse';
-      }
-
-      const mcp: DiscoveredMcp = {
-        id: `cursor-${name}`,
-        name,
-        source: 'cursor',
-        transport,
-      };
-
-      if (transport === 'stdio') {
-        mcp.command = server.command;
-        mcp.args = server.args || [];
-        mcp.env = server.env || {};
-      } else {
-        mcp.url = server.url;
-        mcp.headers = server.headers || {};
-        if (typeof server.oauthResource === 'string') {
-          mcp.oauthResource = server.oauthResource;
-        }
-      }
-
-      discovered.push(mcp);
-    }
+    if (!existsSync(configPath)) return [];
+    const config = JSON.parse(readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+    return collectMcpServersMap(config?.mcpServers, 'cursor');
   } catch (error) {
-    console.error(`[MCP Discovery] Error parsing Cursor config at ${configPath}:`, error);
+    console.error(`[Plugin Discovery] Error parsing Cursor config at ${configPath}:`, error);
+    return [];
+  }
+}
+
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function parseSkillFrontmatter(content: string, fallbackName: string): { name: string; description: string } {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+  let name = fallbackName;
+  let description = '';
+
+  if (match?.[1]) {
+    for (const line of match[1].split(/\r?\n/)) {
+      const nameMatch = /^name\s*:\s*(.+)$/.exec(line);
+      if (nameMatch?.[1]) {
+        const parsedName = stripWrappingQuotes(nameMatch[1]);
+        if (parsedName) name = parsedName;
+        continue;
+      }
+      const descMatch = /^description\s*:\s*(.+)$/.exec(line);
+      if (descMatch?.[1]) {
+        description = stripWrappingQuotes(descMatch[1]);
+      }
+    }
   }
 
-  return discovered;
+  return { name, description };
+}
+
+function scanSkillsDirectory(
+  skillsRoot: string,
+  source: DiscoveredPluginSource,
+): DiscoveredSkill[] {
+  if (!existsSync(skillsRoot)) return [];
+  const found: DiscoveredSkill[] = [];
+  try {
+    const entries = readdirSync(skillsRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const skillDir = join(skillsRoot, entry.name);
+      const skillFile = join(skillDir, 'SKILL.md');
+      if (!existsSync(skillFile)) continue;
+      try {
+        const content = readFileSync(skillFile, 'utf-8');
+        const meta = parseSkillFrontmatter(content, entry.name);
+        found.push({
+          id: `${source}:skill:${entry.name}`,
+          name: meta.name,
+          description: meta.description,
+          source,
+          path: skillDir,
+          kind: 'skill',
+        });
+      } catch {
+        // Ignore unreadable SKILL.md entries.
+      }
+    }
+  } catch {
+    return [];
+  }
+  return found;
+}
+
+function scanClaudeEnabledPlugins(settingsPath: string): DiscoveredSkill[] {
+  if (!existsSync(settingsPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>;
+    const enabledPlugins = parsed?.enabledPlugins;
+    if (!enabledPlugins || typeof enabledPlugins !== 'object' || Array.isArray(enabledPlugins)) {
+      return [];
+    }
+    const items: DiscoveredSkill[] = [];
+    for (const [pluginKey, enabled] of Object.entries(enabledPlugins as Record<string, unknown>)) {
+      if (enabled !== true) continue;
+      const cleanName = pluginKey.split('@')[0]?.trim() || pluginKey.trim();
+      if (!cleanName) continue;
+      items.push({
+        id: `claude-code:plugin:${pluginKey}`,
+        name: cleanName,
+        description: `Enabled in Claude Code (${pluginKey})`,
+        source: 'claude-code',
+        path: settingsPath,
+        kind: 'plugin',
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeSkillSlug(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'imported-skill';
 }
 
 /**
- * Discover MCPs from Claude Code and Cursor configurations (global only)
+ * Discover MCP connectors and skills from Claude Desktop, Claude Code, Codex, and Cursor.
  */
-export async function discoverMcps(): Promise<McpDiscoveryResult> {
-  const home = homedir();
+export async function discoverMcps(options: DiscoverMcpsOptions = {}): Promise<McpDiscoveryResult> {
+  const home = options.homeDir || homedir();
+  const platform = options.platform || process.platform;
 
-  // Claude Code paths
+  const claudeDesktopPath = resolveClaudeDesktopConfigPath(home, platform, options.appDataDir);
   const claudeCodePath = join(home, '.claude.json');
-
-  // Cursor paths
+  const claudeSettingsPath = join(home, '.claude', 'settings.json');
+  const codexConfigPath = join(home, '.codex', 'config.toml');
   const cursorPath = join(home, '.cursor', 'mcp.json');
 
-  // Parse configs
+  const claudeDesktopMcps = parseClaudeDesktopConfig(claudeDesktopPath);
   const claudeCodeMcps = parseClaudeCodeConfig(claudeCodePath);
+  const codexMcps = parseCodexConfig(codexConfigPath);
   const cursorMcps = parseCursorConfig(cursorPath);
 
-  // Combine and deduplicate by name (prefer Claude Code over Cursor)
   const seenNames = new Set<string>();
   const discovered: DiscoveredMcp[] = [];
-
-  for (const mcp of [...claudeCodeMcps, ...cursorMcps]) {
-    if (!seenNames.has(mcp.name)) {
-      seenNames.add(mcp.name);
+  for (const mcp of [...claudeDesktopMcps, ...claudeCodeMcps, ...codexMcps, ...cursorMcps]) {
+    const key = mcp.name.trim().toLowerCase();
+    if (!seenNames.has(key)) {
+      seenNames.add(key);
       discovered.push(mcp);
+    }
+  }
+
+  const rawSkills: DiscoveredSkill[] = [
+    ...scanSkillsDirectory(join(home, '.claude', 'skills'), 'claude-code'),
+    ...scanClaudeEnabledPlugins(claudeSettingsPath),
+    ...scanSkillsDirectory(join(home, '.codex', 'skills'), 'codex'),
+    ...scanSkillsDirectory(join(home, '.agents', 'skills'), 'codex'),
+  ];
+
+  const seenSkillKeys = new Set<string>();
+  const discoveredSkills: DiscoveredSkill[] = [];
+  for (const skill of rawSkills) {
+    const key = `${skill.kind}:${skill.name.trim().toLowerCase()}`;
+    if (!seenSkillKeys.has(key)) {
+      seenSkillKeys.add(key);
+      discoveredSkills.push(skill);
     }
   }
 
   return {
     discovered,
+    discoveredSkills,
     sources: {
+      claudeDesktop: {
+        found: existsSync(claudeDesktopPath),
+        path: claudeDesktopPath,
+      },
       claudeCode: {
-        found: existsSync(claudeCodePath),
+        found: existsSync(claudeCodePath) || existsSync(join(home, '.claude')),
         path: claudeCodePath,
+      },
+      codex: {
+        found: existsSync(codexConfigPath) || existsSync(join(home, '.codex')) || existsSync(join(home, '.agents', 'skills')),
+        path: codexConfigPath,
       },
       cursor: {
         found: existsSync(cursorPath),
@@ -189,6 +368,42 @@ export async function discoverMcps(): Promise<McpDiscoveryResult> {
       },
     },
   };
+}
+
+/**
+ * Copy a discovered external skill folder into Interpreter's global skills directory.
+ */
+export async function importDiscoveredSkill(
+  skillPath: string,
+  name: string,
+  targetRoot?: string,
+): Promise<{ installedPath: string; name: string }> {
+  const resolvedSource = resolve(skillPath);
+  if (!existsSync(resolvedSource)) {
+    throw new Error(`Skill directory does not exist: ${resolvedSource}`);
+  }
+  const sourceStat = statSync(resolvedSource);
+  if (!sourceStat.isDirectory()) {
+    throw new Error(`Skill path is not a directory: ${resolvedSource}`);
+  }
+  if (!existsSync(join(resolvedSource, 'SKILL.md'))) {
+    throw new Error(`SKILL.md not found in ${resolvedSource}`);
+  }
+
+  const resolvedRoot = resolve(targetRoot || getGlobalSkillsRoot());
+  const folderName = sanitizeSkillSlug(name || basename(resolvedSource));
+  const destPath = resolve(resolvedRoot, folderName);
+  if (!destPath.startsWith(resolvedRoot)) {
+    throw new Error(`Invalid skill destination path: ${name}`);
+  }
+
+  await mkdir(resolvedRoot, { recursive: true });
+  if (resolvedSource !== destPath) {
+    await cp(resolvedSource, destPath, { recursive: true, force: true });
+  }
+  invalidateSkillsCache();
+
+  return { installedPath: destPath, name: folderName };
 }
 
 /**
@@ -208,12 +423,7 @@ export async function deepScanForMcps(): Promise<{ discovered: DiscoveredMcp[]; 
   const seenNames = new Set<string>();
   const scannedFolders: string[] = [];
 
-  // Import fs promises for async operations
-  const { readdir } = await import('fs/promises');
-
-  // Recursive function to find MCP config files
   async function scanDirectory(dirPath: string, depth: number = 0): Promise<void> {
-    // Limit depth to avoid going too deep
     if (depth > 5) return;
 
     try {
@@ -222,56 +432,49 @@ export async function deepScanForMcps(): Promise<{ discovered: DiscoveredMcp[]; 
       for (const entry of entries) {
         const fullPath = join(dirPath, entry.name);
 
-        // Skip hidden directories (except .cursor)
         if (entry.name.startsWith('.') && entry.name !== '.cursor') {
           continue;
         }
 
-        // Skip common large directories
         if (['node_modules', '.git', 'Library', '.Trash'].includes(entry.name)) {
           continue;
         }
 
         if (entry.isDirectory()) {
-          // Check for .mcp.json (Claude Code project config)
           const mcpJsonPath = join(fullPath, '.mcp.json');
           if (existsSync(mcpJsonPath)) {
             const mcps = parseClaudeCodeConfig(mcpJsonPath);
             for (const mcp of mcps) {
-              // Modify the ID to indicate it's from a project scan
               mcp.id = `project-claude-${mcp.name}-${depth}`;
-              if (!seenNames.has(mcp.name)) {
-                seenNames.add(mcp.name);
+              const key = mcp.name.trim().toLowerCase();
+              if (!seenNames.has(key)) {
+                seenNames.add(key);
                 discovered.push(mcp);
               }
             }
           }
 
-          // Check for .cursor/mcp.json (Cursor project config)
           const cursorMcpPath = join(fullPath, '.cursor', 'mcp.json');
           if (existsSync(cursorMcpPath)) {
             const mcps = parseCursorConfig(cursorMcpPath);
             for (const mcp of mcps) {
-              // Modify the ID to indicate it's from a project scan
               mcp.id = `project-cursor-${mcp.name}-${depth}`;
-              if (!seenNames.has(mcp.name)) {
-                seenNames.add(mcp.name);
+              const key = mcp.name.trim().toLowerCase();
+              if (!seenNames.has(key)) {
+                seenNames.add(key);
                 discovered.push(mcp);
               }
             }
           }
 
-          // Recurse into subdirectories
           await scanDirectory(fullPath, depth + 1);
         }
       }
     } catch (error) {
-      // Silently skip directories we can't access
-      console.debug(`[MCP Discovery] Skipping ${dirPath}:`, error);
+      console.debug(`[Plugin Discovery] Skipping ${dirPath}:`, error);
     }
   }
 
-  // Scan each folder
   for (const folder of foldersToScan) {
     if (existsSync(folder)) {
       scannedFolders.push(folder);
