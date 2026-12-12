@@ -262,9 +262,9 @@ describe('InputPanel mounted Enter submit', () => {
       expect(composer).toBeTruthy();
       expect(composer?.style.bottom).toBe('24px');
       expect(composer?.style.left).toBe('50%');
-      expect(composer?.style.transform).toBe('translate(-50%, 0)');
+      expect(composer?.style.transform).toBe('translate3d(-50%, 0, 0)');
       expect(composer?.style.borderRadius).toBe('999px');
-      expect(composer?.style.backdropFilter).toContain('blur(28px)');
+      expect(composer?.style.background).toContain('rgba(20, 20, 22, 0.94)');
       const dim = container.querySelector<HTMLElement>('[data-simple-overlay-dim="true"]');
       expect(dim).toBeTruthy();
       expect(dim?.style.inset).toBe('0px');

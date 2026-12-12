@@ -1,10 +1,11 @@
 import argparse
+import os
 import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from os import makedirs, replace
-from os.path import abspath, basename, dirname, exists, expanduser, join, splitext
+from os.path import abspath, basename, exists, expanduser, join, splitext
 from shutil import which
 import sys
 from typing import Sequence, cast
@@ -17,14 +18,13 @@ TWIPS_PER_INCH: int = 1440
 
 def ensure_system_tools() -> None:
     missing: list[str] = []
-    if which("soffice") is None and which("libreoffice") is None:
-        missing.append("LibreOffice")
-    if which("pdftoppm") is None:
-        missing.append("Poppler")
+    for tool in ("soffice", "pdftoppm"):
+        if which(tool) is None:
+            missing.append(tool)
     if missing:
         tools = ", ".join(missing)
         raise RuntimeError(
-            f"Missing required system tool(s): {tools}. Install a permissive office renderer and Poppler, then retry."
+            f"Missing required system tool(s): {tools}. Install LibreOffice and Poppler, then retry."
         )
 
 
@@ -68,68 +68,105 @@ def calc_dpi_via_ooxml_docx(input_path: str, max_w_px: int, max_h_px: int) -> in
 
 def calc_dpi_via_pdf(input_path: str, max_w_px: int, max_h_px: int) -> int:
     """Convert input to PDF and compute DPI from its page size."""
-    with tempfile.TemporaryDirectory(prefix="converter_pdf_") as convert_tmp_dir:
-        stem = splitext(basename(input_path))[0]
-        pdf_path = convert_to_pdf(input_path, convert_tmp_dir, stem)
-        if not (pdf_path and exists(pdf_path)):
-            raise RuntimeError("Failed to convert input to PDF for DPI computation.")
+    with tempfile.TemporaryDirectory(prefix="soffice_profile_") as user_profile:
+        with tempfile.TemporaryDirectory(prefix="soffice_convert_") as convert_tmp_dir:
+            stem = splitext(basename(input_path))[0]
+            pdf_path = convert_to_pdf(input_path, user_profile, convert_tmp_dir, stem)
+            if not (pdf_path and exists(pdf_path)):
+                raise RuntimeError("Failed to convert input to PDF for DPI computation.")
 
-        info = pdfinfo_from_path(pdf_path)
-        size_val = info.get("Page size")
-        if not size_val:
-            for k, v in info.items():
-                if isinstance(v, str) and "size" in k.lower() and "pts" in v:
-                    size_val = v
-                    break
-        if not isinstance(size_val, str):
-            raise RuntimeError("Failed to read PDF page size for DPI computation.")
+            info = pdfinfo_from_path(pdf_path)
+            size_val = info.get("Page size")
+            if not size_val:
+                for k, v in info.items():
+                    if isinstance(v, str) and "size" in k.lower() and "pts" in v:
+                        size_val = v
+                        break
+            if not isinstance(size_val, str):
+                raise RuntimeError("Failed to read PDF page size for DPI computation.")
 
-        m = re.search(r"(\d+)\s*x\s*(\d+)\s*pts", size_val)
-        if not m:
-            raise RuntimeError("Unrecognized PDF page size format.")
-        width_pts = int(m.group(1))
-        height_pts = int(m.group(2))
-        width_in = width_pts / 72.0
-        height_in = height_pts / 72.0
-        if width_in <= 0 or height_in <= 0:
-            raise RuntimeError("Invalid PDF page size values.")
-        return round(min(max_w_px / width_in, max_h_px / height_in))
+            m = re.search(r"(\d+)\s*x\s*(\d+)\s*pts", size_val)
+            if not m:
+                raise RuntimeError("Unrecognized PDF page size format.")
+            width_pts = int(m.group(1))
+            height_pts = int(m.group(2))
+            width_in = width_pts / 72.0
+            height_in = height_pts / 72.0
+            if width_in <= 0 or height_in <= 0:
+                raise RuntimeError("Invalid PDF page size values.")
+            return round(min(max_w_px / width_in, max_h_px / height_in))
 
 
-def run_office_renderer(input_path: str, output_path: str) -> None:
-    executable = which("soffice") or which("libreoffice")
-    if executable is None:
-        raise RuntimeError("LibreOffice is required to render DOCX files.")
-    cmd = [
-        executable,
-        "--headless",
-        "--convert-to",
-        "pdf",
-        "--outdir",
-        dirname(output_path),
-        input_path,
-    ]
-    result = subprocess.run(
+def run_cmd_no_check(cmd: list[str]) -> None:
+    subprocess.run(
         cmd,
         check=False,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=os.environ.copy(),
     )
-    if result.returncode != 0:
-        stderr = result.stderr.strip()
-        stdout = result.stdout.strip()
-        details = stderr or stdout or f"exit code {result.returncode}"
-        raise RuntimeError(f"Office renderer failed: {details}")
 
 
 def convert_to_pdf(
     doc_path: str,
+    user_profile: str,
     convert_tmp_dir: str,
     stem: str,
 ) -> str:
+    # Try direct DOC(X) -> PDF
+    cmd_pdf = [
+        "soffice",
+        "-env:UserInstallation=file://" + user_profile,
+        "--invisible",
+        "--headless",
+        "--norestore",
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        convert_tmp_dir,
+        doc_path,
+    ]
+    run_cmd_no_check(cmd_pdf)
+
     pdf_path = join(convert_tmp_dir, f"{stem}.pdf")
-    run_office_renderer(doc_path, pdf_path)
-    return pdf_path if exists(pdf_path) else ""
+    if exists(pdf_path):
+        return pdf_path
+
+    # Fallback: DOCX -> ODT, then ODT -> PDF
+    cmd_odt = [
+        "soffice",
+        "-env:UserInstallation=file://" + user_profile,
+        "--invisible",
+        "--headless",
+        "--norestore",
+        "--convert-to",
+        "odt",
+        "--outdir",
+        convert_tmp_dir,
+        doc_path,
+    ]
+    run_cmd_no_check(cmd_odt)
+
+    odt_path = join(convert_tmp_dir, f"{stem}.odt")
+
+    if exists(odt_path):
+        cmd_odt_pdf = [
+            "soffice",
+            "-env:UserInstallation=file://" + user_profile,
+            "--invisible",
+            "--headless",
+            "--norestore",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            convert_tmp_dir,
+            odt_path,
+        ]
+        run_cmd_no_check(cmd_odt_pdf)
+        if exists(pdf_path):
+            return pdf_path
+
+    return ""
 
 
 def rasterize(
@@ -145,30 +182,33 @@ def rasterize(
     doc_path = abspath(doc_path)
     stem = splitext(basename(doc_path))[0]
 
-    # Write conversion outputs into a temp directory to avoid any IO oddities.
-    with tempfile.TemporaryDirectory(prefix="converter_render_") as convert_tmp_dir:
-        pdf_path = convert_to_pdf(
-            doc_path,
-            convert_tmp_dir,
-            stem,
-        )
-
-        if not pdf_path or not exists(pdf_path):
-            raise RuntimeError(
-                "Failed to produce PDF for rasterization via the office renderer."
+    # Use a unique user profile to avoid LibreOffice profile lock when running concurrently
+    with tempfile.TemporaryDirectory(prefix="soffice_profile_") as user_profile:
+        # Write conversion outputs into a temp directory to avoid any IO oddities
+        with tempfile.TemporaryDirectory(prefix="soffice_convert_") as convert_tmp_dir:
+            pdf_path = convert_to_pdf(
+                doc_path,
+                user_profile,
+                convert_tmp_dir,
+                stem,
             )
-        paths_raw = cast(
-            list[str],
-            convert_from_path(
-                pdf_path,
-                dpi=dpi,
-                fmt="png",
-                thread_count=8,
-                output_folder=out_dir,
-                paths_only=True,
-                output_file="page",
-            ),
-        )
+
+            if not pdf_path or not exists(pdf_path):
+                raise RuntimeError(
+                    "Failed to produce PDF for rasterization (direct and ODT fallback)."
+                )
+            paths_raw = cast(
+                list[str],
+                convert_from_path(
+                    pdf_path,
+                    dpi=dpi,
+                    fmt="png",
+                    thread_count=8,
+                    output_folder=out_dir,
+                    paths_only=True,
+                    output_file="page",
+                ),
+            )
 
     # Rename convert_from_path's output format f'page{thread_id:04d}-{page_num:02d}.<ext>' to 'page-<num>.<ext>'
     pages: list[tuple[int, str]] = []

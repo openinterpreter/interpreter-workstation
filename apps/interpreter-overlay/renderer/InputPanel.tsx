@@ -56,7 +56,6 @@ const TEXT_SCALE_STYLES: Record<TextScale, { fontSize: number; lineHeight: numbe
 const MAX_INPUT_HEIGHT = 220;
 const MEDIUM_SCALE_ENTER_HEIGHT = 112;
 const COMPACT_SCALE_ENTER_HEIGHT = 144;
-const OVERLAY_CONTROL_SIZE_PX = 44;
 const ANCHORED_INPUT_PILL_MAX_WIDTH = 560;
 const ANCHORED_INPUT_PILL_MARGIN = 16;
 const ANCHORED_INPUT_PILL_HEIGHT_ESTIMATE = 52;
@@ -763,184 +762,6 @@ export function InputPanel({
 
   return (
     <>
-      <style>{`
-        .input-panel-field::placeholder {
-          color: rgba(255, 255, 255, 0.6);
-        }
-
-        .input-panel-placeholder {
-          position: absolute;
-          inset: 0;
-          display: flex;
-          align-items: center;
-          gap: 10px;
-          min-width: 0;
-          pointer-events: none;
-          color: rgba(255, 255, 255, 0.56);
-          font-size: 15px;
-          font-weight: 470;
-          letter-spacing: -0.01em;
-          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-        }
-
-        .input-panel-placeholder-text {
-          overflow: hidden;
-          text-overflow: ellipsis;
-        }
-
-        .input-panel-placeholder-keycap {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          height: 24px;
-          padding: 0 8px;
-          border-radius: 6px;
-          border: 1px solid rgba(255, 255, 255, 0.14);
-          background: rgba(255, 255, 255, 0.06);
-          color: rgba(255, 255, 255, 0.72);
-          font-size: 15px;
-          font-weight: 600;
-          letter-spacing: 0;
-          flex: 0 0 auto;
-          transform: translateY(4px);
-        }
-
-        .overlay-input-context-chip {
-          flex: 0 0 auto;
-          max-width: min(18rem, 28vw);
-          min-height: 0;
-          margin: 0 0 4px;
-          padding: 3px 7px 3px 6px;
-          border-radius: 6px;
-          border: 1px solid rgba(255, 255, 255, 0.22);
-          background: rgba(255, 255, 255, 0.14);
-          color: rgba(255, 255, 255, 0.92);
-          line-height: 1.15;
-          vertical-align: middle;
-          transform: translateY(-0.15em);
-          box-shadow: none;
-          backdrop-filter: none;
-          -webkit-backdrop-filter: none;
-        }
-
-        .overlay-input-context-chip:hover {
-          background: rgba(255, 255, 255, 0.18);
-          border-color: rgba(255, 255, 255, 0.28);
-          color: rgba(255, 255, 255, 0.96);
-        }
-
-        .overlay-input-context-chip-highlight {
-          animation: overlay-context-chip-highlight 620ms ease-out 1;
-        }
-
-        @keyframes overlay-context-chip-highlight {
-          0% {
-            opacity: 1;
-            border-color: rgba(255, 255, 255, 0.38);
-            background: rgba(255, 255, 255, 0.22);
-            box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.16);
-          }
-          45% {
-            border-color: rgba(255, 255, 255, 0.32);
-            background: rgba(255, 255, 255, 0.2);
-            box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.08);
-          }
-          100% {
-            opacity: 1;
-            border-color: rgba(255, 255, 255, 0.22);
-            background: rgba(255, 255, 255, 0.14);
-            box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
-          }
-        }
-
-        .overlay-input-context-chip .composer-attachment-chip__icon,
-        .overlay-input-context-chip .composer-attachment-chip__remove {
-          color: rgba(255, 255, 255, 0.78);
-        }
-
-        .overlay-input-context-chip-app-icon {
-          width: 16px;
-          height: 16px;
-          border-radius: 4px;
-          object-fit: cover;
-          filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.24));
-        }
-
-        .overlay-input-context-chip .composer-attachment-chip__label {
-          font-size: inherit;
-          font-weight: 500;
-          letter-spacing: 0;
-        }
-
-        .overlay-input-context-chip[data-overlay-context-chip-icon-only='true'] {
-          padding: 4px;
-          gap: 0;
-        }
-
-        .overlay-input-context-chip[data-overlay-context-chip-icon-only='true'] .composer-attachment-chip__label {
-          position: absolute;
-          width: 1px;
-          height: 1px;
-          overflow: hidden;
-          clip: rect(0 0 0 0);
-          white-space: nowrap;
-        }
-
-        .overlay-input-context-chip[data-overlay-context-chip-icon-only='true'] .overlay-input-context-chip-app-icon {
-          width: 22px;
-          height: 22px;
-          border-radius: 6px;
-        }
-
-        .overlay-input-context-chip[data-overlay-context-chip-icon-only='true'] .composer-attachment-chip__remove {
-          position: absolute;
-          top: -7px;
-          right: -7px;
-          width: 15px;
-          height: 15px;
-          margin-left: 0;
-          border-radius: 999px;
-        }
-
-        .overlay-input-context-chip .composer-attachment-chip__remove {
-          width: 20px;
-          height: 20px;
-          margin-left: 4px;
-          border-radius: 7px;
-          opacity: 1;
-          color: rgba(255, 255, 255, 0.96);
-          background: rgba(255, 255, 255, 0.16);
-          box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
-          cursor: pointer;
-        }
-
-        .overlay-input-context-chip .composer-attachment-chip__remove:hover {
-          background: rgba(255, 255, 255, 0.24);
-          color: #ffffff;
-        }
-
-        .overlay-primary-button {
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          width: ${OVERLAY_CONTROL_SIZE_PX}px;
-          height: ${OVERLAY_CONTROL_SIZE_PX}px;
-          flex: 0 0 ${OVERLAY_CONTROL_SIZE_PX}px;
-          padding: 0;
-          border-radius: 999px;
-          box-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
-          transition:
-            opacity 150ms ease,
-            transform 150ms ease,
-            background-color 150ms ease,
-            border-color 150ms ease,
-            color 150ms ease;
-        }
-
-      `}</style>
 
       <div
         style={{
@@ -1008,10 +829,8 @@ export function InputPanel({
           padding: '5px 7px 5px 18px',
           borderRadius: '999px',
           border: '1px solid rgba(255, 255, 255, 0.14)',
-          background: 'rgba(24, 24, 24, 0.86)',
+          background: 'rgba(20, 20, 22, 0.94)',
           boxShadow: '0 20px 64px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255,255,255,0.08)',
-          backdropFilter: 'blur(28px) saturate(1.2)',
-          WebkitBackdropFilter: 'blur(28px) saturate(1.2)',
           pointerEvents: selectionInteractionActive ? 'none' : 'auto',
           zIndex: 3,
           display: 'flex',
@@ -1019,9 +838,9 @@ export function InputPanel({
           gap: '12px',
           opacity: shown ? panelOpacity : 0,
           transform: anchoredPillPosition
-            ? (shown ? 'translateY(0)' : 'translateY(8px)')
-            : (shown ? 'translate(-50%, 0)' : 'translate(-50%, 10px)'),
-          transition: 'opacity 100ms ease-out, transform 100ms ease-out',
+            ? (shown ? 'translate3d(0, 0, 0)' : 'translate3d(0, 8px, 0)')
+            : (shown ? 'translate3d(-50%, 0, 0)' : 'translate3d(-50%, 10px, 0)'),
+          transition: 'opacity 100ms ease-out',
         }}
         onClick={(event) => event.stopPropagation()}
         onDragOver={handleNativeFileDragOver}

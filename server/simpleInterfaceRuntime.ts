@@ -317,9 +317,312 @@ export function Markdown({ children, className = '' }) {
   </div>;
 }
 
+export function WebClip({
+  chromeTabId,
+  url,
+  selector,
+  rect,
+  captureId: explicitCaptureId,
+  interactive = true,
+  aspectRatio,
+  width,
+  height,
+  maxWidth = 1280,
+  maxHeight = 960,
+  quality = 80,
+  showControls = true,
+  className = '',
+  style,
+  onStatusChange,
+  onError,
+  ...props
+} = {}) {
+  const [status, setStatus] = React.useState('connecting');
+  const [errorMessage, setErrorMessage] = React.useState(null);
+  const [clipMeta, setClipMeta] = React.useState(null);
+  const [measuredAspect, setMeasuredAspect] = React.useState(aspectRatio || '16 / 10');
+  const [reconnectTick, setReconnectTick] = React.useState(0);
+  const canvasRef = React.useRef(null);
+  const videoRef = React.useRef(null);
+  const clipIdRef = React.useRef(null);
+  const metricsRef = React.useRef({
+    rect: rect || null,
+    viewport: { width: 1280, height: 800 },
+  });
+  const pendingFrameRef = React.useRef(null);
+  const decodingRef = React.useRef(false);
+  const rectKey = rect ? [rect.x, rect.y, rect.width, rect.height].join(',') : '';
+
+  const updateStatus = React.useCallback((nextStatus, nextError = null) => {
+    setStatus(nextStatus);
+    setErrorMessage(nextError);
+    onStatusChange?.(nextStatus);
+    if (nextError) onError?.(new Error(nextError));
+  }, [onStatusChange, onError]);
+
+  const drawFrame = React.useCallback((frame) => {
+    if (!frame?.dataUrl) return;
+    if (decodingRef.current) {
+      pendingFrameRef.current = frame;
+      return;
+    }
+    decodingRef.current = true;
+    const renderNext = (nextFrame) => {
+      const img = new window.Image();
+      img.onload = () => {
+        const canvas = canvasRef.current;
+        if (canvas && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          const activeRect = nextFrame.rect ?? metricsRef.current.rect;
+          const activeViewport = nextFrame.viewport ?? metricsRef.current.viewport;
+          const vw = Math.max(1, Number(activeViewport?.width || img.naturalWidth));
+          const vh = Math.max(1, Number(activeViewport?.height || img.naturalHeight));
+          const scaleX = img.naturalWidth / vw;
+          const scaleY = img.naturalHeight / vh;
+          const sx = activeRect ? Math.max(0, Math.round(activeRect.x * scaleX)) : 0;
+          const sy = activeRect ? Math.max(0, Math.round(activeRect.y * scaleY)) : 0;
+          const sw = activeRect
+            ? Math.max(1, Math.min(img.naturalWidth - sx, Math.round(activeRect.width * scaleX)))
+            : img.naturalWidth;
+          const sh = activeRect
+            ? Math.max(1, Math.min(img.naturalHeight - sy, Math.round(activeRect.height * scaleY)))
+            : img.naturalHeight;
+          if (canvas.width !== sw || canvas.height !== sh) {
+            canvas.width = sw;
+            canvas.height = sh;
+          }
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+          }
+          if (!aspectRatio && sw > 0 && sh > 0) {
+            const cssW = Math.max(1, Math.round(activeRect?.width || vw));
+            const cssH = Math.max(1, Math.round(activeRect?.height || vh));
+            setMeasuredAspect(cssW + ' / ' + cssH);
+          }
+        }
+        decodingRef.current = false;
+        const queued = pendingFrameRef.current;
+        if (queued) {
+          pendingFrameRef.current = null;
+          decodingRef.current = true;
+          renderNext(queued);
+        }
+      };
+      img.onerror = () => {
+        decodingRef.current = false;
+        const queued = pendingFrameRef.current;
+        if (queued) {
+          pendingFrameRef.current = null;
+          decodingRef.current = true;
+          renderNext(queued);
+        }
+      };
+      img.src = nextFrame.dataUrl;
+    };
+    renderNext(frame);
+  }, [aspectRatio]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    let unsubscribe = null;
+    let webrtcHandle = null;
+    clipIdRef.current = null;
+    updateStatus('connecting', null);
+
+    const start = async () => {
+      try {
+        const api = bridge().browser;
+        if (explicitCaptureId) {
+          if (!api?.captures) throw new Error('Tab capture bridge is unavailable.');
+          const videoEl = videoRef.current;
+          if (!videoEl) return;
+          webrtcHandle = await api.captures.connect(videoEl, explicitCaptureId);
+          if (cancelled) {
+            await webrtcHandle.stop?.().catch(() => {});
+            return;
+          }
+          setClipMeta({ clipId: explicitCaptureId, transport: 'webrtc', url, title: 'Shared Chrome Tab' });
+          updateStatus('live', null);
+          return;
+        }
+
+        if (!api?.webclips) throw new Error('WebClip bridge is unavailable.');
+        const clip = await api.webclips.start({
+          ...(chromeTabId !== undefined ? { chromeTabId } : {}),
+          ...(url ? { url } : {}),
+          ...(selector ? { selector } : {}),
+          ...(rect ? { rect } : {}),
+          quality,
+          maxWidth,
+          maxHeight,
+        });
+        if (cancelled) {
+          void api.webclips.stop(clip.clipId).catch(() => {});
+          return;
+        }
+        clipIdRef.current = clip.clipId;
+        metricsRef.current = {
+          rect: clip.rect ?? rect ?? null,
+          viewport: clip.viewport ?? { width: 1280, height: 800 },
+        };
+        setClipMeta(clip);
+        if (!aspectRatio && (clip.rect || clip.viewport)) {
+          const w = Math.max(1, Math.round(clip.rect?.width || clip.viewport?.width || 16));
+          const h = Math.max(1, Math.round(clip.rect?.height || clip.viewport?.height || 10));
+          setMeasuredAspect(w + ' / ' + h);
+        }
+
+        if (clip.transport === 'webrtc' && clip.captureId && videoRef.current && api.captures) {
+          webrtcHandle = await api.captures.connect(videoRef.current, clip.captureId);
+          if (cancelled) {
+            await webrtcHandle.stop?.().catch(() => {});
+            return;
+          }
+          updateStatus('live', null);
+          return;
+        }
+
+        if (clip.latestFrame) {
+          drawFrame(clip.latestFrame);
+          updateStatus('live', null);
+        }
+
+        unsubscribe = api.webclips.subscribe(clip.clipId, (event) => {
+          if (cancelled || !event) return;
+          if (event.type === 'init' && event.clip) {
+            metricsRef.current = {
+              rect: event.clip.rect ?? metricsRef.current.rect,
+              viewport: event.clip.viewport ?? metricsRef.current.viewport,
+            };
+            if (event.clip.latestFrame) {
+              drawFrame(event.clip.latestFrame);
+              updateStatus('live', null);
+            }
+          } else if (event.type === 'frame') {
+            metricsRef.current = {
+              rect: event.rect ?? metricsRef.current.rect,
+              viewport: event.viewport ?? metricsRef.current.viewport,
+            };
+            drawFrame(event);
+            updateStatus('live', null);
+          } else if (event.type === 'rect') {
+            metricsRef.current = {
+              rect: event.rect ?? metricsRef.current.rect,
+              viewport: event.viewport ?? metricsRef.current.viewport,
+            };
+          } else if (event.type === 'stopped') {
+            updateStatus('stopped', event.reason || null);
+          }
+        });
+      } catch (err) {
+        if (!cancelled) {
+          updateStatus('error', err instanceof Error ? err.message : String(err));
+        }
+      }
+    };
+
+    void start();
+    return () => {
+      cancelled = true;
+      try { unsubscribe?.(); } catch {}
+      try { webrtcHandle?.stop?.(); } catch {}
+      const activeClipId = clipIdRef.current;
+      clipIdRef.current = null;
+      if (activeClipId) {
+        void bridge().browser?.webclips?.stop?.(activeClipId).catch(() => {});
+      }
+    };
+  }, [chromeTabId, url, selector, rectKey, explicitCaptureId, maxWidth, maxHeight, quality, reconnectTick, aspectRatio, drawFrame, updateStatus]);
+
+  const mapPointerToClipCss = React.useCallback((event) => {
+    const surface = canvasRef.current;
+    if (!surface) return null;
+    const bounds = surface.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return null;
+    const activeRect = metricsRef.current.rect;
+    const activeViewport = metricsRef.current.viewport;
+    const cssWidth = activeRect?.width || activeViewport?.width || bounds.width;
+    const cssHeight = activeRect?.height || activeViewport?.height || bounds.height;
+    const relX = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+    const relY = Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height));
+    return {
+      x: Math.round(relX * cssWidth),
+      y: Math.round(relY * cssHeight),
+    };
+  }, []);
+
+  const handleSurfaceClick = React.useCallback((event) => {
+    if (!interactive || !clipIdRef.current) return;
+    const point = mapPointerToClipCss(event);
+    if (!point) return;
+    void bridge().browser?.webclips?.input?.(clipIdRef.current, {
+      type: 'click',
+      x: point.x,
+      y: point.y,
+      button: 'left',
+    }).catch(() => {});
+  }, [interactive, mapPointerToClipCss]);
+
+  const handleSurfaceWheel = React.useCallback((event) => {
+    if (!interactive || !clipIdRef.current) return;
+    const point = mapPointerToClipCss(event);
+    if (!point) return;
+    void bridge().browser?.webclips?.input?.(clipIdRef.current, {
+      type: 'wheel',
+      x: point.x,
+      y: point.y,
+      deltaX: Math.round(event.deltaX),
+      deltaY: Math.round(event.deltaY),
+    }).catch(() => {});
+  }, [interactive, mapPointerToClipCss]);
+
+  const useWebRtc = Boolean(explicitCaptureId || clipMeta?.transport === 'webrtc');
+  const stageStyle = {
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    ...(aspectRatio || measuredAspect ? { aspectRatio: aspectRatio || measuredAspect } : {}),
+    ...style,
+  };
+
+  return <div className={classes('io-webclip', className)} data-webclip-status={status} {...props}>
+    {showControls && (
+      <div className="io-webclip-bar">
+        <span className="io-webclip-meta">
+          <span className={classes('io-webclip-dot', status === 'live' && 'io-webclip-dot-live')} />
+          <span>{clipMeta?.title || url || selector || 'Live Chrome Region'}</span>
+        </span>
+        <button
+          type="button"
+          className="io-webclip-action"
+          onClick={() => setReconnectTick((value) => value + 1)}
+        >
+          Refresh
+        </button>
+      </div>
+    )}
+    <div className="io-webclip-stage" style={stageStyle}>
+      {useWebRtc ? (
+        <video ref={videoRef} className="io-webclip-media" autoPlay muted playsInline />
+      ) : (
+        <canvas
+          ref={canvasRef}
+          className={classes('io-webclip-media', interactive && 'io-webclip-interactive')}
+          onClick={handleSurfaceClick}
+          onWheel={handleSurfaceWheel}
+        />
+      )}
+      {status !== 'live' && (
+        <div className="io-webclip-overlay">
+          <span>{errorMessage || (status === 'connecting' ? 'Connecting to Chrome…' : 'Clip disconnected')}</span>
+        </div>
+      )}
+    </div>
+  </div>;
+}
+
 export const componentCatalog = Object.freeze({
   layout: ['Page', 'Stack', 'Row', 'Grid', 'Section', 'Card', 'DropZone'],
-  content: ['Heading', 'Text', 'Badge', 'Markdown', 'Image', 'ImageGrid', 'FileViewer', 'FolderViewer', 'Research'],
+  content: ['Heading', 'Text', 'Badge', 'Markdown', 'Image', 'ImageGrid', 'FileViewer', 'FolderViewer', 'WebClip', 'Research'],
   controls: ['Button', 'TextInput'],
   state: ['usePersistentState', 'readState', 'writeState'],
   actions: ['sendMessage', 'runAgent', 'useAgentRun', 'useFilesDropped', 'revealInFolder'],
@@ -436,5 +739,16 @@ button, input, textarea, select { font: inherit; }
 .io-research > .io-row { justify-content: space-between; align-items: flex-start; }
 .io-research-stream { max-height: 170px; overflow: auto; margin-block: 14px; border-left: 1px solid var(--io-line); padding-left: 12px; }
 .io-text-shimmer { display: inline-block; color: transparent; background-image: linear-gradient(90deg, transparent calc(50% - var(--io-shimmer-spread)), currentColor, transparent calc(50% + var(--io-shimmer-spread))), linear-gradient(var(--io-ink-tertiary), var(--io-ink-tertiary)); background-size: 250% 100%, auto; background-clip: text; background-repeat: no-repeat; }
+.io-webclip { overflow: hidden; border: .5px solid var(--io-line); border-radius: var(--io-radius); background: var(--io-inset); }
+.io-webclip-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: .5px solid var(--io-line); font-size: 12px; color: var(--io-ink-secondary); }
+.io-webclip-meta { display: inline-flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.io-webclip-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--io-ink-tertiary); flex: none; }
+.io-webclip-dot-live { background: #10b981; }
+.io-webclip-action { border: .5px solid var(--io-line); border-radius: 8px; padding: 3px 9px; background: transparent; color: var(--io-ink-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.io-webclip-action:hover { color: var(--io-ink); background: color-mix(in srgb, var(--io-ink) 6%, transparent); }
+.io-webclip-stage { position: relative; width: 100%; overflow: hidden; background: var(--io-canvas); }
+.io-webclip-media { display: block; width: 100%; height: 100%; object-fit: contain; }
+.io-webclip-interactive { cursor: pointer; }
+.io-webclip-overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; color: var(--io-ink-tertiary); font-size: 12px; text-align: center; background: color-mix(in srgb, var(--io-canvas) 82%, transparent); }
 @media (prefers-reduced-motion: reduce) { .io-button { transition: none; } }
 `;

@@ -2,9 +2,14 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   buildOverlayBrowserSelectionElements,
+  computeBrowserViewportRegionBounds,
   mergeBrowserSelectionIntoTargetContextItems,
+  selectActiveBrowserTabForOverlayTarget,
 } from './browser-selection-elements';
-import type { BrowserControlPageElementInventory } from '../../../shared/types/browserControl';
+import type {
+  BrowserControlPageElementInventory,
+  BrowserControlStatus,
+} from '../../../shared/types/browserControl';
 import type { OverlayContextItem } from '../shared/ipc';
 import { buildOverlayTargetIdentity, buildCurrentSelectionContext } from '../shared/target-identity';
 
@@ -265,6 +270,94 @@ describe('browser selection elements', () => {
           browser: selectableElements[0].browser,
         }],
       },
+    });
+  });
+
+  test('selects Chrome tab matching OS window bounds across multiple Chrome windows', () => {
+    const status = {
+      connections: [{
+        profileId: 'profile-1',
+        stableKey: 'ext-key-1',
+        activeTab: {
+          tabRef: 'ext-key-1:chrome-tab:101',
+          chromeTabId: 101,
+          targetId: 't-101',
+          controlState: 'controlled',
+          windowId: 1,
+          url: 'https://mail.example',
+          title: 'Inbox',
+          active: true,
+        },
+        focusedWindow: {
+          windowId: 1,
+          focused: true,
+          bounds: { left: 0, top: 0, width: 800, height: 700 },
+          tabs: [{
+            tabRef: 'ext-key-1:chrome-tab:101',
+            chromeTabId: 101,
+            targetId: 't-101',
+            controlState: 'controlled',
+            windowId: 1,
+            url: 'https://mail.example',
+            title: 'Inbox',
+            active: true,
+          }],
+        },
+        browserWindows: [{
+          windowId: 1,
+          focused: true,
+          bounds: { left: 0, top: 0, width: 800, height: 700 },
+          tabs: [{
+            tabRef: 'ext-key-1:chrome-tab:101',
+            chromeTabId: 101,
+            targetId: 't-101',
+            controlState: 'controlled',
+            windowId: 1,
+            url: 'https://mail.example',
+            title: 'Inbox',
+            active: true,
+          }],
+        }, {
+          windowId: 2,
+          focused: false,
+          bounds: { left: 900, top: 100, width: 900, height: 760 },
+          tabs: [{
+            tabRef: 'ext-key-1:chrome-tab:202',
+            chromeTabId: 202,
+            targetId: 't-202',
+            controlState: 'controlled',
+            windowId: 2,
+            url: 'http://127.0.0.1:18492/form',
+            title: 'Expense Claim',
+            active: true,
+          }],
+        }],
+      }],
+    } as unknown as BrowserControlStatus;
+
+    const selected = selectActiveBrowserTabForOverlayTarget(status, {
+      ownerName: 'Google Chrome',
+      title: 'Expense Claim - Google Chrome',
+      bounds: { x: 902, y: 98, width: 900, height: 760 },
+    });
+
+    expect(selected).toMatchObject({
+      tabRef: 'ext-key-1:chrome-tab:202',
+      chromeTabId: 202,
+      windowId: 2,
+      extensionStableKey: 'ext-key-1',
+    });
+  });
+
+  test('computes Chrome viewport CSS region bounds from OS DIP selection', () => {
+    expect(computeBrowserViewportRegionBounds(
+      { x: 180, y: 220, width: 420, height: 240 },
+      { x: 100, y: 180, width: 1000, height: 700 },
+    )).toEqual({
+      x: 80,
+      y: 40,
+      width: 420,
+      height: 240,
     });
   });
 });

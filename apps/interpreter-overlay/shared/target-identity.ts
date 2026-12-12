@@ -24,6 +24,11 @@ export interface OverlayTargetBrowserIdentity {
   url: string | null;
   title: string | null;
   documentRevision: string | number | null;
+  tabRef?: string | null;
+  extensionStableKey?: string | null;
+  targetId?: string | null;
+  controlState?: 'observable' | 'controllable' | null;
+  viewportRegionBounds?: Bounds | null;
 }
 
 export interface OverlayTargetDocumentIdentity {

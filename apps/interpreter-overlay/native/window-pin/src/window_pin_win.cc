@@ -143,21 +143,44 @@ Napi::Value PinAbove(const Napi::CallbackInfo &info) {
   LONG_PTR ex = GetWindowLongPtrW(ours, GWL_EXSTYLE);
   if (ex & WS_EX_TOPMOST) {
     SetWindowPos(ours, HWND_NOTOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
   }
 
-  // Drop to bottom, then re-insert above the target. Skip our own/system UI
-  // windows as insertion points so they cannot sit between the target and
-  // overlay.
-  SetWindowPos(ours, HWND_BOTTOM, 0, 0, 0, 0,
-               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  // Fast path: if the next visible non-ignored window below ours is already the
+  // target, our z-order is already correct — do NOT drop to HWND_BOTTOM or
+  // issue redundant SetWindowPos mutations (which cause 60Hz DWM blinking).
+  HWND below = GetWindow(ours, GW_HWNDNEXT);
+  while (below && (!IsWindowVisible(below) || IsIgnoredWindow(below))) {
+    below = GetWindow(below, GW_HWNDNEXT);
+  }
+  if (below == target) {
+    return Napi::Boolean::New(env, true);
+  }
+
+  // Only drop to HWND_BOTTOM first if ours is currently sitting above another
+  // non-ignored window above target, because Win32 SetWindowPos silently no-ops
+  // downward moves into an insertAfter handle above ours.
+  bool oursAboveTarget = false;
+  HWND walk = GetWindow(target, GW_HWNDPREV);
+  while (walk) {
+    if (walk == ours) {
+      oursAboveTarget = true;
+      break;
+    }
+    walk = GetWindow(walk, GW_HWNDPREV);
+  }
+  if (oursAboveTarget) {
+    SetWindowPos(ours, HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING);
+  }
+
   HWND insertAfter = GetWindow(target, GW_HWNDPREV);
   while (insertAfter && IsIgnoredWindow(insertAfter)) {
     insertAfter = GetWindow(insertAfter, GW_HWNDPREV);
   }
   if (!insertAfter) insertAfter = HWND_TOP;
   BOOL ok = SetWindowPos(ours, insertAfter, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING);
   return Napi::Boolean::New(env, ok ? true : false);
 }
 
