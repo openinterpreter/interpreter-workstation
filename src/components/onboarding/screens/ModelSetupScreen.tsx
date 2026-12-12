@@ -8,7 +8,7 @@
  * - Users can un-add detected providers, add API keys inline, or add a custom endpoint
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, ChevronUp, Key, Loader2, Plus } from 'lucide-react';
 
@@ -64,7 +64,8 @@ import { Button } from '../../ui/button';
 import { Input } from '../../ui/input';
 import { OnboardingModal } from '../components/OnboardingModal';
 import { OnboardingHeading, OnboardingScreenShell } from '../components/OnboardingScreenShell';
-import { useOnboarding } from '../OnboardingContext';
+import { useOAuthPollTimers, useRunOnDeps } from '../../../hooks/useOnboardingModelSetup';
+import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
 import {
   buildLocalPackReviewPlan,
   resolvePersistedLocalProfiles,
@@ -362,8 +363,6 @@ interface ModelSetupScreenProps {
 
 export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   const { t } = useTranslation();
-  const { currentStep, setFooterConfig } = useOnboarding();
-  const stepRef = useRef(currentStep);
   const { user } = useAuth();
   const capabilities = getHostCapabilities().modelSetup;
 
@@ -404,21 +403,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   const [browserSelectedModelId, setBrowserSelectedModelId] = useState<string>('');
   const [browserDownloadProgress, setBrowserDownloadProgress] = useState<string | null>(null);
 
-  const oauthPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const oauthTimeoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const clearOAuthTimers = useCallback(() => {
-    if (oauthPollTimerRef.current) {
-      clearInterval(oauthPollTimerRef.current);
-      oauthPollTimerRef.current = null;
-    }
-    if (oauthTimeoutTimerRef.current) {
-      clearTimeout(oauthTimeoutTimerRef.current);
-      oauthTimeoutTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => clearOAuthTimers, [clearOAuthTimers]);
+  const { pollRef: oauthPollTimerRef, timeoutRef: oauthTimeoutTimerRef, clearTimers: clearOAuthTimers } = useOAuthPollTimers();
 
   const fetchProviderModels = useCallback(async (oixProviderId: string): Promise<SupportedOpenAIOAuthModel[]> => {
     try {
@@ -440,7 +425,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
     return [];
   }, []);
 
-  useEffect(() => {
+  useRunOnDeps(() => {
     let active = true;
 
     async function loadSetup() {
@@ -931,22 +916,12 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
     t,
   ]);
 
-  const handleContinueRef = useRef(handleContinue);
-  handleContinueRef.current = handleContinue;
-  const continueLabel = t('onboarding.nav.continue', 'Continue');
-  const continueDisabled = saving || loadingInitial;
-
-  useEffect(() => {
-    setFooterConfig({
-      step: stepRef.current,
-      continueLabel,
-      continueLoading: saving,
-      continueDisabled,
-      continueAction: () => {
-        void handleContinueRef.current();
-      },
-    });
-  }, [continueDisabled, continueLabel, saving, setFooterConfig]);
+  useOnboardingFooter({
+    continueLabel: t('onboarding.nav.continue', 'Continue'),
+    continueLoading: saving,
+    continueDisabled: saving || loadingInitial,
+    onContinue: handleContinue,
+  });
 
   const formatModelSummary = useCallback((models: SupportedOpenAIOAuthModel[] | undefined) => {
     if (!models || models.length === 0) return '';

@@ -1,180 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Loader2, Plug, Sparkles } from 'lucide-react';
 
-import type { DiscoveredMcp, DiscoveredPluginSource, DiscoveredSkill } from '../../../../shared/types/mcpDiscovery';
-import { addToolServer } from '../../../api';
-import { mcpDiscovery, servers as serversIpc, skills as skillsIpc } from '../../../ipc';
+import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
+import { usePluginsOnboarding } from '../../../hooks/usePluginsOnboarding';
 import { cn } from '../../../lib/utils';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
-import { useOnboarding } from '../OnboardingContext';
 
 interface PluginsOnboardingScreenProps {
   onNext: () => void;
 }
 
-const SOURCE_LABELS: Record<DiscoveredPluginSource, string> = {
-  'claude-desktop': 'Claude Desktop',
-  'claude-code': 'Claude Code',
-  codex: 'Codex',
-  cursor: 'Cursor',
-};
-
-interface PluginSelectableItem {
-  key: string;
-  name: string;
-  sourceLabel: string;
-  itemKind: 'connector' | 'skill' | 'plugin';
-  description: string;
-  alreadyInstalled: boolean;
-  mcp?: DiscoveredMcp;
-  skill?: DiscoveredSkill;
-}
-
 export function PluginsOnboardingScreen({ onNext }: PluginsOnboardingScreenProps) {
   const { t } = useTranslation();
-  const { currentStep, setFooterConfig } = useOnboarding();
-  const stepRef = useRef(currentStep);
+  const {
+    loading,
+    importing,
+    error,
+    items,
+    selectedKeys,
+    selectedItems,
+    toggleItem,
+    importAndContinue,
+  } = usePluginsOnboarding(onNext);
 
-  const [loading, setLoading] = useState(true);
-  const [importing, setImporting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [items, setItems] = useState<PluginSelectableItem[]>([]);
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    let active = true;
-    async function loadDiscoveredPlugins() {
-      setLoading(true);
-      setError(null);
-      try {
-        const [discovery, existingServersResp, existingSkillsResp] = await Promise.all([
-          mcpDiscovery.discover(),
-          serversIpc.list().catch(() => ({ servers: [] })),
-          typeof skillsIpc?.list === 'function'
-            ? skillsIpc.list().catch(() => ({ skills: [] }))
-            : Promise.resolve({ skills: [] }),
-        ]);
-        if (!active) return;
-
-        const existingServerNames = new Set(
-          (existingServersResp?.servers ?? [])
-            .map((s: { name?: string }) => s.name?.trim().toLowerCase())
-            .filter((name: string | undefined): name is string => Boolean(name)),
-        );
-        const existingSkillNames = new Set(
-          (existingSkillsResp?.skills ?? [])
-            .map((s: { name?: string }) => s.name?.trim().toLowerCase())
-            .filter((name: string | undefined): name is string => Boolean(name)),
-        );
-
-        const nextItems: PluginSelectableItem[] = [];
-        for (const mcp of discovery.discovered ?? []) {
-          const alreadyInstalled = existingServerNames.has(mcp.name.trim().toLowerCase());
-          const transportSummary =
-            mcp.transport === 'stdio'
-              ? [mcp.command, ...(mcp.args ?? [])].filter(Boolean).join(' ')
-              : mcp.url || mcp.transport;
-          nextItems.push({
-            key: `mcp:${mcp.id}`,
-            name: mcp.name,
-            sourceLabel: SOURCE_LABELS[mcp.source] || mcp.source,
-            itemKind: 'connector',
-            description: transportSummary || `${mcp.transport.toUpperCase()} MCP server`,
-            alreadyInstalled,
-            mcp,
-          });
-        }
-
-        for (const skill of discovery.discoveredSkills ?? []) {
-          const alreadyInstalled = existingSkillNames.has(skill.name.trim().toLowerCase());
-          nextItems.push({
-            key: `skill:${skill.id}`,
-            name: skill.name,
-            sourceLabel: SOURCE_LABELS[skill.source] || skill.source,
-            itemKind: skill.kind === 'plugin' ? 'plugin' : 'skill',
-            description: skill.description || `Imported from ${SOURCE_LABELS[skill.source] || skill.source}`,
-            alreadyInstalled,
-            skill,
-          });
-        }
-
-        setItems(nextItems);
-        setSelectedKeys(
-          new Set(nextItems.filter((item) => !item.alreadyInstalled).map((item) => item.key)),
-        );
-      } catch (err) {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to scan local Claude and Codex plugins.');
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-    void loadDiscoveredPlugins();
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const toggleItem = useCallback((key: string) => {
-    setSelectedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
-      return next;
-    });
-  }, []);
-
-  const selectedItems = useMemo(
-    () => items.filter((item) => selectedKeys.has(item.key) && !item.alreadyInstalled),
-    [items, selectedKeys],
-  );
-
-  const handleImportAndContinue = useCallback(async () => {
-    if (selectedItems.length === 0) {
-      onNext();
-      return;
-    }
-
-    setImporting(true);
-    setError(null);
-    try {
-      for (const item of selectedItems) {
-        if (item.mcp) {
-          const mcp = item.mcp;
-          await addToolServer({
-            name: mcp.name,
-            transport: mcp.transport,
-            enabled: true,
-            ...(mcp.transport === 'stdio'
-              ? {
-                  command: mcp.command,
-                  args: mcp.args ?? [],
-                  env: mcp.env ?? {},
-                }
-              : {
-                  url: mcp.url,
-                  headers: mcp.headers ?? {},
-                  ...(mcp.oauthResource ? { oauthResource: mcp.oauthResource } : {}),
-                }),
-          });
-        } else if (item.skill && item.skill.kind === 'skill' && typeof mcpDiscovery.importSkill === 'function') {
-          await mcpDiscovery.importSkill(item.skill.path, item.skill.name);
-        }
-      }
-      onNext();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to import one or more plugins.');
-    } finally {
-      setImporting(false);
-    }
-  }, [onNext, selectedItems]);
-
-  const handleImportRef = useRef(handleImportAndContinue);
-  handleImportRef.current = handleImportAndContinue;
   const count = selectedItems.length;
   const continueLabel = count > 0
     ? t('onboarding.plugins.importAndContinue', {
@@ -183,17 +31,12 @@ export function PluginsOnboardingScreen({ onNext }: PluginsOnboardingScreenProps
       })
     : t('onboarding.nav.continue', 'Continue');
 
-  useEffect(() => {
-    setFooterConfig({
-      step: stepRef.current,
-      continueLabel,
-      continueLoading: importing,
-      continueDisabled: importing,
-      continueAction: () => {
-        void handleImportRef.current();
-      },
-    });
-  }, [continueLabel, importing, setFooterConfig]);
+  useOnboardingFooter({
+    continueLabel,
+    continueLoading: importing,
+    continueDisabled: importing,
+    onContinue: importAndContinue,
+  });
 
   return (
     <OnboardingScreenShell size="medium" align="top">
@@ -301,9 +144,7 @@ export function PluginsOnboardingScreen({ onNext }: PluginsOnboardingScreenProps
           </OnboardingSection>
         )}
 
-        {error ? (
-          <p className="text-center text-ui-xs text-destructive">{error}</p>
-        ) : null}
+        {error ? <p className="text-center text-ui-xs text-destructive">{error}</p> : null}
       </div>
     </OnboardingScreenShell>
   );

@@ -1,19 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ExternalLink, RefreshCw } from 'lucide-react';
 
 import {
-  DEFAULT_BROWSER_ACCESS_POLICY,
-  type BrowserAccessPolicy,
-} from '../../../../shared/browserAccessPolicy';
-import type { BrowserControlProfile, BrowserControlStatus } from '../../../../shared/types/browserControl';
-import { browserControl, openExternal } from '../../../ipc';
+  isChromeProfileBlocked,
+  useChromeExtensionOnboarding,
+} from '../../../hooks/useChromeExtensionOnboarding';
+import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
+import { openExternal } from '../../../ipc';
 import { cn } from '../../../lib/utils';
 import { ChromeIcon } from '../../icons/BrandIcons';
 import { Button } from '../../ui/button';
 import { Switch } from '../../ui/switch';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
-import { useOnboarding } from '../OnboardingContext';
 
 const CHROME_EXTENSION_URL =
   'https://chromewebstore.google.com/detail/interpreter-chrome-extens/bboaaphdpllilofamfpommlbafpellnb';
@@ -22,112 +20,24 @@ interface ChromeExtensionScreenProps {
   onNext: () => void;
 }
 
-function isProfileBlocked(policy: BrowserAccessPolicy, profileId: string): boolean {
-  const entry = policy.profilePolicies.find((p) => p.profileId === profileId);
-  if (!entry) return false;
-  return (
-    entry.permissions.read.mode === 'deny' &&
-    entry.permissions.write.mode === 'deny' &&
-    entry.permissions.action.mode === 'deny'
-  );
-}
-
 export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
   const { t } = useTranslation();
-  const { currentStep, setFooterConfig } = useOnboarding();
-  const stepRef = useRef(currentStep);
+  const {
+    status,
+    policy,
+    checking,
+    savingProfile,
+    error,
+    loadStatus,
+    toggleProfileAllowed,
+  } = useChromeExtensionOnboarding(
+    t('onboarding.toolAddons.browserExtensionPolicySaveFailed', "Couldn't save browser profile selection."),
+  );
 
-  const [status, setStatus] = useState<BrowserControlStatus | null>(null);
-  const [policy, setPolicy] = useState<BrowserAccessPolicy>(DEFAULT_BROWSER_ACCESS_POLICY);
-  const [checking, setChecking] = useState(false);
-  const [savingProfile, setSavingProfile] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadStatus = useCallback(async () => {
-    setChecking(true);
-    setError(null);
-    try {
-      const [nextStatus, policyResp] = await Promise.all([
-        browserControl.getStatus(),
-        typeof browserControl.getPolicy === 'function'
-          ? browserControl.getPolicy().catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      setStatus(nextStatus);
-      if (policyResp?.policy) {
-        setPolicy(policyResp.policy);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to check Chrome extension status.');
-    } finally {
-      setChecking(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadStatus();
-    if (typeof browserControl.onChanged !== 'function') return;
-    const unsubscribe = browserControl.onChanged((event) => {
-      if (event?.policy) {
-        setPolicy(event.policy);
-      }
-      if (event?.reason === 'status') {
-        void loadStatus();
-      }
-    });
-    return () => {
-      unsubscribe?.();
-    };
-  }, [loadStatus]);
-
-  const onNextRef = useRef(onNext);
-  onNextRef.current = onNext;
-  const continueLabel = t('onboarding.nav.continue', 'Continue');
-
-  useEffect(() => {
-    setFooterConfig({
-      step: stepRef.current,
-      continueLabel,
-      continueAction: () => onNextRef.current(),
-    });
-  }, [continueLabel, setFooterConfig]);
-
-  const toggleProfileAllowed = useCallback(async (profile: BrowserControlProfile, nextAllowed: boolean) => {
-    const profileId = profile.policyProfileId || profile.profileId;
-    if (!profileId) return;
-
-    setSavingProfile(true);
-    setError(null);
-    try {
-      const remaining = policy.profilePolicies.filter((p) => p.profileId !== profileId);
-      const nextPolicy: BrowserAccessPolicy = {
-        ...policy,
-        profilePolicies: nextAllowed
-          ? remaining
-          : [
-              ...remaining,
-              {
-                profileId,
-                permissions: {
-                  read: { mode: 'deny', allowedPatterns: [] },
-                  write: { mode: 'deny', allowedPatterns: [] },
-                  action: { mode: 'deny', allowedPatterns: [] },
-                },
-              },
-            ],
-      };
-      const result = await browserControl.setPolicy(nextPolicy);
-      setPolicy(result?.policy ?? nextPolicy);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : t('onboarding.toolAddons.browserExtensionPolicySaveFailed', "Couldn't save browser profile selection."),
-      );
-    } finally {
-      setSavingProfile(false);
-    }
-  }, [policy, t]);
+  useOnboardingFooter({
+    continueLabel: t('onboarding.nav.continue', 'Continue'),
+    onContinue: onNext,
+  });
 
   const profiles = status?.profiles ?? [];
   const connectedProfiles = profiles.filter((profile) => profile.connectionState === 'connected');
@@ -203,7 +113,7 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
               <div className="divide-y divide-[var(--oa-border)] border-t border-[var(--oa-border)] pt-2">
                 {visibleProfiles.map((profile) => {
                   const key = profile.policyProfileId || profile.profileId || profile.profileName;
-                  const allowed = !isProfileBlocked(policy, key);
+                  const allowed = !isChromeProfileBlocked(policy, key);
                   return (
                     <div key={key} className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
@@ -256,9 +166,7 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
                     : t('onboarding.chromeExtension.checkConnection', 'Check connection')}
                 </Button>
               </div>
-              {error ? (
-                <p className="text-ui-xs text-destructive">{error}</p>
-              ) : null}
+              {error ? <p className="text-ui-xs text-destructive">{error}</p> : null}
             </div>
           </div>
         </OnboardingSection>
