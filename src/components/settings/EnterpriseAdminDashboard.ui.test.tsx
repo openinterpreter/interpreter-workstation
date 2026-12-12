@@ -7,6 +7,7 @@ afterEach(() => vi.unstubAllGlobals());
 const overview = { organization: { id: 'org-a', name: 'Acme' }, users: { total: 1, active: 1, admins: 1 },
   audit: { eventCount: 3, latestAt: null }, identity: { issuer: 'https://idp.example/tenant', subject: 'alice', status: 'verified session' },
   controls: { policy: 'not enforced', provisioning: 'not configured', modelRegistry: 'not configured' } };
+const auditResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
 describe('admin dashboard shell', () => {
   test('an administrator can end another admin session without silently demoting them or ending their own', async () => {
@@ -321,11 +322,11 @@ describe('admin dashboard shell', () => {
     vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL }));
     let exports = 0;
     const fetchMock = vi.fn(async (url: string) => url.endsWith('/activity/export')
-      ? { ok: true, headers: new Headers({ 'content-length': '150' }), text: async () => {
+      ? (() => {
         exports++;
-        return JSON.stringify({ organizationId: 'org-a', events: [{ organizationId: 'org-a', subject: 'alice',
+        return auditResponse({ organizationId: 'org-a', events: [{ organizationId: 'org-a', subject: 'alice',
           action: 'organization.audit.read', outcome: 'allowed', at: '2026-11-08T10:00:00Z' }] });
-      } } : { ok: true, json: async () => url.endsWith('/members')
+      })() : { ok: true, json: async () => url.endsWith('/members')
         ? { organizationId: 'org-a', members: [] } : { ...overview, audit: { eventCount: 3 + exports, latestAt: null } } });
     vi.stubGlobal('fetch', fetchMock);
     render(<EnterpriseAdminDashboard organizationId="org-a" />);
@@ -346,10 +347,10 @@ describe('admin dashboard shell', () => {
       if (url.includes('/activity/page?')) {
         pageRequests.push(url);
         const second = url.includes('after=1');
-        return { ok: true, headers: new Headers(), json: async () => ({ organizationId: 'org-a',
+        return auditResponse({ organizationId: 'org-a',
           upperId: second ? 3 : pageRequests.length === 1 ? 3 : 4, nextId: second ? null : 1,
           pendingCount: 0, events: [{ id: second ? 3 : 1, event: { organizationId: 'org-a', subject: 'alice',
-            action: second ? 'second.audit' : 'first.audit', outcome: 'allowed', at: '2026-11-28T10:00:00Z' } }] }) };
+            action: second ? 'second.audit' : 'first.audit', outcome: 'allowed', at: '2026-11-28T10:00:00Z' } }] });
       }
       return { ok: true, json: async () => url.endsWith('/members')
         ? { organizationId: 'org-a', members: [] } : overview };
@@ -377,10 +378,10 @@ describe('admin dashboard shell', () => {
       if (url.includes('/activity/page?')) {
         queries.push(url);
         const next = url.includes('after=1');
-        return { ok: true, headers: new Headers(), json: async () => ({ organizationId: 'org-a',
+        return auditResponse({ organizationId: 'org-a',
           upperId: 2, nextId: next ? null : 1, pendingCount: 0,
           events: [{ id: next ? 2 : 1, event: { organizationId: 'org-a', subject: 'alice',
-            action: next ? 'second' : 'first', outcome: 'allowed', at: '2026-11-28T10:00:00Z' } }] }) };
+            action: next ? 'second' : 'first', outcome: 'allowed', at: '2026-11-28T10:00:00Z' } }] });
       }
       return { ok: true, json: async () => url.endsWith('/members')
         ? { organizationId: 'org-a', members: [] } : overview };
@@ -395,9 +396,9 @@ describe('admin dashboard shell', () => {
   for (const failure of ['pending', 'foreign', 'outage'] as const) test(`paged export ${failure} never downloads or retains stale tenant data`, async () => {
     const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('/activity/page?')
-      ? { ok: failure !== 'outage', headers: new Headers(), json: async () => ({ organizationId: failure === 'foreign' ? 'org-b' : 'org-a',
+      ? auditResponse({ organizationId: failure === 'foreign' ? 'org-b' : 'org-a',
         upperId: 2, nextId: null, pendingCount: failure === 'pending' ? 1 : 0, events: [{ id: 1, event: { organizationId: 'org-a',
-          subject: 'foreign', action: 'denied', outcome: 'denied', at: '2026-11-28T10:00:00Z' } }] }) }
+          subject: 'foreign', action: 'denied', outcome: 'denied', at: '2026-11-28T10:00:00Z' } }] }, failure === 'outage' ? 503 : 200)
       : { ok: true, json: async () => url.endsWith('/members')
         ? { organizationId: 'org-a', members: [] } : overview }));
     render(<EnterpriseAdminDashboard organizationId="org-a" pagedAuditEnabled />);
@@ -411,7 +412,7 @@ describe('admin dashboard shell', () => {
   test('a cross-tenant or failed audit export never downloads and hides stale directory', async () => {
     const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/activity/export')
-      ? { ok: true, headers: new Headers(), text: async () => JSON.stringify({ organizationId: 'org-b', events: [] }) }
+      ? auditResponse({ organizationId: 'org-b', events: [] })
       : { ok: true, json: async () => url.endsWith('/members')
         ? { organizationId: 'org-a', members: [] } : overview }));
     render(<EnterpriseAdminDashboard organizationId="org-a" />);
@@ -437,6 +438,20 @@ describe('admin dashboard shell', () => {
     expect(screen.queryByText('Acme')).not.toBeInTheDocument();
     expect(download).not.toHaveBeenCalled();
     download.mockRestore();
+  });
+
+  test('paged activity without Content-Length rejects an oversized body and hides stale data', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('/activity/page?')
+      ? new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new Uint8Array(2_000_001));
+        controller.close();
+      } }), { status: 200 })
+      : { ok: true, json: async () => url.endsWith('/members')
+        ? { organizationId: 'org-a', members: [] } : overview }));
+    render(<EnterpriseAdminDashboard organizationId="org-a" pagedAuditEnabled />);
+    fireEvent.click(await screen.findByRole('button', { name: 'View recent activity' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Access was not granted');
+    expect(screen.queryByText('Acme')).not.toBeInTheDocument();
   });
 
   test('confirms deactivation, sends no bearer, and refetches the authoritative directory', async () => {
