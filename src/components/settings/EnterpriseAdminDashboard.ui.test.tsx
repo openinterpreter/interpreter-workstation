@@ -424,23 +424,33 @@ describe('admin dashboard shell', () => {
   });
 
   for (const scenario of ['denied', 'declared oversize', 'stream overflow'] as const) {
-    test(`legacy export ${scenario} cancels its body and never downloads or retains tenant data`, async () => {
+    test(`legacy export ${scenario} denies before a stalled body cancellation settles`, async () => {
       const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
       const cancel = vi.fn();
+      let releaseCancel: (() => void) | undefined;
+      let cancellationSettled = false;
       vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/activity/export')
         ? new Response(new ReadableStream<Uint8Array>({ start(controller) {
           controller.enqueue(new Uint8Array(scenario === 'stream overflow' ? 9_000_001 : 1));
-        }, cancel }), { status: scenario === 'denied' ? 403 : 200,
+        }, cancel() {
+          cancel();
+          return new Promise<void>((resolve) => { releaseCancel = () => { cancellationSettled = true; resolve(); }; });
+        } }), { status: scenario === 'denied' ? 403 : 200,
           headers: scenario === 'declared oversize' ? { 'content-length': '9000001' } : {} })
         : { ok: true, json: async () => url.endsWith('/members')
           ? { organizationId: 'org-a', members: [] } : overview }));
-      render(<EnterpriseAdminDashboard organizationId="org-a" />);
-      fireEvent.click(await screen.findByRole('button', { name: 'Export audit JSON' }));
-      expect(await screen.findByRole('alert')).toHaveTextContent('could not be verified');
-      expect(screen.queryByText('Acme')).not.toBeInTheDocument();
-      expect(download).not.toHaveBeenCalled();
-      expect(cancel).toHaveBeenCalledTimes(1);
-      download.mockRestore();
+      try {
+        render(<EnterpriseAdminDashboard organizationId="org-a" />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Export audit JSON' }));
+        expect(await screen.findByRole('alert')).toHaveTextContent('could not be verified');
+        expect(screen.queryByText('Acme')).not.toBeInTheDocument();
+        expect(download).not.toHaveBeenCalled();
+        expect(cancel).toHaveBeenCalledTimes(1);
+        expect(cancellationSettled).toBe(false);
+      } finally {
+        releaseCancel?.();
+        download.mockRestore();
+      }
     });
   }
 

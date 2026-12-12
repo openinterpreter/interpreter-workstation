@@ -36,7 +36,8 @@ function validAuditPage(value: unknown, organizationId: string, after: number, l
  * allocate an unbounded renderer body before tenant validation. */
 async function boundedAuditText(response: Response, maxBytes: number): Promise<string> {
   if (!response.ok || Number(response.headers.get('content-length') ?? 0) > maxBytes) {
-    await response.body?.cancel().catch(() => {});
+    // Cancel promptly, but a hostile stream must not keep denial pending forever.
+    void response.body?.cancel().catch(() => {});
     throw new Error('Audit export unavailable');
   }
   if (!response.body) throw new Error('Audit response has no body');
@@ -51,7 +52,7 @@ async function boundedAuditText(response: Response, maxBytes: number): Promise<s
       if (length > maxBytes) throw new Error('Audit export too large');
       chunks.push(value);
     }
-  } finally { await reader.cancel().catch(() => {}); }
+  } finally { void reader.cancel().catch(() => {}); }
   const bytes = new Uint8Array(length);
   let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
