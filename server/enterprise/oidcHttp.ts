@@ -41,16 +41,28 @@ function exactOrigin(req: Request, origin: URL, loopback: boolean): boolean {
  * bucket; the required shared ingress gate must account for that topology. */
 export function loginClientNetwork(address: string | undefined): string | null {
   if (!address) return null;
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(address)?.[1];
-  if (mapped && isIPv4(mapped)) return mapped;
   if (isIPv4(address)) return address;
   if (!isIPv6(address)) return null;
-  const halves = address.split('%')[0]!.split('::');
+  // Node sockets may render the same mapped IPv4 peer as a compressed,
+  // expanded, dotted, or hexadecimal IPv6 literal. All must share its IPv4
+  // admission bucket rather than creating a bypassable IPv6 /64 bucket.
+  const literal = address.split('%')[0]!;
+  const dotted = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(literal)?.[1];
+  const bytes = dotted && isIPv4(dotted) ? dotted.split('.').map(Number) : null;
+  const normalized = bytes
+    ? literal.slice(0, -dotted!.length) +
+      `${((bytes[0]! << 8) | bytes[1]!).toString(16)}:${((bytes[2]! << 8) | bytes[3]!).toString(16)}`
+    : literal;
+  const halves = normalized.split('::');
   const left = halves[0] ? halves[0].split(':') : [];
   const right = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
-  const rightGroups = right.reduce((count, part) => count + (part.includes('.') ? 2 : 1), 0);
-  const groups = [...left, ...Array<string>(halves.length > 1 ? 8 - left.length - rightGroups : 0).fill('0'), ...right];
-  return `${groups.slice(0, 4).map((group) => parseInt(group, 16).toString(16)).join(':')}::/64`;
+  const groups = [...left, ...Array<string>(halves.length > 1 ? 8 - left.length - right.length : 0).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const numbers = groups.map((group) => parseInt(group, 16));
+  if (numbers.slice(0, 5).every((group) => group === 0) && numbers[5] === 0xffff) {
+    return `${numbers[6]! >> 8}.${numbers[6]! & 255}.${numbers[7]! >> 8}.${numbers[7]! & 255}`;
+  }
+  return `${numbers.slice(0, 4).map((group) => group.toString(16)).join(':')}::/64`;
 }
 
 function cookie(req: Request, name: string): string | null {

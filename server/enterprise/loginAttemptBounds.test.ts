@@ -205,6 +205,8 @@ describe('anonymous OIDC login start and callback cannot block a tenant or force
   test('login-start client network comes from the peer address only, IPv6 grouped by /64', () => {
     expect(loginClientNetwork('192.0.2.1')).toBe('192.0.2.1');
     expect(loginClientNetwork('::ffff:192.0.2.1')).toBe('192.0.2.1');
+    expect(loginClientNetwork('0:0:0:0:0:ffff:192.0.2.1')).toBe('192.0.2.1');
+    expect(loginClientNetwork('::ffff:c000:201')).toBe('192.0.2.1');
     expect(loginClientNetwork('2001:db8:1:2::1')).toBe('2001:db8:1:2::/64');
     expect(loginClientNetwork('2001:0db8:0001:0002:ffff:0:0:9')).toBe('2001:db8:1:2::/64');
     expect(loginClientNetwork('::1')).toBe('0:0:0:0::/64');
