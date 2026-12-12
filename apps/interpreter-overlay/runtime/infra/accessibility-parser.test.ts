@@ -133,7 +133,10 @@ describe('accessibility parser dropdown normalization', () => {
 describe('Windows UIA scope filtering', () => {
   it('formats native window handles as UIA window ids', () => {
     expect(windowsUiaWindowId(9568)).toBe('hwnd-2560');
+    expect(windowsUiaWindowId('66368')).toBe('hwnd-10340');
+    expect(windowsUiaWindowId(' 9568 ')).toBe('hwnd-2560');
     expect(windowsUiaWindowId('hwnd-2560')).toBe('hwnd-2560');
+    expect(windowsUiaWindowId('0')).toBeNull();
     expect(windowsUiaWindowId(0)).toBeNull();
     expect(windowsUiaWindowId(null)).toBeNull();
   });

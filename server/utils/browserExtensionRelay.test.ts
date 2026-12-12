@@ -19,7 +19,9 @@ import {
   installRelayRuntimeFromBundledTree,
   isRelayListenAddressInUseError,
   isBrowserExtensionRelayReadyTimeoutError,
+  probeOwnedRelayReachable,
   resolveRelayReadyTimeoutMs,
+  runCoalescedRelayEnsure,
   scrollBrowserControlPage,
   selectBrowserControlPageElement,
   setBrowserExtensionRelayLifecycleListener,
@@ -1631,5 +1633,48 @@ describe('bundled relay runtime contract', () => {
     expect(
       readFileSync(path.join(installed.runtimeDir, 'dist', 'start-relay-server.js'), 'utf8'),
     ).toBe('export const healthy = true;');
+  });
+});
+
+describe('ensureBrowserExtensionRelayRunning coalescing and health probe', () => {
+  test('coalesces concurrent ensure calls before async health checks resolve', async () => {
+    const state = { inflight: null as Promise<void> | null };
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const first = runCoalescedRelayEnsure(async () => {
+      runs += 1;
+      await gate;
+    }, state);
+    const second = runCoalescedRelayEnsure(async () => {
+      runs += 1;
+      await gate;
+    }, state);
+
+    expect(runs).toBe(1);
+    release();
+    await Promise.all([first, second]);
+    expect(state.inflight).toBeNull();
+  });
+
+  test('retries a single transient relay probe failure before restarting', async () => {
+    let probes = 0;
+    const waits: number[] = [];
+    const reachable = await probeOwnedRelayReachable(
+      async () => {
+        probes += 1;
+        return probes === 1 ? null : '0.0.124';
+      },
+      async (ms) => {
+        waits.push(ms);
+      },
+    );
+
+    expect(reachable).toBeTrue();
+    expect(probes).toBe(2);
+    expect(waits).toEqual([250]);
   });
 });

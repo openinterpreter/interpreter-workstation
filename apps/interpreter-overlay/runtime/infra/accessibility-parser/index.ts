@@ -544,7 +544,14 @@ function windowsUiaCoordinateScaleForScope(
 export function windowsUiaWindowId(value: number | string | null | undefined): string | null {
   if (typeof value === 'string') {
     const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : null;
+    if (trimmed.length === 0) {
+      return null;
+    }
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      return parsed > 0 ? `hwnd-${parsed.toString(16)}` : null;
+    }
+    return trimmed;
   }
   if (!Number.isInteger(value) || value === null || value === undefined || value <= 0) {
     return null;

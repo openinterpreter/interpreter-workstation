@@ -2544,45 +2544,83 @@ async function startOwnedRelay(): Promise<void> {
   broadcastBrowserControlChanged('status');
 }
 
-export async function ensureBrowserExtensionRelayRunning(): Promise<void> {
-  if (startupPromise) {
-    return startupPromise;
-  }
-
-  if (relayServer && appOwnsRelayProcess) {
-    const runningVersion = await getRelayVersion();
+export async function probeOwnedRelayReachable(
+  probeVersion: () => Promise<string | null> = getRelayVersion,
+  waitFn: (ms: number) => Promise<void> = sleep,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const runningVersion = await probeVersion();
     if (runningVersion !== null) {
-      return;
+      return true;
     }
-
-    console.warn('[BrowserExtensionRelay] Owned relay became unreachable; restarting');
-    emitRelayLifecycleEvent('owned relay became unreachable; restarting', 'warning', {
-      runtimeDir: relayStatus.runtimeDir,
-    });
-
-    try {
-      clearRelayStateChangeListener();
-      relayServer.close();
-    } catch (error) {
-      console.warn('[BrowserExtensionRelay] Failed to close unreachable relay server:', error);
-      emitRelayLifecycleEvent('failed to close unreachable relay server', 'warning', {
-        error: getErrorMessage(error),
-      });
+    if (attempt === 0) {
+      await waitFn(250);
     }
-
-    relayServer = null;
-    appOwnsRelayProcess = false;
-    restoreOwnedRelayProcessEnv();
-    updateRelayStatus({
-      phase: 'error',
-      ownsRelayProcess: false,
-      lastError: 'Owned relay became unreachable',
-    });
-    broadcastBrowserControlChanged('status');
   }
+  return false;
+}
 
-  startupPromise = startOwnedRelay()
-    .catch((error) => {
+export async function runCoalescedRelayEnsure(
+  ensureStep: () => Promise<void>,
+  state: { inflight: Promise<void> | null },
+): Promise<void> {
+  if (state.inflight) {
+    return state.inflight;
+  }
+  state.inflight = ensureStep().finally(() => {
+    state.inflight = null;
+  });
+  return state.inflight;
+}
+
+const relayEnsureState = {
+  get inflight() {
+    return startupPromise;
+  },
+  set inflight(value: Promise<void> | null) {
+    startupPromise = value;
+  },
+};
+
+export async function ensureBrowserExtensionRelayRunning(): Promise<void> {
+  return runCoalescedRelayEnsure(async () => {
+    try {
+      if (relayServer && appOwnsRelayProcess) {
+        if (await probeOwnedRelayReachable()) {
+          return;
+        }
+
+        console.warn('[BrowserExtensionRelay] Owned relay became unreachable; restarting');
+        emitRelayLifecycleEvent('owned relay became unreachable; restarting', 'warning', {
+          runtimeDir: relayStatus.runtimeDir,
+        });
+
+        const serverToClose = relayServer;
+        if (serverToClose) {
+          try {
+            clearRelayStateChangeListener();
+            serverToClose.close();
+          } catch (error) {
+            console.warn('[BrowserExtensionRelay] Failed to close unreachable relay server:', error);
+            emitRelayLifecycleEvent('failed to close unreachable relay server', 'warning', {
+              error: getErrorMessage(error),
+            });
+          }
+        }
+
+        relayServer = null;
+        appOwnsRelayProcess = false;
+        restoreOwnedRelayProcessEnv();
+        updateRelayStatus({
+          phase: 'error',
+          ownsRelayProcess: false,
+          lastError: 'Owned relay became unreachable',
+        });
+        broadcastBrowserControlChanged('status');
+      }
+
+      await startOwnedRelay();
+    } catch (error) {
       updateRelayStatus({
         phase: 'error',
         ownsRelayProcess: appOwnsRelayProcess,
@@ -2596,11 +2634,8 @@ export async function ensureBrowserExtensionRelayRunning(): Promise<void> {
         relayCdpLogPath: relayStatus.relayCdpLogPath,
       });
       throw error;
-    })
-    .finally(() => {
-      startupPromise = null;
-    });
-  return startupPromise;
+    }
+  }, relayEnsureState);
 }
 
 export async function shutdownBrowserExtensionRelay(): Promise<void> {
