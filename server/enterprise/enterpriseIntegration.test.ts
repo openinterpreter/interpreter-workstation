@@ -404,6 +404,39 @@ describe('server-owned directory and local OIDC fixture', () => {
     }
     expect(JSON.parse(await readFile(file, 'utf8')).attempts).toEqual({});
   });
+  test('rejected provider streams cancel promptly without waiting for stalled cancellation', async () => {
+    const { directory: store, file } = await directory();
+    for (const rejection of ['http-denial', 'wrong-type', 'declared-oversize', 'overflow'] as const) {
+      let cancels = 0;
+      let releaseCancel: (() => void) | undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (rejection === 'overflow') controller.enqueue(new Uint8Array(65_537));
+        },
+        cancel() {
+          cancels++;
+          return new Promise<void>((resolve) => { releaseCancel = resolve; });
+        },
+      });
+      const response = new Response(stream, {
+        status: rejection === 'http-denial' ? 403 : 200,
+        headers: { 'Content-Type': rejection === 'wrong-type' ? 'text/html' : 'application/json',
+          ...(rejection === 'declared-oversize' ? { 'Content-Length': '65537' } : {}) },
+      });
+      const integration = new OidcIntegration(config, store, async (input) => {
+        expect(String(input)).toBe(providerMetadataUri(config.issuer));
+        return response;
+      });
+      const result = await Promise.race([
+        integration.begin().then(() => 'unexpected success', () => 'rejected'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('stalled on cancellation'), 100)),
+      ]);
+      releaseCancel?.();
+      expect(result).toBe('rejected');
+      expect(cancels).toBe(1);
+    }
+    expect(JSON.parse(await readFile(file, 'utf8')).attempts).toEqual({});
+  });
   test('signed OIDC login creates opaque revocable session and tenant-scoped admin view', async () => {
     const { directory: first, file } = await directory();
     const idp = await mockIdP(first);
