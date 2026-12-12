@@ -36,6 +36,7 @@ function validAuditPage(value: unknown, organizationId: string, after: number, l
  * allocate an unbounded renderer body before tenant validation. */
 async function boundedAuditText(response: Response, maxBytes: number): Promise<string> {
   if (!response.ok || Number(response.headers.get('content-length') ?? 0) > maxBytes) {
+    await response.body?.cancel().catch(() => {});
     throw new Error('Audit export unavailable');
   }
   if (!response.body) throw new Error('Audit response has no body');
