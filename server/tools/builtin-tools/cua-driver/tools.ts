@@ -802,7 +802,34 @@ async function enrichListWindowsResponseWithTargetIdentity(
   };
 }
 
-function requireWindowTargetIdentity(args: Record<string, unknown>, action: string): {
+function normalizeWindowsNativeWindowId(nativeWindowId: unknown): string | null {
+  if (typeof nativeWindowId === 'number' && Number.isInteger(nativeWindowId) && nativeWindowId > 0) {
+    return `hwnd-${nativeWindowId.toString(16)}`;
+  }
+  if (typeof nativeWindowId === 'string') {
+    const trimmed = nativeWindowId.trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (/^hwnd-[0-9a-f]+$/i.test(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+    if (/^0x[0-9a-f]+$/i.test(trimmed)) {
+      return `hwnd-${trimmed.slice(2).toLowerCase()}`;
+    }
+    if (/^\d+$/.test(trimmed)) {
+      return `hwnd-${BigInt(trimmed).toString(16)}`;
+    }
+    return trimmed;
+  }
+  return null;
+}
+
+function requireWindowTargetIdentity(
+  args: Record<string, unknown>,
+  action: string,
+  platform: NodeJS.Platform = process.platform,
+): {
   pid: number;
   windowId: number | string;
 } {
@@ -827,6 +854,13 @@ function requireWindowTargetIdentity(args: Record<string, unknown>, action: stri
     && (typeof nativeWindowId !== 'string' || !nativeWindowId.trim())
   ) {
     throw new Error('target_identity.window.native_window_id must be an integer or non-empty string.');
+  }
+  if (platform === 'win32') {
+    const normalized = normalizeWindowsNativeWindowId(nativeWindowId);
+    if (!normalized) {
+      throw new Error('target_identity.window.native_window_id must be an integer or non-empty string.');
+    }
+    return { pid, windowId: normalized };
   }
   return { pid, windowId: nativeWindowId };
 }
@@ -1384,13 +1418,15 @@ function optionalComputerUseTargetFromIdentity(
   if (typeof pid !== 'number' || !Number.isInteger(pid)) {
     throw new Error('target_identity.app.pid must be an integer.');
   }
-  const windowId = typeof nativeWindowId === 'number' && Number.isInteger(nativeWindowId)
-    ? nativeWindowId
-    : typeof nativeWindowId === 'string' && platform === 'darwin' && /^\d+$/.test(nativeWindowId)
-      ? Number(nativeWindowId)
-      : typeof nativeWindowId === 'string' && platform !== 'darwin' && nativeWindowId.trim()
-        ? nativeWindowId.trim()
-        : null;
+  const windowId = platform === 'win32'
+    ? normalizeWindowsNativeWindowId(nativeWindowId)
+    : typeof nativeWindowId === 'number' && Number.isInteger(nativeWindowId)
+      ? nativeWindowId
+      : typeof nativeWindowId === 'string' && platform === 'darwin' && /^\d+$/.test(nativeWindowId)
+        ? Number(nativeWindowId)
+        : typeof nativeWindowId === 'string' && platform !== 'darwin' && nativeWindowId.trim()
+          ? nativeWindowId.trim()
+          : null;
   if (windowId === null) {
     throw new Error(platform === 'darwin'
       ? 'target_identity.window.native_window_id must be an integer for macOS Computer Use.'

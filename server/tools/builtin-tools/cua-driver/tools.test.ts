@@ -1115,6 +1115,66 @@ describe('macOS Computer Use wrapper behavior', () => {
     }
   });
 
+  test('normalizes decimal and hex Windows HWND formats in target_identity for get_ui_elements', async () => {
+    const previousAutoApprove = approvalManager.isAutoApproveEnabled();
+    const calls: Array<{ toolName: string; args: Record<string, unknown> }> = [];
+    const windowBounds = { x: 100, y: 120, width: 500, height: 360 };
+
+    approvalManager.setAutoApprove(true);
+    setCuaAccessPolicyProviderForCuaDriverTest(async () => ({
+      permissions: {
+        inspect: { mode: 'all' },
+        control: { mode: 'all' },
+      },
+      appPolicies: [],
+    }));
+    setWindowsCuaDriverToolProviderForTest(async (toolName, args) => {
+      calls.push({ toolName, args });
+      if (toolName === 'list_windows') {
+        return windowsToolResponse([]);
+      }
+      if (toolName === 'get_window_state') {
+        return windowsToolResponse({
+          app: 'Notepad',
+          title: 'Untitled - Notepad',
+          pid: 6828,
+          window_id: 'hwnd-7038c',
+          bounds: windowBounds,
+          tree_markdown: 'application Notepad\n\t7 text_field {x=120,y=160,width=300,height=120} FOCUSED',
+        });
+      }
+      throw new Error(`Unexpected Windows CUA tool ${toolName}`);
+    });
+    clearComputerUseTargetCacheForTest();
+
+    try {
+      await withPlatform('win32', async () => {
+        for (const rawWindowId of [459660, '459660', '0x7038C']) {
+          await callComputerUseToolForTest('get_ui_elements', {
+            app: 'Notepad',
+            target_identity: {
+              kind: 'app-window',
+              app: { name: 'Notepad', pid: 6828 },
+              window: { native_window_id: rawWindowId, title: 'Untitled - Notepad' },
+              bounds: windowBounds,
+            },
+          }, { agentId: `normalize-hwnd-${String(rawWindowId)}` });
+        }
+      });
+
+      expect(calls.filter((call) => call.toolName === 'get_window_state')).toEqual([
+        { toolName: 'get_window_state', args: { pid: 6828, window_id: 'hwnd-7038c' } },
+        { toolName: 'get_window_state', args: { pid: 6828, window_id: 'hwnd-7038c' } },
+        { toolName: 'get_window_state', args: { pid: 6828, window_id: 'hwnd-7038c' } },
+      ]);
+    } finally {
+      clearComputerUseTargetCacheForTest();
+      setWindowsCuaDriverToolProviderForTest(null);
+      setCuaAccessPolicyProviderForCuaDriverTest(null);
+      approvalManager.setAutoApprove(previousAutoApprove);
+    }
+  });
+
   test('uses explicit element_index for Windows type_text without cached app state', async () => {
     const previousAutoApprove = approvalManager.isAutoApproveEnabled();
     const calls: Array<{ toolName: string; args: Record<string, unknown> }> = [];
