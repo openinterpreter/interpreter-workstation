@@ -559,10 +559,25 @@ describe('native custody diagnostic authentication', () => {
   test('existing chat streams take one durable claim for concurrent exact inputs without conflating threads', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'stream-submission-race-'));
     const begin = nativeSubmissionJournal.begin;
+    const journalFailures: { code: string; syscall: string }[] = [];
+    const diagnosticToken = (value: unknown, pattern: RegExp) =>
+      typeof value === 'string' && pattern.test(value) ? value : 'unknown';
     try {
       // A separate store per request ensures the race is decided on disk.
-      nativeSubmissionJournal.begin = (threadId, clientId) =>
-        new NativeSubmissionJournal(root).begin(threadId, clientId);
+      nativeSubmissionJournal.begin = async (threadId, clientId) => {
+        try {
+          return await new NativeSubmissionJournal(root).begin(threadId, clientId);
+        } catch (failure) {
+          const error = failure as NodeJS.ErrnoException | null;
+          // The response intentionally hides filesystem errors. Record only
+          // bounded errno/syscall tokens in the fixture, never paths or messages.
+          journalFailures.push({
+            code: diagnosticToken(error?.code, /^[A-Z][A-Z0-9_]{0,31}$/),
+            syscall: diagnosticToken(error?.syscall, /^[a-z][a-z0-9_]{0,31}$/),
+          });
+          throw failure;
+        }
+      };
       const clientUserMessageId = 'stream_race_1';
       const otherThread = '00000000-0000-4000-8000-000000000002';
       const workspacePath = path.join(root, 'nonexistent-workspace');
@@ -570,7 +585,8 @@ describe('native custody diagnostic authentication', () => {
         .send({ threadId, clientUserMessageId, workspacePath, message: 'synthetic input' });
 
       const concurrent = await Promise.all([submit(id), submit(id)]);
-      expect(concurrent.map(result => result.status).sort()).toEqual([200, 409]);
+      expect({ statuses: concurrent.map(result => result.status).sort(), journalFailures })
+        .toEqual({ statuses: [200, 409], journalFailures: [] });
       const duplicate = concurrent.find(result => result.status === 409);
       expect(duplicate?.body).toEqual({ code: 'submission_already_recorded' });
       expect(duplicate?.headers['cache-control']).toBe('no-store');
