@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { link, lstat, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -206,7 +207,9 @@ async function commitState(project: string | undefined, mutate: (state: Record<s
 export async function writeSimpleAppState(value: unknown, explicitProjectPath?: string,
   expected?: unknown, check?: () => Promise<void>) {
   return commitState(explicitProjectPath, current => {
-    if (expected !== undefined && JSON.stringify(current) !== JSON.stringify(expected)) throw new Error('Stale interface state');
+    // Key acknowledgements can arrive in a different order from file commits.
+    // Compare the JSON values, not the insertion order of object members.
+    if (expected !== undefined && !isDeepStrictEqual(current, expected)) throw new Error('Stale interface state');
     return value;
   }, check);
 }
@@ -218,7 +221,7 @@ export async function updateSimpleAppState(key: unknown, value: unknown, explici
   return commitState(explicitProjectPath, current => {
     // [] is absent, [null] is present. Unrelated keys can advance independently.
     const prior = Object.prototype.hasOwnProperty.call(current, key) ? [current[key]] : [];
-    if (expected !== undefined && JSON.stringify(prior) !== JSON.stringify(expected)) throw new Error('Stale interface state');
+    if (expected !== undefined && !isDeepStrictEqual(prior, expected)) throw new Error('Stale interface state');
     return { ...current, [key]: value };
   }, check);
 }

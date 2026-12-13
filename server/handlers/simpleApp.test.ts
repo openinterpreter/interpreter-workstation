@@ -137,6 +137,15 @@ describe('durable Simple application state', () => {
     expect(await readSimpleAppState(projectPath)).toEqual({ note: 'after', other: null });
   });
 
+  test('snapshot CAS accepts reversed key arrival order but rejects a changed value', async () => {
+    await updateSimpleAppState('a', 1, projectPath, []);
+    await updateSimpleAppState('b', 2, projectPath, []);
+    await expect(writeSimpleAppState({}, projectPath, { b: 2, a: 0 })).rejects.toThrow('Stale');
+    await expect(writeSimpleAppState({}, projectPath, { b: 2 })).rejects.toThrow('Stale');
+    await writeSimpleAppState({ done: true }, projectPath, { b: 2, a: 1 });
+    expect(await readSimpleAppState(projectPath)).toEqual({ done: true });
+  });
+
   test('serializes concurrent domain-state updates to the project directory', async () => {
     await writeSimpleAppState({ notes: 'first' });
     await Promise.all([

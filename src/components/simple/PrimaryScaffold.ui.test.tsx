@@ -5,6 +5,7 @@ import { expect, test } from 'vitest';
 import ts from 'typescript';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import { primaryBridge } from '../../../server/deviceConnections/primaryBridge';
 import { SIMPLE_INTERFACE_RUNTIME_MODULE } from '../../../server/simpleInterfaceRuntime';
@@ -38,6 +39,13 @@ function installBridge(phone: boolean, frame: EventTarget, page: EventTarget) {
 function bridgeFixture(phone: boolean, store: { state: Record<string, unknown> } = { state: {} }) {
   const shell = 'https://shell.example.invalid';
   const writes: string[] = [];
+  // Apply writes in dispatch order but allow arbitrary reply order.
+  const holds: Array<(reply: () => void) => void> = [];
+  function holdNextAck() {
+    let deliver!: () => void;
+    holds.push(reply => { deliver = reply; });
+    return () => deliver();
+  }
   let restore!: () => void;
   const frame = Object.assign(new EventTarget(), { location: window.location, scrollTo() {}, parent: {
     postMessage(data: { id: string; type: string; protocol: string; key: string; value: unknown; expected: unknown }) {
@@ -52,16 +60,18 @@ function bridgeFixture(phone: boolean, store: { state: Record<string, unknown> }
       else if (data.type === 'state-set' || data.type === 'state-update') {
         writes.push(data.type);
         const prior = data.type === 'state-set' ? state : Object.prototype.hasOwnProperty.call(state, data.key) ? [state[data.key]] : [];
-        if (JSON.stringify(prior) !== JSON.stringify(data.expected)) { reply(false); return; }
+        if (!isDeepStrictEqual(prior, data.expected)) { reply(false); return; }
         store.state = structuredClone(data.type === 'state-set' ? data.value as Record<string, unknown> : { ...state, [data.key]: data.value });
-        reply(true, { success: true });
+        const acknowledge = () => reply(true, { success: true });
+        const hold = holds.shift();
+        if (hold) hold(acknowledge); else acknowledge();
       }
     },
   } });
   const page = isolatedPage();
   installBridge(phone, frame, page);
   const api = compile(SIMPLE_INTERFACE_RUNTIME_MODULE)(frame, page, () => ({default: React}), {});
-  return { api, direct: (frame as unknown as Window & { Interpreter: { state: {
+  return { api, holdNextAck, direct: (frame as unknown as Window & { Interpreter: { state: {
     get(options?: {observe: boolean}): Promise<unknown>; set(value: object): Promise<unknown>;
     update(key: string, value: unknown): Promise<unknown>;
   } } }).Interpreter.state, writes, restore: () => restore(), read: () => store.state, compete(n: number) { store.state.n = n; } };
@@ -69,6 +79,50 @@ function bridgeFixture(phone: boolean, store: { state: Record<string, unknown> }
 
 for (const phone of [false, true]) {
   const name = phone ? 'phone' : 'desktop';
+  for (const first of ['a', 'b']) {
+    test(name + ' retains both disjoint updates when ' + first + ' acknowledges first', async () => {
+      const { direct, holdNextAck, writes, read } = bridgeFixture(phone);
+      await direct.get();
+      const ackA = holdNextAck(), ackB = holdNextAck();
+      const a = direct.update('a', 1), b = direct.update('b', 2);
+      if (first === 'a') { ackA(); await a; ackB(); }
+      else { ackB(); await b; ackA(); }
+      await Promise.all([a, b]);
+      await direct.update(first === 'a' ? 'b' : 'a', 3);
+      await direct.set({ complete: true });
+      expect(read()).toEqual({ complete: true });
+      expect(writes).toEqual(['state-update', 'state-update', 'state-update', 'state-set']);
+    });
+  }
+
+  for (const boundary of ['read', 'set', 'same-key update']) {
+    test(name + ' ignores an old key acknowledgement after a newer ' + boundary, async () => {
+      const store = { state: {} as Record<string, unknown> };
+      const { direct, holdNextAck, writes } = bridgeFixture(phone, store);
+      await direct.get();
+      const ack = holdNextAck();
+      const pending = direct.update('a', 1);
+      // A competing writer supersedes the committed value before its reply.
+      if (boundary === 'read') {
+        store.state = { a: 2 };
+        await direct.get();
+      } else {
+        store.state = {};
+        if (boundary === 'set') await direct.set({ a: 2 });
+        else await direct.update('a', 2);
+      }
+      ack();
+      await pending;
+      await direct.update('a', 3);
+      store.state.a = 4;
+      const count = writes.length;
+      await expect(direct.update('a', 5)).rejects.toThrow();
+      await expect(direct.set({ a: 6 })).rejects.toThrow();
+      expect(writes.slice(count)).toEqual(['state-update', 'state-set']);
+      expect(store.state).toEqual({ a: 4 });
+    });
+  }
+
   test(name + ' advances only confirmed direct snapshots and refuses competing edits', async () => {
     const { api, direct, compete, read } = bridgeFixture(phone);
     expect(await api.readState()).toEqual({});

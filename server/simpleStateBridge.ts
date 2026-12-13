@@ -4,10 +4,17 @@
 export const SIMPLE_STATE_BRIDGE = `
   let prior = {};
   let readSequence = 0;
-  const commit = async (before, type, payload, next) => {
+  // A snapshot starts a new generation. Within it, independent keys can
+  // acknowledge out of order, but a late reply cannot supersede its own key.
+  let keyVersions = new Map();
+  const replace = value => {
+    prior = value;
+    keyVersions = new Map();
+  };
+  const commit = async (type, payload, acknowledge) => {
     const result = await request(type, payload);
     if (result?.success !== true) throw Error('State unconfirmed');
-    if (prior === before) prior = next;
+    acknowledge();
     return result;
   };
   const state = Object.freeze({
@@ -15,17 +22,24 @@ export const SIMPLE_STATE_BRIDGE = `
       if (options?.observe) return request('state-get');
       const before = prior, sequence = ++readSequence;
       const value = await request('state-get');
-      if (prior === before && readSequence === sequence) prior = structuredClone(value);
+      if (prior === before && readSequence === sequence) replace(structuredClone(value));
       return value;
     },
     set: async value => {
-      const next = structuredClone(value);
-      return commit(prior, 'state-set', { value: next, expected: prior }, next);
+      const before = prior, next = structuredClone(value);
+      return commit('state-set', { value: next, expected: before }, () => {
+        if (prior === before) replace(next);
+      });
     },
     update: async (key, value, expected) => {
       if (expected !== undefined) return request('state-update', { key, value, expected });
       const next = structuredClone(value);
       const saved = Object.prototype.hasOwnProperty.call(prior, key) ? [prior[key]] : [];
-      return commit(prior, 'state-update', { key, value: next, expected: saved }, { ...prior, [key]: next });
+      const generation = keyVersions, version = generation.get(key);
+      return commit('state-update', { key, value: next, expected: saved }, () => {
+        if (generation !== keyVersions || generation.get(key) !== version) return;
+        generation.set(key, Symbol());
+        prior = { ...prior, [key]: next };
+      });
     },
   });`;
