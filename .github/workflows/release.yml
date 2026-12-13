@@ -116,6 +116,7 @@ jobs:
         run: bun scripts/ci/set-version.ts --version "${{ needs.authorize.outputs.version }}"
       - run: pnpm typecheck
       - run: node --test scripts/ci/release-workflow.test.mjs
+      - run: node --test scripts/ci/codesign-retry.test.mjs
       - run: node --test scripts/ci/wait-for-published-manifest.test.mjs
       - run: node --test scripts/ci/recover-published-aliases.test.mjs
       - run: node --test scripts/ci/select-ubuntu-apt-mirror.test.mjs
@@ -214,7 +215,7 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: pnpm run package:official -- --mac dmg zip --${{ matrix.arch }} --publish never
+        run: PATH="$PWD/scripts/ci/codesign-bin:$PATH" pnpm run package:official -- --mac dmg zip --${{ matrix.arch }} --publish never
       - name: Build signed Windows package
         if: matrix.os == 'windows'
         env:

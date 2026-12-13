@@ -307,3 +307,10 @@ test('Linux release verification follows electron-builder architecture names', (
   assert.match(linuxVerification, /Interpreter-linux-amd64-\$\{\{ needs\.authorize\.outputs\.version \}\}\.deb/);
   assert.doesNotMatch(linuxVerification, /Interpreter-linux-x64-/);
 });
+
+test('macOS release and signed test builds prepend the transient codesign timestamp retry wrapper', () => {
+  const build = section('  build:', '  publish:');
+  assert.match(build, /PATH="\$PWD\/scripts\/ci\/codesign-bin:\$PATH" pnpm run package:official -- --mac dmg zip --\$\{\{ matrix\.arch \}\} --publish never/);
+  assert.match(signedTestWorkflow, /PATH="\$PWD\/scripts\/ci\/codesign-bin:\$PATH" pnpm run package:official -- --mac dmg zip --\$\{\{ matrix\.arch \}\} --publish never/);
+  assert.match(ciWorkflow, /node --test scripts\/ci\/codesign-retry\.test\.mjs/);
+});
