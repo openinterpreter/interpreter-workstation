@@ -390,6 +390,12 @@ export async function peekSelectedSimpleProject(sessionKey: string | null | unde
 
 export async function listSimpleProjects(): Promise<{ active: SimpleProject; recent: SimpleProject[] }> {
   const active = await getActiveSimpleProject();
+  return { active, recent: await listRecentSimpleProjects() };
+}
+
+// Building the app menu must not resolve or create the active Primary. Its
+// workspace may be unavailable before startup has restored a selection.
+export async function listRecentSimpleProjects(): Promise<SimpleProject[]> {
   const setting = await getSimpleProjectSetting();
   const recent: SimpleProject[] = [];
   for (const path of setting.recentPaths) {
@@ -399,5 +405,5 @@ export async function listSimpleProjects(): Promise<{ active: SimpleProject; rec
       if (metadata) recent.push({ path: projectPath, metadata, legacy: false });
     } catch { /* Missing projects disappear from recents without blocking startup. */ }
   }
-  return { active, recent };
+  return recent;
 }

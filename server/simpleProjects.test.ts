@@ -6,7 +6,7 @@ import { clearConfigCache, setInterpreterHomeDir, loadConfig, saveConfig } from 
 import { bindSimplePrimaryThread } from './handlers/simplePrimaryThread';
 import { primaryProject } from './primaryProjects';
 import { primaryFrameState, readSimpleAppState, readSimpleAppUiState } from './handlers/simpleApp';
-import { resolvePrimaryFrame } from './simpleProjects';
+import { listRecentSimpleProjects, listSimpleProjects, resolvePrimaryFrame } from './simpleProjects';
 import { peekSelectedSimpleProject } from './simpleProjects';
 import { createSimpleProject, getActiveSimpleProject, openSimpleProject, syncSimpleProjectManagedFiles } from './simpleProjects';
 import { SIMPLE_INTERFACE_MANAGED_AGENTS_MARKER } from './simpleInterfaceSkill';
@@ -115,6 +115,28 @@ describe('standalone Simple interface projects', () => {
     expect(project.path.startsWith(`${controlPath}/`)).toBe(false);
     expect(existsSync(join(controlPath, 'interface'))).toBe(false);
     expect(existsSync(join(project.path, '.interpreter', 'project.json'))).toBe(true);
+  });
+
+  test('menu recents omit a missing Primary without replacing it or opening another workspace', async () => {
+    const a = join(temp, 'Workspace A'), b = join(temp, 'Workspace B');
+    for (const path of [a, b]) mkdirSync(path);
+    await setSimpleWorkspacePath(a);
+    const first = await getActiveSimpleProject();
+    await setSimpleWorkspacePath(b);
+    const second = await getActiveSimpleProject();
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-b' });
+    rmSync(second.path, { recursive: true });
+    rmSync(b, { recursive: true });
+    clearConfigCache();
+
+    const recent = await listRecentSimpleProjects();
+    expect(recent.map(project => project.path)).toEqual([first.path]);
+    expect(primaryProject(await loadConfig())).toBe(second.path);
+    await expect(listSimpleProjects()).rejects.toThrow('selected project folder does not exist');
+    expect(await peekSelectedSimpleProject(null)).toBeNull();
+    expect(existsSync(second.path)).toBe(false);
+    await setSimpleWorkspacePath(a);
+    expect((await listSimpleProjects()).active.path).toBe(first.path);
   });
 
   test('a delayed A canvas cannot read or modify B even with identical or missing keys', async () => {
