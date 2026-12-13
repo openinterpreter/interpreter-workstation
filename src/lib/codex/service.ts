@@ -10,8 +10,8 @@ import { ManagedGoalDocumentError, validateGoalDocumentInput, verifyGoalDocument
   type ThreadGoalDocumentSetParams, type ThreadGoalDocumentSetResponse } from './goal-document';
 import type { CallerPolicyReadResponse, CallerPolicyRepairValues } from './protocol';
 import { GoalMutationUnconfirmedError, GoalRevisionConflictError, GoalRevisionUnavailableError, goalCasExpectedParams,
-  verifyThreadGoalRevision, omittedGoalRevision, type GoalReadStage, type ReportGoalRead,
-  type ThreadGoalRevision } from './goal-revision';
+  omittedGoalRevision, type GoalReadStage, type ReportGoalRead,
+  verifyThreadGoalRevision, type ThreadGoalRevision } from './goal-revision';
 import { JSONRPCErrorException } from "json-rpc-2.0";
 import { isSubagentDirectInputRefusal, SubagentDirectInputError } from './subagent-input';
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
