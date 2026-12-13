@@ -16,6 +16,6 @@
     "@wllama/wllama": "3.13.0"
   },
   "devDependencies": {
-    "fake-indexeddb": "6.2.8"
+    "fake-indexeddb": "6.2.9"
   }
 }
