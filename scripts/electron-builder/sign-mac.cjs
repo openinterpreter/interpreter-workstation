@@ -14,6 +14,14 @@ const FINDER_SYNC_ENTITLEMENTS = path.join(
   'finder-sync-entitlements.plist',
 );
 const execFileAsync = promisify(execFile);
+const CODESIGN_RETRY_BIN_DIR = path.resolve(__dirname, '..', 'ci', 'codesign-bin');
+
+function ensureCodesignRetryOnPath(env = process.env) {
+  const entries = (env.PATH || '').split(path.delimiter).filter(Boolean);
+  if (!entries.includes(CODESIGN_RETRY_BIN_DIR)) {
+    env.PATH = [CODESIGN_RETRY_BIN_DIR, ...entries].join(path.delimiter);
+  }
+}
 
 function isInsidePath(candidatePath, parentPath) {
   const relative = path.relative(parentPath, candidatePath);
@@ -21,6 +29,7 @@ function isInsidePath(candidatePath, parentPath) {
 }
 
 module.exports = async function signMacApplication(options) {
+  ensureCodesignRetryOnPath();
   if (!options.identity && process.env.CSC_IDENTITY_AUTO_DISCOVERY === 'false') {
     console.warn('[sign-mac] Skipping macOS signing because no signing identity was provided and CSC_IDENTITY_AUTO_DISCOVERY=false.');
     return;

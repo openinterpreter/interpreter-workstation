@@ -1,12 +1,11 @@
-<!-- release-notes-for: 0.2.278 -->
+<!-- release-notes-for: 0.2.279 -->
 ## What's new
 
-- Unifies typography, spacing, button controls, achromatic neutrals, and single accent tokens across desktop views, settings, and onboarding.
-- Consolidates connectors, MCP servers, and skills into the unified Plugins view with inline detail and per-tool approval controls.
-- Streamlines Settings and removes obsolete legacy panels and unused views.
-- Hardens browser extension page access isolation, local relay authentication, log redaction, and per-tab action icon updates.
-- Updates computer-use automation runtime and improves screen artifact viewer presentation.
-- Fixes local overlay activation, reopen behavior, and standardizes sidebar/panel tooltips and keyboard shortcuts.
+- Adds Simple and Sticky overlay modes, live Chrome extension `<WebClip>` binding, and flicker-free overlay window coordination.
+- Streamlines first-run onboarding with overlay setup, Chrome Extension and Claude/Codex plugin configuration, and live model discovery.
+- Unifies typography, spacing, controls, and Plugins management across desktop views and Settings, and includes built-in Office document skills.
+- Hardens browser extension isolation, local relay authentication, enterprise IPv4 login normalization, and bounded admin audit responses.
+- Improves Windows UI Automation window-handle normalization and macOS release code-signing resilience against transient Apple timestamp outages.
 
 ## Distribution
 

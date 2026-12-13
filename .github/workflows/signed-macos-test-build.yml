@@ -80,7 +80,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: pnpm run package:official -- --mac dmg zip --${{ matrix.arch }} --publish never
+        run: PATH="$PWD/scripts/ci/codesign-bin:$PATH" pnpm run package:official -- --mac dmg zip --${{ matrix.arch }} --publish never
       - name: Verify official profile and package resources
         run: pnpm run release:verify:official-candidate -- --arch=${{ matrix.arch }}
       - name: Verify Apple signature, notarization, and stapling
