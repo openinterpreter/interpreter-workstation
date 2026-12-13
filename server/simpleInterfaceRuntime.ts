@@ -105,25 +105,84 @@ export async function writeState(next) {
   return bridge().state.set(next);
 }
 
+// One bounded-rate observation per mounted, visible interface, not per hook.
+// A read begun before a local mutation cannot overwrite its optimistic value.
+const subscriptions = new Set();
+let refreshTimer, reading = false, dirty = false, generation = 0;
+async function refreshState() {
+  if (!subscriptions.size || document.hidden) return;
+  if (reading) { dirty = true; return; }
+  reading = true;
+  const before = generation;
+  try {
+    const state = await bridge().state.get({ observe: true });
+    if (before === generation) for (const receive of subscriptions) receive(state);
+  } catch {
+    // A missed observation is not an empty state. Keep the last confirmed view.
+  } finally {
+    reading = false;
+    if (dirty) { dirty = false; void refreshState(); }
+  }
+}
+
 export function usePersistentState(key, initialValue) {
   const [value, setValue] = React.useState(initialValue);
   const [loaded, setLoaded] = React.useState(false);
-  const updated = React.useRef(false);
-  const updatedKey = React.useRef(key);
-  if (updatedKey.current !== key) { updatedKey.current = key; updated.current = false; }
+  const current = React.useRef();
   React.useEffect(() => {
-    let active = true;
-    readState().then((state) => {
-      if (active && !updated.current && Object.prototype.hasOwnProperty.call(state, key)) setValue(state[key]);
-    }).finally(() => { if (active) setLoaded(true); });
-    return () => { active = false; };
+    const slot = { key, value: initialValue, prior: [], pending: 0, sequence: Promise.resolve(), failed: false };
+    current.current = slot;
+    setValue(() => initialValue);
+    setLoaded(false);
+    const receive = (state) => {
+      if (slot.pending) return;
+      const prior = Object.prototype.hasOwnProperty.call(state, key) ? [state[key]] : [];
+      if (slot.failed || JSON.stringify(slot.prior) !== JSON.stringify(prior)) {
+        slot.value = prior.length ? prior[0] : initialValue;
+        slot.prior = structuredClone(prior);
+        setValue(() => slot.value);
+      }
+      slot.failed = false;
+      setLoaded(true);
+    };
+    subscriptions.add(receive);
+    if (subscriptions.size === 1) {
+      refreshTimer = setInterval(refreshState, 1500);
+      document.addEventListener('visibilitychange', refreshState);
+      window.addEventListener('focus', refreshState);
+    }
+    void refreshState();
+    return () => {
+      current.current = null;
+      subscriptions.delete(receive);
+      if (!subscriptions.size) {
+        clearInterval(refreshTimer);
+        document.removeEventListener('visibilitychange', refreshState);
+        window.removeEventListener('focus', refreshState);
+      }
+    };
   }, [key]);
   const update = React.useCallback((next) => {
-    updated.current = true;
-    setValue((current) => {
-      const resolved = typeof next === 'function' ? next(current) : next;
-      void bridge().state.update(key, resolved);
-      return resolved;
+    const slot = current.current;
+    if (!slot || slot.key !== key || slot.failed) return;
+    const resolved = typeof next === 'function' ? next(slot.value) : next;
+    const expected = slot.prior;
+    slot.value = resolved;
+    slot.prior = structuredClone([resolved]);
+    slot.pending++;
+    generation++;
+    setValue(() => resolved);
+    // Don't dispatch from a React updater; Strict Mode may invoke it twice.
+    slot.sequence = slot.sequence.then(async () => {
+      try {
+        if (!slot.failed) await bridge().state.update(key, resolved, expected);
+      } catch {
+        // Discard dependent writes and observe again. Never retry a lost write.
+        slot.failed = true;
+      } finally {
+        generation++;
+        if (!--slot.pending) void refreshState();
+      }
     });
   }, [key]);
   return [value, update, loaded];
@@ -233,7 +292,7 @@ export function FileViewer({ path, className = '', minHeight = 360, style, ...pr
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         const rect = element.getBoundingClientRect();
-        bridge().files.register({ id, kind: 'file', path: String(path), rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+        bridge().files?.register({ id, kind: 'file', path: String(path), rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
       });
     };
     const observer = new ResizeObserver(report);
@@ -246,7 +305,7 @@ export function FileViewer({ path, className = '', minHeight = 360, style, ...pr
       observer.disconnect();
       window.removeEventListener('scroll', report, true);
       window.removeEventListener('resize', report);
-      bridge().files.unregister(id);
+      bridge().files?.unregister(id);
     };
   }, [id, path]);
   return <div
@@ -261,7 +320,7 @@ export function FileViewer({ path, className = '', minHeight = 360, style, ...pr
 export function FolderViewer({ path = '.', onOpen, className = '', minHeight = 420, style, ...props }) {
   const id = React.useId();
   const ref = React.useRef(null);
-  React.useEffect(() => bridge().files.on('file-open:' + id, (detail) => onOpen?.(detail.path)), [id, onOpen]);
+  React.useEffect(() => bridge().files?.on('file-open:' + id, (detail) => onOpen?.(detail.path)), [id, onOpen]);
   React.useEffect(() => {
     const element = ref.current;
     if (!element) return;
@@ -270,7 +329,7 @@ export function FolderViewer({ path = '.', onOpen, className = '', minHeight = 4
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         const rect = element.getBoundingClientRect();
-        bridge().files.register({ id, kind: 'folder', path: String(path), rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+        bridge().files?.register({ id, kind: 'folder', path: String(path), rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
       });
     };
     const observer = new ResizeObserver(report); observer.observe(element);
@@ -278,7 +337,7 @@ export function FolderViewer({ path = '.', onOpen, className = '', minHeight = 4
     return () => {
       cancelAnimationFrame(frame); observer.disconnect();
       window.removeEventListener('scroll', report, true); window.removeEventListener('resize', report);
-      bridge().files.unregister(id);
+      bridge().files?.unregister(id);
     };
   }, [id, path]);
   return <div ref={ref} className={classes('io-file-viewer', className)} data-interpreter-file-path={path} style={{ minHeight, ...style }} {...props}>
@@ -287,7 +346,7 @@ export function FolderViewer({ path = '.', onOpen, className = '', minHeight = 4
 }
 
 export function useFilesDropped(handler) {
-  React.useEffect(() => bridge().files.on('files-dropped', handler), [handler]);
+  React.useEffect(() => bridge().files?.on('files-dropped', handler), [handler]);
 }
 
 export function DropZone({ children, onFiles, className = '', emptyLabel = 'Drop files here', ...props }) {

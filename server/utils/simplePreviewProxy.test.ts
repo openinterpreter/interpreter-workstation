@@ -71,6 +71,7 @@ describe('Simple preview proxy', () => {
     const port = await listen(http.createServer((_req, res) => {
       reads++;
       res.setHeader('Content-Type', 'text/html');
+      res.setHeader('X-Interpreter-Primary-Preview-Exchange', 'untrusted');
       res.end('canvas');
     }));
     const publicOrigin = 'https://preview.example.invalid';
@@ -104,8 +105,16 @@ describe('Simple preview proxy', () => {
     const ok = await send(proxy.port, { headers });
     expect(ok.body).toBe('canvas');
     expect(ok.headers['cache-control']).toBe('no-store');
+    expect(ok.headers['x-interpreter-primary-preview-exchange']).toBe(path.split('.')[3]);
+    expect((await send(proxy.port, { headers })).status).toBe(401);
+    const asset = await send(proxy.port, { headers, path: '/_next/static/chunk.js' });
+    expect(asset.status).toBe(200);
+    expect(asset.headers['x-interpreter-primary-preview-exchange']).toBeUndefined();
     expect(ok.headers['content-security-policy']).toContain('frame-ancestors https://phone.example.invalid');
-    for (const path of ['/api/agent', '/_next/static/../data', '/other']) {
+    for (const path of ['/_next/static/chunks/%5Broot%5D.js', '/_next/static/chunks/[app]@2.js']) {
+      expect((await send(proxy.port, { path, headers })).status).toBe(200);
+    }
+    for (const path of ['/api/agent', '/_next/static/../data', '/_next/static/%2e%2e/data', '/_next/static/a%2Fb', '/other']) {
       expect((await send(proxy.port, { path, headers })).status).not.toBe(200);
     }
     expect((await send(proxy.port, { headers, method: 'POST' })).status).not.toBe(200);
@@ -120,8 +129,43 @@ describe('Simple preview proxy', () => {
     expect((await send(proxy.port, { path: fresh(), headers })).status).toBe(401);
     expect((await send(proxy.port, { path: '/__interpreter/bridge.js', headers })).status).toBe(401);
     expect((await send(proxy.port, { headers })).status).not.toBe(200);
-    expect(reads).toBe(1);
+    expect(reads).toBe(4);
   });
+
+  test('restricted clean navigation cannot outlive its exchange, revocation or project', async () => {
+    let now = Date.now(), active = true, scope = 'a'.repeat(24);
+    let duringRead = () => {};
+    const port = await listen(http.createServer((_req, res) => {
+      duringRead();
+      res.setHeader('Content-Type', 'text/html');
+      res.end('canvas');
+    }));
+    const publicOrigin = 'https://preview.example.invalid';
+    const signingKey = 'synthetic-exchange';
+    const proxy = await startSimplePreviewProxy({
+      port: 0, publicOrigin, frameAncestorOrigin: 'https://phone.example.invalid',
+      upstream: () => ({ port, cookieScope: scope }),
+      access: {
+        signingKey, now: () => now, isSubjectActive: () => active,
+        allowProject: async (_subject, project) => project === 'a'.repeat(24),
+      },
+    });
+    closers.push(() => proxy.close());
+    for (const invalidate of [() => { now += 30_000; }, () => { active = false; }, () => { scope = 'b'.repeat(24); }]) {
+      active = true;
+      const ticket = createSimplePreviewTicket('phone', signingKey, now);
+      const path = '/' + new URL(withSimplePreviewTicket(publicOrigin, ticket)).search;
+      const exchange = await send(proxy.port, { path });
+      expect(exchange.status).toBe(302);
+      const cookie = exchange.headers['set-cookie']![0].split(';')[0];
+      duringRead = invalidate;
+      const response = await send(proxy.port, { headers: { cookie } });
+      expect(response.status).toBe(401);
+      expect(response.headers['x-interpreter-primary-preview-exchange']).toBeUndefined();
+      expect(response.body).toBe('');
+    }
+  });
+
   test('binds loopback and forwards a request with the upstream Host and Origin', async () => {
     let seen: { method?: string; url?: string; host?: string; origin?: string; body?: string } = {};
     const upstream = http.createServer((request, response) => {

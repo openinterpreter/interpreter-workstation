@@ -13,11 +13,11 @@ export type PrimarySnapshot = {
   messages: { role: 'user' | 'assistant'; text: string }[];
   running: boolean;
 };
-const actions = ['state-get', 'state-set', 'state-update', 'ui-state-get', 'ui-state-set'] as const;
+const actions = ['state-get', 'state-set', 'state-update'] as const;
 type InterfaceAction = typeof actions[number];
 export type PrimarySource = {
   state?(binding: PrimaryBinding, action: InterfaceAction, value: unknown, key: unknown,
-    check: () => Promise<void>): Promise<unknown>;
+    check: () => Promise<void>, expected: unknown): Promise<unknown>;
   binding(): Promise<PrimaryBinding | null>;
   snapshot(binding: PrimaryBinding): Promise<PrimarySnapshot>;
   subscribe(threadId: string, changed: () => void): () => void;
@@ -154,13 +154,13 @@ export class PrimaryGateway {
     if (method === 'POST' && path?.startsWith('/primary/interface/')) {
       const action = actions.find(name => path === '/primary/interface/' + name);
       if (!action || !this.source.preview || !this.source.state) throw new Refusal(403);
-      const input = await body(req, 525_312);
-      const expected = action.endsWith('-get') ? [] : action === 'state-update' ? ['key', 'value'] : ['value'];
+      const input = await body(req, 1_049_600);
+      const expected = action === 'state-get' ? [] : action === 'state-update' ? ['key', 'value', 'expected'] : ['value', 'expected'];
       if (Object.keys(input).length !== expected.length ||
           !expected.every(key => Object.prototype.hasOwnProperty.call(input, key))) throw new Refusal(403);
       const check = async () => { await this.authorize(device); };
       await check();
-      const result = await this.source.state(binding, action, input.value, input.key, check);
+      const result = await this.source.state(binding, action, input.value, input.key, check, input.expected);
       await check();
       return send(JSON.stringify({ value: result }), 'application/json');
     }

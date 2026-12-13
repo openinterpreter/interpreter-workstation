@@ -7,7 +7,7 @@ import { peekSelectedSimpleProject } from '../simpleProjects';
 import { getWorkstationHostPolicy } from '../workstationConnection';
 import { sanitizePublicThreadText } from '../utils/publicThreadSnapshot';
 import { getPrimaryPreviewTarget, simplePreviewCookieScope } from '../handlers/simpleProjectRuntime';
-import { readSimpleAppState, writeSimpleAppState, updateSimpleAppState, readSimpleAppUiState, writeSimpleAppUiState } from '../handlers/simpleApp';
+import { readSimpleAppState, writeSimpleAppState, updateSimpleAppState } from '../handlers/simpleApp';
 import { createSimplePreviewTicket, startSimplePreviewProxy, withSimplePreviewTicket } from '../utils/simplePreviewProxy';
 import { extractNotificationThreadId, getCodexService, subscribeCodexNotifications } from '../../src/lib/codex/service';
 import type { PhoneCommand, PhoneStatus } from '../../shared/types/primaryPhone';
@@ -133,16 +133,14 @@ export async function startPrimaryDesktop(env = process.env) {
     },
   }) : null;
   if (proxy && preview) {
-    source.state = async ({ project }, action, value, key, check) => {
+    source.state = async ({ project }, action, value, key, check, expected) => {
       const upstream = await getPrimaryPreviewTarget();
       if (upstream?.cookieScope !== simplePreviewCookieScope(project)) throw new Error('No Primary interface');
       await check();
       switch (action) {
         case 'state-get': return readSimpleAppState(project);
-        case 'state-set': return writeSimpleAppState(value, project);
-        case 'state-update': return updateSimpleAppState(key, value, project);
-        case 'ui-state-get': return readSimpleAppUiState(project);
-        case 'ui-state-set': return writeSimpleAppUiState(value, project);
+        case 'state-set': return writeSimpleAppState(value, project, expected, check);
+        case 'state-update': return updateSimpleAppState(key, value, project, expected, check);
       }
     };
     source.preview = { origin: preview, async ticket(target, id) {

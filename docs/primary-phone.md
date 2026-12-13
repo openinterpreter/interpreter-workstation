@@ -38,12 +38,35 @@ enabling the Settings UI. General device pairing is a separate capability.
   process actions, general IPC, or project or thread selectors are supported.
 - Same-origin `GET /primary/events` streams scoped text history and running state.
   `POST /primary/message` accepts only a text field. The interface bridge permits
-  state-get, state-set, state-update, ui-state-get and ui-state-set, bound to the
-  selected project. Mutating requests require the exact Origin. Never retry
+  only state-get, state-set and state-update, bound to the canonical project
+  for this workspace and Primary ID. A global path or window override is not
+  proof of ownership. Mutating requests require the exact Origin. Never retry
   an uncertain send automatically. `DELETE /primary/session` disconnects.
 - 401: absent, expired or revoked. 403: prohibited. 409: workspace, conversation
   or project binding changed; explicitly pair again. 429: throttled. 503:
   unavailable. Never fall back to General pairing or a different conversation.
+
+## Restricted preview and shared state
+
+The authenticated shell advertises a single HTTPS CSP frame-src and an
+`X-Interpreter-Primary-Preview-Subject` only when preview is available.
+Require the shell-initiated frame on that distinct host. A single-use GET
+`/?interpreter_preview_ticket=t1.<subject>.<expirySeconds>.<nonce16>.<signature43>`
+must match that subject. The 302 sets a host-only signed cookie and redirects
+to clean `/`. The first clean GET consumes that exchange before requesting the
+runner. Only a 200 HTML response, no-store and frame-ancestors limited to the
+shell, can carry `X-Interpreter-Primary-Preview-Exchange` equal to the ticket
+nonce. The proxy discards any runner-supplied proof and rechecks authorization,
+runner identity and the original expiry before returning its own. Reject a
+mismatch, cancellation, timeout or second navigation. A failed exchange needs
+a new presentation; a cookie cannot revive a spent ticket.
+
+The authenticated scaffold script exposes only window.Interpreter.state.
+Visible mounted runtimes share one periodic read per document and refresh on
+focus. Conditional writes compare the prior snapshot for set, or the prior
+key tuple (empty array for absent; single value otherwise) for update under
+a project lock. On conflict or lost acknowledgement, discard dependent edits
+and reobserve; never resubmit automatically.
 
 ## Isolated verification
 
@@ -52,13 +75,23 @@ Run `bun test ./server/deviceConnections/primaryGateway.test.ts` and
 homes. Fixtures use fake workspaces, in-memory native responses, ephemeral
 loopback ports and a temporary registry, not a user's profile.
 
+Run `bun test ./server/utils/simplePreviewProxy.test.ts ./server/handlers/simpleApp.test.ts`
+for exchange and persistence controls. Run
+`pnpm exec vitest run --config vitest.config.ts src/components/simple/PrimaryScaffold.ui.test.tsx`
+for two React mounts with the generated starter, restricted bridge, simulated
+parent and real temporary state files. This does not exercise a live WebView.
+
 For a simulator acceptance run use two separate disposable desktop profiles and
-two trusted synthetic HTTPS origins. In each, open Primary, start a distinct
+two isolated pairs of trusted synthetic HTTPS hosts (one shell and one preview
+per workspace, four hosts total). No General gateway or host trust changes.
+In each, open Primary, start a distinct
 synthetic stream, reveal the invitation in Settings and confirm on the phone.
 Verify Advanced → Simple → Advanced during the stream, reopen the app and switch
 between desktops. Compare the same native conversation ID, history and running
 turn within each workspace. Change a Primary interface value and verify it on
-the other surface. Open a second Advanced conversation's interface; its state
+the other surface without reload, then reverse direction. With one client stale,
+change the same key elsewhere and verify the stale edit cannot overwrite it.
+Open a second Advanced conversation's interface; its state
 must stay independent. Check invalidation, expiry, session revocation, origin
 and route refusal, stream closure and absence of links in persisted metadata.
 Do not use or record real links. A fixture pass is not simulator acceptance.

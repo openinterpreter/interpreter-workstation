@@ -362,13 +362,19 @@ router.get("/app/bridge.js", (_req, res) => {
       }
       return payload;
     };
+    let stateSnapshot;
     window.Interpreter = Object.freeze({
       sendMessage: (message) => request('send-message', { message }),
       agents: Object.freeze({ run: (value) => request('run-agent', { value }) }),
       state: Object.freeze({
-        get: () => request('state-get'),
-        set: (value) => request('state-set', { value }),
-        update: (key, value) => request('state-update', { key, value }),
+        get: async options => {
+          const result = await request('state-get');
+          if (!options?.observe) stateSnapshot = structuredClone(result);
+          return result;
+        },
+        set: value => request('state-set', { value, expected: stateSnapshot ?? {} }),
+        update: (key, value, expected) => request('state-update', { key, value, expected:
+          expected ?? (stateSnapshot && Object.hasOwn(stateSnapshot, key) ? [stateSnapshot[key]] : []) }),
       }),
       files: Object.freeze({
         register: (view) => window.parent.postMessage({ protocol, type: 'host-view-register', view }, '*'),
@@ -550,12 +556,26 @@ router.post("/app/state", async (req, res) => {
   }
 });
 
+router.post("/app/state/replace", async (req, res) => {
+  try {
+    if (!req.body?.expected || typeof req.body.expected !== "object" || Array.isArray(req.body.expected)) {
+      res.status(400).json({ error: "Expected state required." });
+      return;
+    }
+    res.json(await writeSimpleAppState(req.body.value, optionalProjectPath(req.query.projectPath), req.body.expected));
+  } catch (error) {
+    const { status, message } = errorResponse(error);
+    res.status(status).json({ error: message });
+  }
+});
+
 router.post("/app/state/update", async (req, res) => {
   try {
     res.json(await updateSimpleAppState(
       req.body?.key,
       req.body?.value,
       optionalProjectPath(req.body?.projectPath ?? req.query.projectPath),
+      req.body?.expected,
     ));
   } catch (error) {
     const { status, message } = errorResponse(error);

@@ -20,12 +20,12 @@ export function primaryBridge(shell: string) {
   });
   let snapshot;
   window.Interpreter = Object.freeze({state: Object.freeze({
-    get: async () => {
+    get: async options => {
       const result = await request('state-get');
-      snapshot = structuredClone(result);
+      if (!options?.observe) snapshot = structuredClone(result);
       return result;
     },
-    set: value => request('state-set', {value, expected: snapshot}),
+    set: value => request('state-set', {value, expected: snapshot ?? {}}),
     update: (key, value, expected) => request('state-update', {key, value, expected:
       expected ?? (snapshot && (Object.hasOwn(snapshot, key) ? [snapshot[key]] : []))}),
   })});

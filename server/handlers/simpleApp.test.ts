@@ -111,6 +111,32 @@ describe('durable Simple application state', () => {
     rmSync(temp, { recursive: true, force: true });
   });
 
+  test('generates the bridge layout and the synchronized runtime for a new project', async () => {
+    const { ensureScaffold } = await import('./simpleProjectRuntime');
+    const { SIMPLE_INTERFACE_RUNTIME_MODULE } = await import('../simpleInterfaceRuntime');
+    await ensureScaffold(projectPath);
+    expect(readFileSync(join(projectPath, 'app/layout.jsx'), 'utf8')).toContain('src="/__interpreter/bridge.js"');
+    expect(readFileSync(join(projectPath, 'src/App.jsx'), 'utf8')).toContain('<DropZone');
+    expect(readFileSync(join(projectPath, '.interpreter/packages/interface/index.jsx'), 'utf8'))
+      .toBe(SIMPLE_INTERFACE_RUNTIME_MODULE);
+  });
+
+  test('only one writer can claim the same prior, including absent vs null, and revocation stops publication', async () => {
+    const two = await Promise.allSettled([
+      updateSimpleAppState('note', 'desktop', projectPath, []),
+      updateSimpleAppState('note', 'phone', projectPath, []),
+    ]);
+    expect(two.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    const prior = await readSimpleAppState(projectPath);
+    await updateSimpleAppState('other', null, projectPath, []);
+    await expect(updateSimpleAppState('other', 1, projectPath, [])).rejects.toThrow('Stale');
+    await expect(writeSimpleAppState({}, projectPath, prior)).rejects.toThrow('Stale');
+    await expect(updateSimpleAppState('note', 'late', projectPath, [prior.note],
+      async () => { throw Error('revoked'); })).rejects.toThrow('revoked');
+    await updateSimpleAppState('note', 'after', projectPath, [prior.note]);
+    expect(await readSimpleAppState(projectPath)).toEqual({ note: 'after', other: null });
+  });
+
   test('serializes concurrent domain-state updates to the project directory', async () => {
     await writeSimpleAppState({ notes: 'first' });
     await Promise.all([

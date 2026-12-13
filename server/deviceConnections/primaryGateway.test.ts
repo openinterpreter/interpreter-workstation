@@ -231,7 +231,9 @@ test('interface state uses only the paired project; no client routing or other b
     }
     expect((await call('state-get', { project: 'another' })).status).toBe(403);
     expect((await call('state-update', { key: 'color', value: 'blue', threadId: 'other' })).status).toBe(403);
-    expect(await (await call('state-update', { key: 'color', value: 'blue' })).json()).toEqual({value:{saved:true}});
+    expect((await call('state-update', { key: 'color', value: 'blue' })).status).toBe(403);
+    expect((await call('ui-state-set', { value: {} })).status).toBe(403);
+    expect(await (await call('state-update', { key: 'color', value: 'blue', expected: [] })).json()).toEqual({value:{saved:true}});
     expect(calls).toEqual([['canvas-one', 'state-update', 'color', 'blue']]);
     a.target.project = 'another';
     expect((await call('ui-state-set', { value: {} })).status).toBe(409);

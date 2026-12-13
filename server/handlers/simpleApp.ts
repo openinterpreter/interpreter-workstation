@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { link, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertSimpleProjectChildPath, getActiveSimpleProject, resolveSimpleProjectByPath } from '../simpleProjects';
@@ -171,26 +171,25 @@ export async function readSimpleAppState(explicitProjectPath?: string): Promise<
   }
 }
 
-export async function writeSimpleAppState(value: unknown, explicitProjectPath?: string): Promise<{ success: true }> {
-  const next = validateState(value);
-  const { statePath: path } = await appPaths(explicitProjectPath);
-  await atomicWrite(path, `${JSON.stringify(next, null, 2)}\n`);
-  return { success: true };
-}
-
+// Serialize local writers and exclude the other process (Electron gateway vs
+// desktop sidecar). Never steal a lock or replay a failed conditional write.
 const stateUpdates = new Map<string, Promise<void>>();
 
-export async function updateSimpleAppState(key: unknown, value: unknown, explicitProjectPath?: string): Promise<{ success: true }> {
-  if (typeof key !== 'string' || !key.trim() || key.length > 200) throw new Error('Interface state key must be a non-empty string of at most 200 characters.');
-  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') throw new Error('Interface state value must be JSON serializable.');
-  const { statePath } = await appPaths(explicitProjectPath);
+async function commitState(project: string | undefined, mutate: (state: Record<string, unknown>) => unknown,
+  check?: () => Promise<void>): Promise<{ success: true }> {
+  const { statePath } = await appPaths(project);
   const previous = stateUpdates.get(statePath) ?? Promise.resolve();
   const update = previous.catch(() => {}).then(async () => {
-    let current: Record<string, unknown> = {};
-    try { current = validateState(JSON.parse(await readFile(statePath, 'utf8'))); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    const next = validateState({ ...current, [key]: value });
-    await atomicWrite(statePath, `${JSON.stringify(next, null, 2)}\n`);
+    const lock = statePath + '.lock';
+    await mkdir(lock, { mode: 0o700 });
+    try {
+      let current: Record<string, unknown> = {};
+      try { current = validateState(JSON.parse(await readFile(statePath, 'utf8'))); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      const next = validateState(mutate(current));
+      await check?.();
+      await atomicWrite(statePath, `${JSON.stringify(next, null, 2)}\n`);
+    } finally { await rmdir(lock); }
   });
   stateUpdates.set(statePath, update);
   try {
@@ -199,6 +198,26 @@ export async function updateSimpleAppState(key: unknown, value: unknown, explici
   } finally {
     if (stateUpdates.get(statePath) === update) stateUpdates.delete(statePath);
   }
+}
+
+export async function writeSimpleAppState(value: unknown, explicitProjectPath?: string,
+  expected?: unknown, check?: () => Promise<void>) {
+  return commitState(explicitProjectPath, current => {
+    if (expected !== undefined && JSON.stringify(current) !== JSON.stringify(expected)) throw new Error('Stale interface state');
+    return value;
+  }, check);
+}
+
+export async function updateSimpleAppState(key: unknown, value: unknown, explicitProjectPath?: string,
+  expected?: unknown, check?: () => Promise<void>) {
+  if (typeof key !== 'string' || !key.trim() || key.length > 200) throw new Error('Interface state key must be a non-empty string of at most 200 characters.');
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') throw new Error('Interface state value must be JSON serializable.');
+  return commitState(explicitProjectPath, current => {
+    // [] is absent, [null] is present. Unrelated keys can advance independently.
+    const prior = Object.prototype.hasOwnProperty.call(current, key) ? [current[key]] : [];
+    if (expected !== undefined && JSON.stringify(prior) !== JSON.stringify(expected)) throw new Error('Stale interface state');
+    return { ...current, [key]: value };
+  }, check);
 }
 
 function validateUiState(value: unknown): Record<string, unknown> {

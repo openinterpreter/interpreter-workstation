@@ -91,11 +91,11 @@ export const phoneScript = `(() => {
         error:ok ? undefined : 'Unavailable on this connection.'},origin);
     };
     const action = data.type;
-    if (!['state-get','state-set','state-update','ui-state-get','ui-state-set'].includes(action)) {
+    if (!['state-get','state-set','state-update'].includes(action)) {
       reply(false); return;
     }
     const body = action.endsWith('-get') ? {} : action === 'state-update'
-      ? {key:data.key,value:data.value} : {value:data.value};
+      ? {key:data.key,value:data.value,expected:data.expected} : {value:data.value,expected:data.expected};
     try {
       const response = await fetch('/primary/interface/'+action,{method:'POST',redirect:'error',
         headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});

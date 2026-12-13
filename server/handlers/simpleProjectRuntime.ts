@@ -254,7 +254,7 @@ async function ensureManifest(projectPath: string): Promise<string> {
   return contents;
 }
 
-async function ensureScaffold(projectPath: string): Promise<string> {
+export async function ensureScaffold(projectPath: string): Promise<string> {
   await seedSimpleApp(projectPath);
   const appPath = assertSimpleProjectChildPath(projectPath, path.join(projectPath, 'app'));
   const interfacePath = assertSimpleProjectChildPath(projectPath, path.join(projectPath, '.interpreter', 'packages', 'interface'));

@@ -66,10 +66,10 @@ export const simpleInterfaceClient = {
     ? request<SimpleAppStatus>('GET', withProjectQuery('', projectPath))
     : request<SimpleAppStatus>('POST', '/promote', projectPath ? { projectPath } : undefined),
   appState: (projectPath?: string) => request<Record<string, unknown>>('GET', withProjectQuery('/app/state', projectPath)),
-  setAppState: (value: Record<string, unknown>, projectPath?: string) =>
-    request<{ success: true }>('POST', withProjectQuery('/app/state', projectPath), value),
-  updateAppState: (key: string, value: unknown, projectPath?: string) =>
-    request<{ success: true }>('POST', '/app/state/update', { key, value, ...(projectPath ? { projectPath } : {}) }),
+  setAppState: (value: Record<string, unknown>, projectPath?: string, expected: unknown = {}) =>
+    request<{ success: true }>('POST', withProjectQuery('/app/state/replace', projectPath), { value, expected }),
+  updateAppState: (key: string, value: unknown, projectPath?: string, expected?: unknown) =>
+    request<{ success: true }>('POST', '/app/state/update', { key, value, expected, ...(projectPath ? { projectPath } : {}) }),
   appUiState: (projectPath?: string) => request<Record<string, unknown>>('GET', withProjectQuery('/app/ui-state', projectPath)),
   setAppUiState: (value: Record<string, unknown>, projectPath?: string) =>
     request<{ success: true }>('POST', withProjectQuery('/app/ui-state', projectPath), value),

@@ -35,6 +35,7 @@ type BridgeRequest = {
   files?: unknown;
   point?: unknown;
   key?: unknown;
+  expected?: unknown;
   token?: unknown;
   captureId?: unknown;
   answerSdp?: unknown;
@@ -496,7 +497,7 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
           return;
         }
         void simpleInterfaceClient
-          .setAppState(request.value as Record<string, unknown>, projectPath)
+          .setAppState(request.value as Record<string, unknown>, projectPath, request.expected)
           .then((value) => respond(source, requestId, true, value))
           .catch((failure) =>
             respond(
@@ -516,7 +517,9 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
           respond(source, requestId, false, undefined, "Interface state key must be a non-empty string.");
           return;
         }
-        void (projectPath
+        void (request.expected !== undefined
+          ? simpleInterfaceClient.updateAppState(request.key, request.value, projectPath, request.expected)
+          : projectPath
           ? simpleInterfaceClient.updateAppState(request.key, request.value, projectPath)
           : simpleInterfaceClient.updateAppState(request.key, request.value))
           .then((value) => respond(source, requestId, true, value))
