@@ -95,6 +95,31 @@ for (const phone of [false, true]) {
     });
   }
 
+  for (const kind of ['update', 'set']) {
+    for (const order of ['in order', 'reversed']) {
+      test(name + ' retains the change overlapping a no-op ' + kind + ' with replies ' + order, async () => {
+        // Object member order is not part of the server's JSON precondition.
+        for (const [initial, equivalent] of [[0, 0], [{ a: [0, null], b: 1 }, { b: 1, a: [0, null] }]]) {
+          const { direct, holdNextAck, writes, read, compete } = bridgeFixture(phone, { state: { n: initial } });
+          await direct.get();
+          const ackNoop = holdNextAck(), ackChange = holdNextAck();
+          const noop = kind === 'set' ? direct.set({ n: equivalent }) : direct.update('n', equivalent);
+          const change = direct.update('n', 1);
+          if (order === 'in order') { ackNoop(); await noop; ackChange(); }
+          else { ackChange(); await change; ackNoop(); }
+          await Promise.all([noop, change]);
+          await direct.update('n', 2);
+          expect(read()).toEqual({ n: 2 });
+          // A locally unchanged write must still reach CAS and fail if stale.
+          compete(3);
+          await expect(kind === 'set' ? direct.set({ n: 2 }) : direct.update('n', 2)).rejects.toThrow();
+          expect(read()).toEqual({ n: 3 });
+          expect(writes).toEqual(['state-' + kind, 'state-update', 'state-update', 'state-' + kind]);
+        }
+      });
+    }
+  }
+
   for (const boundary of ['read', 'set', 'same-key update']) {
     test(name + ' ignores an old key acknowledgement after a newer ' + boundary, async () => {
       const store = { state: {} as Record<string, unknown> };

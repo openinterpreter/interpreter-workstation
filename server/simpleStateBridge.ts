@@ -11,6 +11,17 @@ export const SIMPLE_STATE_BRIDGE = `
     prior = value;
     keyVersions = new Map();
   };
+  // Always submit the CAS, even for a no-op. Its acknowledgement confirms
+  // the prior without retiring a concurrent change against that same prior.
+  // Match the file CAS: JSON object order is immaterial, array order is not.
+  const sameJson = (a, b) => {
+    if (Object.is(a, b)) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+      keys.every(key => Object.prototype.hasOwnProperty.call(b, key) && sameJson(a[key], b[key]));
+  };
   const commit = async (type, payload, acknowledge) => {
     const result = await request(type, payload);
     if (result?.success !== true) throw Error('State unconfirmed');
@@ -28,7 +39,7 @@ export const SIMPLE_STATE_BRIDGE = `
     set: async value => {
       const before = prior, next = structuredClone(value);
       return commit('state-set', { value: next, expected: before }, () => {
-        if (prior === before) replace(next);
+        if (prior === before && !sameJson(before, next)) replace(next);
       });
     },
     update: async (key, value, expected) => {
@@ -38,6 +49,7 @@ export const SIMPLE_STATE_BRIDGE = `
       const generation = keyVersions, version = generation.get(key);
       return commit('state-update', { key, value: next, expected: saved }, () => {
         if (generation !== keyVersions || generation.get(key) !== version) return;
+        if (saved.length && sameJson(saved[0], next)) return;
         generation.set(key, Symbol());
         prior = { ...prior, [key]: next };
       });
