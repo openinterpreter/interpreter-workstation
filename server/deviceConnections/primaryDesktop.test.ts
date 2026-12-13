@@ -3,7 +3,19 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DeviceRegistry } from './deviceRegistry';
-import { nativeSource, phonePersistence } from './primaryDesktop';
+import { nativeSource, phoneBinding, phonePersistence } from './primaryDesktop';
+
+test('an Advanced interface selected globally cannot be paired or reauthorized as Primary', () => {
+  const config = {
+    simpleWorkspacePath: '/workspace',
+    simplePrimaryThreads: { '/workspace': 'primary-id' },
+    simpleProjectPath: '/primary',
+    conversationInterfaces: { [JSON.stringify(['/workspace', 'other-id'])]: '/other' },
+  };
+  expect(phoneBinding(config)).toEqual({ workspace: '/workspace', project: '/primary', threadId: 'primary-id' });
+  expect(phoneBinding({ ...config, simpleProjectPath: '/other' })).toBeNull();
+  expect(phoneBinding({ ...config, simpleWorkspacePath: '/unbound' })).toBeNull();
+});
 
 test('Primary adapter reads only native conversation messages and sends to exactly the active turn or idle thread', async () => {
   const target = { workspace: '/synthetic', threadId: 'thread-primary', project: '/synthetic-ui' };

@@ -90,7 +90,7 @@ export class PrimaryGateway {
     const { id, code, expiresAt } = this.registry.createPairingCode({ label: this.label(binding) });
     try {
       const url = this.origin + '/primary/pair#code=' + code;
-      const image = await QRCode.toDataURL([{ data: url, mode: 'byte' }], { width: 320, margin: 4, errorCorrectionLevel: 'M' });
+      const image = await QRCode.toDataURL([{ data: Buffer.from(url, 'utf8'), mode: 'byte' }], { width: 320, margin: 4, errorCorrectionLevel: 'M' });
       return { state: 'ready', phones, invitation: { id, url, image, expiresAt } };
     } catch {
       this.registry.cancelPairingCode(id);

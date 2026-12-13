@@ -39,6 +39,10 @@ function readQr(dataUrl: string) {
   return String.fromCharCode(...Array.from({length:take(8)},()=>take(8)));
 }
 
+// These integration cases encode and sample real PNGs on a shared runner.
+// Bound the fixture wall clock separately from all protocol timeouts.
+const integrationTimeout = 20_000;
+
 async function desktop(name: string) {
   let now = Date.now();
   let stored: PairedDevice[] = [];
@@ -112,7 +116,7 @@ test('QR round trip, isolated sessions, exact authenticated reopen and no Genera
       expect(()=>new Function(script)).not.toThrow();
     }
   } finally {await Promise.all([a.close(),b.close()]);}
-});
+}, integrationTimeout);
 
 test('Advanced and Simple reopen one Primary while a phone streams; other chat owns a distinct interface', async () => {
   const a = await desktop('one');
@@ -172,7 +176,7 @@ test('Advanced and Simple reopen one Primary while a phone streams; other chat o
     expect(interfaces).toHaveLength(0);
     expect(stored.simpleProjectPath).toBe(project);
   } finally { await a.close(); }
-});
+}, integrationTimeout);
 
 test('stream follows native updates including long text, refuses drift and closes on revocation',async()=>{
   const a = await desktop('one');
@@ -201,7 +205,7 @@ test('stream follows native updates including long text, refuses drift and close
     a.update('not authorized');
     expect((await old.read()).done).toBe(true);
   } finally {await a.close();}
-});
+}, integrationTimeout);
 
 test('interface state uses only the paired project; no client routing or other bridge commands', async () => {
   const a = await desktop('one');
@@ -227,7 +231,7 @@ test('interface state uses only the paired project; no client routing or other b
     expect((await call('ui-state-set', { value: {} })).status).toBe(409);
     expect(calls).toHaveLength(1);
   } finally { await a.close(); }
-});
+}, integrationTimeout);
 
 test('hidden, expired and wrong-workspace invitations never issue a session',async()=>{
   const a = await desktop('one');
@@ -243,4 +247,4 @@ test('hidden, expired and wrong-workspace invitations never issue a session',asy
     }
     expect((await a.gateway.manage({action:'status'})).phones).toEqual([]);
   } finally {await a.close();}
-});
+}, integrationTimeout);

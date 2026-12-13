@@ -40,11 +40,17 @@ export function phonePersistence(dir: string): DevicePersistence {
 
 async function binding(): Promise<PrimaryBinding | null> {
   if (getWorkstationHostPolicy().access !== 'read-write') return null;
-  const config = await loadConfig();
+  return phoneBinding(await loadConfig());
+}
+
+export function phoneBinding(config: Pick<Awaited<ReturnType<typeof loadConfig>>,
+  'simpleWorkspacePath' | 'simplePrimaryThreads' | 'simpleProjectPath' | 'conversationInterfaces'>): PrimaryBinding | null {
   const workspace = config.simpleWorkspacePath;
   const threadId = workspace && config.simplePrimaryThreads?.[workspace];
   const project = config.simpleProjectPath;
-  if (!workspace || !threadId || !project) return null;
+  // An explicit Advanced chat owner takes precedence over global selection:
+  // selecting its project elsewhere must never make it a phone capability.
+  if (!workspace || !threadId || !project || Object.values(config.conversationInterfaces ?? {}).includes(project)) return null;
   return { workspace, threadId, project };
 }
 
