@@ -112,6 +112,7 @@ export function createSupervisorPeerVerifier(config: SupervisorVerifierConfig,
     if (!assertion || assertion.length > 4_096 || !/^[A-Za-z0-9._-]+$/.test(assertion)) return null;
     const threadId = request.params.threadId;
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId)) return null;
+    const method = (request.method ?? 'GET').toUpperCase();
     const capability: SupervisorPeerTarget['capability'] | undefined =
       request.path.endsWith('/goal/create') ? 'goal:create' :
       request.path.endsWith('/goal/resume') ? 'goal:resume' :
@@ -123,6 +124,10 @@ export function createSupervisorPeerVerifier(config: SupervisorVerifierConfig,
       request.path.endsWith('/turns/current') ? 'task:read' :
       request.path.includes('/submissions/') ? 'task:read' :
       request.path.includes('/artifacts/') ? 'artifact:read' :
+      request.path.endsWith('/model') ? (
+        method === 'POST' ? 'thread-model:update' :
+        method === 'GET' ? 'thread-model:read' : undefined
+      ) :
       request.path.endsWith('/terminals') ? 'command:read' : undefined;
     if (!capability) return null;
     if (signerCommand) {
