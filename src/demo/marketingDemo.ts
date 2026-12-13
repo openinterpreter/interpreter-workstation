@@ -3014,6 +3014,28 @@ export const marketingDemoSkillsIpc = {
   onChanged: (_callback: (event: unknown) => void) => NOOP_UNSUBSCRIBE,
 };
 
+export const marketingDemoPluginsIpc = {
+  list: async () => ({
+    success: true,
+    data: {
+      marketplaces: [],
+      featuredPluginIds: [],
+      marketplaceLoadErrors: [],
+    },
+  }),
+  read: async () => {
+    throw new Error('Plugin details unavailable in demo mode.');
+  },
+  install: async () => ({ success: true, data: { authPolicy: 'ON_USE' as const, appsNeedingAuth: [] } }),
+  uninstall: async () => ({ success: true as const }),
+  setEnabled: async () => ({ success: true as const }),
+  addMarketplace: async () => {
+    throw new Error('Adding marketplaces is unavailable in demo mode.');
+  },
+  removeMarketplace: async () => ({ success: true as const }),
+  upgradeMarketplace: async () => ({ success: true as const }),
+};
+
 export const marketingDemoApprovalsIpc = {
   get: async () => ({ approvals: [] }),
   onCreated: (_callback: (event: unknown) => void) => NOOP_UNSUBSCRIBE,
