@@ -28,6 +28,17 @@ function isInsidePath(candidatePath, parentPath) {
   return relative === '' || (relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
+function isBundledOixAliasSymlink(filePath) {
+  if (!filePath.endsWith(`${path.sep}oix${path.sep}bin${path.sep}i`)) {
+    return false;
+  }
+  try {
+    return fs.lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 module.exports = async function signMacApplication(options) {
   ensureCodesignRetryOnPath();
   if (!options.identity && process.env.CSC_IDENTITY_AUTO_DISCOVERY === 'false') {
@@ -43,8 +54,19 @@ module.exports = async function signMacApplication(options) {
     FINDER_SYNC_EXTENSION_NAME,
   );
 
+  const baseIgnore = options.ignore;
+  const ignoreWithOixAlias = (filePath) => {
+    if (isBundledOixAliasSymlink(filePath)) {
+      return true;
+    }
+    return typeof baseIgnore === 'function' ? baseIgnore(filePath) : false;
+  };
+
   if (!fs.existsSync(finderSyncExtensionPath)) {
-    await signAsync(options);
+    await signAsync({
+      ...options,
+      ignore: ignoreWithOixAlias,
+    });
     return;
   }
 
@@ -69,6 +91,9 @@ module.exports = async function signMacApplication(options) {
       finderSyncExtensionPath,
     ],
     ignore: (filePath) => {
+      if (isBundledOixAliasSymlink(filePath)) {
+        return true;
+      }
       if (isInsidePath(filePath, finderSyncExtensionPath)) {
         return false;
       }

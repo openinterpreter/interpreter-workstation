@@ -1,11 +1,10 @@
-<!-- release-notes-for: 0.2.279 -->
+<!-- release-notes-for: 0.2.280 -->
 ## What's new
 
-- Adds Simple and Sticky overlay modes, live Chrome extension `<WebClip>` binding, and flicker-free overlay window coordination.
-- Streamlines first-run onboarding with overlay setup, Chrome Extension and Claude/Codex plugin configuration, and live model discovery.
-- Unifies typography, spacing, controls, and Plugins management across desktop views and Settings, and includes built-in Office document skills.
-- Hardens browser extension isolation, local relay authentication, enterprise IPv4 login normalization, and bounded admin audit responses.
-- Improves Windows UI Automation window-handle normalization and macOS release code-signing resilience against transient Apple timestamp outages.
+- Cuts the installed desktop application footprint by over 50% by eliminating duplicated OIX runtime binaries inside `app.asar`, deduplicating the POSIX `oix/bin/i` CLI alias, stripping bundled source maps and TypeScript declarations, and pruning foreign-platform native ONNX binaries.
+- Adds `gpt-6.3-astra` target support and enrolled peer thread-model routing.
+- Prefers cached ChatGPT account state before forcing an OAuth token refresh.
+- Restores suspended member access flows, bounds OIDC response handling, and scopes authorized Goal read diagnostics to a single connection.
 
 ## Distribution
 
