@@ -57,14 +57,17 @@ const fast = { readBackTimeoutMs: 50, readBackIntervalMs: 1 };
 const luna = { model: 'gpt-5.6-luna', reasoningEffort: 'max' };
 
 describe('thread model floor', () => {
-  test('accepts GPT-6.1 or later Sol, Luna and Terra only', () => {
-    for (const model of ['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.1-luna', 'gpt-6.2-sol', 'gpt-6.9.1-terra']) {
+  test('accepts GPT-6.1 Sol/Luna/Terra and GPT-6.2+ Sol/Luna/Terra/Astra', () => {
+    for (const model of [
+      'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.1-luna', 'gpt-6.2-sol', 'gpt-6.2-astra',
+      'gpt-6.3-astra', 'gpt-6.9.1-terra', 'gpt-7.0-astra',
+    ]) {
       expect(meetsThreadModelFloor(model)).toBe(true);
     }
     for (const model of ['gpt-6-sol', 'gpt-5.6-luna', 'gpt-6-astra', 'gpt-reserve', 'gpt-6.1-astra', 'gpt-6.1-sol-x']) {
       expect(meetsThreadModelFloor(model)).toBe(false);
     }
-    expect(THREAD_MODEL_TARGET).toBe('gpt-6.2-sol');
+    expect(THREAD_MODEL_TARGET).toBe('gpt-6.3-astra');
   });
 });
 
@@ -241,7 +244,7 @@ describe('thread model read', () => {
     const outcome = await readThreadModel(runtime.service, threadId);
     expect(outcome).toEqual({ ok: true, changed: false, body: {
       threadId, ...luna, modelProvider: 'openai', status: 'active',
-      target: 'gpt-6.2-sol', offered: ['gpt-6.1-sol'] } });
+      target: 'gpt-6.3-astra', offered: ['gpt-6.1-sol'] } });
     expect(runtime.runtimeCalls()).toEqual(['threadRead', 'modelList']);
     expect(runtime.calls.find(call => call.method === 'threadRead')?.params).toEqual({ threadId, includeTurns: false });
   });

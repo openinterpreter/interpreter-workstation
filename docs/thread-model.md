@@ -54,7 +54,7 @@ request.
 ```json
 { "threadId": "…", "model": "gpt-5.6-luna", "reasoningEffort": "max",
   "modelProvider": "openai", "status": "idle",
-  "target": "gpt-6.2-sol", "offered": ["gpt-6.1-sol"] }
+  "target": "gpt-6.3-astra", "offered": ["gpt-6.1-sol", "gpt-6.3-astra"] }
 ```
 
 `target` is the recommended model; `offered` lists the models in the runtime's
@@ -93,9 +93,11 @@ and logs one line:
 `[thread-model] threadId=… from=<model>/<effort> to=<model>/<effort>`.
 
 The floor and target are single constants in `server/utils/threadModel.ts`:
-GPT-6.1 or later in the Sol, Luna or Terra families
-(`^gpt-6\.1-(sol|luna|terra)$`, `^gpt-6\.[2-9](\.\d+)?-(sol|luna|terra)$`);
-the target is `gpt-6.2-sol`.
+GPT-6.1 in Sol, Luna or Terra, or GPT-6.2 and later in Sol, Luna, Terra or Astra
+(`^gpt-6\.1-(sol|luna|terra)$`, `^gpt-6\.[2-9](\.\d+)?-(sol|luna|terra|astra)$`, `^gpt-[7-9](\.\d+)*-(sol|luna|terra|astra)$`);
+the target is `gpt-6.3-astra`. Both routes are also exposed on the enrolled
+peer router (`GET/POST /api/interpreter-peer/threads/:threadId/model`) behind
+`thread-model:read` and `thread-model:update` scope verification.
 
 The compare-and-set is checked by Workstation against a fresh read; the
 runtime method has no expected-value field. Use one writer per thread.

@@ -16,8 +16,8 @@ const config = { verifyUrl: 'https://verifier.example.test/v1/supervisor-verify'
 const grant = { issuer: 'enrolled-issuer', subject: 'source-1',
   sourceComputer: 'source-1', targetComputer: 'target-1', threadId,
   capabilities: ['goal:read'], expiresAt: Date.now() + 30_000 };
-function req(path = `/threads/${threadId}/goal`, assertion = 'owned.assertion') {
-  return { params: { threadId }, path,
+function req(path = `/threads/${threadId}/goal`, assertion = 'owned.assertion', method = 'GET') {
+  return { params: { threadId }, path, method,
     get: (name: string) => name === 'x-interpreter-supervisor-assertion' ? assertion : undefined } as Request;
 }
 
@@ -130,8 +130,8 @@ describe('optional enrolled target peer verifier', () => {
   });
   it('maps every supervisor peer route to a capability', async () => {
     const source = await readFile(path.join(import.meta.dir, '../routes/supervisorPeer.ts'), 'utf8');
-    const routes = [...source.matchAll(/router\.(?:get|post|put|patch|delete)\(\s*'([^']+)'/g)]
-      .map(match => match[1]);
+    const routes = [...source.matchAll(/router\.(get|post|put|patch|delete)\(\s*'([^']+)'/g)]
+      .map(match => ({ method: match[1].toUpperCase(), route: match[2] }));
     expect(routes.length).toBeGreaterThan(0);
     const capabilities: string[] = [];
     const verify = createSupervisorPeerVerifier(config, {
@@ -142,12 +142,13 @@ describe('optional enrolled target peer verifier', () => {
         return new Response(JSON.stringify({ ...grant, capabilities: [capability] }));
       }) as typeof fetch,
     });
-    for (const route of routes) {
+    for (const { method, route } of routes) {
       const concrete = route.replace(':threadId', threadId).replace(/:[A-Za-z]+/g, 'id-1');
-      expect({ route, verified: await verify(req(concrete)) !== null })
-        .toEqual({ route, verified: true });
+      expect({ method, route, verified: await verify(req(concrete, 'owned.assertion', method)) !== null })
+        .toEqual({ method, route, verified: true });
     }
     expect(capabilities).toHaveLength(routes.length);
+    expect(await verify(req(`/threads/${threadId}/model`, 'owned.assertion', 'DELETE'))).toBeNull();
   });
   it('rejects unconfigured or unsafe verification destinations', () => {
     expect(() => createSupervisorPeerVerifier({ ...config, verifyUrl: 'http://localhost:3000/' })).toThrow();
