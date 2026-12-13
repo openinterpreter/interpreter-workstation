@@ -106,6 +106,24 @@ describe('forward native submission journal', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+  test('unterminated receipt cannot be read or extended even when its JSON is intact', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'native-receipt-tail-'));
+    try {
+      const journal = new NativeSubmissionJournal(root);
+      const entry = (await journal.begin(thread, 'truncated_tail'))!;
+      const directory = path.join(root, 'native-submission-receipts');
+      const file = path.join(directory, (await readdir(directory))[0]);
+      const raw = await readFile(file, 'utf8');
+      expect(raw.endsWith('\n')).toBe(true);
+      const truncated = raw.slice(0, -1);
+      await writeFile(file, truncated);
+      await expect(journal.advance(entry, 'turn_started', 'turn_1')).rejects.toThrow('Incomplete submission receipt');
+      await expect(journal.lookup(thread, 'truncated_tail')).rejects.toThrow('Incomplete submission receipt');
+      expect(await readFile(file, 'utf8')).toBe(truncated);
+      expect(await journal.begin(thread, 'truncated_tail')).toBeNull();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   test('Windows overlapping transitions cannot overwrite a terminal receipt', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'native-overlap-'));
     const make = () => Object.defineProperty(new NativeSubmissionJournal(root), 'windows', { value: true });
