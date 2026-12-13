@@ -301,7 +301,7 @@ export const TOOL_DISPLAY: Record<ToolName, ToolDisplayInfo> = TOOL_DISPLAY_INTE
 // ============================================================================
 
 /**
- * Tools that spawn subagents and need SubagentToolUI
+ * Tools that spawn subagents
  */
 export const SUBAGENT_TOOLS: readonly ToolName[] = [];
 

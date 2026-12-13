@@ -62,14 +62,6 @@ const auditedFiles: Array<{ path: string; forbiddenSnippets: string[] }> = [
     ],
   },
   {
-    path: 'agent/hooks/useMessageQueue.ts',
-    forbiddenSnippets: [
-      "'Empty message'",
-      "'Failed to queue message. Please try again.'",
-      "'Failed to queue message'",
-    ],
-  },
-  {
     path: 'agent/components/composer/SendButtonWithMenu.tsx',
     forbiddenSnippets: [
       "'Send immediately'",
