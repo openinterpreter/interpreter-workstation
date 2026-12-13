@@ -120,8 +120,8 @@ export class NativeSubmissionJournal {
     const raw = bytes.toString('utf8');
     // A complete JSON value without its row delimiter is still a torn write.
     if (!raw.endsWith('\n')) throw new Error('Incomplete submission receipt');
-    const lines = raw.trimEnd() ? raw.trimEnd().split('\n') : [];
-    if (!lines.length || lines.length > 16) throw new Error('Incomplete submission receipt');
+    const lines = raw.slice(0, -1).split('\n');
+    if (lines.length > 16 || lines.some(line => !line.trim())) throw new Error('Incomplete submission receipt');
     const entries = lines.map(line => JSON.parse(line) as Entry);
     for (const entry of entries) {
       if (entry.threadId !== threadId || entry.clientUserMessageId !== clientUserMessageId ||
