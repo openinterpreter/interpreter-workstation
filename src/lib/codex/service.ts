@@ -10,6 +10,7 @@ import { ManagedGoalDocumentError, validateGoalDocumentInput, verifyGoalDocument
   type ThreadGoalDocumentSetParams, type ThreadGoalDocumentSetResponse } from './goal-document';
 import type { CallerPolicyReadResponse, CallerPolicyRepairValues } from './protocol';
 import { GoalMutationUnconfirmedError, GoalRevisionConflictError, GoalRevisionUnavailableError, goalCasExpectedParams,
+  omittedGoalRevision, type GoalReadStage, type ReportGoalRead,
   verifyThreadGoalRevision, type ThreadGoalRevision } from './goal-revision';
 import { JSONRPCErrorException } from "json-rpc-2.0";
 import { isSubagentDirectInputRefusal, SubagentDirectInputError } from './subagent-input';
@@ -533,6 +534,7 @@ export type CodexClient = {
   threadSetName(params: v2.ThreadSetNameParams): Promise<v2.ThreadSetNameResponse>;
   threadGoalSet(params: v2.ThreadGoalSetParams): Promise<v2.ThreadGoalSetResponse>;
   threadGoalGet(params: v2.ThreadGoalGetParams): Promise<v2.ThreadGoalGetResponse>;
+  captureSupervisorObservation?(): () => boolean;
   threadGoalRevisionGet?(params: v2.ThreadGoalGetParams): Promise<v2.ThreadGoalGetResponse>;
   threadGoalRevisionSet?(params: v2.ThreadGoalSetParams): Promise<v2.ThreadGoalSetResponse>;
   agentCallerPolicyRead?(params: { threadId: string }): Promise<CallerPolicyReadResponse>;
@@ -2333,28 +2335,45 @@ export class CodexService {
         unavailableReason: null };
   }
 
+  captureSupervisorObservation() {
+    return this.client.captureSupervisorObservation?.() ?? (() => false);
+  }
+
   /** Read exact native CAS identity; an old runtime or contradictory receipt is unavailable. */
-  async getThreadGoalWithRevision(threadId: string, maxWaitMs = 3_000): Promise<{
+  async getThreadGoalWithRevision(threadId: string, maxWaitMs = 3_000, parentDeadlineAt = Infinity,
+    report?: ReportGoalRead): Promise<{
     goal: v2.ThreadGoal | null;
     revision: ThreadGoalRevision | null;
   }> {
     let deadline: ReturnType<typeof setTimeout> | undefined;
+    let failure: GoalReadStage | undefined;
     try {
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId) ||
           !Number.isSafeInteger(maxWaitMs) || maxWaitMs < 1 || maxWaitMs > 3_000) {
         throw new GoalRevisionUnavailableError();
       }
       if (!this.client.threadGoalRevisionGet) throw new GoalRevisionUnavailableError();
+      const expiresAt = Math.min(performance.now() + maxWaitMs, parentDeadlineAt);
+      const waitMs = Math.ceil(expiresAt - performance.now());
+      if (!(waitMs > 0)) throw new GoalRevisionUnavailableError();
+      failure = 'revision_rpc';
       const result = await Promise.race([
         this.client.threadGoalRevisionGet({ threadId }),
         new Promise<never>((_, reject) => {
-          deadline = setTimeout(() => reject(new GoalRevisionUnavailableError()), maxWaitMs);
+          deadline = setTimeout(() => {
+            failure = 'revision_deadline';
+            reject(new GoalRevisionUnavailableError());
+          }, waitMs);
         }),
       ]);
+      failure = undefined;
+      if (performance.now() >= expiresAt) throw new GoalRevisionUnavailableError();
+      failure = report && omittedGoalRevision(result, threadId) ? 'revision_missing' : 'revision_invalid';
       const revision = verifyThreadGoalRevision(result.goal, (result as { revision?: unknown }).revision,
         threadId);
       return { goal: result.goal, revision };
     } catch {
+      if (failure) report?.(failure);
       throw new GoalRevisionUnavailableError();
     } finally {
       if (deadline) clearTimeout(deadline);
@@ -2472,11 +2491,13 @@ export class CodexService {
   }
 
   /** Full mission bytes remain in OIX's owned state directory, not an app file. */
-  async getThreadGoalDocument(threadId: string): Promise<ThreadGoalDocumentGetResponse> {
+  async getThreadGoalDocument(threadId: string, report?: ReportGoalRead): Promise<ThreadGoalDocumentGetResponse> {
     verifyGoalDocument(threadId, null, null);
     if (!this.client.threadGoalDocumentGet) throw new ManagedGoalDocumentError('read_unavailable');
+    let failure: GoalReadStage = 'document_rpc';
     try {
       const result = await this.client.threadGoalDocumentGet({ threadId });
+      failure = 'document_invalid';
       verifyGoalDocument(threadId, result.document, result.content);
       // A Goal that has never had a managed mission has no document; the
       // runtime reports that as a Goal with a null document. Only a document
@@ -2487,6 +2508,7 @@ export class CodexService {
       }
       return result;
     } catch {
+      report?.(failure);
       throw new ManagedGoalDocumentError('read_unavailable');
     }
   }
