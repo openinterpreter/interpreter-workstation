@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useDeferredValue, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, X } from 'lucide-react';
+import { useConversationSearch } from '../hooks/useConversationSearch';
 import { useLayout } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
 import { usePendingApprovalsByAgent } from '../hooks/usePendingApprovalsByAgent';
@@ -477,6 +478,7 @@ function HistoryItem({
 }
 
 function HistorySearchField({
+  autoFocus = false,
   value,
   onChange,
   onArrowDown,
@@ -486,6 +488,7 @@ function HistorySearchField({
 }: {
   value: string;
   onChange: (value: string) => void;
+  autoFocus?: boolean;
   onArrowDown?: () => void;
   onArrowUp?: () => void;
   onEnter?: () => void;
@@ -502,9 +505,11 @@ function HistorySearchField({
       }}
     >
       <Input
+        autoFocus={autoFocus}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
           if (event.key === 'ArrowDown') {
             event.preventDefault();
             onArrowDown?.();
@@ -515,7 +520,11 @@ function HistorySearchField({
             event.preventDefault();
             onEnter?.();
           } else if (event.key === 'Escape') {
-            onEscape?.();
+            if (onEscape) {
+              event.preventDefault();
+              event.stopPropagation();
+              onEscape();
+            }
           }
         }}
         placeholder={t('help.history.search.title')}
@@ -751,6 +760,7 @@ interface ConversationHistoryPanelProps {
   fillHeight?: boolean;
   variant?: 'default' | 'sidebar';
   searchOpen?: boolean;
+  onDismissSearch?: () => void;
   activeThreadId?: string | null;
   activeAgentId?: string | null;
   onSelect?: () => void;
@@ -767,6 +777,7 @@ export function ConversationHistoryPanel({
   fillHeight = true,
   variant = 'default',
   searchOpen = false,
+  onDismissSearch,
   activeThreadId = null,
   activeAgentId = null,
   onSelect,
@@ -798,9 +809,9 @@ export function ConversationHistoryPanel({
   const defaultVisibleCount = variant === 'sidebar'
     ? DEFAULT_SIDEBAR_VISIBLE_COUNT
     : DEFAULT_VISIBLE_HISTORICAL_COUNT;
-  const [searchQuery, setSearchQuery] = useState('');
+  const { searchQuery, setSearchQuery, keyboardSelectedIndex, setKeyboardSelectedIndex, sidebarResults } =
+    useConversationSearch(variant === 'sidebar', searchOpen);
   const [visibleHistoricalLimit, setVisibleHistoricalLimit] = useState<number>(defaultVisibleCount);
-  const [keyboardSelectedIndex, setKeyboardSelectedIndex] = useState<number>(-1);
   const [isDeleteAllDialogOpen, setIsDeleteAllDialogOpen] = useState(false);
   const [isDeletingConversationId, setIsDeletingConversationId] = useState<string | null>(null);
   const [isRenamingConversationId, setIsRenamingConversationId] = useState<string | null>(null);
@@ -1427,7 +1438,7 @@ export function ConversationHistoryPanel({
     readOnly,
   ]);
 
-  const handleKeyboardNavigate = useCallback((dir: 'up' | 'down' | 'enter' | 'escape') => {
+  const handleKeyboardNavigate = (dir: 'up' | 'down' | 'enter' | 'escape') => {
     const total = displayedConversations.length;
     if (total === 0) {
       setKeyboardSelectedIndex(-1);
@@ -1448,7 +1459,8 @@ export function ConversationHistoryPanel({
       return;
     }
     if (dir === 'enter') {
-      const idx = keyboardSelectedIndex;
+      if (searchQuery !== deferredSearchQuery) return;
+      const idx = searchOpen ? Math.max(0, keyboardSelectedIndex) : keyboardSelectedIndex;
       if (idx >= 0 && idx < total) {
         handleSelect(displayedConversations[idx]);
       }
@@ -1457,7 +1469,7 @@ export function ConversationHistoryPanel({
     if (dir === 'escape') {
       setKeyboardSelectedIndex(-1);
     }
-  }, [displayedConversations, keyboardSelectedIndex]);
+  };
 
   // Keep keyboard selection in bounds as the list changes.
   useEffect(() => {
@@ -1467,7 +1479,7 @@ export function ConversationHistoryPanel({
   }, [displayedConversations.length, keyboardSelectedIndex]);
 
   const useCardStyle = !fillHeight && variant !== 'sidebar';
-  const showSidebarSearch = variant === 'sidebar' && (searchOpen || searchQuery.trim().length > 0 || showArchived);
+  const showSidebarSearch = variant === 'sidebar' && (searchOpen || showArchived);
 
   const getConvIndicatorTone = useCallback((conv: ConversationPreview): AgentIndicatorTone => {
     if (indicatorToneOverride) return indicatorToneOverride;
@@ -1624,10 +1636,21 @@ export function ConversationHistoryPanel({
                 showArchived={showArchived}
                 onHide={() => setShowArchived(false)}
               />
-              <HistorySearchField
+              {searchOpen && <HistorySearchField
+                autoFocus
                 value={searchQuery}
-                onChange={setSearchQuery}
-              />
+                onChange={query => {
+                  setSearchQuery(query);
+                  setKeyboardSelectedIndex(-1);
+                }}
+                onArrowDown={() => handleKeyboardNavigate('down')}
+                onArrowUp={() => handleKeyboardNavigate('up')}
+                onEnter={() => handleKeyboardNavigate('enter')}
+                onEscape={onDismissSearch}
+              />}
+              {searchOpen && keyboardSelectedIndex >= 0 && (
+                <span className="sr-only" role="status">{displayedConversations[keyboardSelectedIndex]?.title}</span>
+              )}
             </div>
           ) : null}
 
@@ -1635,18 +1658,19 @@ export function ConversationHistoryPanel({
             {loading ? (
               <div className="px-2.5 py-2 text-[12px] text-muted-foreground">{t('panel.history.loading')}</div>
             ) : displayedConversations.length === 0 ? (
-              <div className="px-2.5 py-2 text-[12px] text-muted-foreground/75">
-                {t('panel.history.noConversations')}
+              <div role="status" className="px-2.5 py-2 text-[12px] text-muted-foreground/75">
+                {t(searchTerms.length ? 'explorer.search.noMatchesFound' : 'panel.history.noConversations')}
               </div>
             ) : (
               <div
+                ref={sidebarResults}
                 className="flex flex-col gap-0.5"
                 data-testid={CONVERSATION_HISTORY_LIST_ID}
                 onContextMenu={readOnly ? undefined : (event) => {
                   void openConversationContextMenu(event);
                 }}
               >
-                {displayedConversations.map(conv => (
+                {displayedConversations.map((conv, index) => (
                   <HistoryItem
                     key={`${conv.source}-${conv.agentId}-${conv.threadId ?? conv.conversationId}`}
                     conv={conv}
@@ -1663,7 +1687,7 @@ export function ConversationHistoryPanel({
                     }}
                     onRenameCancel={handleCancelRenameConversation}
                     sidebarStyle
-                    isActive={Boolean(
+                    isActive={searchOpen && keyboardSelectedIndex >= 0 ? index === keyboardSelectedIndex : Boolean(
                       (activeThreadId && conv.threadId === activeThreadId)
                       || (activeAgentId && conv.agentId === activeAgentId),
                     )}
