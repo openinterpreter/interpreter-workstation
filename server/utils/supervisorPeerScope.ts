@@ -6,7 +6,8 @@ export type VerifiedSupervisorGrant = Readonly<{
   targetComputer: string;
   threadId: string;
   capabilities: readonly ('goal:read' | 'goal:create' | 'goal:resume' | 'goal:status-update' |
-    'goal:objective-update' | 'goal:document-update' | 'task:read' | 'command:read' | 'artifact:read')[];
+    'goal:objective-update' | 'goal:document-update' | 'task:read' | 'command:read' | 'artifact:read' |
+    'thread-model:read' | 'thread-model:update')[];
   expiresAt: number;
 }>;
 

@@ -114,6 +114,6 @@ describe('thread model routes', () => {
     const response = await request(app).get(url).set('Authorization', `Bearer ${token}`);
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ threadId, ...luna, modelProvider: 'openai', status: 'active',
-      target: 'gpt-6.2-sol', offered: ['gpt-6.1-sol'] });
+      target: 'gpt-6.3-astra', offered: ['gpt-6.1-sol'] });
   });
 });

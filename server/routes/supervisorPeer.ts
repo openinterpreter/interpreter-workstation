@@ -14,6 +14,7 @@ import { createSupervisorGoal, SupervisorGoalCreateError,
   type SupervisorGoalCreateInput } from '../utils/supervisorGoalCreate';
 import { ManagedGoalDocumentError, type ThreadGoalDocument } from '../../src/lib/codex/goal-document';
 import { projectSupervisorTurn } from '../utils/supervisorTurnObservation';
+import { readThreadModel, setThreadModel, type ThreadModelOutcome } from '../utils/threadModel';
 
 const MAX_SAVED_SUBMISSION_COMMAND_SESSIONS = 32;
 const MAX_SAVED_SUBMISSION_QUEUED_IDS = 32;
@@ -53,6 +54,8 @@ export function createSupervisorPeerRouter(options: Readonly<{
   readJournal?: typeof nativeSubmissionJournal.lookup;
   readArtifact?: typeof threadArtifactReceipts.get;
   readThread?: (threadId: string) => Promise<v2.Thread>;
+  readThreadModel?: (threadId: string) => Promise<ThreadModelOutcome>;
+  setThreadModel?: (threadId: string, body: unknown) => Promise<ThreadModelOutcome>;
 }>): Router {
   const router = Router();
   async function authorize(request: Request, capability: Capability) {
@@ -318,6 +321,29 @@ export function createSupervisorPeerRouter(options: Readonly<{
         sha256: result.sha256, size: result.size,
         ...(includeContent ? { encoding: 'base64', contentBase64: result.contentBase64 } : {}) });
     } catch { return void res.status(503).json(denied('artifact_unavailable')); }
+  });
+  router.get('/threads/:threadId/model', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const scope = await authorize(req, 'thread-model:read');
+      if (scope !== 'allowed') return void res.status(403).json(denied(scope));
+      const read = options.readThreadModel ?? ((id: string) => readThreadModel(getCodexService(), id));
+      const outcome = await read(req.params.threadId);
+      return void res.status(outcome.ok ? 200 : outcome.failure.status)
+        .json(outcome.ok ? { available: true, ...outcome.body } : outcome.failure.body);
+    } catch { return void res.status(503).json(denied('thread_model_unavailable')); }
+  });
+  router.post('/threads/:threadId/model', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const scope = await authorize(req, 'thread-model:update');
+      if (scope !== 'allowed') return void res.status(403).json(denied(scope));
+      const update = options.setThreadModel ??
+        ((id: string, body: unknown) => setThreadModel(getCodexService(), id, body));
+      const outcome = await update(req.params.threadId, req.body);
+      return void res.status(outcome.ok ? 200 : outcome.failure.status)
+        .json(outcome.ok ? { available: true, ...outcome.body } : outcome.failure.body);
+    } catch { return void res.status(503).json(denied('thread_model_unavailable')); }
   });
   return router;
 }
