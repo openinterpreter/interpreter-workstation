@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { resolvePrimaryFrame, checkPrimaryFrame } from '../simpleProjects';
 import { constants, existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -477,6 +478,18 @@ export async function readSimpleProjectAppStatus(explicitProjectPath?: string): 
     ready: result.state.status === 'running' && typeof result.state.url === 'string',
     runtimeUrl: result.state.url ?? null,
   };
+}
+
+export async function primaryCanvasStatus(key: unknown, workstationOrigin?: string): Promise<SimpleAppStatus> {
+  const frame = await resolvePrimaryFrame(key, workstationOrigin !== undefined);
+  const status = workstationOrigin !== undefined
+    ? await promoteSimpleProjectApp(workstationOrigin, frame.path)
+    : await readSimpleProjectAppStatus(frame.path);
+  if (status.revision !== frame.revision) throw new Error('Primary project changed');
+  await checkPrimaryFrame(frame);
+  await reportPreviewProject(frame.path, status.ready);
+  await checkPrimaryFrame(frame);
+  return { ...status, primaryFrame: frame };
 }
 
 /** A cookie scope that is stable for one project and differs between projects. */

@@ -1,4 +1,5 @@
 import React from 'react';
+import { DESKTOP_BRIDGE } from '../../../server/desktopBridge';
 import { act, render, waitFor } from '@testing-library/react';
 import { expect, test } from 'vitest';
 import ts from 'typescript';
@@ -18,6 +19,102 @@ function compile(source: string) {
   });
   return new Function('window', 'document', 'require', 'exports', outputText + '\nreturn exports;');
 }
+
+
+
+function isolatedPage() {
+  return Object.assign(new EventTarget(), {
+    documentElement: document.documentElement, querySelectorAll: document.querySelectorAll.bind(document),
+    getElementById: () => document.body, hidden: false,
+  });
+}
+
+function installBridge(phone: boolean, frame: EventTarget, page: EventTarget) {
+  new Function('window', 'document', 'addEventListener', 'requestAnimationFrame', 'MutationObserver',
+    phone ? primaryBridge('https://shell.example.invalid') : DESKTOP_BRIDGE)(frame, page, frame.addEventListener.bind(frame),
+    (cb: () => void) => cb(), class { observe() {} });
+}
+
+function bridgeFixture(phone: boolean, store: { state: Record<string, unknown> } = { state: {} }) {
+  const shell = 'https://shell.example.invalid';
+  const writes: string[] = [];
+  let restore!: () => void;
+  const frame = Object.assign(new EventTarget(), { location: window.location, scrollTo() {}, parent: {
+    postMessage(data: { id: string; type: string; protocol: string; key: string; value: unknown; expected: unknown }) {
+      const reply = (ok: boolean, value?: unknown) => frame.dispatchEvent(new MessageEvent('message', {
+        origin: shell, source: frame.parent as unknown as Window,
+        data: { id: data.id, protocol: data.protocol, type: 'response', ok, value },
+      }));
+      const { state } = store;
+      if (data.type === 'ui-state-get') {
+        restore = () => reply(true, { controls: { note: { value: 'old desktop', scrollLeft: 12 } } });
+      } else if (data.type === 'state-get') reply(true, structuredClone(state));
+      else if (data.type === 'state-set' || data.type === 'state-update') {
+        writes.push(data.type);
+        const prior = data.type === 'state-set' ? state : Object.prototype.hasOwnProperty.call(state, data.key) ? [state[data.key]] : [];
+        if (JSON.stringify(prior) !== JSON.stringify(data.expected)) { reply(false); return; }
+        store.state = structuredClone(data.type === 'state-set' ? data.value as Record<string, unknown> : { ...state, [data.key]: data.value });
+        reply(true, { success: true });
+      }
+    },
+  } });
+  const page = isolatedPage();
+  installBridge(phone, frame, page);
+  const api = compile(SIMPLE_INTERFACE_RUNTIME_MODULE)(frame, page, () => ({default: React}), {});
+  return { api, direct: (frame as unknown as Window & { Interpreter: { state: {
+    get(options?: {observe: boolean}): Promise<unknown>; set(value: object): Promise<unknown>;
+    update(key: string, value: unknown): Promise<unknown>;
+  } } }).Interpreter.state, writes, restore: () => restore(), read: () => store.state, compete(n: number) { store.state.n = n; } };
+}
+
+for (const phone of [false, true]) {
+  const name = phone ? 'phone' : 'desktop';
+  test(name + ' advances only confirmed direct snapshots and refuses competing edits', async () => {
+    const { api, direct, compete, read } = bridgeFixture(phone);
+    expect(await api.readState()).toEqual({});
+    await api.writeState({ n: 1 });
+    await api.writeState({ n: 2 });
+    await direct.update('n', 3);
+    await direct.update('n', 4);
+    expect(read()).toEqual({ n: 4 });
+    compete(5);
+    await direct.get({ observe: true });
+    await expect(direct.update('n', 6)).rejects.toThrow();
+    await expect(direct.set({ n: 7 })).rejects.toThrow();
+    expect(read()).toEqual({ n: 5 });
+    await direct.get();
+    await direct.update('n', 8);
+    expect(read()).toEqual({ n: 8 });
+  });
+  test(name + ' updates before get only if absent', async () => {
+    const { direct, compete, read } = bridgeFixture(phone);
+    compete(1);
+    await expect(direct.update('n', 2)).rejects.toThrow();
+    await direct.update('missing', null);
+    await direct.update('missing', 3);
+    expect(read()).toEqual({ n: 1, missing: 3 });
+  });
+}
+
+test('reopening with a late desktop UI snapshot cannot write over hydrated phone input', async () => {
+  const store = { state: { note: 'old desktop' } };
+  const phone = bridgeFixture(true, store);
+  await phone.api.readState();
+  await phone.api.writeState({note: 'new phone'});
+  const { api, writes, restore, read } = bridgeFixture(false, store);
+  function Editor() {
+    const [note, setNote] = api.usePersistentState('note', '');
+    return <input name="note" value={note} onChange={e => setNote(e.target.value)} />;
+  }
+  const view = render(<Editor />);
+  const input = await view.findByDisplayValue('new phone') as HTMLInputElement;
+  await act(async () => { restore(); });
+  expect(input.scrollLeft).toBe(12);
+  expect(input.value).toBe('new phone');
+  expect(read()).toEqual({ note: 'new phone' });
+  expect(writes).toEqual([]);
+  view.unmount();
+});
 
 test('mounted desktop and restricted scaffold sync both ways; stale edits do not overwrite or replay', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'primary-scaffold-')));
@@ -40,8 +137,8 @@ test('mounted desktop and restricted scaffold sync both ways; stale edits do not
     const commits: string[] = [];
     const actions: Promise<unknown>[] = [];
     function mountClient(phone: boolean) {
-      const frame = new EventTarget() as EventTarget & { Interpreter?: object; parent?: object };
-      const page = Object.assign(new EventTarget(), { hidden: false });
+      const frame = Object.assign(new EventTarget(), { location: window.location }) as EventTarget & { Interpreter?: object; parent?: object };
+      const page = isolatedPage();
       const state = {
         get: () => readSimpleAppState(root),
         update(key: string, value: string, expected: unknown) {
@@ -51,12 +148,12 @@ test('mounted desktop and restricted scaffold sync both ways; stale edits do not
           return action;
         },
       };
-      if (phone) {
+      {
         const shell = 'https://shell.example.invalid';
         frame.parent = { postMessage: async (data: {
           id: string; type: string; protocol: string; key: string; value: string; expected: unknown;
         }, target: string) => {
-          if (target !== shell) throw Error('wrong origin');
+          if (target !== (phone ? shell : '*')) throw Error('wrong origin');
           const respond = (ok: boolean, value?: unknown) => frame.dispatchEvent(new MessageEvent('message', {
             origin: shell, data: { id: data.id, protocol: data.protocol, type: 'response', ok, value },
             source: frame.parent as Window,
@@ -67,9 +164,9 @@ test('mounted desktop and restricted scaffold sync both ways; stale edits do not
             else respond(false);
           } catch { respond(false); }
         } };
-        new Function('window', 'addEventListener', primaryBridge(shell))(frame, frame.addEventListener.bind(frame));
-        expect(Object.keys(frame.Interpreter!)).toEqual(['state']);
-      } else frame.Interpreter = { state };
+        installBridge(phone, frame, page);
+        if (phone) expect(Object.keys(frame.Interpreter!)).toEqual(['state']);
+      }
       const api = runtime(frame, page, (id: string) => modules[id], {});
       const App = starter(frame, page, (id: string) => id === '@interpreter/interface' ? api : modules[id], {}).default;
       let change!: (next: string) => void;

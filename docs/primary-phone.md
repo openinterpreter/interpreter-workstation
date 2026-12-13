@@ -66,7 +66,19 @@ Visible mounted runtimes share one periodic read per document and refresh on
 focus. Conditional writes compare the prior snapshot for set, or the prior
 key tuple (empty array for absent; single value otherwise) for update under
 a project lock. On conflict or lost acknowledgement, discard dependent edits
-and reobserve; never resubmit automatically.
+and reobserve; never resubmit automatically. An explicit read establishes the
+direct caller's prior; only acknowledged direct writes advance it. Observation
+reads and hook-owned writes never advance that separate prior. Without a read,
+a direct update expects an absent key on either surface.
+
+The desktop Simple canvas requests the exact workspace and Primary tuple,
+including a null thread before first binding. Status pins the canonical path
+and project ID. Every canvas state and presentation request carries that pin;
+the server revalidates it before file access, before writes under the state
+lock and before returning the result. It never retargets to a global path.
+Replacing the canvas retires its pending replies. Desktop UI snapshots restore
+presentation (focus, selection and scroll), never values or input events.
+Persist form data with usePersistentState, not the presentation cache.
 
 ## Isolated verification
 
@@ -78,8 +90,11 @@ loopback ports and a temporary registry, not a user's profile.
 Run `bun test ./server/utils/simplePreviewProxy.test.ts ./server/handlers/simpleApp.test.ts`
 for exchange and persistence controls. Run
 `pnpm exec vitest run --config vitest.config.ts src/components/simple/PrimaryScaffold.ui.test.tsx`
-for two React mounts with the generated starter, restricted bridge, simulated
-parent and real temporary state files. This does not exercise a live WebView.
+for two React mounts with the generated starter, both shipped bridges, simulated
+parents and real temporary state files. The same suite exercises a controlled
+input reopened with a stale UI snapshot. Also run the SimpleInterface UI suite
+for stale frame replies and `bun test ./server/simpleProjects.test.ts` for
+delayed canvas calls after workspace changes. This does not exercise a live WebView.
 
 For a simulator acceptance run use two separate disposable desktop profiles and
 two isolated pairs of trusted synthetic HTTPS hosts (one shell and one preview

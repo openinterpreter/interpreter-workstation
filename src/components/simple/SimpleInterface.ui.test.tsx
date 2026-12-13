@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const client = vi.hoisted(() => ({
   refresh: vi.fn(),
+  primaryState: vi.fn(),
   appUrl: vi.fn(),
   appState: vi.fn(),
   setAppState: vi.fn(),
@@ -59,6 +60,30 @@ beforeEach(() => {
 afterEach(() => vi.clearAllMocks());
 
 describe("Simple executable interface", () => {
+  test("pins state to the initiating Primary and drops a late reply after frame replacement", async () => {
+    const a = { key: '["/a","primary-a"]', path: "/a/interface", revision: status.revision };
+    const b = { key: '["/b","primary-b"]', path: "/b/interface", revision: "compiled-2" };
+    client.refresh.mockResolvedValue({ ...status, primaryFrame: a });
+    let finish!: (value: object) => void;
+    const pending = new Promise<object>(resolve => { finish = resolve; });
+    client.primaryState.mockReturnValueOnce(pending);
+    const view = render(<SimpleInterface primaryKey={a.key} />);
+    const frame = await screen.findByTitle("Interpreter interface") as HTMLIFrameElement;
+    const replies = vi.spyOn(frame.contentWindow!, "postMessage");
+    const data = { protocol: "interpreter-interface-v1", type: "state-get", id: "late" };
+    const source = frame.contentWindow;
+    window.dispatchEvent(new MessageEvent("message", { source, data }));
+    expect(client.primaryState).toHaveBeenCalledWith(a, expect.objectContaining({ type: "state-get" }));
+    expect(client.appState).not.toHaveBeenCalled();
+    client.refresh.mockResolvedValue({ ...status, primaryFrame: b, revision: b.revision });
+    view.rerender(<SimpleInterface primaryKey={b.key} />);
+    await vi.waitFor(() => expect(screen.getByTitle("Interpreter interface")).not.toBe(frame));
+    await act(async () => { finish({ note: "A" }); await pending; });
+    window.dispatchEvent(new MessageEvent("message", { source, data: { ...data, type: "ui-state-set", value: {} } }));
+    expect(replies).not.toHaveBeenCalledWith(expect.objectContaining({ id: "late" }), expect.anything());
+    expect(client.primaryState).toHaveBeenCalledTimes(1);
+    expect(client.setAppUiState).not.toHaveBeenCalled();
+  });
   test("loads the last compiled React application with working local form events", async () => {
     render(<SimpleInterface onMessage={() => {}} />);
     const frame = (await screen.findByTitle(
@@ -175,9 +200,12 @@ describe("Simple executable interface", () => {
     expect(await screen.findByTestId("canonical-editor")).toHaveTextContent("folder\\note.md");
     expect(client.resolvePath).not.toHaveBeenCalledWith("C:\\Users\\Example\\Desktop\\folder\\note.md");
 
-    window.dispatchEvent(new Event("simple-project:changed"));
+    const oldWindow = frame.contentWindow;
+    await act(async () => { window.dispatchEvent(new Event("simple-project:changed")); });
+    const replacement = (await screen.findByTitle("Interpreter interface")) as HTMLIFrameElement;
+    expect(replacement.contentWindow !== oldWindow).toBe(true);
     window.dispatchEvent(new MessageEvent("message", {
-      source: frame.contentWindow,
+      source: replacement.contentWindow,
       data: { protocol: "interpreter-interface-v1", type: "host-view-register", view: { id: "after-switch", kind: "file", path: "C:\\Users\\Example\\Desktop\\folder\\other.md", rect: { x: 20, y: 30, width: 300, height: 200 } } },
     }));
     await vi.waitFor(() => expect(client.resolvePath).toHaveBeenCalledWith("C:\\Users\\Example\\Desktop\\folder\\other.md"));

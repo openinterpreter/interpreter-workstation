@@ -1024,7 +1024,8 @@ function AppContent() {
             feedbackVisible={showSimpleFeedback}
             onFeedbackVisibilityChange={changeFeedbackVisibility}
             onLeaveFeedback={requestFeedback}
-            canvas={<SimpleInterface onMessage={(text, source) => sendSimpleMessage(text, simpleWorkspacePath, source)} />} />
+            canvas={<SimpleInterface primaryKey={JSON.stringify([simpleWorkspacePath, simpleThreadId])}
+              onMessage={(text, source) => sendSimpleMessage(text, simpleWorkspacePath, source)} />} />
         ) : advancedMode === false || advancedMode === null ? (
           <div role={simpleError ? 'alert' : 'status'} className="flex h-full flex-col items-center justify-center gap-3 px-8 text-ui-sm text-muted-foreground">
             <span>{simpleError ?? 'Opening Interpreter…'}</span>

@@ -17,6 +17,8 @@ import { simplePreviewTarget } from "../../../shared/simplePreview";
 import { isSimpleInterfaceProblemKind, type SimpleInterfaceProblemKind } from "../../../shared/simpleInterfaceProblem";
 
 type Props = {
+  /** JSON [workspace, Primary thread or null], never inferred from a window. */
+  primaryKey?: string;
   /** Messages from generated interface code enter the active conversation. */
   onMessage?: (message: string, source?: string) => Promise<void> | void;
   /** Optional explicit project path when hosted as an artifact in Advanced Mode. */
@@ -99,13 +101,21 @@ function pathIsWithin(root: string, candidate: string): boolean {
   return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(`${normalizedRoot}/`);
 }
 
-export function SimpleInterface({ onMessage, projectPath }: Props) {
+export function SimpleInterface(props: Props) {
+  // A change of workspace or Primary retires the entire bridge, even when
+  // the new project happens to reuse the previous local runtime URL.
+  return <Canvas key={JSON.stringify([props.primaryKey, props.projectPath])} {...props} />;
+}
+
+function Canvas({ onMessage, projectPath, primaryKey }: Props) {
   const [status, setStatus] = useState<SimpleAppStatus | null>(null);
   const [runtimeUrl, setRuntimeUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [requestProblem, setRequestProblem] = useState<SimpleInterfaceProblemKind | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const rootRef = useRef<HTMLElement | null>(null);
+  const selectionEpoch = useRef(0);
+  const binding = useRef<SimpleAppStatus["primaryFrame"]>(undefined);
+  const [frameEpoch, setFrameEpoch] = useState(0);
   const revisionRef = useRef<string | null>(null);
   const runtimeUrlRef = useRef<string | null>(null);
   const assetRevisionRef = useRef<number | null>(null);
@@ -124,12 +134,14 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
   }, []);
 
   const rememberIframe = useCallback((node: HTMLIFrameElement | null) => {
-    if (node) iframeRef.current = node;
-  }, []);
+    iframeRef.current = node;
+    binding.current = node ? status?.primaryFrame : undefined;
+  }, [status?.primaryFrame]);
 
   const captureUiState = useCallback(async (): Promise<void> => {
     const frame = iframeRef.current?.contentWindow;
-    if (!frame) return;
+    const owner = binding.current;
+    if (!frame || isWorkstationReadOnly()) return;
     const token = `snapshot-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const snapshot = await new Promise<Record<string, unknown> | null>((resolve) => {
       const timer = window.setTimeout(() => {
@@ -143,10 +155,16 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
       });
       frame.postMessage({ protocol: PROTOCOL, type: "host-event", name: "capture-ui-state", detail: { token } }, "*");
     });
-    if (snapshot) await simpleInterfaceClient.setAppUiState(snapshot, projectPath);
-  }, [projectPath]);
+    if (!snapshot || iframeRef.current?.contentWindow !== frame) return;
+    if (primaryKey !== undefined) {
+      if (owner) await simpleInterfaceClient.primaryState(owner, { type: "ui-state-set", value: snapshot });
+      return;
+    }
+    await simpleInterfaceClient.setAppUiState(snapshot, projectPath);
+  }, [projectPath, primaryKey]);
 
   useEffect(() => {
+    if (primaryKey !== undefined) return;
     if (projectPath) {
       projectPathRef.current = projectPath;
       return;
@@ -159,7 +177,7 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
     refreshProjectPath();
     window.addEventListener("simple-project:changed", refreshProjectPath);
     return () => window.removeEventListener("simple-project:changed", refreshProjectPath);
-  }, [projectPath]);
+  }, [projectPath, primaryKey]);
 
   useEffect(() => {
     try {
@@ -175,7 +193,13 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     try {
-      const next = await simpleInterfaceClient.refresh(projectPath);
+      const epoch = selectionEpoch.current;
+      const next = await simpleInterfaceClient.refresh(projectPath, primaryKey);
+      if (epoch !== selectionEpoch.current) return;
+      if (primaryKey !== undefined && (next.primaryFrame?.key !== primaryKey ||
+        !next.primaryFrame.path || next.primaryFrame.revision !== next.revision)) {
+        throw new Error("Primary changed");
+      }
       const resolvedRuntimeUrl =
         next.ready && next.runtimeUrl
           ? await simpleInterfaceClient.appUrl(next.runtimeUrl)
@@ -187,9 +211,13 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
         && simplePreviewTarget(resolvedRuntimeUrl) === simplePreviewTarget(runtimeUrlRef.current)
           ? runtimeUrlRef.current
           : resolvedRuntimeUrl;
-      if (revisionRef.current && next.revision && revisionRef.current !== next.revision) {
+      if (epoch !== selectionEpoch.current) return;
+      // An old Primary already lost its right to save a presentation snapshot.
+      if (primaryKey === undefined && revisionRef.current && next.revision && revisionRef.current !== next.revision) {
         await captureUiState();
       }
+      if (epoch !== selectionEpoch.current) return;
+      if (next.primaryFrame) projectPathRef.current = next.primaryFrame.path;
       if (revisionRef.current === next.revision
         && assetRevisionRef.current !== null
         && typeof next.assetRevision === "number"
@@ -206,6 +234,7 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
       }
       setStatus((previous) =>
         previous?.revision === next.revision &&
+        previous?.primaryFrame?.path === next.primaryFrame?.path &&
         previous?.diagnostic === next.diagnostic &&
         previous?.problemKind === next.problemKind &&
         previous?.sourceRevision === next.sourceRevision &&
@@ -219,6 +248,13 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
       setError(null);
       setRequestProblem(null);
     } catch (failure) {
+      if (primaryKey !== undefined) {
+        binding.current = undefined;
+        setStatus(null);
+        setRuntimeUrl(null);
+        runtimeUrlRef.current = null;
+        setHostViews({});
+      }
       setError('client');
       const kind = failure && typeof failure === 'object' && 'problemKind' in failure
         ? failure.problemKind : null;
@@ -226,7 +262,7 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
     } finally {
       inFlightRef.current = false;
     }
-  }, [captureUiState, postHostEvent, projectPath]);
+  }, [captureUiState, postHostEvent, projectPath, primaryKey]);
 
   useEffect(() => {
     void refresh();
@@ -239,6 +275,10 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
       };
     }
     const onProjectChanged = () => {
+      setFrameEpoch(++selectionEpoch.current);
+      setFrameLoad({ url: null, attempt: 0 });
+      binding.current = undefined;
+      iframeRef.current = null;
       authorizedDropRootsRef.current.clear();
       revisionRef.current = null;
       assetRevisionRef.current = null;
@@ -265,6 +305,7 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
       value?: unknown,
       responseError?: string,
     ) => {
+      if (source !== iframeRef.current?.contentWindow) return;
       source.postMessage(
         {
           protocol: PROTOCOL,
@@ -278,9 +319,7 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
       );
     };
     const onBridgeMessage = (event: MessageEvent<BridgeRequest>) => {
-      const belongsToInterface = Array.from(rootRef.current?.querySelectorAll<HTMLIFrameElement>("iframe[data-simple-interface-frame]") ?? [])
-        .some((frame) => frame.contentWindow === event.source);
-      if (!belongsToInterface) return;
+      if (!event.source || event.source !== iframeRef.current?.contentWindow) return;
       const request = event.data;
       if (
         !request ||
@@ -465,6 +504,15 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
           );
         return;
       }
+      if (primaryKey !== undefined && ["state-get", "state-set", "state-update", "ui-state-get", "ui-state-set"].includes(request.type)) {
+        const owner = binding.current;
+        if (!owner || owner.key !== primaryKey) return;
+        const { type, key, value, expected } = request;
+        void simpleInterfaceClient.primaryState(owner, { type, key, value, expected })
+          .then(result => respond(source, requestId, true, result))
+          .catch(() => respond(source, requestId, false, undefined, "Primary state unavailable."));
+        return;
+      }
       if (request.type === "state-get") {
         void simpleInterfaceClient
           .appState(projectPath)
@@ -544,7 +592,7 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
     };
     window.addEventListener("message", onBridgeMessage);
     return () => window.removeEventListener("message", onBridgeMessage);
-  }, [onMessage, postHostEvent, projectPath]);
+  }, [onMessage, postHostEvent, projectPath, primaryKey]);
 
   const frameShown = Boolean(status?.ready && status.revision && runtimeUrl);
   const frameAttempt = frameLoad.url === runtimeUrl ? frameLoad.attempt : 0;
@@ -558,17 +606,16 @@ export function SimpleInterface({ onMessage, projectPath }: Props) {
       setFrameLoad({ url: runtimeUrl, attempt: frameAttempt + 1 });
     }, FRAME_READY_TIMEOUT_MS);
     return () => window.clearTimeout(timer);
-  }, [frameShown, runtimeUrl, frameAttempt]);
+  }, [frameShown, runtimeUrl, frameAttempt, frameEpoch]);
 
   return (
     <main
-      ref={rootRef}
       aria-label="Interpreter interface"
       className="absolute inset-0 overflow-hidden bg-background text-foreground"
     >
       {frameShown && runtimeUrl ? (
         <motion.div
-          key={`${runtimeUrl}#${frameAttempt}`}
+          key={JSON.stringify([frameEpoch, runtimeUrl, frameAttempt, status?.primaryFrame])}
           className="absolute inset-0"
           initial={{ opacity: 0, scale: 0.998, filter: "blur(3px)" }}
           animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}

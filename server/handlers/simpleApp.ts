@@ -4,11 +4,14 @@ import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertSimpleProjectChildPath, getActiveSimpleProject, resolveSimpleProjectByPath } from '../simpleProjects';
 import type { SimpleInterfaceProblemKind } from '../../shared/simpleInterfaceProblem';
+import { checkPrimaryFrame } from '../simpleProjects';
+import type { FrameRequest, PrimaryFrame } from '../../shared/types/primaryFrame';
 
 const MAX_STATE_BYTES = 512 * 1024;
 const MAX_UI_STATE_BYTES = 256 * 1024;
 
 export type SimpleAppStatus = {
+  primaryFrame?: PrimaryFrame;
   revision: string;
   sourceRevision: string;
   assetRevision?: number;
@@ -236,11 +239,38 @@ export async function readSimpleAppUiState(explicitProjectPath?: string): Promis
   }
 }
 
-export async function writeSimpleAppUiState(value: unknown, explicitProjectPath?: string): Promise<{ success: true }> {
+export async function writeSimpleAppUiState(value: unknown, explicitProjectPath?: string,
+  check?: () => Promise<void>): Promise<{ success: true }> {
   const next = validateUiState(value);
   const { uiStatePath } = await appPaths(explicitProjectPath);
+  await check?.();
   await atomicWrite(uiStatePath, `${JSON.stringify(next, null, 2)}\n`);
   return { success: true };
+}
+
+export async function primaryFrameState(frame: PrimaryFrame, request: FrameRequest) {
+  const check = () => checkPrimaryFrame(frame);
+  await check();
+  // Use the original path even after validation. Never retarget to the current
+  // selection while a read is in flight or a writer waits for its lock.
+  const { type, value, key, expected } = request;
+  const perform = () => {
+    switch (type) {
+      case 'state-get': return readSimpleAppState(frame.path);
+      case 'ui-state-get': return readSimpleAppUiState(frame.path);
+      case 'ui-state-set': return writeSimpleAppUiState(value, frame.path, check);
+      case 'state-update':
+        if (!Array.isArray(expected) || expected.length > 1) throw new Error('Expected prior required');
+        return updateSimpleAppState(key, value, frame.path, expected, check);
+      case 'state-set':
+        if (!expected || typeof expected !== 'object' || Array.isArray(expected)) throw new Error('Expected state required');
+        return writeSimpleAppState(value, frame.path, expected, check);
+      default: throw new Error('Invalid Primary state action');
+    }
+  };
+  const result = await perform();
+  await check();
+  return result;
 }
 
 export async function resolveSimpleAppFile(inputPath: unknown, explicitProjectPath?: string): Promise<{ path: string; name: string; directory: boolean }> {

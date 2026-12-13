@@ -1,3 +1,5 @@
+import { SIMPLE_STATE_BRIDGE } from '../simpleStateBridge';
+
 // Served by the restricted proxy, never forwarded to the general bridge.
 export function primaryBridge(shell: string) {
   return `(() => {
@@ -18,16 +20,7 @@ export function primaryBridge(shell: string) {
     pending.set(id, {resolve, reject, timer});
     window.parent.postMessage({protocol, id, type, ...args}, origin);
   });
-  let snapshot;
-  window.Interpreter = Object.freeze({state: Object.freeze({
-    get: async options => {
-      const result = await request('state-get');
-      if (!options?.observe) snapshot = structuredClone(result);
-      return result;
-    },
-    set: value => request('state-set', {value, expected: snapshot ?? {}}),
-    update: (key, value, expected) => request('state-update', {key, value, expected:
-      expected ?? (snapshot && (Object.hasOwn(snapshot, key) ? [snapshot[key]] : []))}),
-  })});
+  ${SIMPLE_STATE_BRIDGE}
+  window.Interpreter = Object.freeze({state});
 })();`;
 }

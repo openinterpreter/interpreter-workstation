@@ -6,7 +6,9 @@ export class SimpleInterfaceRequestError extends Error {
     super('Interface request failed');
   }
 }
+import type { FrameRequest, PrimaryFrame } from '../../../shared/types/primaryFrame';
 export type SimpleAppStatus = {
+  primaryFrame?: PrimaryFrame;
   revision: string;
   sourceRevision: string;
   assetRevision?: number;
@@ -62,9 +64,17 @@ export type WorkspaceInterfaceCreatedResponse = {
 
 export const simpleInterfaceClient = {
   read: (projectPath?: string) => request<SimpleAppStatus>('GET', withProjectQuery('', projectPath)),
-  refresh: (projectPath?: string) => isWorkstationReadOnly()
-    ? request<SimpleAppStatus>('GET', withProjectQuery('', projectPath))
-    : request<SimpleAppStatus>('POST', '/promote', projectPath ? { projectPath } : undefined),
+  refresh: (projectPath?: string, primaryKey?: string) => isWorkstationReadOnly()
+    ? request<SimpleAppStatus>('GET', primaryKey !== undefined ? '?primaryKey=' + encodeURIComponent(primaryKey) : withProjectQuery('', projectPath))
+    : request<SimpleAppStatus>('POST', '/promote', primaryKey !== undefined ? { primaryKey } : projectPath ? { projectPath } : undefined),
+  primaryState: (frame: PrimaryFrame, action: FrameRequest) => {
+    if (action.type === 'state-get' || action.type === 'ui-state-get') {
+      const query = new URLSearchParams({ frame: JSON.stringify(frame), type: action.type });
+      return request<Record<string, unknown>>('GET', '/app/primary-state?' + query);
+    }
+    if (isWorkstationReadOnly()) return Promise.reject(new Error('Read-only interface'));
+    return request<{ success: true }>('POST', '/app/primary-state', { frame, action });
+  },
   appState: (projectPath?: string) => request<Record<string, unknown>>('GET', withProjectQuery('/app/state', projectPath)),
   setAppState: (value: Record<string, unknown>, projectPath?: string, expected: unknown = {}) =>
     request<{ success: true }>('POST', withProjectQuery('/app/state/replace', projectPath), { value, expected }),

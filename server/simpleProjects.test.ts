@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { clearConfigCache, setInterpreterHomeDir, loadConfig, saveConfig } from './configStore';
 import { bindSimplePrimaryThread } from './handlers/simplePrimaryThread';
 import { primaryProject } from './primaryProjects';
+import { primaryFrameState, readSimpleAppState, readSimpleAppUiState } from './handlers/simpleApp';
+import { resolvePrimaryFrame } from './simpleProjects';
 import { peekSelectedSimpleProject } from './simpleProjects';
 import { createSimpleProject, getActiveSimpleProject, openSimpleProject, syncSimpleProjectManagedFiles } from './simpleProjects';
 import { SIMPLE_INTERFACE_MANAGED_AGENTS_MARKER } from './simpleInterfaceSkill';
@@ -113,6 +115,36 @@ describe('standalone Simple interface projects', () => {
     expect(project.path.startsWith(`${controlPath}/`)).toBe(false);
     expect(existsSync(join(controlPath, 'interface'))).toBe(false);
     expect(existsSync(join(project.path, '.interpreter', 'project.json'))).toBe(true);
+  });
+
+  test('a delayed A canvas cannot read or modify B even with identical or missing keys', async () => {
+    const a = join(temp, 'A'), b = join(temp, 'B');
+    for (const path of [a, b]) mkdirSync(path);
+    await setSimpleWorkspacePath(a);
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-a' });
+    const old = await resolvePrimaryFrame(JSON.stringify([a, 'thread-workspace-a']), true);
+    const same = { type: 'state-update', key: 'note', value: 'same', expected: [] };
+    await primaryFrameState(old, same);
+    await setSimpleWorkspacePath(b);
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-b' });
+    const current = await resolvePrimaryFrame(JSON.stringify([b, 'thread-workspace-b']), true);
+    expect(current.path).not.toBe(old.path);
+    await primaryFrameState(current, same);
+    await primaryFrameState(current, { type: 'ui-state-set', value: { scroll: 7 } });
+    await expect(resolvePrimaryFrame(old.key, true)).rejects.toThrow('Primary');
+    for (const request of [
+      { type: 'state-get' }, { type: 'ui-state-get' },
+      { type: 'ui-state-set', value: { scroll: 0 } },
+      { type: 'state-set', expected: { note: 'same' }, value: {} },
+      { ...same, expected: ['same'], value: 'late' }, { ...same, key: 'missing' },
+    ]) await expect(primaryFrameState(old, request)).rejects.toThrow('Primary');
+    for (const frame of [{ ...current, path: old.path }, { ...current, revision: old.revision }]) {
+      await expect(primaryFrameState(frame, { type: 'state-get' })).rejects.toThrow('Primary');
+    }
+    expect(await readSimpleAppState(current.path)).toEqual({ note: 'same' });
+    expect(await readSimpleAppUiState(current.path)).toEqual({ scroll: 7 });
+    expect(await readSimpleAppState(old.path)).toEqual({ note: 'same' });
+    expect(await primaryFrameState(current, { type: 'state-get' })).toEqual({ note: 'same' });
   });
 
   test('one profile A→B→A ignores retained global and window A when B has its own Primary', async () => {
