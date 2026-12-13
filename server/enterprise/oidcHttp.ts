@@ -21,7 +21,7 @@ type HttpOptions = Readonly<{
     operation: 'login' | 'domain-recovery' | 'callback'): Promise<boolean> }>;
 }>;
 
-function exactOrigin(req: Request, origin: URL, loopback: boolean): boolean {
+export function exactOrigin(req: Request, origin: URL, loopback: boolean): boolean {
   // Do not trust X-Forwarded-* or a request body for the identity origin.
   // Absolute-form HTTP targets can carry an authority distinct from Host;
   // reject them before any binding, directory read or mutation. Inspect the
@@ -65,7 +65,7 @@ export function loginClientNetwork(address: string | undefined): string | null {
   return `${numbers.slice(0, 4).map((group) => group.toString(16)).join(':')}::/64`;
 }
 
-function cookie(req: Request, name: string): string | null {
+export function cookie(req: Request, name: string): string | null {
   const matches = (req.headers.cookie ?? '').split(';').map((part) => part.trim()).filter((part) => part.startsWith(`${name}=`));
   if (matches.length !== 1) return null;
   const value = matches[0]!.slice(name.length + 1);

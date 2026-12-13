@@ -310,6 +310,7 @@ export interface ElectronAPI {
   pathNormalize: (filePath: string) => string;
   pathRelative: (fromPath: string, toPath: string) => string;
   pathToFileURL: (filePath: string) => string;
+  openOrganization: (origin: string, setup: boolean) => Promise<void>;
   openExternal: (url: string) => Promise<void>;
   openPath: (filePath: string) => Promise<OpenPathResponse>;
   showItemInFolder: (fullPath: string) => Promise<void>;
@@ -870,6 +871,7 @@ contextBridge.exposeInMainWorld('electron', {
     const request: ClipboardWriteTextRequest = { text };
     return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_WRITE_TEXT, request);
   },
+  openOrganization: (origin: string, setup: boolean) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_ORGANIZATION, origin, setup),
   openExternal: (url: string) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_EXTERNAL, url),
   openPath: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_PATH, filePath),
   showItemInFolder: (fullPath: string) => ipcRenderer.invoke(IPC_CHANNELS.SHOW_ITEM_IN_FOLDER, fullPath),

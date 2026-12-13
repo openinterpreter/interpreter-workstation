@@ -9,6 +9,7 @@
  * - Browser mode: HTTP for requests, SSE for events
  */
 
+import { organizationOrigin } from '../shared/organizationOrigin';
 import type {
   OAuthStatus,
   OllamaStatus,
@@ -1343,6 +1344,12 @@ export function log(level: string, ...args: unknown[]): void {
     return;
   }
   window.electron.log(level, ...args);
+}
+
+export async function openOrganization(origin: string, setup: boolean) {
+  if (organizationOrigin(origin) !== origin) throw new Error('Invalid organization');
+  if (isElectron) return window.electron.openOrganization(origin, setup);
+  window.open(origin + '/organization' + (setup ? '#setup' : ''), '_blank', 'noopener,noreferrer');
 }
 
 export async function openExternal(url: string): Promise<void> {

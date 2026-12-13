@@ -5,6 +5,7 @@
  * All ipcMain.handle and ipcMain.on registrations should be here.
  */
 
+import { openOrganizationWindow } from './organizationWindow';
 import { ipcMain, dialog, shell, BrowserWindow, systemPreferences, clipboard, WebContents, app, Notification, desktopCapturer, screen, type IpcMainInvokeEvent } from 'electron';
 import { BOOLEAN_UI_SETTING_IDS, BOOLEAN_UI_SETTINGS, booleanSettingChannels, type BooleanSettingGetResponse, type BooleanSettingSetResult } from '../../shared/booleanSettings';
 import { getInterpreterFeedbackUrl } from '../../shared/hostedApi';
@@ -1191,6 +1192,11 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   /**
    * Open external URL
    */
+  registerHandle(IPC_CHANNELS.OPEN_ORGANIZATION, async (event, origin: string, setup: boolean) => {
+    assertTrustedFileIpcSender(event);
+    await openOrganizationWindow(origin, setup);
+  });
+
   registerHandle(IPC_CHANNELS.OPEN_EXTERNAL, async (event, url: string): Promise<void> => {
     assertTrustedFileIpcSender(event);
     await shell.openExternal(url);

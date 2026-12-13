@@ -27,7 +27,7 @@ import type { BaseTiptapComposerRef } from "../../../agent/components/composer/B
 import { AgentMetadataProvider, type AgentMetadata } from "../../../agent/contexts/AgentMetadataContext";
 import { AgentErrorProvider } from "../../../agent/contexts/AgentErrorContext";
 import { createAgentCallerToken } from "../../utils/layoutHelpers";
-import { isWorkstationReadOnly } from "../../remote/workstationConnection";
+import { isRemoteWorkstationHost, isWorkstationReadOnly } from "../../remote/workstationConnection";
 import { ExperienceSectionContent } from "../settings/ExperienceSection";
 import { ProfilesSectionContent } from "../settings/ProfilesSection";
 import {
@@ -42,6 +42,7 @@ import { useSimpleLive } from "./useSimpleLive";
 import { useSimpleStoredProfile } from "./useSimpleStoredProfile";
 import { SimpleConnectionsSettings } from "./SimpleConnectionsSettings";
 import { SimpleThemeSettings } from "./SimpleThemeSettings";
+import { OrganizationConnection } from "../settings/OrganizationConnection";
 import { SimpleFeedbackSettings } from "./SimpleFeedbackSettings";
 import { SimpleWhatsNew } from "./SimpleWhatsNew";
 import { SimpleChannelsSettings } from "./SimpleChannelsSettings";
@@ -1190,6 +1191,7 @@ export function SimpleShell({
                           Add or manage models
                         </button>
                       </section>
+                      {!readOnly && !isRemoteWorkstationHost() && <OrganizationConnection />}
                       <SimpleThemeSettings />
                       <ExperienceSectionContent compact />
                       <SimpleFeedbackSettings

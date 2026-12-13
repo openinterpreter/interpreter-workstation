@@ -32,6 +32,9 @@
     }
   },
   "scripts": {
+    "organization:build": "vite build --config organization/vite.config.ts",
+    "organization:serve": "tsx server/enterprise/organizationHost.ts serve",
+    "organization:setup": "tsx server/enterprise/organizationHost.ts setup",
     "dev": "node scripts/build-with-lock.cjs --dev && node scripts/dev-stack.cjs",
     "dev:browser": "cross-env BROWSER_DEV=true pnpm run dev",
     "dev:extension": "pnpm run extension:watch",

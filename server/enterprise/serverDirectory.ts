@@ -696,6 +696,24 @@ export class ServerDirectory implements EnterpriseDirectory {
     if (!allowed) throw new EnterpriseAccessDenied();
   }
 
+  /** A member may see their own effective grants, never the directory or
+   * unassigned workspace names. Recheck session and membership under lock. */
+  async ownAccess(actor: VerifiedIdentity) {
+    return this.changeForIdentity(actor, data => {
+      const org = data.organizations[actor.organizationId];
+      const member = org?.members[actor.subject];
+      const session = data.sessions[actor.sessionId];
+      if (!org || org.issuer !== actor.issuer || !member?.active || !session?.accountDomain ||
+          member.organizationId !== actor.organizationId || !this.active(data, actor)) throw new EnterpriseAccessDenied();
+      const workspaces = Object.values(org.workspaces ?? {}).flatMap(workspace => {
+        const actions = workspace.grants?.[actor.subject];
+        return workspace.active && actions?.length ? [{ name: workspace.name, actions: [...actions] }] : [];
+      });
+      return { name: org.name, displayName: member.displayName, role: member.role, workspaces,
+        expiresAt: Math.min(session.expiresAt, org.domainProofs?.[session.accountDomain]?.verifiedUntil ?? 0) };
+    });
+  }
+
   /** Administrator-owned per-workspace runtime capability. Neither the member
    * role nor a provider group claim implies execution. Every change is scoped
    * and audited in the same tenant transaction as the grant update. */
@@ -838,6 +856,29 @@ export class ServerDirectory implements EnterpriseDirectory {
   async listMembers(organizationId: string): Promise<readonly OrganizationMember[]> {
     if (!key(organizationId)) return [];
     return Object.values((await this.read()).organizations[organizationId]?.members ?? {});
+  }
+
+  /** Enrollment is create-only. Never reactivate an old subject or accept a role from a form. */
+  async enrollMember(actor: VerifiedIdentity, subject: string, displayName: string) {
+    if (typeof subject !== 'string' || !subjectIdentifier(subject) || subject !== subject.trim() ||
+        typeof displayName !== 'string' || !displayName.trim() || displayName.length > 128) throw new EnterpriseAccessDenied();
+    const added = await this.changeForIdentity(actor, data => {
+      const organizationId = actor.organizationId;
+      const org = data.organizations[organizationId];
+      if (!org || !this.active(data, actor)) throw new EnterpriseAccessDenied();
+      const allowed = evaluateTenantPolicy({ identity: actor, organizationId, issuer: org.issuer,
+        member: org.members[actor.subject], sessionActive: true, action: 'member.manage' });
+      if (!allowed || Object.prototype.hasOwnProperty.call(org.members, subject)) {
+        appendRepeatableDenial(data, organizationId, actor.subject, 'organization.member.enroll');
+        return false;
+      }
+      invalidatePendingLogins(data, organizationId);
+      org.members[subject] = { organizationId, subject, displayName: displayName.trim(), role: 'member', active: true };
+      appendScopedAudit(data, { organizationId, subject: actor.subject, targetSubject: subject,
+        action: 'organization.member.enroll', outcome: 'allowed', at: new Date().toISOString() });
+      return true;
+    });
+    if (!added) throw new EnterpriseAccessDenied();
   }
 
   async setMember(actor: VerifiedIdentity, member: OrganizationMember): Promise<void> {
