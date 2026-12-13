@@ -59,10 +59,12 @@ extraResources:
     to: simple-interface-runtime
     filter:
       - "**/*"
+      - "!**/*.map"
   - from: resources/simple-interface-runtime/node_modules
     to: simple-interface-runtime/node_modules
     filter:
       - "**/*"
+      - "!**/*.map"
   - from: resources/codex-skills
     to: codex-skills
     filter:
@@ -102,6 +104,11 @@ files:
   - "!dist-electron/interpreter-overlay/**"
   - "!dist-electron/cua-driver/**"
   - resources/**
+  - "!resources/oix/**"
+  - "!resources/pdfcpu/**"
+  - "!resources/smart-turn/**"
+  - "!resources/js-repl-runtime/**"
+  - "!resources/cua-driver/**"
   - "!resources/codex-skills/**"
   - "!resources/browser-extension-relay/**"
   - "!resources/browser-extension-relay.zip"
@@ -111,8 +118,34 @@ files:
   - build/**
   - package.json
   - product.json
+  - "!**/*.map"
+  - "!**/*.d.ts"
+  - "!**/*.d.mts"
+  - "!**/*.d.cts"
   - "!node_modules/shadcn/**"
   - "!node_modules/caniuse-lite/**"
+  - "!node_modules/@openai/agents/**"
+  - "!node_modules/@openai/agents-core/**"
+  - "!node_modules/@openai/agents-openai/**"
+  - "!node_modules/@openai/agents-realtime/**"
+  - "!node_modules/@modelcontextprotocol/**"
+  - "!node_modules/@sentry/bundler-plugins/**"
+  - "!node_modules/@sentry/bundler-plugin-core/**"
+  - "!node_modules/@sentry/vite-plugin/**"
+  - "!node_modules/@sentry/cli/**"
+  - "!node_modules/@sentry/cli-*/**"
+  - "!node_modules/@base-ui/**"
+  - "!node_modules/lucide-react/**"
+  - "!node_modules/framer-motion/**"
+  - "!node_modules/motion/**"
+  - "!node_modules/motion-dom/**"
+  - "!node_modules/@file-viewer/**"
+  - "!node_modules/e-virt-table/**"
+  - "!node_modules/@tiptap/**"
+  - "!node_modules/highlight.js/**"
+  - "!node_modules/lowlight/**"
+  - "!node_modules/@xterm/**"
+  - "!node_modules/@tailwindcss/**"
   - "!src/**"
   - "!test/**"
   - "!tests/**"

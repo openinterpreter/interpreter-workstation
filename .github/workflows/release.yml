@@ -117,6 +117,7 @@ jobs:
       - run: pnpm typecheck
       - run: node --test scripts/ci/release-workflow.test.mjs
       - run: node --test scripts/ci/codesign-retry.test.mjs
+      - run: node --test scripts/electron-builder/bundle-slim.test.cjs
       - run: node --test scripts/ci/wait-for-published-manifest.test.mjs
       - run: node --test scripts/ci/recover-published-aliases.test.mjs
       - run: node --test scripts/ci/select-ubuntu-apt-mirror.test.mjs
