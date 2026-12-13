@@ -1,85 +1,65 @@
 import { useCallback, useMemo, useState } from 'react';
-import { usePluginsSkills } from '../hooks/usePluginsSkills';
 import {
-  FileText,
+  Blocks,
   KeyRound,
-  Play,
-  Plug,
   Plus,
   Search,
   Settings2,
-  Sparkles,
-  Trash2,
   X,
 } from 'lucide-react';
-import { useToolServers } from '../contexts/ToolServersContext';
-import { useToast } from '../contexts/ToastContext';
-import { useMcpServerForm } from '../hooks/useMcpServerForm';
-import { useLayoutActions } from '../hooks/useLayout';
-import { addToolServer, startToolServerOAuth, toolServerNeedsAuth, type ToolServer } from '../api';
-import { globalTools, openExternal, providers, skills as skillsIpc } from '@/ipc';
+import type { CodexPluginMarketplace } from '../../shared/types/plugin';
 import type { SkillOption, SkillsData } from '../../shared/types/skill';
-import { serializeSkillMentionToken } from '../../shared/utils/skillMentions';
-import { AGENT_SEED_COMPOSER_EVENT, enqueuePendingAgentComposerSeed } from '../../shared/agentEvents';
-import { McpServerForm, ToolDetailView } from './tools';
-import { MCP_STORE_ENTRIES, type McpStoreEntry } from './tools/mcpStoreData';
-import {
-  buildUnifiedPlugins,
-  getPluginCapabilityLabel,
-  getPluginSourceLabel,
-  type UnifiedPlugin,
-} from '../utils/pluginsCatalog';
+import { globalTools, openExternal, plugins as pluginsIpc, providers, skills as skillsIpc } from '@/ipc';
+import { addToolServer, startToolServerOAuth, toolServerNeedsAuth, type ToolServer } from '../api';
+import { useToast } from '../contexts/ToastContext';
+import { useToolServers } from '../contexts/ToolServersContext';
+import { useLayoutActions } from '../hooks/useLayout';
+import { useMcpServerForm } from '../hooks/useMcpServerForm';
+import { useCodexPluginsSync, usePluginsSkills } from '../hooks/usePluginsSkills';
+import { buildUnifiedPlugins, type UnifiedPlugin } from '../utils/pluginsCatalog';
+import { AddPluginPanel } from './plugins/AddPluginPanel';
+import { PluginDetailPanel } from './plugins/PluginDetailPanel';
+import { PluginIcon } from './plugins/PluginIcon';
+import { MCP_STORE_ENTRIES } from './tools/mcpStoreData';
 import { Button } from './ui/button';
 import { Switch } from './ui/switch';
-import { TooltipWrapper } from './ui/tooltip-wrapper';
-import { cn } from '@/lib/utils';
 
-type PluginFilter = 'all' | 'installed' | 'connectors' | 'skills' | 'builtin' | 'bundled';
-type ApprovalMode = 'auto' | 'prompt' | 'approve';
+type PluginFilter = 'all' | 'installed' | 'builtin' | 'marketplace';
 
-function ToolApprovalPicker({
-  value,
-  onChange,
-}: {
-  value: ApprovalMode;
-  onChange: (value: ApprovalMode) => void;
-}) {
-  return (
-    <div className="flex shrink-0 gap-1 rounded-control bg-muted p-1">
-      {(['auto', 'prompt', 'approve'] as const).map((mode) => (
-        <Button
-          key={mode}
-          type="button"
-          size="sm"
-          variant={value === mode ? 'secondary' : 'ghost'}
-          className={cn(
-            'h-7 px-2 text-ui-xs capitalize',
-            value === mode
-              ? 'text-foreground'
-              : 'text-muted-foreground hover:text-foreground',
-          )}
-          onClick={() => onChange(mode)}
-        >
-          {mode}
-        </Button>
-      ))}
-    </div>
-  );
+function getPluginStatusText(plugin: UnifiedPlugin, needsAuth: boolean): string {
+  const connector = plugin.connector;
+  if (plugin.builtinCapabilities?.length) {
+    return `${plugin.builtinCapabilities.length} capabilit${plugin.builtinCapabilities.length === 1 ? 'y' : 'ies'}`;
+  }
+  if (connector) {
+    if (needsAuth) return 'Sign in required';
+    if (connector.state.status === 'connected') {
+      return connector.state.tools?.length ? `${connector.state.tools.length} tools` : 'Connected';
+    }
+    return connector.state.status;
+  }
+  if (plugin.codexPlugin) {
+    return plugin.installed ? (plugin.enabled ? 'Enabled' : 'Disabled') : 'Available';
+  }
+  return plugin.installed ? 'Enabled' : 'Available';
 }
 
-export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () => void }) {
+export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () => void } = {}) {
+  void onAfterOpenSession;
   const { servers, loading, deleteServer } = useToolServers();
   const { showToast } = useToast();
-  const { openFile, openNewTab, openSeededAgentTab } = useLayoutActions();
+  const { openFile } = useLayoutActions();
 
   const [skillsData, setSkillsData] = useState<SkillsData | null>(null);
+  const [codexMarketplaces, setCodexMarketplaces] = useState<CodexPluginMarketplace[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<PluginFilter>('all');
-  const [showAddConnector, setShowAddConnector] = useState(false);
-  const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
+  const [showAddPlugin, setShowAddPlugin] = useState(false);
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
-  const [pendingEntryId, setPendingEntryId] = useState<string | null>(null);
+  const [pendingActionId, setPendingActionId] = useState<string | null>(null);
   const [optimisticDisabled, setOptimisticDisabled] = useState<Map<string, boolean>>(new Map());
+  const [optimisticCodexEnabled, setOptimisticCodexEnabled] = useState<Map<string, boolean>>(new Map());
 
   const loadSkills = useCallback(async () => {
     try {
@@ -92,15 +72,27 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
     }
   }, []);
 
+  const loadCodexPlugins = useCallback(async (query?: string) => {
+    try {
+      const result = await pluginsIpc.list({ query: query || undefined });
+      if (result.success && result.data) {
+        setCodexMarketplaces(result.data.marketplaces);
+      }
+    } catch {
+      /* Codex plugin service optional when disconnected */
+    }
+  }, []);
+
   usePluginsSkills(loadSkills);
+  const debouncedQuery = useCodexPluginsSync(searchQuery, loadCodexPlugins);
 
   const mcpForm = useMcpServerForm({
     onError: (error, attempted) => {
       showToast(`${attempted?.name || 'Connector'} failed: ${error.message}`, 'error', 7000);
     },
     onSaveComplete: () => {
-      setShowAddConnector(false);
-      setSelectedServerId(null);
+      setShowAddPlugin(false);
+      setSelectedPluginId(null);
       setConfirmingDeleteId(null);
     },
   });
@@ -109,11 +101,6 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
     if (!skillsData) return [];
     return [...skillsData.project.skills, ...skillsData.global.skills];
   }, [skillsData]);
-
-  const skillCreator = useMemo(
-    () => allSkills.find((s) => s.name === 'skill-creator') ?? null,
-    [allSkills],
-  );
 
   const serverWithOptimistic = useMemo<ToolServer[]>(() => {
     return servers.map((server) => {
@@ -125,83 +112,164 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
     });
   }, [optimisticDisabled, servers]);
 
+  const marketplacesWithOptimistic = useMemo<CodexPluginMarketplace[]>(() => {
+    if (optimisticCodexEnabled.size === 0) return codexMarketplaces;
+    return codexMarketplaces.map((mp) => ({
+      ...mp,
+      plugins: mp.plugins.map((plugin) =>
+        optimisticCodexEnabled.has(plugin.id)
+          ? { ...plugin, enabled: optimisticCodexEnabled.get(plugin.id)! }
+          : plugin,
+      ),
+    }));
+  }, [codexMarketplaces, optimisticCodexEnabled]);
+
   const plugins = useMemo(
     () =>
       buildUnifiedPlugins({
         servers: serverWithOptimistic,
         storeEntries: MCP_STORE_ENTRIES,
         skills: allSkills,
+        codexMarketplaces: marketplacesWithOptimistic,
       }),
-    [allSkills, serverWithOptimistic],
+    [allSkills, marketplacesWithOptimistic, serverWithOptimistic],
   );
 
-  const hasBundled = useMemo(
-    () => plugins.some((p) => p.capabilities.includes('connector') && p.capabilities.includes('skill')),
-    [plugins],
+  const localMarketplaces = useMemo(
+    () => marketplacesWithOptimistic.filter((mp) => !mp.isRemote),
+    [marketplacesWithOptimistic],
   );
 
   const filteredPlugins = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return plugins.filter((plugin) => {
       if (filter === 'installed' && !plugin.installed) return false;
-      if (filter === 'connectors' && !plugin.capabilities.includes('connector')) return false;
-      if (filter === 'skills' && !plugin.capabilities.includes('skill')) return false;
       if (filter === 'builtin' && plugin.source !== 'builtin') return false;
-      if (filter === 'bundled' && plugin.capabilities.length < 2) return false;
+      if (filter === 'marketplace' && plugin.source !== 'marketplace' && plugin.source !== 'remote-catalog' && plugin.source !== 'catalog') {
+        return false;
+      }
       if (!query) return true;
       return (
         plugin.name.toLowerCase().includes(query)
         || plugin.description.toLowerCase().includes(query)
+        || (plugin.category?.toLowerCase().includes(query) ?? false)
         || plugin.slug.includes(query)
       );
     });
   }, [filter, plugins, searchQuery]);
 
-  const handleToggleConnector = useCallback(async (server: ToolServer, nextEnabled: boolean) => {
-    setOptimisticDisabled((prev) => {
-      const next = new Map(prev);
-      next.set(server.id, !nextEnabled);
-      return next;
-    });
-    try {
-      await globalTools.set(server.id, nextEnabled);
-    } catch (error) {
+  const selectedPlugin = useMemo(
+    () => (selectedPluginId ? plugins.find((p) => p.id === selectedPluginId) ?? null : null),
+    [plugins, selectedPluginId],
+  );
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([loadSkills(), loadCodexPlugins(debouncedQuery)]);
+  }, [debouncedQuery, loadCodexPlugins, loadSkills]);
+
+  const handleToggleEnabled = useCallback(async (plugin: UnifiedPlugin, nextEnabled: boolean) => {
+    if (plugin.connector) {
+      const serverId = plugin.connector.id;
       setOptimisticDisabled((prev) => {
         const next = new Map(prev);
-        next.delete(server.id);
+        next.set(serverId, !nextEnabled);
         return next;
       });
-      showToast(error instanceof Error ? error.message : 'Failed to update connector state.', 'error', 6000);
+      try {
+        await globalTools.set(serverId, nextEnabled);
+      } catch (error) {
+        setOptimisticDisabled((prev) => {
+          const next = new Map(prev);
+          next.delete(serverId);
+          return next;
+        });
+        showToast(error instanceof Error ? error.message : 'Failed to update plugin state.', 'error', 6000);
+      }
+      return;
     }
-  }, [showToast]);
 
-  const handleInstallCatalogEntry = useCallback(async (entry: McpStoreEntry) => {
-    setPendingEntryId(entry.id);
+    if (plugin.codexPlugin) {
+      const pluginId = plugin.codexPlugin.id;
+      setOptimisticCodexEnabled((prev) => {
+        const next = new Map(prev);
+        next.set(pluginId, nextEnabled);
+        return next;
+      });
+      try {
+        await pluginsIpc.setEnabled({ pluginId, enabled: nextEnabled });
+        await refreshAll();
+      } catch (error) {
+        setOptimisticCodexEnabled((prev) => {
+          const next = new Map(prev);
+          next.delete(pluginId);
+          return next;
+        });
+        showToast(error instanceof Error ? error.message : 'Failed to update plugin state.', 'error', 6000);
+      }
+    }
+  }, [refreshAll, showToast]);
+
+  const handleInstall = useCallback(async (plugin: UnifiedPlugin) => {
+    const actionKey = plugin.codexPlugin?.id ?? plugin.storeEntry?.id ?? plugin.id;
+    setPendingActionId(actionKey);
     try {
-      if (entry.id === 'github') {
-        const result = await providers.addGitHubMcpServerFromCliAuth();
-        if (!result.success) {
-          showToast(result.error || 'GitHub setup failed.', 'error', 7000);
+      if (plugin.codexPlugin) {
+        const res = await pluginsIpc.install({
+          pluginName: plugin.codexPlugin.name,
+          marketplacePath: plugin.codexPlugin.marketplacePath,
+          remoteMarketplaceName: plugin.codexPlugin.marketplacePath ? null : plugin.codexPlugin.marketplaceName,
+        });
+        await refreshAll();
+        const authUrl = res.data?.appsNeedingAuth?.find((app) => app.installUrl)?.installUrl;
+        if (authUrl) {
+          await openExternal(authUrl);
         }
+        showToast(`${plugin.name} installed.`, 'success', 4000);
         return;
       }
-      await addToolServer({
-        name: entry.name,
-        transport: entry.transport,
-        url: entry.url,
-        headers: entry.headers,
-        oauthResource: entry.oauthResource,
-        enabled: true,
-      });
+
+      if (plugin.storeEntry) {
+        const entry = plugin.storeEntry;
+        if (entry.id === 'github') {
+          const result = await providers.addGitHubMcpServerFromCliAuth();
+          if (!result.success) {
+            showToast(result.error || 'GitHub setup failed.', 'error', 7000);
+          }
+          return;
+        }
+        await addToolServer({
+          name: entry.name,
+          transport: entry.transport,
+          url: entry.url,
+          headers: entry.headers,
+          oauthResource: entry.oauthResource,
+          enabled: true,
+        });
+      }
     } catch (error) {
-      showToast(error instanceof Error ? error.message : `Failed to install ${entry.name}.`, 'error', 7000);
+      showToast(error instanceof Error ? error.message : `Failed to install ${plugin.name}.`, 'error', 7000);
     } finally {
-      setPendingEntryId(null);
+      setPendingActionId(null);
     }
-  }, [showToast]);
+  }, [refreshAll, showToast]);
+
+  const handleUninstall = useCallback(async (plugin: UnifiedPlugin) => {
+    if (!plugin.codexPlugin) return;
+    setPendingActionId(plugin.id);
+    try {
+      await pluginsIpc.uninstall({ pluginId: plugin.codexPlugin.id });
+      await refreshAll();
+      setSelectedPluginId(null);
+      showToast(`${plugin.name} uninstalled.`, 'success', 4000);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : `Failed to uninstall ${plugin.name}.`, 'error', 6000);
+    } finally {
+      setPendingActionId(null);
+    }
+  }, [refreshAll, showToast]);
 
   const handleConnectOAuth = useCallback(async (server: ToolServer) => {
-    setPendingEntryId(server.id);
+    setPendingActionId(server.id);
     try {
       if (server.id === 'github') {
         const result = await providers.addGitHubMcpServerFromCliAuth();
@@ -215,116 +283,95 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
     } catch (error) {
       showToast(error instanceof Error ? error.message : `Failed to connect ${server.name}.`, 'error', 7000);
     } finally {
-      setPendingEntryId(null);
+      setPendingActionId(null);
     }
   }, [showToast]);
 
-  const handleDeleteConnector = useCallback(async (plugin: UnifiedPlugin) => {
-    if (!plugin.connector) return;
-    try {
-      await deleteServer(plugin.connector.id);
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Failed to remove connector.', 'error', 6000);
-    }
-  }, [deleteServer, showToast]);
-
-  const selectedConnector = useMemo(
-    () => (selectedServerId ? serverWithOptimistic.find((s) => s.id === selectedServerId) ?? null : null),
-    [selectedServerId, serverWithOptimistic],
-  );
-
-  const handleOpenConnectorDetail = useCallback((connector: ToolServer) => {
-    setShowAddConnector(false);
+  const handleOpenDetail = useCallback((plugin: UnifiedPlugin) => {
+    setShowAddPlugin(false);
     setConfirmingDeleteId(null);
-    if (!connector.id.startsWith('builtin-')) {
-      mcpForm.startEditing(connector);
+    if (plugin.connector && !plugin.connector.id.startsWith('builtin-')) {
+      mcpForm.startEditing(plugin.connector);
     } else {
       mcpForm.resetForm();
     }
-    setSelectedServerId(connector.id);
+    setSelectedPluginId(plugin.id);
   }, [mcpForm]);
 
-  const handleCloseConnectorDetail = useCallback(() => {
+  const handleCloseDetail = useCallback(() => {
     mcpForm.resetForm();
     setConfirmingDeleteId(null);
-    setSelectedServerId(null);
+    setSelectedPluginId(null);
   }, [mcpForm]);
 
   const handleDeleteSelectedConnector = useCallback(async (serverId: string) => {
     if (confirmingDeleteId === serverId) {
       try {
         await deleteServer(serverId);
-        handleCloseConnectorDetail();
+        handleCloseDetail();
       } catch (error) {
-        showToast(error instanceof Error ? error.message : 'Failed to remove connector.', 'error', 6000);
+        showToast(error instanceof Error ? error.message : 'Failed to remove plugin.', 'error', 6000);
       }
     } else {
       setConfirmingDeleteId(serverId);
       setTimeout(() => setConfirmingDeleteId((curr) => (curr === serverId ? null : curr)), 3000);
     }
-  }, [confirmingDeleteId, deleteServer, handleCloseConnectorDetail, showToast]);
+  }, [confirmingDeleteId, deleteServer, handleCloseDetail, showToast]);
 
-  const handleRunSkill = useCallback((skill: SkillOption) => {
-    const token = serializeSkillMentionToken({
-      id: skill.id,
-      label: skill.title,
-      name: skill.name,
-      path: skill.filePath,
-    });
-    openSeededAgentTab(`${token}\n\nFollow this skill.`);
-    onAfterOpenSession?.();
-  }, [onAfterOpenSession, openSeededAgentTab]);
-
-  const handleCreateSkill = useCallback(() => {
-    if (!skillCreator) {
-      openSeededAgentTab('Help me create a new reusable workspace skill (SKILL.md).');
-      onAfterOpenSession?.();
-      return;
+  const handleAddMarketplace = useCallback(async (source: string, refName?: string) => {
+    try {
+      const res = await pluginsIpc.addMarketplace({ source, refName: refName ?? null });
+      await refreshAll();
+      const name = res.data?.marketplaceName || 'Marketplace';
+      showToast(
+        res.data?.alreadyAdded ? `${name} is already registered.` : `Added ${name} marketplace.`,
+        'success',
+        4500,
+      );
+      setShowAddPlugin(false);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Failed to add marketplace.', 'error', 7000);
     }
-    const tabId = openNewTab();
-    const token = serializeSkillMentionToken({
-      id: skillCreator.id,
-      label: skillCreator.title,
-      name: skillCreator.name,
-      path: skillCreator.filePath,
-    });
-    const detail = { agentId: tabId, prompt: `${token} `, autoSend: false };
-    enqueuePendingAgentComposerSeed(detail);
-    window.dispatchEvent(new CustomEvent(AGENT_SEED_COMPOSER_EVENT, { detail }));
-    onAfterOpenSession?.();
-  }, [onAfterOpenSession, openNewTab, openSeededAgentTab, skillCreator]);
+  }, [refreshAll, showToast]);
 
-  if (selectedConnector) {
-    const isBuiltin = selectedConnector.id.startsWith('builtin-');
+  const handleUpgradeMarketplace = useCallback(async (marketplaceName?: string) => {
+    try {
+      await pluginsIpc.upgradeMarketplace({ marketplaceName: marketplaceName ?? null });
+      await refreshAll();
+      showToast('Marketplace updated.', 'success', 3500);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Failed to refresh marketplace.', 'error', 6000);
+    }
+  }, [refreshAll, showToast]);
+
+  const handleRemoveMarketplace = useCallback(async (marketplaceName: string) => {
+    try {
+      await pluginsIpc.removeMarketplace({ marketplaceName });
+      await refreshAll();
+      showToast(`Removed ${marketplaceName}.`, 'success', 3500);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Failed to remove marketplace.', 'error', 6000);
+    }
+  }, [refreshAll, showToast]);
+
+  if (selectedPlugin) {
+    const needsAuth = selectedPlugin.connector ? toolServerNeedsAuth(selectedPlugin.connector) : false;
     return (
-      <div
-        className="mx-auto flex w-full max-w-[var(--oa-content-max)] flex-col gap-6 px-6 py-8"
-        data-testid="plugins-detail-view"
-      >
-        <ToolDetailView
-          tool={selectedConnector}
-          onBack={handleCloseConnectorDetail}
-          renderContent={
-            !isBuiltin ? () => (
-              <McpServerForm
-                form={mcpForm}
-                isNew={false}
-                onDelete={() => void handleDeleteSelectedConnector(selectedConnector.id)}
-                confirmingDelete={confirmingDeleteId === selectedConnector.id}
-                autoFocus={false}
-              />
-            ) : undefined
-          }
-          renderToolControls={
-            !isBuiltin ? (toolName) => (
-              <ToolApprovalPicker
-                value={mcpForm.formState.toolApprovalModes[toolName] ?? mcpForm.formState.defaultToolsApprovalMode}
-                onChange={(mode) => mcpForm.setToolApprovalMode(toolName, mode)}
-              />
-            ) : undefined
-          }
-        />
-      </div>
+      <PluginDetailPanel
+        plugin={selectedPlugin}
+        mcpForm={mcpForm}
+        confirmingDeleteId={confirmingDeleteId}
+        pendingActionId={pendingActionId}
+        needsAuth={needsAuth}
+        onBack={handleCloseDetail}
+        onOpenFile={openFile}
+        onOpenExternal={openExternal}
+        onToggleEnabled={handleToggleEnabled}
+        onInstall={handleInstall}
+        onUninstall={handleUninstall}
+        onConnectOAuth={handleConnectOAuth}
+        onDeleteServer={handleDeleteSelectedConnector}
+      />
     );
   }
 
@@ -340,51 +387,38 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
             Plugins
           </h1>
           <p className="mt-1 text-ui-sm text-muted-foreground">
-            Connectors, skills, and bundled capabilities available to your sessions.
+            Bundled capabilities, marketplace plugins, and team integrations.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={handleCreateSkill}
-          >
-            <Sparkles className="size-3.5" />
-            <span>Create skill</span>
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            onClick={() => {
-              if (showAddConnector) {
-                mcpForm.resetForm();
-                setShowAddConnector(false);
-              } else {
-                mcpForm.startAdding();
-                setShowAddConnector(true);
-              }
-            }}
-            data-testid="plugins-add-connector-button"
-          >
-            {showAddConnector ? <X className="size-3.5" /> : <Plus className="size-3.5" />}
-            <span>{showAddConnector ? 'Close' : 'Add connector'}</span>
-          </Button>
-        </div>
+        <Button
+          type="button"
+          size="sm"
+          onClick={() => {
+            if (showAddPlugin) {
+              mcpForm.resetForm();
+              setShowAddPlugin(false);
+            } else {
+              mcpForm.startAdding();
+              setShowAddPlugin(true);
+            }
+          }}
+          data-testid="plugins-add-plugin-button"
+        >
+          {showAddPlugin ? <X className="size-3.5" /> : <Plus className="size-3.5" />}
+          <span>{showAddPlugin ? 'Close' : 'Add plugin'}</span>
+        </Button>
       </div>
 
-      {/* Custom connector form */}
-      {showAddConnector ? (
-        <div
-          className="rounded-[12px] p-4"
-          style={{
-            background: 'var(--oa-bg-subtle)',
-            border: 'var(--border-width) solid var(--oa-border)',
-          }}
-        >
-          <McpServerForm form={mcpForm} isNew={true} autoFocus={true} />
-        </div>
+      {/* Add plugin panel (Marketplace or Custom MCP) */}
+      {showAddPlugin ? (
+        <AddPluginPanel
+          mcpForm={mcpForm}
+          localMarketplaces={localMarketplaces}
+          onAddMarketplace={handleAddMarketplace}
+          onUpgradeMarketplace={handleUpgradeMarketplace}
+          onRemoveMarketplace={handleRemoveMarketplace}
+        />
       ) : null}
 
       {/* Search + filter pills */}
@@ -420,10 +454,8 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
           {([
             { id: 'all', label: 'All' },
             { id: 'installed', label: 'Installed' },
-            { id: 'connectors', label: 'Connectors' },
-            { id: 'skills', label: 'Skills' },
             { id: 'builtin', label: 'Built-in' },
-            ...(hasBundled ? [{ id: 'bundled', label: 'Skill + Connector' }] as const : []),
+            { id: 'marketplace', label: 'Marketplace' },
           ] as ReadonlyArray<{ id: PluginFilter; label: string }>).map((tab) => (
             <Button
               key={tab.id}
@@ -453,21 +485,20 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
             border: 'var(--border-width) solid var(--oa-border)',
           }}
         >
-          <Plug className="size-5 text-muted-foreground/70" />
+          <Blocks className="size-5 text-muted-foreground/70" />
           <div className="text-ui-base font-medium text-foreground">No matching plugins</div>
           <p className="text-ui-sm text-muted-foreground">
-            Try clearing your search or add a new connector or skill.
+            Try clearing your search or click Add plugin to register a marketplace or custom server.
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {filteredPlugins.map((plugin) => {
             const connector = plugin.connector;
-            const skill = plugin.skill;
-            const storeEntry = plugin.storeEntry;
             const needsAuth = connector ? toolServerNeedsAuth(connector) : false;
-            const isBuiltin = plugin.source === 'builtin';
-            const isPending = pendingEntryId === (storeEntry?.id ?? connector?.id);
+            const actionKey = plugin.codexPlugin?.id ?? plugin.storeEntry?.id ?? plugin.id;
+            const isPending = pendingActionId === actionKey || (connector ? pendingActionId === connector.id : false);
+            const statusText = getPluginStatusText(plugin, needsAuth);
 
             return (
               <div
@@ -479,102 +510,58 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
                   border: 'var(--border-width) solid var(--oa-border)',
                 }}
               >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex min-w-0 items-start gap-3">
+                    <PluginIcon plugin={plugin} size="md" />
                     <div className="min-w-0">
                       <div className="truncate text-ui-base font-medium text-foreground">
                         {plugin.name}
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-ui-xs text-muted-foreground">
-                        <span
-                          className="rounded-[6px] px-1.5 py-0.5 font-medium text-foreground/80"
-                          style={{
-                            background: 'var(--oa-bg-input)',
-                            border: 'var(--border-width) solid var(--oa-border)',
-                          }}
-                        >
-                          {getPluginCapabilityLabel(plugin.capabilities)}
-                        </span>
-                        <span>{getPluginSourceLabel(plugin.source)}</span>
-                        {connector ? (
-                          <span>
-                            ·{' '}
-                            {needsAuth
-                              ? 'Sign in required'
-                              : connector.state.status === 'connected'
-                                ? `${connector.state.tools?.length ? `${connector.state.tools.length} tools` : 'Connected'}`
-                                : connector.state.status}
-                          </span>
-                        ) : null}
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-ui-xs text-muted-foreground">
+                        <span>{plugin.sourceLabel}</span>
+                        <span>·</span>
+                        <span>{statusText}</span>
                       </div>
                     </div>
-
-                    {connector ? (
-                      <Switch
-                        size="sm"
-                        checked={plugin.enabled}
-                        aria-label={`Toggle ${plugin.name}`}
-                        onCheckedChange={(checked) => void handleToggleConnector(connector, checked)}
-                      />
-                    ) : null}
                   </div>
 
-                  <p className="line-clamp-2 text-ui-sm leading-relaxed text-muted-foreground">
-                    {plugin.description}
-                  </p>
+                  {plugin.toggleable ? (
+                    <Switch
+                      size="sm"
+                      checked={plugin.enabled}
+                      aria-label={`Toggle ${plugin.name}`}
+                      onCheckedChange={(checked) => void handleToggleEnabled(plugin, checked)}
+                    />
+                  ) : plugin.installed && plugin.source === 'builtin' ? (
+                    <span
+                      className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground"
+                      style={{
+                        background: 'var(--oa-bg-input)',
+                        border: 'var(--border-width) solid var(--oa-border)',
+                      }}
+                    >
+                      Included
+                    </span>
+                  ) : null}
                 </div>
 
-                {/* Actions footer */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <p className="line-clamp-2 text-ui-sm leading-relaxed text-muted-foreground">
+                  {plugin.description}
+                </p>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {skill ? (
-                      <>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          onClick={() => handleRunSkill(skill)}
-                        >
-                          <Play className="size-3" />
-                          <span>Run</span>
-                        </Button>
-                        <TooltipWrapper tooltip="Open SKILL.md" tooltipSide="top">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => openFile(skill.filePath)}
-                          >
-                            <FileText className="size-3" />
-                            <span>Open</span>
-                          </Button>
-                        </TooltipWrapper>
-                      </>
-                    ) : null}
-
-                    {connector ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="xs"
-                        onClick={() => handleOpenConnectorDetail(connector)}
-                        data-testid={`plugin-configure-${plugin.slug}`}
-                      >
-                        <Settings2 className="size-3" />
-                        <span>{isBuiltin ? 'Details' : 'Configure'}</span>
-                      </Button>
-                    ) : null}
-
-                    {!plugin.installed && storeEntry ? (
+                    {!plugin.installed ? (
                       <Button
                         type="button"
                         variant="outline"
                         size="xs"
                         disabled={isPending}
-                        onClick={() => void handleInstallCatalogEntry(storeEntry)}
+                        onClick={() => void handleInstall(plugin)}
+                        data-testid={`plugin-install-${plugin.slug}`}
                       >
                         <Plus className="size-3" />
-                        <span>{isPending ? 'Adding...' : 'Add connector'}</span>
+                        <span>{isPending ? 'Installing...' : 'Install'}</span>
                       </Button>
                     ) : null}
 
@@ -590,22 +577,19 @@ export function PluginsView({ onAfterOpenSession }: { onAfterOpenSession?: () =>
                         <span>{isPending ? 'Connecting...' : 'Connect'}</span>
                       </Button>
                     ) : null}
-                  </div>
 
-                  {connector && !isBuiltin ? (
-                    <TooltipWrapper tooltip={`Remove ${plugin.name}`} tooltipSide="top">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        onClick={() => void handleDeleteConnector(plugin)}
-                        aria-label={`Remove ${plugin.name}`}
-                        className="text-muted-foreground hover:bg-[var(--oa-danger-soft)] hover:text-destructive"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </Button>
-                    </TooltipWrapper>
-                  ) : null}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => handleOpenDetail(plugin)}
+                      data-testid={`plugin-details-${plugin.slug}`}
+                      className="text-muted-foreground hover:text-foreground"
+                    >
+                      <Settings2 className="size-3" />
+                      <span>Details</span>
+                    </Button>
+                  </div>
                 </div>
               </div>
             );

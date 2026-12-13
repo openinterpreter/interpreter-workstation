@@ -66,7 +66,7 @@ export function PluginsOnboardingScreen({ onNext }: PluginsOnboardingScreenProps
               <p className="text-ui-xs text-[var(--oa-text-muted)]">
                 {t(
                   'onboarding.plugins.emptyDescription',
-                  'You can add connectors and skills anytime from Settings → Plugins.',
+                  'You can install plugins anytime from the Plugins tab.',
                 )}
               </p>
             </div>

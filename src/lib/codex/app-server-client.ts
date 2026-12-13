@@ -2680,6 +2680,54 @@ export class CodexAppServerClient {
     return this.rpcRequest(CLIENT_METHOD.skillsConfigWrite, params);
   }
 
+  async pluginList(
+    params: v2.PluginListParams = {},
+  ): Promise<v2.PluginListResponse> {
+    return this.rpcRequest(CLIENT_METHOD.pluginList, params);
+  }
+
+  async pluginInstalled(
+    params: v2.PluginInstalledParams = {},
+  ): Promise<v2.PluginInstalledResponse> {
+    return this.rpcRequest(CLIENT_METHOD.pluginInstalled, params);
+  }
+
+  async pluginRead(
+    params: v2.PluginReadParams,
+  ): Promise<v2.PluginReadResponse> {
+    return this.rpcRequest(CLIENT_METHOD.pluginRead, params);
+  }
+
+  async pluginInstall(
+    params: v2.PluginInstallParams,
+  ): Promise<v2.PluginInstallResponse> {
+    return this.rpcRequest(CLIENT_METHOD.pluginInstall, params);
+  }
+
+  async pluginUninstall(
+    params: v2.PluginUninstallParams,
+  ): Promise<v2.PluginUninstallResponse> {
+    return this.rpcRequest(CLIENT_METHOD.pluginUninstall, params);
+  }
+
+  async marketplaceAdd(
+    params: v2.MarketplaceAddParams,
+  ): Promise<v2.MarketplaceAddResponse> {
+    return this.rpcRequest(CLIENT_METHOD.marketplaceAdd, params);
+  }
+
+  async marketplaceRemove(
+    params: v2.MarketplaceRemoveParams,
+  ): Promise<v2.MarketplaceRemoveResponse> {
+    return this.rpcRequest(CLIENT_METHOD.marketplaceRemove, params);
+  }
+
+  async marketplaceUpgrade(
+    params: v2.MarketplaceUpgradeParams = {},
+  ): Promise<v2.MarketplaceUpgradeResponse> {
+    return this.rpcRequest(CLIENT_METHOD.marketplaceUpgrade, params);
+  }
+
   async windowsSandboxSetupStart(
     params: v2.WindowsSandboxSetupStartParams,
   ): Promise<v2.WindowsSandboxSetupStartResponse> {

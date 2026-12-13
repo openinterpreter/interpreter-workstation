@@ -2,41 +2,20 @@ const fs = require('fs');
 const path = require('path');
 
 const ALLOWED_BUNDLED_SKILLS = [
-  'accrual-schedule',
-  'audit-xls',
   'browser-control',
   'computer-use',
   'doc',
   'media-creation',
-  'month-end-closer',
   'pdf',
   'playwright',
-  'roll-forward',
   'screenshot',
   'settings',
   'skill-creator',
   'slides',
   'spreadsheets',
   'transcribe',
-  'variance-commentary',
-  'wiki-bootstrap',
-  'wiki-ingest',
-  'wiki-lint',
-  'wiki-maintainer',
-  'wiki-query',
-  'xlsx-author',
 ];
 const REQUIRED_BUNDLED_SKILL_FILES = {
-  'accrual-schedule': [
-    'SKILL.md',
-    'agents/openai.yaml',
-    'LICENSE.txt',
-  ],
-  'audit-xls': [
-    'SKILL.md',
-    'agents/openai.yaml',
-    'LICENSE.txt',
-  ],
   'browser-control': [
     'SKILL.md',
     'agents/openai.yaml',
@@ -58,11 +37,6 @@ const REQUIRED_BUNDLED_SKILL_FILES = {
     'SKILL.md',
     'agents/openai.yaml',
   ],
-  'month-end-closer': [
-    'SKILL.md',
-    'agents/openai.yaml',
-    'LICENSE.txt',
-  ],
   pdf: [
     'SKILL.md',
     'agents/openai.yaml',
@@ -74,11 +48,6 @@ const REQUIRED_BUNDLED_SKILL_FILES = {
     'references/cli.md',
     'references/workflows.md',
     'scripts/playwright_cli.sh',
-  ],
-  'roll-forward': [
-    'SKILL.md',
-    'agents/openai.yaml',
-    'LICENSE.txt',
   ],
   screenshot: [
     'SKILL.md',
@@ -97,6 +66,14 @@ const REQUIRED_BUNDLED_SKILL_FILES = {
     'scripts/init_skill.py',
     'scripts/quick_validate.py',
   ],
+  slides: [
+    'SKILL.md',
+    'agents/openai.yaml',
+    'LICENSE.txt',
+    'references/pptxgenjs-helpers.md',
+    'scripts/render_slides.py',
+    'scripts/slides_test.py',
+  ],
   spreadsheets: [
     'SKILL.md',
     'agents/openai.yaml',
@@ -106,48 +83,10 @@ const REQUIRED_BUNDLED_SKILL_FILES = {
     'references/examples/openpyxl/read_existing_spreadsheet.py',
     'references/examples/openpyxl/styling_spreadsheet.py',
   ],
-  slides: [
-    'SKILL.md',
-    'agents/openai.yaml',
-    'LICENSE.txt',
-    'references/pptxgenjs-helpers.md',
-    'scripts/render_slides.py',
-    'scripts/slides_test.py',
-  ],
-  'wiki-maintainer': [
-    'SKILL.md',
-    'agents/openai.yaml',
-  ],
-  'wiki-ingest': [
-    'SKILL.md',
-    'agents/openai.yaml',
-  ],
-  'wiki-query': [
-    'SKILL.md',
-    'agents/openai.yaml',
-  ],
-  'wiki-lint': [
-    'SKILL.md',
-    'agents/openai.yaml',
-  ],
-  'wiki-bootstrap': [
-    'SKILL.md',
-    'agents/openai.yaml',
-  ],
   transcribe: [
     'SKILL.md',
     'agents/openai.yaml',
     'references/api.md',
-  ],
-  'variance-commentary': [
-    'SKILL.md',
-    'agents/openai.yaml',
-    'LICENSE.txt',
-  ],
-  'xlsx-author': [
-    'SKILL.md',
-    'agents/openai.yaml',
-    'LICENSE.txt',
   ],
 };
 

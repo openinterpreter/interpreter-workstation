@@ -522,7 +522,7 @@ describe('assertBundledCodexSkills', () => {
     expect(() => assertBundledCodexSkills(skillsRoot)).not.toThrow();
   });
 
-  test('fails when packaged skills omit wiki-maintainer', () => {
+  test('fails when packaged skills omit required bundled skills', () => {
     const skillsRoot = makeTempDir();
 
     for (const relativePath of [
@@ -539,7 +539,7 @@ describe('assertBundledCodexSkills', () => {
     }
 
     expect(() => assertBundledCodexSkills(skillsRoot)).toThrow(
-      `[bundled-skills] Unexpected bundled Codex skills in ${skillsRoot}. Expected: accrual-schedule, audit-xls, browser-control, computer-use, doc, media-creation, month-end-closer, pdf, playwright, roll-forward, screenshot, settings, skill-creator, slides, spreadsheets, transcribe, variance-commentary, wiki-bootstrap, wiki-ingest, wiki-lint, wiki-maintainer, wiki-query, xlsx-author. Found: browser-control, skill-creator.`,
+      `[bundled-skills] Unexpected bundled Codex skills in ${skillsRoot}. Expected: browser-control, computer-use, doc, media-creation, pdf, playwright, screenshot, settings, skill-creator, slides, spreadsheets, transcribe. Found: browser-control, skill-creator.`,
     );
   });
 
@@ -559,7 +559,7 @@ describe('assertBundledCodexSkills', () => {
     }
 
     expect(() => assertBundledCodexSkills(skillsRoot)).toThrow(
-      `[bundled-skills] ${path.join(skillsRoot, 'accrual-schedule', 'SKILL.md')} must start with YAML frontmatter delimited by ---`,
+      `[bundled-skills] ${path.join(skillsRoot, 'browser-control', 'SKILL.md')} must start with YAML frontmatter delimited by ---`,
     );
   });
 });

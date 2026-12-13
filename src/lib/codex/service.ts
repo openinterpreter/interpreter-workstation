@@ -504,6 +504,14 @@ export type CodexClient = {
   skillsConfigWrite(
     params: v2.SkillsConfigWriteParams,
   ): Promise<v2.SkillsConfigWriteResponse>;
+  pluginList?(params?: v2.PluginListParams): Promise<v2.PluginListResponse>;
+  pluginInstalled?(params?: v2.PluginInstalledParams): Promise<v2.PluginInstalledResponse>;
+  pluginRead?(params: v2.PluginReadParams): Promise<v2.PluginReadResponse>;
+  pluginInstall?(params: v2.PluginInstallParams): Promise<v2.PluginInstallResponse>;
+  pluginUninstall?(params: v2.PluginUninstallParams): Promise<v2.PluginUninstallResponse>;
+  marketplaceAdd?(params: v2.MarketplaceAddParams): Promise<v2.MarketplaceAddResponse>;
+  marketplaceRemove?(params: v2.MarketplaceRemoveParams): Promise<v2.MarketplaceRemoveResponse>;
+  marketplaceUpgrade?(params?: v2.MarketplaceUpgradeParams): Promise<v2.MarketplaceUpgradeResponse>;
   windowsSandboxSetupStart(
     params: v2.WindowsSandboxSetupStartParams,
   ): Promise<v2.WindowsSandboxSetupStartResponse>;
@@ -2614,6 +2622,75 @@ export class CodexService {
   ): Promise<v2.SkillsConfigWriteResponse> {
     await this.client.ensureConnected();
     return this.client.skillsConfigWrite(params);
+  }
+
+  async listPlugins(params?: v2.PluginListParams): Promise<v2.PluginListResponse> {
+    await this.client.ensureConnected();
+    if (!this.client.pluginList) {
+      throw new Error('plugin/list is not supported by the active app-server transport.');
+    }
+    return this.client.pluginList(params ?? {});
+  }
+
+  async listInstalledPlugins(params?: v2.PluginInstalledParams): Promise<v2.PluginInstalledResponse> {
+    await this.client.ensureConnected();
+    if (!this.client.pluginInstalled) {
+      throw new Error('plugin/installed is not supported by the active app-server transport.');
+    }
+    return this.client.pluginInstalled(params ?? {});
+  }
+
+  async readPlugin(params: v2.PluginReadParams): Promise<v2.PluginReadResponse> {
+    await this.client.ensureConnected();
+    if (!this.client.pluginRead) {
+      throw new Error('plugin/read is not supported by the active app-server transport.');
+    }
+    return this.client.pluginRead(params);
+  }
+
+  async installPlugin(params: v2.PluginInstallParams): Promise<v2.PluginInstallResponse> {
+    await this.client.ensureConnected();
+    if (!this.client.pluginInstall) {
+      throw new Error('plugin/install is not supported by the active app-server transport.');
+    }
+    return this.client.pluginInstall(params);
+  }
+
+  async uninstallPlugin(params: v2.PluginUninstallParams): Promise<v2.PluginUninstallResponse> {
+    await this.client.ensureConnected();
+    if (!this.client.pluginUninstall) {
+      throw new Error('plugin/uninstall is not supported by the active app-server transport.');
+    }
+    return this.client.pluginUninstall(params);
+  }
+
+  async setPluginEnabled(pluginId: string, enabled: boolean): Promise<void> {
+    await this.client.ensureConnected();
+    await this.client.configValueWrite(`plugins.${JSON.stringify(pluginId)}.enabled`, enabled);
+  }
+
+  async addMarketplace(params: v2.MarketplaceAddParams): Promise<v2.MarketplaceAddResponse> {
+    await this.client.ensureConnected();
+    if (!this.client.marketplaceAdd) {
+      throw new Error('marketplace/add is not supported by the active app-server transport.');
+    }
+    return this.client.marketplaceAdd(params);
+  }
+
+  async removeMarketplace(params: v2.MarketplaceRemoveParams): Promise<v2.MarketplaceRemoveResponse> {
+    await this.client.ensureConnected();
+    if (!this.client.marketplaceRemove) {
+      throw new Error('marketplace/remove is not supported by the active app-server transport.');
+    }
+    return this.client.marketplaceRemove(params);
+  }
+
+  async upgradeMarketplace(params?: v2.MarketplaceUpgradeParams): Promise<v2.MarketplaceUpgradeResponse> {
+    await this.client.ensureConnected();
+    if (!this.client.marketplaceUpgrade) {
+      throw new Error('marketplace/upgrade is not supported by the active app-server transport.');
+    }
+    return this.client.marketplaceUpgrade(params ?? {});
   }
 
   async interrupt(threadId: string, turnId?: string) {
