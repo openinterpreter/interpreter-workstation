@@ -145,7 +145,10 @@ For each workspace the initial turn runs until Edit and through the mode
 switch. The fixture checks Advanced → Simple → Advanced Primary resolution on
 one active subscription, refuses a stale write and commits the desktop return.
 Only the component that initiated Edit can acknowledge that return on the
-original stream. A reload before acknowledgement cannot satisfy the check.
+original stream. Require exactly A then B for initial subscriptions, each
+acknowledged before advancing. Restore A after B's acknowledgement, revoke A,
+then restore B. Any extra or out-of-order subscription through listener
+shutdown permanently fails the run, even after a successful acknowledgement.
 Expect both **same mounted interface** receipts, A's restored state and
 revocation, then B's restored state. Require the separate, non-skipped UI test
 to verify visible chat, interface, history and revoked-session refusal.
@@ -153,7 +156,9 @@ to verify visible chat, interface, history and revoked-session refusal.
 Always stop the fixture with SIGINT or SIGTERM after the case, including on
 failure. Require exit 0 and **Primary fixture checks complete** for success.
 Premature stop, failed pasteboard delivery or the ten-minute deadline fails
-the fixture. Verify listeners closed, clear only the disposable pasteboard,
+the fixture. Stop and timeout suppress pending invitation delivery and startup
+readiness. The fixture drains listeners before clearing any remaining copied
+invitation. Verify listeners closed, clear only the disposable pasteboard,
 delete the simulator and remove owned temporary state, certificates, results
 and build products. Report fixed stages and counts only.
 

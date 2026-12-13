@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
+import { runPrimarySession } from './fixtures/primarySession';
 
 async function run() {
   const [udid, certificate, key] = process.argv.slice(2);
@@ -29,42 +30,20 @@ async function run() {
       if (!leaf.checkHost(host + '.pair-' + pair + '.localhost', { subject: 'never', wildcards: false })) throw Error();
     }
   }
-  const root = await mkdtemp(join(tmpdir(), 'paired-primary-'));
-  Object.assign(process.env, { HOME: root, INTERPRETER_HOME: root, CODEX_HOME: root,
-    XDG_CONFIG_HOME: root, NODE_ENV: 'test' });
-  const cleanup: Array<() => Promise<void>> = [];
-  let failed = false;
-  let pasted = false;
-  let stop!: () => void;
-  const stopped = new Promise<void>(resolve => { stop = resolve; });
-  const abort = () => { failed = true; stop(); };
-  const timer = setTimeout(abort, 600000);
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
-  const deliver = (input: string) => {
+  await runPrimarySession(async (deliver, cleanup) => {
+    const root = await mkdtemp(join(tmpdir(), 'paired-primary-'));
+    cleanup.push(() => rm(root, { recursive: true, force: true }));
+    Object.assign(process.env, { HOME: root, INTERPRETER_HOME: root, CODEX_HOME: root,
+      XDG_CONFIG_HOME: root, NODE_ENV: 'test' });
+    const { startFixture } = createRequire(import.meta.url)('./fixtures/primaryDesktop.ts') as
+      typeof import('./fixtures/primaryDesktop');
+    return startFixture(root, { cert, key: await readFile(key) }, deliver, cleanup);
+  }, input => {
     const result = spawnSync('/usr/bin/xcrun', ['simctl', 'pbcopy', udid], {
       input, timeout: 10000, env: simEnv, stdio: ['pipe', 'ignore', 'ignore'],
     });
-    if (input) pasted = true;
-    if (result.status !== 0) abort();
-    else pasted = !!input;
-  };
-  try {
-    const { startFixture } = createRequire(import.meta.url)('./fixtures/primaryDesktop.ts') as
-      typeof import('./fixtures/primaryDesktop');
-    const complete = await startFixture(root, {
-      cert, key: await readFile(key),
-    }, deliver, cleanup);
-    if (!failed) console.info('Fixture ready: A delivered');
-    await stopped;
-    if (!complete()) failed = true;
-  } finally {
-    clearTimeout(timer);
-    if (pasted) deliver('');
-    for (const close of cleanup.reverse()) await close().catch(() => { failed = true; });
-    await rm(root, { recursive: true, force: true });
-  }
-  if (failed) throw Error();
+    return result.status === 0;
+  }, () => console.info('Fixture ready: A delivered'));
   console.info('Primary fixture checks complete; listeners closed and disposable state removed');
 }
 

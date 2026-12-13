@@ -16,6 +16,7 @@ import { simplePreviewCookieScope } from '../../server/handlers/simpleProjectRun
 import { SIMPLE_INTERFACE_RUNTIME_MODULE } from '../../server/simpleInterfaceRuntime';
 import { createSimplePreviewTicket, startSimplePreviewProxy, withSimplePreviewTicket } from '../../server/utils/simplePreviewProxy';
 import { readQr } from './primaryQr';
+import { PrimarySequence } from './primarySession';
 
 function requireFixture(ok: unknown): asserts ok {
   if (!ok) throw Error('Synthetic Primary precondition failed');
@@ -118,7 +119,7 @@ async function runner(pair: Pair, cleanup: Cleanup) {
 }
 
 async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
-  claimed: () => void, canRestore: () => boolean) {
+  claimed: () => void, sequence: PrimarySequence) {
   const suffix = pair.toLowerCase();
   const shell = new URL('https://shell.pair-' + suffix + '.localhost:' + (pair === 'A' ? 55674 : 55679));
   const preview = new URL('https://preview.pair-' + suffix + '.localhost:' + (Number(shell.port) + 1));
@@ -155,6 +156,9 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
   source.subscribe = (id, refresh) => {
     requireFixture(id === threadId);
     connections++;
+    // Record before returning to the gateway. Do not throw from subscribe:
+    // the server must still install its close handler for a rejected run.
+    sequence.record(connections === 1 ? `${pair}:open` : `${pair}:restore`);
     listeners.add(refresh);
     return () => listeners.delete(refresh);
   };
@@ -177,15 +181,19 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
   } };
   let editing: (() => void) | undefined;
   let observed = false;
-  let revoked = false;
   let restored = false;
+  function assertOriginal() {
+    requireFixture(connections === 1 && editing && listeners.has(editing));
+  }
   source.state = async (binding, action, value, key, check, expected) => {
     requireFixture(binding.project === project && binding.workspace === workspace && binding.threadId === threadId);
+    const atStart = connections;
     await check();
     if (action === 'state-get') {
       const state = await readSimpleAppState(project);
-      if (!restored && observed && connections > 1 && listeners.size && canRestore()) {
+      if (!restored && observed && atStart === 2 && connections === 2 && listeners.size === 1) {
         requireFixture(state.observed === true && state.note === 'Synced ' + pair && state.n === 2);
+        requireFixture(sequence.record(`${pair}:restored`));
         restored = true;
         console.info(pair, 'restored interface state on new stream');
       }
@@ -197,22 +205,29 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
       return updateSimpleAppState(key, value, project, expected, check);
     }
     if (key === 'observed') {
-      requireFixture(editing && listeners.has(editing) && connections === 1 && !observed && value === true);
+      requireFixture(!observed && value === true);
+      assertOriginal();
       const saved = await readSimpleAppState(project);
+      assertOriginal();
       requireFixture(saved.note === 'Synced ' + pair && saved.n === 2);
-      const result = await updateSimpleAppState(key, true, project, expected, check);
+      const result = await updateSimpleAppState(key, true, project, expected, async () => {
+        await check();
+        assertOriginal();
+      });
+      assertOriginal();
+      requireFixture(sequence.record(`${pair}:observed`));
       observed = true;
       console.info(pair, 'same mounted interface observed desktop return on original stream');
       return result;
     }
     requireFixture(key === 'note');
     if (pair === 'A' && value === 'Revoke A') {
-      requireFixture(restored && canRestore());
+      requireFixture(restored && connections === 2 && listeners.size === 1);
       await updateSimpleAppState(key, value, project, expected, check);
       const phones = await registry.list();
       requireFixture(phones.length === 1);
       await gateway.manage({ action: 'revoke', id: phones[0].id });
-      revoked = true;
+      requireFixture(sequence.record('A:revoked'));
       console.info(pair, 'restored session revoked');
       return { success: true };
     }
@@ -241,6 +256,7 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
     requireFixture(reopened.threadId === threadId && reopened.path === project && reopened.workspace === workspace);
     await assertRunning();
     await updateSimpleAppState(key, 'Synced ' + pair, project, [value], check);
+    assertOriginal();
     items.push({ type: 'agentMessage', text: 'Resumed ' + pair });
     editing();
     console.info(pair, 'running Advanced/Simple/Advanced binding retained; stale refused; desktop CAS committed');
@@ -252,9 +268,6 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
   await ingress(preview, tls, proxy.port, cleanup);
   await ingress(shell, tls, listener.port, cleanup, claimed);
   return {
-    observed: () => observed,
-    restored: () => restored,
-    revoked: () => revoked,
     async invite() {
       const { invitation } = await gateway.manage({ action: 'reveal' });
       requireFixture(invitation);
@@ -266,17 +279,15 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
 }
 
 export async function startFixture(root: string, tls: TLS, deliver: (input: string) => void, cleanup: Cleanup) {
-  // A may restore after B syncs; B must restore after A is revoked.
-  let aRevoked = () => false;
-  const b = await desktop('B', root, tls, cleanup, () => deliver(''), () => aRevoked());
+  const sequence = new PrimarySequence();
+  const b = await desktop('B', root, tls, cleanup, () => deliver(''), sequence);
   let next = await b.invite();
   const a = await desktop('A', root, tls, cleanup, () => {
     if (!next) return;
     console.info('B decoded QR selected after A claim');
     deliver(next);
     next = '';
-  }, b.observed);
-  aRevoked = a.revoked;
+  }, sequence);
   deliver(await a.invite());
-  return () => a.restored() && a.revoked() && b.restored();
+  return () => sequence.complete();
 }
