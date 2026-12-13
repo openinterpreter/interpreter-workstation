@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const { listPackage } = require('@electron/asar');
@@ -29,6 +30,123 @@ function assertStartupUrlDependencies(resourcesRoot, listEntries = listAsarEntri
       throw new Error(`[afterPack] Missing main-process startup dependency in app.asar: ${required}`);
     }
   }
+}
+
+const FORBIDDEN_ASAR_RESOURCE_PREFIXES = [
+  'resources/oix/',
+  'resources/pdfcpu/',
+  'resources/smart-turn/',
+  'resources/js-repl-runtime/',
+  'resources/cua-driver/',
+];
+
+function assertNoDuplicateResourcesInAsar(resourcesRoot, listEntries = listAsarEntries) {
+  const archivePath = path.join(resourcesRoot, 'app.asar');
+  if (!fs.existsSync(archivePath)) {
+    throw new Error('[afterPack] Missing app.asar for duplicate-resource verification');
+  }
+  for (const rawEntry of listEntries(archivePath)) {
+    const normalized = rawEntry.replaceAll('\\', '/').replace(/^\/+/, '');
+    for (const prefix of FORBIDDEN_ASAR_RESOURCE_PREFIXES) {
+      if (normalized.startsWith(prefix)) {
+        throw new Error(`[afterPack] Duplicate extraResource directory leaked into app.asar: ${normalized}`);
+      }
+    }
+    if (normalized.endsWith('.map')) {
+      throw new Error(`[afterPack] Source map leaked into app.asar: ${normalized}`);
+    }
+  }
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  try {
+    for (;;) {
+      const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+function deduplicateBundledOixAliasBinary(resourcesRoot, isWin = false) {
+  if (isWin) return false;
+  const binDir = path.join(resourcesRoot, 'oix', 'bin');
+  const interpreterPath = path.join(binDir, 'interpreter');
+  const aliasPath = path.join(binDir, 'i');
+  if (!fs.existsSync(interpreterPath) || !fs.existsSync(aliasPath)) {
+    return false;
+  }
+  const aliasStat = fs.lstatSync(aliasPath);
+  if (aliasStat.isSymbolicLink() || !aliasStat.isFile()) {
+    return false;
+  }
+  const interpreterStat = fs.lstatSync(interpreterPath);
+  if (!interpreterStat.isFile() || aliasStat.size !== interpreterStat.size) {
+    return false;
+  }
+  if (sha256File(aliasPath) !== sha256File(interpreterPath)) {
+    return false;
+  }
+  fs.unlinkSync(aliasPath);
+  fs.symlinkSync('interpreter', aliasPath);
+  console.log(`[afterPack] Deduplicated oix/bin/i -> interpreter (${Math.round(aliasStat.size / (1024 * 1024))} MiB saved)`);
+  return true;
+}
+
+function findPackageInNodeModulesDir(nodeModulesDir, packageName) {
+  if (!fs.existsSync(nodeModulesDir)) return null;
+  const directPath = path.join(nodeModulesDir, packageName);
+  if (fs.existsSync(directPath)) return directPath;
+  const pnpmDir = path.join(nodeModulesDir, '.pnpm');
+  if (!fs.existsSync(pnpmDir)) return null;
+  const pkgNameEscaped = packageName.replace(/\//g, '+');
+  for (const entry of fs.readdirSync(pnpmDir)) {
+    if (entry.startsWith(`${pkgNameEscaped}@`)) {
+      const nestedPath = path.join(pnpmDir, entry, 'node_modules', packageName);
+      if (fs.existsSync(nestedPath)) return nestedPath;
+    }
+  }
+  return null;
+}
+
+function pruneUnpackedForeignOnnxBinaries(appRoot, normalizedPlatform, arch) {
+  const nodeModulesDir = path.join(appRoot, 'node_modules');
+  const onnxPkgDir = findPackageInNodeModulesDir(nodeModulesDir, 'onnxruntime-node');
+  if (!onnxPkgDir) return 0;
+  const binRoot = path.join(onnxPkgDir, 'bin');
+  if (!fs.existsSync(binRoot)) return 0;
+
+  let removedDirs = 0;
+  for (const napiEntry of fs.readdirSync(binRoot, { withFileTypes: true })) {
+    if (!napiEntry.isDirectory()) continue;
+    const napiDir = path.join(binRoot, napiEntry.name);
+    for (const osEntry of fs.readdirSync(napiDir, { withFileTypes: true })) {
+      const osDir = path.join(napiDir, osEntry.name);
+      if (!osEntry.isDirectory()) continue;
+      if (osEntry.name !== normalizedPlatform) {
+        fs.rmSync(osDir, { recursive: true, force: true });
+        removedDirs += 1;
+        continue;
+      }
+      for (const archEntry of fs.readdirSync(osDir, { withFileTypes: true })) {
+        if (!archEntry.isDirectory()) continue;
+        if (archEntry.name !== arch) {
+          fs.rmSync(path.join(osDir, archEntry.name), { recursive: true, force: true });
+          removedDirs += 1;
+        }
+      }
+    }
+  }
+  if (removedDirs > 0) {
+    console.log(`[afterPack] Pruned ${removedDirs} foreign onnxruntime-node binary director${removedDirs === 1 ? 'y' : 'ies'} for ${normalizedPlatform}-${arch}`);
+  }
+  return removedDirs;
 }
 
 function copyOptionalFile(source, destination) {
@@ -250,7 +368,7 @@ function assertRequiredBundledResources(resourcesRoot, platform, arch) {
 function getMacExtraResourceBinariesForSigning(resourcesRoot) {
   const binaries = [];
   const addIfExists = (binaryPath) => {
-    if (fs.existsSync(binaryPath)) {
+    if (fs.existsSync(binaryPath) && !fs.lstatSync(binaryPath).isSymbolicLink()) {
       binaries.push(binaryPath);
     }
   };
@@ -317,8 +435,10 @@ async function afterPack(context) {
     throw new Error(`[afterPack] Resources directory not found: ${resourcesRoot}`);
   }
 
+  deduplicateBundledOixAliasBinary(resourcesRoot, isWin);
   assertRequiredBundledResources(resourcesRoot, platform, arch);
   assertStartupUrlDependencies(resourcesRoot);
+  assertNoDuplicateResourcesInAsar(resourcesRoot);
 
   if (isWin) {
     console.log('[afterPack] Copying Windows runtime DLLs for packaged app...');
@@ -352,6 +472,8 @@ async function afterPack(context) {
     : path.join(resourcesRoot, 'app');
 
   console.log('[afterPack] hasAsar:', hasAsar, 'appRoot:', appRoot);
+  const normalizedTargetPlatform = isMac ? 'darwin' : isWin ? 'win32' : 'linux';
+  pruneUnpackedForeignOnnxBinaries(appRoot, normalizedTargetPlatform, arch);
 
   // NOTE(victor): Helper to find package in node_modules, handles pnpm .pnpm structure
   const findPackageInNodeModules = (nodeModulesDir, packageName) => {
@@ -444,8 +566,8 @@ async function afterPack(context) {
       if (!fs.existsSync(dir)) return;
       for (const name of fs.readdirSync(dir)) {
         const p = path.join(dir, name);
-        const st = fs.statSync(p);
-        if (st.isFile() && (!filter || filter(name))) toSign.push(p);
+        const st = fs.lstatSync(p);
+        if (!st.isSymbolicLink() && st.isFile() && (!filter || filter(name))) toSign.push(p);
       }
     };
 
@@ -454,7 +576,10 @@ async function afterPack(context) {
       const entries = fs.readdirSync(dir);
       for (const entry of entries) {
         const fullPath = path.join(dir, entry);
-        const stat = fs.statSync(fullPath);
+        const stat = fs.lstatSync(fullPath);
+        if (stat.isSymbolicLink()) {
+          continue;
+        }
         if (stat.isDirectory()) {
           scanDirRecursive(fullPath, filter);
         } else if (stat.isFile() && (!filter || filter(entry, stat))) {
@@ -507,3 +632,6 @@ module.exports.copyWindowsRuntimeDlls = copyWindowsRuntimeDlls;
 module.exports.assertWindowsDelayLoadDlls = assertWindowsDelayLoadDlls;
 module.exports.assertStartupUrlDependencies = assertStartupUrlDependencies;
 module.exports.getMacExtraResourceBinariesForSigning = getMacExtraResourceBinariesForSigning;
+module.exports.assertNoDuplicateResourcesInAsar = assertNoDuplicateResourcesInAsar;
+module.exports.deduplicateBundledOixAliasBinary = deduplicateBundledOixAliasBinary;
+module.exports.pruneUnpackedForeignOnnxBinaries = pruneUnpackedForeignOnnxBinaries;
