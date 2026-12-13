@@ -1,9 +1,12 @@
 import { describe, expect, test } from 'bun:test';
-import { resumeBlockedGoalOnInput, type GoalInputResumeDeps } from './goalInputResumeRuntime';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { GoalInputRevisionGate, resumeBlockedGoalOnInput, type GoalInputResumeDeps } from './goalInputResumeRuntime';
 import { GOAL_INPUT_CUSTODY_DEADLINE_MS, GOAL_INPUT_CUSTODY_MAX_ATTEMPTS, expireGoalInputCustodyRetry,
   goalInputCustodyDue, nextGoalInputCustodyRetry, type GoalInputAdmission, type GoalInputCustodyRetry, type GoalInputIntent,
-  type GoalInputLedger } from './wakeSources';
-import { GoalRevisionConflictError } from '../../src/lib/codex/goal-revision';
+  type GoalInputLedger, THREAD_INPUT_SOURCE, WakeSources, type WakeNative } from './wakeSources';
+import { GoalRevisionConflictError, GoalRevisionUnavailableError } from '../../src/lib/codex/goal-revision';
 
 const THREAD = '00000000-0000-4000-8000-000000000071';
 const GOAL = '00000000-0000-4000-8000-000000000072';
@@ -53,6 +56,7 @@ function fixture(status: 'blocked' | 'paused' | 'usageLimited' | 'budgetLimited'
     intent = { ...candidate, phase: 'bounded' }; return 'bounded';
   } };
   const deps = {
+    revisions: new GoalInputRevisionGate(() => now),
     custody: async () => { custodyReads++; return { status: 'active', lastTurnId: TURN,
       lastTurnStatus: 'inProgress', queuedSubmissionCount: 0 }; },
     read: async () => { reads++; return { goal, revision }; },
@@ -72,6 +76,161 @@ function fixture(status: 'blocked' | 'paused' | 'usageLimited' | 'budgetLimited'
 }
 
 describe('blocked Goal resume on a native input receipt', () => {
+  test('durable recovery rechecks the revision, not the already admitted native input', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'goal-input-revision-'));
+    const f = fixture();
+    const receipts: string[] = [];
+    const read = f.deps.read;
+    let probes = 0;
+    f.deps.read = async () => { probes++; throw new GoalRevisionUnavailableError(); };
+    const native: WakeNative = {
+      inspect: async () => ({ messages: [], clientIds: [...receipts],
+        clientTurns: receipts.map(clientId => ({ clientId, turnId: TURN })) }),
+      start: async (_id, _message, clientId) => {
+        if (clientId) receipts.push(clientId);
+        return TURN;
+      },
+      steer: async () => { throw Error('unexpected steer'); },
+      onGoalInput: (admission, ledger) => resumeBlockedGoalOnInput(admission, ledger, f.deps),
+    };
+    const pass = async (first = false) => {
+      const wake = new WakeSources(native, root, 30_000, { intervalMs: 0, followUpMs: 0, retryMs: 0 });
+      try {
+        await wake.initialize();
+        if (first) {
+          await wake.ingest(THREAD, THREAD_INPUT_SOURCE, 'revision-1', 'synthetic input');
+          await wake.tick();
+          await wake.tick();
+        }
+      } finally { await wake.stop(); }
+      return wake.find(THREAD, THREAD_INPUT_SOURCE, 'revision-1');
+    };
+    try {
+      const pending = { status: 'admitted', turnId: TURN, goalInputPending: true };
+      expect(await pass(true)).toMatchObject(pending);
+      expect(await pass()).toMatchObject(pending);
+      expect(probes).toBe(1);
+      expect(f.resumes()).toBe(0);
+      f.deps.read = read;
+      f.advance(60_000);
+      expect(await pass()).toMatchObject({ ...pending, goalInputPending: false });
+      expect(await pass()).toMatchObject({ ...pending, goalInputPending: false });
+      expect(receipts).toHaveLength(1);
+      expect(f.reads()).toBe(1);
+      expect(f.resumes()).toBe(1);
+      expect(f.notices).toEqual(['resumed_on_input']);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  test('an unavailable revision coalesces concurrent inputs without losing their admissions', async () => {
+    const f = fixture();
+    let reads = 0;
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const read = f.deps.read;
+    f.deps.read = async () => {
+      reads++;
+      await waiting;
+      throw new GoalRevisionUnavailableError();
+    };
+    const handoff = (eventId: string) => resumeBlockedGoalOnInput(
+      { ...f.admission, eventId }, f.ledger, f.deps);
+    const burst = Array.from({ length: 64 }, (_, i) => handoff('input-' + i));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release();
+    const results = await Promise.allSettled(burst);
+    expect(reads).toBe(1);
+    expect(results.every(r => r.status === 'fulfilled' && !r.value)).toBe(true);
+    expect(f.custodyReads()).toBe(0);
+    expect(f.intent()).toBeUndefined();
+    expect(f.retry()).toBeUndefined();
+    expect(f.notices).toEqual([]);
+    f.deps.read = read;
+    expect(await handoff('input-1')).toBe(false);
+    expect(f.reads()).toBe(0);
+    f.advance(60_000);
+    expect(await handoff('input-1')).toBe(true);
+    expect(await handoff('input-1')).toBe(true);
+    expect(f.reads()).toBe(1);
+    expect(f.resumes()).toBe(1);
+    expect(f.intent()?.phase).toBe('confirmed');
+  });
+
+  test('revision retries use a capped per-thread cooldown from failure and reset on a fresh read', async () => {
+    const f = fixture('active');
+    let probes = 0;
+    const read = f.deps.read;
+    const fail = async () => {
+      probes++;
+      f.advance(2_000);
+      throw new GoalRevisionUnavailableError();
+    };
+    f.deps.read = fail;
+    const run = () => resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps);
+    for (const minutes of [1, 2, 4, 8, 15, 15]) {
+      const before = probes;
+      expect(await run()).toBe(false);
+      f.advance(minutes * 60_000 - 1);
+      expect(await run()).toBe(false);
+      expect(probes).toBe(before + 1);
+      f.advance(1);
+    }
+    f.deps.read = read;
+    expect(await run()).toBe(true);
+    f.deps.read = fail;
+    expect(await run()).toBe(false);
+    f.deps.read = read;
+    const other = fixture('active');
+    other.deps.revisions = f.deps.revisions;
+    other.admission.threadId = 'other-thread';
+    await resumeBlockedGoalOnInput(other.admission, other.ledger, other.deps);
+    expect(other.reads()).toBe(1);
+    expect(await run()).toBe(false);
+    f.advance(60_000);
+    expect(await run()).toBe(true);
+    expect(f.reads()).toBe(2);
+  });
+
+  test('a queued admission gets a fresh read or stays pending if the queue is too slow', async () => {
+    for (const elapsed of [0, 3_000]) {
+      const f = fixture('active');
+      const gate = f.deps.revisions!;
+      const read = f.deps.read;
+      f.deps.read = async id => {
+        const result = await read(id);
+        f.advance(elapsed);
+        return result;
+      };
+      const [first, second] = await Promise.all([gate.read(THREAD, f.deps), gate.read(THREAD, f.deps)]);
+      expect(first).toBeDefined();
+      expect(second !== undefined).toBe(elapsed === 0);
+      expect(f.reads()).toBe(elapsed === 0 ? 2 : 1);
+      expect(await gate.read(THREAD, f.deps)).toBeDefined();
+    }
+  });
+
+  test('cooldown does not defer an existing intent or retry a mutation', async () => {
+    const f = fixture();
+    f.deps.read = async () => { throw new GoalRevisionUnavailableError(); };
+    expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(false);
+    await f.ledger.reserve({ goalId: GOAL, goalCreatedAt: 1, goalUpdatedAt: 2,
+      missionRevision: 1, lifecycleRevision: 3 });
+    expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(true);
+    expect(f.notices).toEqual(['resume_result_unconfirmed']);
+    expect(f.resumes()).toBe(0);
+  });
+
+  test('a same-named unrelated error does not trip the revision gate', async () => {
+    const f = fixture();
+    const read = f.deps.read;
+    const error = Object.assign(Error('unrelated'), { name: 'GoalRevisionUnavailableError' });
+    f.deps.read = async () => { throw error; };
+    await expect(resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).rejects.toBe(error);
+    f.deps.read = read;
+    expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(true);
+    expect(f.resumes()).toBe(1);
+  });
+
   test.each(['peer', 'thread-input', 'wake-event'])('resumes once for %s input', async sourceId => {
     const f = fixture(); f.admission.sourceId = sourceId;
     await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps);
