@@ -271,18 +271,37 @@ export function buildBrowserControlProfiles(
   localProfiles: BrowserControlProfile[],
   matchedLocalProfiles: Map<string, BrowserControlProfile> = new Map(),
 ): BrowserControlProfile[] {
+  const unmatchedBrowserCounts = new Map<string, number>();
   const connectedProfiles = connections.map((connection): BrowserControlProfile => {
     const windowCount = connection.browserWindows.length;
     const tabCount = connection.browserWindows.reduce((count, window) => count + window.tabs.length, 0);
     const connectionProfileId = connection.stableKey ?? connection.extensionId;
     const localProfile = matchedLocalProfiles.get(connectionProfileId);
+    const resolvedBrowserName = localProfile?.browserName ?? connection.browserName;
+
+    let profileName = localProfile?.profileName?.trim() ?? '';
+    if (!profileName) {
+      const isOpaqueConnectionId =
+        !connectionProfileId
+        || /^install:/i.test(connectionProfileId)
+        || /^[a-p]{32}$/i.test(connectionProfileId);
+      if (!isOpaqueConnectionId) {
+        profileName = connectionProfileId;
+      } else {
+        const rawBrowser = resolvedBrowserName?.trim() ?? '';
+        const baseLabel = rawBrowser ? (rawBrowser.toLowerCase() === 'chrome' ? 'Chrome' : rawBrowser) : 'Chrome';
+        const nextCount = (unmatchedBrowserCounts.get(baseLabel) ?? 0) + 1;
+        unmatchedBrowserCounts.set(baseLabel, nextCount);
+        profileName = nextCount === 1 ? baseLabel : `${baseLabel} (${nextCount})`;
+      }
+    }
 
     return {
       profileId: localProfile?.profileId ?? connectionProfileId,
       policyProfileId: connectionProfileId,
-      browserName: localProfile?.browserName ?? connection.browserName,
+      browserName: resolvedBrowserName,
       browserChannel: localProfile?.browserChannel ?? null,
-      profileName: localProfile?.profileName ?? connectionProfileId,
+      profileName,
       profilePath: localProfile?.profilePath ?? '',
       userDataDir: localProfile?.userDataDir ?? '',
       extensionId: connection.extensionId,

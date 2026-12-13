@@ -299,6 +299,7 @@ export const AppConfigSchema = z.object({
   showSimpleFeedback: z.boolean().optional(),
   autoApproveLowRiskMediaCards: z.boolean().optional(),
   whatsNewDismissed: z.boolean().optional(), // Whether the "What's new" video has been dismissed
+  lastSeenAppVersion: z.string().optional(),
   dismissedTopNoticeVersions: z.record(z.string(), z.string()).optional(),
   lastDismissedReleaseNotesVersion: z.union([z.number(), z.string()]).optional(),
   lastDismissedInterviewInviteVersion: z.string().optional(),

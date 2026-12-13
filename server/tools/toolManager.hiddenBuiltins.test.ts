@@ -51,6 +51,7 @@ describe('ToolManager hidden builtin discovery', () => {
       'interpreter_thread_artifact_read',
       'interpreter_browser_tab_activate',
       'interpreter_browser_page_inspect',
+      'interpreter_browser_page_eval',
       'interpreter_browser_page_trace',
       'interpreter_browser_page_click',
       'interpreter_browser_page_type',

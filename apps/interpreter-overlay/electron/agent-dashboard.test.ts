@@ -106,4 +106,34 @@ describe('buildOverlayRunningAgents', () => {
     expect(agents[0]?.label).toBe('Summarize priorities');
     expect(agents[0]?.latestAction).toBe('Summarize priorities');
   });
+
+  test('drops empty generic New Agent placeholders and falls back to preview when present', () => {
+    const agents = buildOverlayRunningAgents([
+      binding({
+        agentId: 'agent-placeholder',
+        activity: {
+          label: 'New Agent',
+          isRunning: true,
+          messageCount: 0,
+          unreadCount: 0,
+          lastMessagePreview: '',
+          updatedAt: '2026-06-21T12:00:00.000Z',
+        },
+      }),
+      binding({
+        agentId: 'agent-named-by-preview',
+        activity: {
+          label: 'New Agent',
+          isRunning: true,
+          messageCount: 1,
+          unreadCount: 0,
+          lastMessagePreview: 'Checking invoice totals',
+          updatedAt: '2026-06-21T12:01:00.000Z',
+        },
+      }),
+    ]);
+
+    expect(agents.map((item) => item.agentId)).toEqual(['agent-named-by-preview']);
+    expect(agents[0]?.label).toBe('Checking invoice totals');
+  });
 });

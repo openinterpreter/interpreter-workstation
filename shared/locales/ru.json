@@ -1084,6 +1084,7 @@
   "onboarding.aiSetup.voiceButtonActive": "Голосовое интервью идет",
   "onboarding.feedback.title": "И последнее",
   "onboarding.feedback.descriptionIntro": "Interpreter находится в стадии бета-тестирования и быстро совершенствуется. Если что-то работает неправильно или может быть лучше, <strong>нажмите кнопку обратной связи в левом нижнем углу.</strong>",
+  "onboarding.feedback.helpOnlySubtitle": "Если что-то работает неправильно или может стать лучше, откройте Справка → Оставить отзыв в любое время.",
   "onboarding.feedback.descriptionResponseTime": "Мы читаем каждое сообщение и обычно отвечаем в течение 24 часов.",
   "onboarding.feedback.thanks": "Спасибо, {{name}}. До встречи!",
   "onboarding.feedback.openInterpreter": "Открыть Interpreter",

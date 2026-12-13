@@ -152,6 +152,7 @@ export const IPC_CHANNELS = {
   OVERLAY_SETTINGS_GET_ACCESS_STATE: 'overlaySettings:get-access-state',
   OVERLAY_SETTINGS_GET_PERMISSION_STATUS: 'overlaySettings:get-permission-status',
   OVERLAY_SETTINGS_REQUEST_ACCESSIBILITY_PERMISSION: 'overlaySettings:request-accessibility-permission',
+  OVERLAY_SETTINGS_RESET_ACCESSIBILITY_PERMISSION: 'overlaySettings:reset-accessibility-permission',
   OVERLAY_SETTINGS_REQUEST_SCREEN_RECORDING_PERMISSION: 'overlaySettings:request-screen-recording-permission',
   OVERLAY_SETTINGS_OPEN_ACCESSIBILITY_SETTINGS: 'overlaySettings:open-accessibility-settings',
   OVERLAY_SETTINGS_OPEN_SCREEN_RECORDING_SETTINGS: 'overlaySettings:open-screen-recording-settings',
@@ -182,6 +183,7 @@ export const IPC_CHANNELS = {
   OPEN_INBOX: 'open-inbox',
   OPEN_SETTINGS: 'open-settings',
   OPEN_FEEDBACK: 'open-feedback',
+  OPEN_WHATS_NEW: 'open-whats-new',
   SIMPLE_PROJECT_ACTION: 'simple-project-action',
 
   // PDF

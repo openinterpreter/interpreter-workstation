@@ -1034,6 +1034,20 @@ export function OverlaySectionContent() {
             >
               Cancel
             </Button>
+            {requiresAccessibilityPermission && !permissionStatus?.accessibilityGranted ? (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={isPermissionStatusLoading || isRequestingPermissions}
+                onClick={() => {
+                  void runPermissionRequest("accessibility", () =>
+                    overlaySettings.resetAccessibilityPermission(),
+                  );
+                }}
+              >
+                Reset permission entry
+              </Button>
+            ) : null}
             <Button
               onClick={handlePrimaryPermissionAction}
               className="sm:min-w-[12rem]"

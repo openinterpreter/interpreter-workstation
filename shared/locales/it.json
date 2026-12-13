@@ -1083,6 +1083,7 @@
   "onboarding.aiSetup.voiceButton": "Avvia intervista vocale",
   "onboarding.aiSetup.voiceButtonActive": "Intervista vocale in corso",
   "onboarding.feedback.title": "Un'ultima cosa",
+  "onboarding.feedback.helpOnlySubtitle": "Se qualcosa non funziona o potrebbe migliorare, apri Aiuto → Invia feedback in qualsiasi momento.",
   "onboarding.feedback.descriptionIntro": "Interpreter è in beta e sta migliorando rapidamente. Se qualcosa non funziona o potrebbe essere migliore, <strong>fai clic sul pulsante di feedback in basso a sinistra.</strong>",
   "onboarding.feedback.descriptionResponseTime": "Leggiamo ogni messaggio e solitamente rispondiamo entro 24 ore.",
   "onboarding.feedback.thanks": "Grazie {{name}}. Ci vediamo in giro!",

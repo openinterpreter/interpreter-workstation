@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "releases": [
+    {
+      "version": "0.2.280",
+      "date": "2026-12-13",
+      "title": "Polished Windows Chrome, Live Activity Streaming, & Cross-Tab Browser Control",
+      "summary": "Smoother command streaming in chat, clean Windows titlebar spacing, unified onboarding setup, and a version-aware What's New changelog.",
+      "highlights": [
+        {
+          "id": "activity-streaming-fold",
+          "category": "improvement",
+          "icon": "sparkles",
+          "title": "Smooth live activity & single-summary folding",
+          "description": "Commands and tool calls stream gently in chronological order while an agent works, then fold cleanly into one Worked summary when the turn completes."
+        },
+        {
+          "id": "windows-panel-titlebar-clearance",
+          "category": "fix",
+          "icon": "layout",
+          "title": "Clean Windows titlebar & right-panel clearance",
+          "description": "Fixed right-panel tabs, New Tab, and fullscreen buttons overlapping Windows window controls and the sidebar toggle."
+        },
+        {
+          "id": "cross-tab-browser-control",
+          "category": "feature",
+          "icon": "chrome",
+          "title": "Foreground & background Chrome tab automation",
+          "description": "Interpreter can read from background Chrome tabs, fill forms across open tabs without stealing focus, and show clean browser profile names."
+        },
+        {
+          "id": "unified-onboarding-and-permissions",
+          "category": "improvement",
+          "icon": "shield",
+          "title": "Streamlined Windows Sandbox, Overlay, & Permission diagnostics",
+          "description": "Integrated Windows Sandbox setup into onboarding, added an interactive Overlay preview with one-click macOS Accessibility entry reset, and restored email signup."
+        },
+        {
+          "id": "whats-new-changelog",
+          "category": "feature",
+          "icon": "bell",
+          "title": "Version-diff What's New & Help menu access",
+          "description": "See exactly what changed between your previous desktop version and the current release, or open What's New and Leave Feedback anytime from Help.",
+          "action": {
+            "label": "Open Overlay settings",
+            "kind": "open-settings",
+            "settingsTab": "capabilities",
+            "settingsSection": "overlay"
+          }
+        }
+      ]
+    },
+    {
+      "version": "0.2.279",
+      "date": "2026-12-12",
+      "title": "Live WebClips, Codex Plugins, & Office Document Skills",
+      "summary": "Embed live Chrome DOM regions inside custom side-panel interfaces, adopt the Codex plugin catalog, and work with PDF and spreadsheet skills.",
+      "highlights": [
+        {
+          "id": "live-webclip-interfaces",
+          "category": "feature",
+          "icon": "blocks",
+          "title": "Live WebClips inside side-panel Interfaces",
+          "description": "Teleport live regions from any connected Chrome tab into a custom Next.js side-panel interface with click routing.",
+          "action": {
+            "label": "Try a live WebClip",
+            "kind": "try-prompt",
+            "prompt": "Create a clean side-panel interface that pins a live WebClip from my currently open Chrome tab."
+          }
+        },
+        {
+          "id": "codex-plugins-and-office-skills",
+          "category": "feature",
+          "icon": "puzzle",
+          "title": "Built-in Codex plugins & Office document workflows",
+          "description": "Browse curated built-in plugins with consistent icons alongside bundled PDF, Word, and spreadsheet skills.",
+          "action": {
+            "label": "Browse Plugins",
+            "kind": "open-plugins"
+          }
+        },
+        {
+          "id": "cached-chatgpt-oauth",
+          "category": "fix",
+          "icon": "shield",
+          "title": "Reliable ChatGPT subscription session reuse",
+          "description": "Reuses valid cached ChatGPT OAuth sessions automatically instead of triggering unnecessary refresh-token errors."
+        }
+      ]
+    },
+    {
+      "version": "0.2.278",
+      "date": "2026-12-09",
+      "title": "Workspace-First Shell, Global Overlay, & Office Previews",
+      "summary": "Opened Advanced Mode by default with expandable right-panel artifacts, global Ctrl/Control+Space overlay capture, and unified keyboard shortcuts.",
+      "highlights": [
+        {
+          "id": "advanced-workspace-default",
+          "category": "feature",
+          "icon": "layout",
+          "title": "Focused workspace shell by default",
+          "description": "Opens directly into a quiet workspace with an expandable right-hand artifact panel for documents, browsers, and live previews."
+        },
+        {
+          "id": "global-overlay-capture",
+          "category": "feature",
+          "icon": "file-text",
+          "title": "Global region selection Overlay",
+          "description": "Press Control+Space (macOS) or Ctrl+Space (Windows) to select any app region and send visual + UI structure straight into a new session."
+        }
+      ]
+    }
+  ]
+}

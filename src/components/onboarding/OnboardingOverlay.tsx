@@ -28,6 +28,7 @@ import {
 import { NameScreen } from './screens/NameScreen';
 import { PrivacyScreen } from './screens/PrivacyScreen';
 import { OverlayPermissionsScreen } from './screens/OverlayPermissionsScreen';
+import { WindowsSandboxSetupScreen } from './screens/WindowsSandboxSetupScreen';
 import { ChromeExtensionScreen } from './screens/ChromeExtensionScreen';
 import { PluginsOnboardingScreen } from './screens/PluginsOnboardingScreen';
 import { ModelSetupScreen } from './screens/ModelSetupScreen';
@@ -54,10 +55,13 @@ import {
   workspace as workspaceIpc,
   showContextMenu,
   getHostCapabilities,
+  getRuntimeSystemInfo,
+  nativeTools,
   type ContextMenuItem,
 } from '../../ipc';
 import { useAuth } from '../../contexts/AuthContext';
 import { distributionProductConfig, hasNewsletter } from '../../../shared/productConfig';
+import { DEFAULT_CODEX_SANDBOX_MODE } from '../../lib/codex/sandbox-ui';
 
 const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 
@@ -65,6 +69,7 @@ const STEP_NAME = ONBOARDING_STEP_INDEX.name;
 const STEP_PRIVACY = ONBOARDING_STEP_INDEX.privacy;
 const STEP_OVERLAY_PERMISSIONS = ONBOARDING_STEP_INDEX['overlay-permissions'];
 const STEP_BROWSER_EXTENSION = ONBOARDING_STEP_INDEX['browser-extension'];
+const STEP_WINDOWS_SANDBOX = ONBOARDING_STEP_INDEX['windows-sandbox'];
 const STEP_PLUGINS = ONBOARDING_STEP_INDEX.plugins;
 const STEP_SIMPLE_MCP = ONBOARDING_STEP_INDEX['simple-mcp'];
 const STEP_MODEL_SETUP = ONBOARDING_STEP_INDEX['model-setup'];
@@ -212,7 +217,37 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
   const [simpleDiscoveryReady, setSimpleDiscoveryReady] = useState(
     !simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery,
   );
+  const runtimePlatform = getRuntimeSystemInfo().platform;
+  const [windowsSandboxNeeded, setWindowsSandboxNeeded] = useState(runtimePlatform === 'win32');
   const restoredStepFromProgressRef = useRef(false);
+
+  useEffect(() => {
+    if (runtimePlatform !== 'win32' || hostCapabilities.workspace !== 'filesystem') {
+      setWindowsSandboxNeeded(false);
+      return;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      window.localStorage.getItem('codex-windows-sandbox-setup-notice-v1') === 'completed'
+    ) {
+      setWindowsSandboxNeeded(false);
+      return;
+    }
+    let active = true;
+    void nativeTools
+      .getSandboxMode()
+      .then((res) => {
+        if (!active) return;
+        const mode = res?.mode ?? DEFAULT_CODEX_SANDBOX_MODE;
+        setWindowsSandboxNeeded(mode !== 'danger-full-access');
+      })
+      .catch(() => {
+        if (active) setWindowsSandboxNeeded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [hostCapabilities.workspace, runtimePlatform]);
 
   useEffect(() => {
     if (!simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery) return;
@@ -237,8 +272,12 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         ? [...SIMPLE_ENABLED_STEPS.slice(0, 4), STEP_SIMPLE_MCP, ...SIMPLE_ENABLED_STEPS.slice(4)]
         : SIMPLE_ENABLED_STEPS
       : ENABLED_STEPS;
-    return hostOnboardingStepIndices(withInterpreterCreditsStep(steps, showInterpreterCreditsStep), hostCapabilities);
-  }, [hostCapabilities, showInterpreterCreditsStep, simpleMode, simpleMcpSummary]);
+    return hostOnboardingStepIndices(
+      withInterpreterCreditsStep(steps, showInterpreterCreditsStep),
+      hostCapabilities,
+      { platform: runtimePlatform, windowsSandboxNeeded },
+    );
+  }, [hostCapabilities, runtimePlatform, showInterpreterCreditsStep, simpleMode, simpleMcpSummary, windowsSandboxNeeded]);
 
   useEffect(() => {
     setActiveSteps(activeStepIndices);
@@ -501,6 +540,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     switch (currentStep) {
       case STEP_OVERLAY_PERMISSIONS:
       case STEP_BROWSER_EXTENSION:
+      case STEP_WINDOWS_SANDBOX:
       case STEP_PLUGINS:
         goForward();
         return;
@@ -516,6 +556,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     enabled: [
       STEP_OVERLAY_PERMISSIONS,
       STEP_BROWSER_EXTENSION,
+      STEP_WINDOWS_SANDBOX,
       STEP_PLUGINS,
     ].includes(currentStep),
     canAdvance: true,
@@ -534,6 +575,8 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
       case STEP_BROWSER_EXTENSION:
         if (simpleMode) return <SimpleBrowserSetupScreen onNext={goForward} discoveryReady={simpleDiscoveryReady} />;
         return <ChromeExtensionScreen onNext={goForward} />;
+      case STEP_WINDOWS_SANDBOX:
+        return <WindowsSandboxSetupScreen onNext={goForward} />;
       case STEP_PLUGINS:
         return <PluginsOnboardingScreen onNext={goForward} />;
       case STEP_SIMPLE_MCP:

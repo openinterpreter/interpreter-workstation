@@ -49,8 +49,16 @@ export function hasHostedApi(): boolean {
   return Boolean(distributionProductConfig.hostedApiBaseUrl.trim());
 }
 
+export function getNewsletterUrl(): string {
+  const envUrl =
+    typeof process !== 'undefined' && process.env
+      ? (process.env.INTERPRETER_NEWSLETTER_URL ?? process.env.VITE_INTERPRETER_NEWSLETTER_URL ?? '')
+      : '';
+  return (envUrl || distributionProductConfig.newsletterUrl).trim();
+}
+
 export function hasNewsletter(): boolean {
-  return Boolean(distributionProductConfig.newsletterUrl.trim());
+  return Boolean(getNewsletterUrl());
 }
 
 export function hasUpdateFeed(): boolean {

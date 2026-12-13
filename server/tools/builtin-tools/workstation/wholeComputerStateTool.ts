@@ -266,7 +266,7 @@ async function getBoundedBrowserControlState(input: {
 export const wholeComputerStateGetTool: BuiltinToolDefinition = {
   name: 'interpreter_whole_computer_state_get',
   description:
-    'Read bounded local Interpreter whole-computer state: known Interpreter windows, registered agent-window metadata, and browser-control profile/window/tab inventory. This read-only tool never returns caller tokens, prompts, full messages, attachments, or API keys.',
+    'Read bounded local Interpreter whole-computer state: known Interpreter windows, registered agent-window metadata, and the `browser_control` inventory covering all open foreground and background Chrome tabs with their titles, URLs, and `tab_ref`s. Use any returned `tab_ref` directly with `interpreter_browser_page_inspect`, `interpreter_browser_page_eval`, and browser click/type/select/scroll tools without switching tabs. This read-only tool never returns caller tokens, prompts, full messages, attachments, or API keys.',
   inputSchema: {
     type: 'object',
     properties: {

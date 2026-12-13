@@ -395,6 +395,10 @@ export function emitOpenFeedback(window: BrowserWindow | null): void {
   emitToRenderer(window, IPC_CHANNELS.OPEN_FEEDBACK);
 }
 
+export function emitOpenWhatsNew(window: BrowserWindow | null): void {
+  emitToRenderer(window, IPC_CHANNELS.OPEN_WHATS_NEW);
+}
+
 export type SimpleProjectMenuAction = {
   action: 'new' | 'open' | 'recent';
   path?: string;

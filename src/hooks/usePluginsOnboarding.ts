@@ -100,15 +100,29 @@ export function usePluginsOnboarding(onNext: () => void) {
             .map((s: { name?: string }) => s.name?.trim().toLowerCase())
             .filter((name: string | undefined): name is string => Boolean(name)),
         );
+        const rawSkillsPayload = skillsResp as {
+          skills?: Array<{ name?: string }>;
+          data?: {
+            global?: { skills?: Array<{ name?: string }> };
+            project?: { skills?: Array<{ name?: string }> };
+          };
+        } | null | undefined;
+        const skillEntries = [
+          ...(rawSkillsPayload?.skills ?? []),
+          ...(rawSkillsPayload?.data?.global?.skills ?? []),
+          ...(rawSkillsPayload?.data?.project?.skills ?? []),
+        ];
         const existingSkills = new Set<string>(
-          (skillsResp?.skills ?? [])
-            .map((s: { name?: string }) => s.name?.trim().toLowerCase())
-            .filter((name: string | undefined): name is string => Boolean(name)),
+          skillEntries
+            .map((s) => s.name?.trim().toLowerCase())
+            .filter((name): name is string => Boolean(name)),
         );
 
         const nextItems = [
           ...(discovery.discovered ?? []).map((m) => buildConnectorItem(m, existingServers)),
-          ...(discovery.discoveredSkills ?? []).map((s) => buildSkillItem(s, existingSkills)),
+          ...(discovery.discoveredSkills ?? [])
+            .filter((s) => s.kind === 'skill')
+            .map((s) => buildSkillItem(s, existingSkills)),
         ];
         setItems(nextItems);
         setSelectedKeys(new Set(nextItems.filter((i) => !i.alreadyInstalled).map((i) => i.key)));

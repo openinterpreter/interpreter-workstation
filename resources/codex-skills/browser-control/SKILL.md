@@ -9,11 +9,12 @@ metadata:
 
 Use this skill when the user needs advanced Playwright control of an already running browser session rather than launch a local dev browser from source.
 
-For simple page inventory and element actions, prefer the unified browser page tools first:
+For simple page inventory and element actions, prefer the unified browser page tools first — covering both foreground and background Chrome tabs directly by `tab_ref` without switching tabs:
 
-- `interpreter-app tools builtin-interpreter interpreter_whole_computer_state_get --json '{}'`
+- `interpreter-app tools builtin-interpreter interpreter_whole_computer_state_get --json '{}'` (lists all foreground and background Chrome tabs with titles, URLs, and `tab_ref`s)
 - `interpreter-app tools builtin-interpreter interpreter_browser_page_inspect --json '{"tab_ref":"<tab_ref>"}'`
-- the matching `builtin-interpreter` browser page trace/click/type/select/scroll tool using the exact `tab_ref`, `frame_id`, `ref_id`, and `target_identity` fields returned by inventory/inspect
+- `interpreter-app tools builtin-interpreter interpreter_browser_page_eval --json '{"tab_ref":"<tab_ref>","expression":"..."}'`
+- the matching `builtin-interpreter` browser page trace/click/type/select/scroll tool using the exact `tab_ref`, `frame_id`, `ref_id`, and `target_identity` fields returned by inventory/inspect (call `interpreter_browser_tab_activate` only when you want the user to view that tab in the foreground)
 
 Use this skill for advanced Playwright-in-tab work after you have an exact browser-control tab ref or session key, or when the simple `builtin-interpreter` page primitives cannot express the task.
 

@@ -18,11 +18,15 @@ import {
 } from '../lib/subscriptionStatus';
 import type { InterpreterOverlaySettings } from '../../apps/interpreter-overlay/shared/settings';
 import { resolveOverlaySettingsForCurrentAccount } from '../../apps/interpreter-overlay/electron/access';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, existsSync, readFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
 import { access, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join as pathJoin } from 'node:path';
+import { promisify } from 'node:util';
 import { resolveInterpreterHome } from '../../shared/interpreterHome';
+
+const execFileAsync = promisify(execFile);
 
 import { supportedLanguages, type SupportedLanguage } from '../../shared/locales';
 
@@ -344,16 +348,125 @@ export async function setInterpreterOverlaySettings(
 
 type OverlayScreenRecordingStatus = 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown';
 
+export interface InterpreterOverlayPermissionDiagnostics {
+  bundleId: string;
+  appPath: string;
+  isPackaged: boolean;
+  duplicateCopyCount?: number;
+}
+
 interface InterpreterOverlayPermissionStatus {
   accessibilityGranted: boolean;
   screenRecordingGranted: boolean;
   screenRecordingStatus: OverlayScreenRecordingStatus;
+  diagnostics?: InterpreterOverlayPermissionDiagnostics;
 }
 
 interface InterpreterOverlayPermissionResponse {
   success: boolean;
   status: InterpreterOverlayPermissionStatus;
   error?: string;
+}
+
+let cachedMacDiagnostics: {
+  at: number;
+  value: InterpreterOverlayPermissionDiagnostics;
+} | null = null;
+
+function readMacBundleMetadata(): { bundleId: string; appPath: string; isPackaged: boolean } {
+  try {
+    const { app } = getElectronModule();
+    const execPath = process.execPath;
+    const contentsIndex = execPath.indexOf('/Contents/MacOS/');
+    const appPath = contentsIndex !== -1 ? execPath.slice(0, contentsIndex) : app.getAppPath();
+    let bundleId = app.isPackaged ? 'interpreter' : 'com.interpreter.dev';
+    if (contentsIndex !== -1) {
+      const plistPath = pathJoin(appPath, 'Contents', 'Info.plist');
+      if (existsSync(plistPath)) {
+        const xml = readFileSync(plistPath, 'utf8');
+        const match = xml.match(/<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/);
+        if (match?.[1]?.trim()) {
+          bundleId = match[1].trim();
+        }
+      }
+    }
+    return {
+      bundleId,
+      appPath,
+      isPackaged: Boolean(app.isPackaged),
+    };
+  } catch {
+    return {
+      bundleId: 'interpreter',
+      appPath: process.execPath,
+      isPackaged: false,
+    };
+  }
+}
+
+async function getMacPermissionDiagnostics(): Promise<InterpreterOverlayPermissionDiagnostics | undefined> {
+  if (!process.versions.electron || process.platform !== 'darwin') {
+    return undefined;
+  }
+  const now = Date.now();
+  if (cachedMacDiagnostics && now - cachedMacDiagnostics.at < 10_000) {
+    return cachedMacDiagnostics.value;
+  }
+  const meta = readMacBundleMetadata();
+  let duplicateCopyCount: number | undefined;
+  try {
+    const { stdout } = await execFileAsync(
+      '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister',
+      ['-dump'],
+      { timeout: 1500, maxBuffer: 8 * 1024 * 1024 },
+    );
+    const idToken = `identifier: ${meta.bundleId}`;
+    let count = 0;
+    let searchFrom = 0;
+    while (count < 50) {
+      const idx = stdout.indexOf(idToken, searchFrom);
+      if (idx === -1) break;
+      count += 1;
+      searchFrom = idx + idToken.length;
+    }
+    duplicateCopyCount = count;
+  } catch {
+    duplicateCopyCount = undefined;
+  }
+  const value: InterpreterOverlayPermissionDiagnostics = {
+    ...meta,
+    ...(typeof duplicateCopyCount === 'number' ? { duplicateCopyCount } : {}),
+  };
+  cachedMacDiagnostics = { at: now, value };
+  return value;
+}
+
+async function probeMacScreenRecordingFresh(): Promise<boolean | null> {
+  if (!process.versions.electron || process.platform !== 'darwin') {
+    return null;
+  }
+  try {
+    const cuaCandidates = [
+      typeof process.resourcesPath === 'string'
+        ? pathJoin(process.resourcesPath, 'cua-driver', 'cua-driver')
+        : '',
+      pathJoin(process.cwd(), 'submodules', 'interpreter-cua', 'dist', 'cua-driver'),
+    ].filter((candidate) => Boolean(candidate) && existsSync(candidate));
+    const cuaBin = cuaCandidates[0];
+    if (!cuaBin) return null;
+    const { stdout } = await execFileAsync(
+      cuaBin,
+      ['call', 'check_permissions', '{"prompt":false}'],
+      { timeout: 1500, maxBuffer: 512 * 1024 },
+    );
+    const parsed = JSON.parse(stdout) as { screen_recording?: unknown };
+    if (typeof parsed.screen_recording === 'boolean') {
+      return parsed.screen_recording;
+    }
+  } catch {
+    // Fallback to Electron API status below
+  }
+  return null;
 }
 
 const nonDarwinOverlayScreenCaptureProbeState: {
@@ -510,11 +623,40 @@ function getInterpreterOverlayPermissionStatusInternal(): InterpreterOverlayPerm
   };
 }
 
+async function resolveMacOverlayPermissionStatus(): Promise<InterpreterOverlayPermissionStatus> {
+  const { systemPreferences } = getElectronModule();
+  let screenRecordingStatus = systemPreferences.getMediaAccessStatus('screen') as OverlayScreenRecordingStatus;
+  const accessibilityGranted = systemPreferences.isTrustedAccessibilityClient(false);
+
+  // CGPreflightScreenCaptureAccess inside a running Electron process negatively
+  // caches `denied` until restart. Verify via a fresh short-lived probe when denied.
+  if (screenRecordingStatus === 'denied') {
+    const fresh = await probeMacScreenRecordingFresh();
+    if (fresh === true) {
+      screenRecordingStatus = 'granted';
+    }
+  }
+
+  const diagnostics = await getMacPermissionDiagnostics();
+
+  return {
+    accessibilityGranted,
+    screenRecordingGranted: screenRecordingStatus === 'granted',
+    screenRecordingStatus,
+    ...(diagnostics ? { diagnostics } : {}),
+  };
+}
+
 export async function getInterpreterOverlayPermissionStatus(): Promise<{
   status: InterpreterOverlayPermissionStatus;
 }> {
+  if (!process.versions.electron || process.platform !== 'darwin') {
+    return {
+      status: getInterpreterOverlayPermissionStatusInternal(),
+    };
+  }
   return {
-    status: getInterpreterOverlayPermissionStatusInternal(),
+    status: await resolveMacOverlayPermissionStatus(),
   };
 }
 
@@ -537,12 +679,43 @@ export async function requestInterpreterOverlayAccessibilityPermission(): Promis
     requestError = toErrorMessage(error);
   }
 
-  const status = getInterpreterOverlayPermissionStatusInternal();
+  const status = await resolveMacOverlayPermissionStatus();
 
   return {
     success: status.accessibilityGranted,
     status,
-    error: getAccessibilityPermissionErrorMessage(status, requestError),
+    error: requestError
+      ? getAccessibilityPermissionErrorMessage(status, requestError)
+      : undefined,
+  };
+}
+
+export async function resetInterpreterOverlayAccessibilityPermission(): Promise<InterpreterOverlayPermissionResponse> {
+  if (!process.versions.electron || process.platform !== 'darwin') {
+    return {
+      success: true,
+      status: getInterpreterOverlayPermissionStatusInternal(),
+    };
+  }
+
+  const meta = readMacBundleMetadata();
+  let resetError: string | undefined;
+  try {
+    await execFileAsync('/usr/bin/tccutil', ['reset', 'Accessibility', meta.bundleId], {
+      timeout: 3000,
+    });
+    cachedMacDiagnostics = null;
+    const { systemPreferences } = getElectronModule();
+    systemPreferences.isTrustedAccessibilityClient(true);
+  } catch (error) {
+    resetError = toErrorMessage(error);
+  }
+
+  const status = await resolveMacOverlayPermissionStatus();
+  return {
+    success: status.accessibilityGranted,
+    status,
+    ...(resetError ? { error: resetError } : {}),
   };
 }
 
@@ -582,7 +755,7 @@ export async function requestInterpreterOverlayScreenRecordingPermission(): Prom
     captureError = toErrorMessage(error);
   }
 
-  const status = getInterpreterOverlayPermissionStatusInternal();
+  const status = await resolveMacOverlayPermissionStatus();
 
   if (wasDeniedBeforeRequest && !status.screenRecordingGranted && status.screenRecordingStatus === 'denied') {
     const openSettingsResult = await openInterpreterOverlayPermissionPane('Privacy_ScreenCapture');
@@ -593,12 +766,14 @@ export async function requestInterpreterOverlayScreenRecordingPermission(): Prom
   return {
     success: status.screenRecordingGranted,
     status,
-    error: getScreenRecordingPermissionErrorMessage(status, {
-      wasDeniedBeforeRequest,
-      captureError,
-      openedSettings,
-      openSettingsError,
-    }),
+    error: status.screenRecordingStatus === 'restricted' || openSettingsError
+      ? getScreenRecordingPermissionErrorMessage(status, {
+          wasDeniedBeforeRequest,
+          captureError,
+          openedSettings,
+          openSettingsError,
+        })
+      : undefined,
   };
 }
 

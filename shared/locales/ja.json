@@ -1064,6 +1064,7 @@
   "onboarding.aiSetup.voiceButton": "音声インタビューを開始",
   "onboarding.aiSetup.voiceButtonActive": "音声インタビュー実行中",
   "onboarding.feedback.title": "最後にもう一つ",
+  "onboarding.feedback.helpOnlySubtitle": "不具合や改善点があれば、いつでも「ヘルプ → フィードバックを送信」を開いてお知らせください。",
   "onboarding.feedback.descriptionIntro": "Interpreter はベータ版で、急速に改善中です。何か壊れていたり、改善できる点があれば、<strong>左下のフィードバックボタンをクリックしてください。</strong>",
   "onboarding.feedback.descriptionResponseTime": "すべてのメッセージを読み、通常24時間以内に返信します。",
   "onboarding.feedback.thanks": "ありがとう {{name}}。またお会いしましょう！",

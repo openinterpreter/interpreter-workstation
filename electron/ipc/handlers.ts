@@ -1165,6 +1165,9 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   registerHandle(IPC_CHANNELS.OVERLAY_SETTINGS_REQUEST_ACCESSIBILITY_PERMISSION, async () => {
     return settingsHandlers.requestInterpreterOverlayAccessibilityPermission();
   });
+  registerHandle(IPC_CHANNELS.OVERLAY_SETTINGS_RESET_ACCESSIBILITY_PERMISSION, async () => {
+    return settingsHandlers.resetInterpreterOverlayAccessibilityPermission();
+  });
   registerHandle(IPC_CHANNELS.OVERLAY_SETTINGS_REQUEST_SCREEN_RECORDING_PERMISSION, async () => {
     return settingsHandlers.requestInterpreterOverlayScreenRecordingPermission();
   });
@@ -3965,8 +3968,8 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   registerHandle(
     IPC_CHANNELS.NEWSLETTER_SUBSCRIBE,
     async (_event, request: import('./registry').NewsletterSubscribeRequest): Promise<import('./registry').NewsletterSubscribeResponse> => {
-      const { distributionProductConfig } = await import('../../shared/productConfig');
-      const apiUrl = distributionProductConfig.newsletterUrl;
+      const { getNewsletterUrl } = await import('../../shared/productConfig');
+      const apiUrl = getNewsletterUrl();
       if (!apiUrl) {
         throw new Error('Newsletter subscription is not configured for this distribution.');
       }

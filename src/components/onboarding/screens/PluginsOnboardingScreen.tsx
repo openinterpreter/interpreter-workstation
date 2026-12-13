@@ -39,8 +39,8 @@ export function PluginsOnboardingScreen({ onNext }: PluginsOnboardingScreenProps
   });
 
   return (
-    <OnboardingScreenShell size="medium" align="top">
-      <div className="mx-auto w-full max-w-[600px] space-y-5">
+    <OnboardingScreenShell size="medium">
+      <div className="mx-auto w-full max-w-[560px] space-y-5">
         <OnboardingHeading
           title={t('onboarding.plugins.title', 'Plugins')}
           description={t(

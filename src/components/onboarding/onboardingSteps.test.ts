@@ -13,47 +13,76 @@ import {
 import { BROWSER_PROJECT_CAPABILITIES, DESKTOP_HOST_CAPABILITIES } from '../../../shared/types/hostCapabilities';
 
 describe('onboarding step registry', () => {
-  test('filters onboarding steps per host capability, preserving desktop options', () => {
+  test('filters onboarding steps per host capability and platform, preserving desktop order', () => {
     const ordinary = [
       'name',
       'privacy',
+      'browser-extension',
+      'windows-sandbox',
+      'plugins',
+      'model-setup',
+      'model-credits',
       'overlay-permissions',
+      'simple-whatsapp',
+    ].map((id) => ONBOARDING_STEP_INDEX[id as keyof typeof ONBOARDING_STEP_INDEX]);
+
+    expect(
+      hostOnboardingStepIndices(ordinary, DESKTOP_HOST_CAPABILITIES, { platform: 'win32', windowsSandboxNeeded: true }).map(getOnboardingStepId),
+    ).toEqual([
+      'name',
+      'privacy',
+      'browser-extension',
+      'windows-sandbox',
+      'plugins',
+      'model-setup',
+      'model-credits',
+      'overlay-permissions',
+      'simple-whatsapp',
+    ]);
+
+    expect(
+      hostOnboardingStepIndices(ordinary, DESKTOP_HOST_CAPABILITIES, { platform: 'darwin' }).map(getOnboardingStepId),
+    ).toEqual([
+      'name',
+      'privacy',
       'browser-extension',
       'plugins',
       'model-setup',
       'model-credits',
+      'overlay-permissions',
       'simple-whatsapp',
-    ].map((id) => ONBOARDING_STEP_INDEX[id as keyof typeof ONBOARDING_STEP_INDEX]);
+    ]);
 
-    expect(hostOnboardingStepIndices(ordinary, DESKTOP_HOST_CAPABILITIES)).toEqual(ordinary);
     expect(
       hostOnboardingStepIndices(ordinary, BROWSER_PROJECT_CAPABILITIES).map(getOnboardingStepId),
     ).toEqual(['name', 'privacy', 'model-setup']);
   });
 
-  test('keeps one ordered source of truth for step indices', () => {
-    expect(TOTAL_ONBOARDING_STEPS).toBe(11);
+  test('keeps one ordered source of truth with overlay later in setup', () => {
+    expect(TOTAL_ONBOARDING_STEPS).toBe(12);
     expect(ONBOARDING_STEP_INDEX.name).toBe(0);
     expect(ONBOARDING_STEP_INDEX.privacy).toBe(1);
-    expect(ONBOARDING_STEP_INDEX['overlay-permissions']).toBe(2);
-    expect(ONBOARDING_STEP_INDEX['browser-extension']).toBe(3);
+    expect(ONBOARDING_STEP_INDEX['browser-extension']).toBe(2);
+    expect(ONBOARDING_STEP_INDEX['windows-sandbox']).toBe(3);
     expect(ONBOARDING_STEP_INDEX.plugins).toBe(4);
     expect(ONBOARDING_STEP_INDEX['simple-mcp']).toBe(5);
     expect(ONBOARDING_STEP_INDEX['model-setup']).toBe(6);
-    expect(ONBOARDING_STEP_INDEX.feedback).toBe(9);
+    expect(ONBOARDING_STEP_INDEX['overlay-permissions']).toBe(8);
+    expect(ONBOARDING_STEP_INDEX.feedback).toBe(10);
   });
 
-  test('derives the active desktop flow cleanly without legacy feature slides or workspaces', () => {
+  test('derives the active desktop flow cleanly with overlay near the end', () => {
     const activeStepIds = ENABLED_ONBOARDING_STEP_INDICES.map((index) => ONBOARDING_STEPS[index].id);
 
     expect(activeStepIds).toEqual([
       'name',
       'privacy',
-      'overlay-permissions',
       'browser-extension',
+      'windows-sandbox',
       'plugins',
       'model-setup',
       'model-credits',
+      'overlay-permissions',
       'stay-connected',
       'feedback',
     ]);
@@ -71,7 +100,7 @@ describe('onboarding step registry', () => {
     expect(resolveNextIncompleteOnboardingStepIndex(
       ENABLED_ONBOARDING_STEP_INDICES,
       ['name', 'privacy'],
-    )).toBe(ONBOARDING_STEP_INDEX['overlay-permissions']);
+    )).toBe(ONBOARDING_STEP_INDEX['browser-extension']);
 
     expect(resolveNextIncompleteOnboardingStepIndex(
       ENABLED_ONBOARDING_STEP_INDICES,

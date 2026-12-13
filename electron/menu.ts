@@ -13,6 +13,7 @@ import {
   emitOpenInbox,
   emitOpenSettings,
   emitOpenFeedback,
+  emitOpenWhatsNew,
   emitSimpleProjectAction,
 } from './ipc/events';
 import { getBooleanUISetting, getRecentFolders, setBooleanUISetting, setZoomFactor } from '../server/configStore';
@@ -419,12 +420,17 @@ export async function buildApplicationMenu(): Promise<void> {
     {
       role: 'help',
       submenu: [
+        {
+          label: 'Leave Feedback…',
+          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) =>
+            emitOpenFeedback(toBrowserWindow(browserWindow) ?? BrowserWindow.getFocusedWindow()),
+        },
+        {
+          label: "What's New…",
+          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) =>
+            emitOpenWhatsNew(toBrowserWindow(browserWindow) ?? BrowserWindow.getFocusedWindow()),
+        },
         ...(!advancedMode ? [
-          {
-            label: 'Leave Feedback…',
-            click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) =>
-              emitOpenFeedback(toBrowserWindow(browserWindow) ?? BrowserWindow.getFocusedWindow()),
-          },
           {
             label: 'Show Feedback Button',
             type: 'checkbox' as const,
@@ -434,8 +440,8 @@ export async function buildApplicationMenu(): Promise<void> {
               await buildApplicationMenu();
             },
           },
-          { type: 'separator' as const },
         ] : []),
+        { type: 'separator' as const },
         {
           label: t('menu.help.learnMore'),
           click: async () => {

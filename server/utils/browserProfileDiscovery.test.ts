@@ -140,7 +140,7 @@ describe('buildBrowserControlProfiles', () => {
       {
         profileId: 'install:abc',
         policyProfileId: 'install:abc',
-        profileName: 'install:abc',
+        profileName: 'Chrome',
         connectionState: 'connected',
         windowCount: 1,
         tabCount: 1,

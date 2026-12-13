@@ -32,7 +32,7 @@ export function setBrowserPageEvalRelayEnsureProviderForTest(
 export const browserPageEvalTool: BuiltinToolDefinition = {
   name: 'interpreter_browser_page_eval',
   description:
-    'Evaluate JavaScript directly inside an active Chrome tab identified by `tab_ref` (e.g. `<profile-key>:chrome-tab:<chrome-tab-id>` from overlay context or `interpreter_whole_computer_state_get`). Automatically claims the tab via CDP if needed so you can inspect DOM nodes, extract content/selectors, or manipulate elements directly without blind clicks.',
+    'Evaluate JavaScript directly inside any observed Chrome tab (foreground or background) identified by `tab_ref` (e.g. `<profile-key>:chrome-tab:<chrome-tab-id>` from overlay context or `interpreter_whole_computer_state_get`) without switching tabs. Automatically claims the tab via CDP if needed so you can inspect DOM nodes, extract content/selectors, or manipulate elements directly without blind clicks.',
   inputSchema: {
     type: 'object',
     properties: {

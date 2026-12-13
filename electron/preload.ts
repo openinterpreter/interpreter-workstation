@@ -1142,6 +1142,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(IPC_CHANNELS.OVERLAY_SETTINGS_GET_PERMISSION_STATUS),
     requestAccessibilityPermission: () =>
       ipcRenderer.invoke(IPC_CHANNELS.OVERLAY_SETTINGS_REQUEST_ACCESSIBILITY_PERMISSION),
+    resetAccessibilityPermission: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.OVERLAY_SETTINGS_RESET_ACCESSIBILITY_PERMISSION),
     requestScreenRecordingPermission: () =>
       ipcRenderer.invoke(IPC_CHANNELS.OVERLAY_SETTINGS_REQUEST_SCREEN_RECORDING_PERMISSION),
     openAccessibilitySettings: () =>
@@ -1714,6 +1716,11 @@ contextBridge.exposeInMainWorld('electron', {
       const listener = () => callback();
       ipcRenderer.on(IPC_CHANNELS.OPEN_FEEDBACK, listener);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.OPEN_FEEDBACK, listener);
+    },
+    onOpenWhatsNew: (callback: () => void) => {
+      const listener = () => callback();
+      ipcRenderer.on(IPC_CHANNELS.OPEN_WHATS_NEW, listener);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.OPEN_WHATS_NEW, listener);
     },
     onSimpleProjectAction: (
       callback: (event: import('./ipc/events').SimpleProjectMenuAction) => void,

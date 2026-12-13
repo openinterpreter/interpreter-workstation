@@ -9,6 +9,7 @@ const overlaySettingsMock = vi.hoisted(() => ({
   set: vi.fn(),
   getPermissionStatus: vi.fn(),
   requestAccessibilityPermission: vi.fn(),
+  resetAccessibilityPermission: vi.fn(),
   requestScreenRecordingPermission: vi.fn(),
   openAccessibilitySettings: vi.fn(),
   openScreenRecordingSettings: vi.fn(),
@@ -42,12 +43,12 @@ function ContinueHarness() {
       disabled={!footerConfig?.continueAction || footerConfig.continueDisabled || footerConfig.continueLoading}
       onClick={() => footerConfig?.continueAction?.()}
     >
-      {footerConfig?.continueLabel ?? 'Continue'}
+      {footerConfig?.continueLabel ?? 'Skip'}
     </button>
   );
 }
 
-describe('OverlayPermissionsScreen (single card, simple default)', () => {
+describe('OverlayPermissionsScreen (mockup preview + Set Up Permissions / Skip default)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     runtimeState.platform = 'darwin';
@@ -92,9 +93,17 @@ describe('OverlayPermissionsScreen (single card, simple default)', () => {
         screenRecordingStatus: 'granted',
       },
     });
+    overlaySettingsMock.resetAccessibilityPermission.mockResolvedValue({
+      success: false,
+      status: {
+        accessibilityGranted: false,
+        screenRecordingGranted: false,
+        screenRecordingStatus: 'not-determined',
+      },
+    });
   });
 
-  test('renders a single unified card with no mode picker and defaults mode to simple', async () => {
+  test('advertises overlay mockup with Set Up Permissions button and Skip as default footer action', async () => {
     const onNext = vi.fn();
     render(
       <OnboardingProvider totalSteps={5}>
@@ -104,20 +113,23 @@ describe('OverlayPermissionsScreen (single card, simple default)', () => {
     );
 
     expect(await screen.findByText('Global Overlay')).toBeVisible();
-    expect(screen.queryByTestId('onboarding-overlay-mode-sticky')).toBeNull();
-    expect(screen.queryByTestId('onboarding-overlay-mode-simple')).toBeNull();
+    expect(screen.getByText('Turn these notes into crisp Q4 OKRs...')).toBeVisible();
+    expect(screen.getByTestId('onboarding-overlay-setup-button')).toHaveTextContent('Set Up Permissions');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    const skipButton = screen.getByRole('button', { name: 'Skip' });
+    fireEvent.click(skipButton);
     await waitFor(() => {
-      expect(overlaySettingsMock.set).toHaveBeenCalledWith(expect.objectContaining({
-        enabled: true,
-        mode: 'simple',
-      }));
       expect(onNext).toHaveBeenCalledTimes(1);
     });
+    expect(overlaySettingsMock.set).not.toHaveBeenCalled();
+
+    // Entering Set Up Permissions reveals Accessibility and Screen Recording steps.
+    fireEvent.click(screen.getByTestId('onboarding-overlay-setup-button'));
+    expect(await screen.findByText('Accessibility')).toBeVisible();
+    expect(screen.getByText('Screen Recording')).toBeVisible();
   });
 
-  test('supports live permission verification button on Windows', async () => {
+  test('enables Overlay on Windows and transitions footer from Skip to Continue', async () => {
     runtimeState.platform = 'win32';
     overlaySettingsMock.getPermissionStatus.mockResolvedValue({
       status: {
@@ -130,20 +142,23 @@ describe('OverlayPermissionsScreen (single card, simple default)', () => {
     render(
       <OnboardingProvider totalSteps={5}>
         <OverlayPermissionsScreen onNext={vi.fn()} />
+        <ContinueHarness />
       </OnboardingProvider>,
     );
 
-    const verifyButton = await screen.findByTestId('onboarding-overlay-verify-button');
-    expect(verifyButton).toBeEnabled();
-    fireEvent.click(verifyButton);
+    const setupBtn = await screen.findByTestId('onboarding-overlay-verify-button');
+    expect(setupBtn).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeVisible();
+
+    fireEvent.click(setupBtn);
 
     await waitFor(() => {
-      expect(screen.getByTestId('onboarding-overlay-verify-button')).toBeDisabled();
       expect(overlaySettingsMock.set).toHaveBeenCalledWith(expect.objectContaining({
         enabled: true,
         mode: 'simple',
         permissionSetupPending: false,
       }));
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeVisible();
     });
   });
 });

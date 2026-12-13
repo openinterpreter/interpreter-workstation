@@ -1484,5 +1484,21 @@ describe("applyChatEvent", () => {
       assert.equal(states[0]!.state, "complete");
       assert.equal(states[1]!.state, "loading");
     });
+
+    test("whitespace-only deltas between tool calls do not split the draft", () => {
+      const state = applySequence([
+        turnEvent("turn_1"),
+        toolEvent("started", commandItem("cmd_1", "inProgress")),
+        toolEvent("completed", commandItem("cmd_1", "completed")),
+        deltaEvent("\n  \n", "msg_ws"),
+        toolEvent("started", commandItem("cmd_2", "inProgress")),
+        finalEvent("   ", "msg_ws"),
+      ]);
+
+      assert.equal(state.messages.length, 0);
+      assert.ok(state.draft);
+      const toolIds = msgToolCalls(state.draft).map((tc) => tc.id);
+      assert.deepEqual(toolIds, ["cmd_1", "cmd_2"]);
+    });
   });
 });

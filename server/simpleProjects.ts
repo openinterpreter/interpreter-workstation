@@ -220,7 +220,7 @@ export async function createWorkspaceInterfaceProject(
 ): Promise<SimpleProject> {
   let effectiveWorkspacePath = workspacePath;
   if (isAppSourceOrBundlePath(effectiveWorkspacePath)) {
-    const safeDefault = join(homedir(), 'Documents', 'My Workspace');
+    const safeDefault = join(homedir(), 'Documents', 'Interpreter');
     mkdirSync(safeDefault, { recursive: true });
     console.warn('[SimpleProjects] Refusing to scaffold interface inside app source/bundle; using workspace:', safeDefault);
     effectiveWorkspacePath = safeDefault;

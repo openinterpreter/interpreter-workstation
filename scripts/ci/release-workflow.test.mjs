@@ -24,6 +24,14 @@ test('release notes are written for the version being released', async () => {
   assert.match(notes, /^## What's new\n\n- \S/m);
 });
 
+test('structured changelog has valid entries and its top release matches publicVersion', async () => {
+  const { publicVersion } = JSON.parse(await readFile('package.json', 'utf8'));
+  const changelog = JSON.parse(await readFile('shared/changelog.json', 'utf8'));
+  const { validateChangelogDocument } = await import('../../shared/changelogValidation.mjs');
+  const errors = validateChangelogDocument(changelog, publicVersion);
+  assert.deepEqual(errors, [], `shared/changelog.json validation failed:\n${errors.join('\n')}`);
+});
+
 test('each packaging verifier requires every reviewed license notice', async () => {
   for (const scriptPath of [
     'scripts/package-smoke.mjs',

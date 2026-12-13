@@ -1552,7 +1552,7 @@ export function useChat(
     // slow read skips later ticks rather than stacking requests behind it.
     let inFlight: AbortController | null = null;
     const refresh = async () => {
-      if (inFlight) return;
+      if (inFlight || sendInFlightRef.current || abortRef.current !== null) return;
       const controller = new AbortController();
       inFlight = controller;
       const readPage = async (query: string) => {
@@ -1591,7 +1591,14 @@ export function useChat(
           if (older.historyPage.nextCursor === cursor) return;
           cursor = older.historyPage.nextCursor;
         }
-        if (cancelled || historyEpochRef.current !== epoch) return;
+        if (
+          cancelled
+          || historyEpochRef.current !== epoch
+          || sendInFlightRef.current
+          || abortRef.current !== null
+        ) {
+          return;
+        }
 
         // Ascending from the oldest turn already shown. mergeChatHistory
         // updates shown turns in place by id and appends the rest in this

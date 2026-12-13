@@ -1065,6 +1065,7 @@
   "onboarding.aiSetup.voiceButtonActive": "语音访谈进行中",
   "onboarding.feedback.title": "最后一件事",
   "onboarding.feedback.descriptionIntro": "Interpreter 正处于测试阶段，并在快速改进中。如果有任何问题或可以改进的地方，<strong>请点击左下角的反馈按钮。</strong>",
+  "onboarding.feedback.helpOnlySubtitle": "如果有任何问题或可以改进的地方，请随时打开 帮助 → 发送反馈。",
   "onboarding.feedback.descriptionResponseTime": "我们会阅读每一条消息，通常在 24 小时内回复。",
   "onboarding.feedback.thanks": "谢谢你，{{name}}。再见！",
   "onboarding.feedback.openInterpreter": "打开 Interpreter",

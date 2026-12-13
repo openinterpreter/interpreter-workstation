@@ -5,7 +5,15 @@ import { homedir } from 'os';
 import * as configStore from './configStore';
 
 const CONFIG_DIR = join(homedir(), '.interpreter');
-const DEFAULT_WORKSPACE_BASE = 'My Workspace';
+const DEFAULT_WORKSPACE_BASE = 'Interpreter';
+
+function resolveDocumentsDirectory(): string {
+  const documentsPath = join(homedir(), 'Documents');
+  if (!existsSync(documentsPath)) {
+    mkdirSync(documentsPath, { recursive: true });
+  }
+  return documentsPath;
+}
 
 function safeRealpathOrResolve(inputPath: string): string {
   const resolved = pathResolve(inputPath);
@@ -165,15 +173,8 @@ function applySampleWorkspaceTemplate(workspacePath: string): void {
  * Uses "My Workspace" as the name, or "My Workspace (1)", etc. if it already exists.
  */
 async function createDefaultWorkspace(): Promise<string | null> {
-  const documentsPath = join(homedir(), 'Documents');
-
-  // Make sure Documents exists
-  if (!existsSync(documentsPath)) {
-    console.log('[WorkspacePersistence] Documents folder does not exist, cannot create default workspace');
-    return null;
-  }
-
   try {
+    const documentsPath = resolveDocumentsDirectory();
     // Get the next available workspace name
     const workspaceName = getNextAvailableWorkspaceName(documentsPath, DEFAULT_WORKSPACE_BASE);
     const workspacePath = join(documentsPath, workspaceName);
@@ -302,7 +303,7 @@ export async function loadLastWorkspace(): Promise<string | null> {
     // Ignore errors
   }
 
-  // Fallback 4: Reuse existing ~/Documents/My Workspace before minting numbered copies
+  // Fallback 4: Reuse existing ~/Documents/Interpreter before minting numbered copies
   const existingDefaultWorkspace = join(homedir(), 'Documents', DEFAULT_WORKSPACE_BASE);
   try {
     if (

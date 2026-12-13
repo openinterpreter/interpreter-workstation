@@ -2,8 +2,9 @@
 ## What's new
 
 - Cuts the installed desktop application footprint by over 50% by eliminating duplicated OIX runtime binaries inside `app.asar`, deduplicating the POSIX `oix/bin/i` CLI alias, stripping bundled source maps and TypeScript declarations, and pruning foreign-platform native ONNX binaries.
-- Adds `gpt-6.3-astra` target support and enrolled peer thread-model routing.
-- Prefers cached ChatGPT account state before forcing an OAuth token refresh.
+- Adds a version-diff What's New modal backed by `shared/changelog.json`, enables `Help → Leave Feedback…` and `Help → What's New…` across Advanced and Simple modes on macOS and Windows, and suppresses What's New on first install.
+- Fixes Windows titlebar and right-panel tab clearance, smooths live command streaming into a single collapsed `Worked for` summary, improves foreground and background Chrome tab automation (`tab_ref`), hides raw extension profile IDs, integrates Windows Sandbox and Overlay permissions into onboarding, and fixes macOS Accessibility/Screen Recording diagnostics.
+- Adds `gpt-6.3-astra` target support, enrolled peer thread-model routing, and prefers cached ChatGPT account state before forcing an OAuth token refresh.
 - Restores suspended member access flows, bounds OIDC response handling, and scopes authorized Goal read diagnostics to a single connection.
 
 ## Distribution

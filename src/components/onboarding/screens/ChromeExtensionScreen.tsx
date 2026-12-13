@@ -9,6 +9,7 @@ import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
 import { openExternal } from '../../../ipc';
 import { cn } from '../../../lib/utils';
 import { ChromeIcon } from '../../icons/BrandIcons';
+import { formatBrowserProfileName } from '../../../utils/browserProfileLabel';
 import { Button } from '../../ui/button';
 import { Switch } from '../../ui/switch';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
@@ -45,8 +46,8 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
   const visibleProfiles = profiles.slice(0, 4);
 
   return (
-    <OnboardingScreenShell size="medium" align="top">
-      <div className="mx-auto w-full max-w-[560px] space-y-6">
+    <OnboardingScreenShell size="medium">
+      <div className="mx-auto w-full max-w-[540px] space-y-6">
         <OnboardingHeading
           title={t('onboarding.chromeExtension.title', 'Chrome Extension')}
           description={t(
@@ -113,12 +114,13 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
               <div className="divide-y divide-[var(--oa-border)] border-t border-[var(--oa-border)] pt-2">
                 {visibleProfiles.map((profile) => {
                   const key = profile.policyProfileId || profile.profileId || profile.profileName;
+                  const displayName = formatBrowserProfileName(profile, 'Google Chrome');
                   const allowed = !isChromeProfileBlocked(policy, key);
                   return (
                     <div key={key} className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
                         <p className="truncate text-ui-sm font-medium text-[var(--oa-text-strong)]">
-                          {profile.profileName || profile.browserName || 'Chrome'}
+                          {displayName}
                         </p>
                         <p className="text-ui-xs text-[var(--oa-text-muted)]">
                           {profile.connectionState === 'connected'
@@ -131,7 +133,7 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
                         disabled={savingProfile}
                         onCheckedChange={(checked) => void toggleProfileAllowed(profile, checked)}
                         aria-label={t('onboarding.toolAddons.browserExtensionProfileToggle', {
-                          profile: profile.profileName || 'Chrome',
+                          profile: displayName,
                         })}
                       />
                     </div>

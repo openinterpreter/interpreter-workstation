@@ -28,7 +28,8 @@ import { openFeedbackPopover } from "./utils/feedback";
 import { OnboardingOverlay } from "./components/onboarding/OnboardingOverlay";
 import { AppUpdateDialog } from "./components/AppUpdateDialog";
 import { ComputerUseSetupModalHost } from "./components/ComputerUseSetupModalHost";
-import { WindowsNativeToolsSetupNotice } from "./components/WindowsNativeToolsSetupNotice";
+import { FeedbackPopover } from "./components/FeedbackPopover";
+import { WhatsNewModal } from "./components/WhatsNewModal";
 import { BrowserSplitOfferNotice } from "./components/BrowserSplitOfferNotice";
 import { LowerLeftNoticeViewport } from "./components/LowerLeftNoticeViewport";
 import { WorkspaceConfirmationModalHost } from "./components/WorkspaceConfirmationModalHost";
@@ -1132,7 +1133,12 @@ function AppContent() {
       {!marketingDemoMode ? <WorkspaceConfirmationModalHost /> : null}
       {!marketingDemoMode ? <ComputerUseSetupModalHost /> : null}
       {!marketingDemoMode ? <AppUpdateDialog /> : null}
-      {!marketingDemoMode ? <WindowsNativeToolsSetupNotice /> : null}
+      {!marketingDemoMode && (isOnboarding === true || advancedMode === true) ? (
+        <FeedbackPopover triggerless />
+      ) : null}
+      {!marketingDemoMode ? (
+        <WhatsNewModal firstRunSession={firstRunSession} isOnboarding={isOnboarding} />
+      ) : null}
     </>
   );
 }

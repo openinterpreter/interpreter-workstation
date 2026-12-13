@@ -41,6 +41,7 @@ import {
   workstationFetch,
 } from '../../remote/workstationConnection';
 import { clampZoomFactor, DEFAULT_ZOOM_FACTOR } from '../../../shared/zoom';
+import { openFeedbackPopover, openWhatsNewModal } from '../../utils/feedback';
 
 const WINDOWS_TITLE_MENU_ZOOM_STEP = 0.1;
 
@@ -313,6 +314,12 @@ export function CustomTitleBar() {
       case 'paste':
       case 'select-all':
         executeEditCommand(selectedAction);
+        break;
+      case 'leave-feedback':
+        openFeedbackPopover();
+        break;
+      case 'whats-new':
+        openWhatsNewModal();
         break;
       case 'learn-more':
         await openExternal('https://www.openinterpreter.com');

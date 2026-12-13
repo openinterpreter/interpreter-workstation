@@ -87,7 +87,7 @@ export function StayConnectedScreen({
   const [statusMessageKey, setStatusMessageKey] = useState<string | null>(null);
   const trimmedEmail = email.trim();
   const isValidEmail = emailPattern.test(trimmedEmail);
-  const newsletterEnabled = Boolean(onNewsletterSubscribe);
+  const newsletterEnabled = Boolean(onNewsletterSubscribe) || Boolean(onEmailSubmit);
   const isEnterContinueEnabled = !newsletterEnabled || subscribeState === 'success' || trimmedEmail.length === 0;
   const isSubscribeDisabled = !isValidEmail || subscribeState === 'submitting' || subscribeState === 'success';
 
@@ -114,9 +114,6 @@ export function StayConnectedScreen({
   }, [isValidEmail, onEmailSubmit, onNext, trimmedEmail]);
 
   const handleSubscribe = useCallback(async () => {
-    if (!onNewsletterSubscribe) {
-      return;
-    }
     if (!isValidEmail) {
       setSubscribeState('error');
       setStatusMessageKey('onboarding.stayConnected.invalidEmail');
@@ -127,10 +124,12 @@ export function StayConnectedScreen({
     setStatusMessageKey(null);
 
     try {
-      await onNewsletterSubscribe(trimmedEmail);
+      if (onNewsletterSubscribe) {
+        await onNewsletterSubscribe(trimmedEmail);
+      }
+      onEmailSubmit?.(trimmedEmail);
       setSubscribeState('success');
       setStatusMessageKey('onboarding.stayConnected.subscribeSuccess');
-      onEmailSubmit?.(trimmedEmail);
     } catch {
       setSubscribeState('error');
       setStatusMessageKey('onboarding.stayConnected.subscribeFailed');
@@ -201,13 +200,14 @@ export function StayConnectedScreen({
   }, [handleContinue, isEnterContinueEnabled, newsletterEnabled, setFooterConfig, subscribeState, t]);
 
   return (
-    <OnboardingScreenShell size="form" contentClassName="max-w-[520px]">
+    <OnboardingScreenShell size="form" contentClassName="max-w-[500px] text-center">
       <div className="space-y-5">
         <OnboardingHeading
           title={t('onboarding.stayConnected.title')}
           description={t('onboarding.stayConnected.description')}
+          align="center"
           className="space-y-2"
-          descriptionClassName="max-w-[28rem]"
+          descriptionClassName="mx-auto max-w-[28rem]"
         />
 
         {newsletterEnabled ? <div className="flex items-center gap-2.5">

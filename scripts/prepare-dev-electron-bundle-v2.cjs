@@ -24,15 +24,15 @@ function writeStamp(stampPath, stamp) {
 }
 
 const BRAND = {
-  displayName: 'Interpreter',
-  bundleName: 'Interpreter',
+  displayName: 'Interpreter Dev',
+  bundleName: 'Interpreter Dev',
   bundleIdentifier: 'com.interpreter.dev',
   iconFile: 'app.icns',
 };
 
 const CUSTOM_PROTOCOL = 'workstation';
 
-const HELPER_VERSION = 4;
+const HELPER_VERSION = 5;
 
 function getBundleIdentity(projectRoot) {
   readJson(path.join(projectRoot, 'package.json'));
@@ -78,6 +78,15 @@ function patchSourceBundle({ sourceBundlePath, iconPath }) {
 
   const infoPlistPath = path.join(sourceBundlePath, 'Contents', 'Info.plist');
   writeBrandedPlist(infoPlistPath);
+  runOrThrow('/usr/bin/codesign', [
+    '--force',
+    '--deep',
+    '--sign',
+    '-',
+    '--identifier',
+    BRAND.bundleIdentifier,
+    sourceBundlePath,
+  ]);
 }
 
 function prepareDevElectronBundle(options = {}) {

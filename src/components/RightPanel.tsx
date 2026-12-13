@@ -287,13 +287,15 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
         }
       }}
     >
-      {/* Top workspace tab strip aligned cleanly next to CustomTitleBar's PanelRight toggle */}
+      {/* Top workspace tab strip aligned cleanly next to CustomTitleBar's PanelRight toggle and Windows caption controls */}
       <div
         className="flex shrink-0 items-center gap-1 pl-2"
         data-testid="right-panel-tab-bar"
         style={{
           height: 'var(--unit-height)',
-          paddingRight: '46px',
+          paddingRight: runtimePlatform === 'win32'
+            ? 'var(--windows-titlebar-right-reserve, 188px)'
+            : '46px',
           borderBottom: 'var(--border-width) solid color-mix(in srgb, var(--border) 72%, transparent)',
           WebkitAppRegion: 'no-drag',
         } as React.CSSProperties}

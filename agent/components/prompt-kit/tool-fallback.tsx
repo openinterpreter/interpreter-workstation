@@ -520,9 +520,16 @@ function totalDurationText(toolCalls: ToolCallInfo[], now = Date.now()): string 
 function groupWorkedText(toolCalls: ToolCallInfo[], summary: { live: boolean; text: string }, now = Date.now()) {
   const startedAt = activeGroupStartedAt(toolCalls);
   const endedAt = summary.live ? now : completedGroupEndedAt(toolCalls);
-  const durationText = startedAt !== null && endedAt !== null && endedAt >= startedAt
-    ? naturalDurationText(endedAt - startedAt)
+  const spanMs = startedAt !== null && endedAt !== null && endedAt >= startedAt
+    ? endedAt - startedAt
     : null;
+  let durationText = spanMs !== null ? naturalDurationText(spanMs) : null;
+  if (!summary.live && (spanMs === null || spanMs < 50)) {
+    const itemTotalText = totalDurationText(toolCalls, now);
+    if (itemTotalText && toolCalls.some((tc) => (toolCallDurationMs(tc, now) ?? 0) > 0)) {
+      durationText = itemTotalText;
+    }
+  }
   if (summary.live) {
     return durationText ? `Working for ${durationText}` : 'Working';
   }
@@ -3171,6 +3178,7 @@ interface ToolCallGroupProps {
   threadId?: string;
   agentId?: string;
   activityLayoutId?: string;
+  turnStreaming?: boolean;
   knownToolCallIds?: Set<string>;
   activeDetachedToolCallIds?: Set<string>;
   hoveredDetachedToolCallId?: string | null;
@@ -3237,12 +3245,14 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
   allowOrphanApprovals = false,
   threadId,
   agentId,
+  turnStreaming = false,
   knownToolCallIds,
   activeDetachedToolCallIds,
   hoveredDetachedToolCallId,
   onHoverDetachedToolCallId,
 }) => {
   const ref = useRef<HTMLDivElement>(null);
+  const hasUserToggledRef = useRef(false);
   const visible = useMemo(
     () => toolCalls.filter((tc) => !shouldHideToolCall(tc)),
     [toolCalls],
@@ -3255,10 +3265,15 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     () => summarizeToolCalls(visible, activeDetachedToolCallIds),
     [activeDetachedToolCallIds, visible],
   );
-  const tickNow = useTicker(summary.live);
+  const isGroupLive = Boolean(summary.live || turnStreaming);
+  const effectiveSummary = useMemo(
+    () => (isGroupLive && !summary.live ? { ...summary, live: true, shimmer: true } : summary),
+    [isGroupLive, summary],
+  );
+  const tickNow = useTicker(isGroupLive);
   const headerText = useMemo(
-    () => groupHeaderText(visible, summary, tickNow),
-    [summary, tickNow, visible],
+    () => groupHeaderText(visible, effectiveSummary, tickNow),
+    [effectiveSummary, tickNow, visible],
   );
   const groupToolCallIds = useMemo(
     () => new Set(toolCalls.map((tc) => tc.id).filter(Boolean)),
@@ -3272,15 +3287,15 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     hoveredDetachedToolCallId
     && detachedGroupToolCallIds.includes(hoveredDetachedToolCallId),
   );
-  const [open, setOpen] = useState(() => defaultOpenGroup(visible));
+  const [open, setOpen] = useState(() => isGroupLive || defaultOpenGroup(visible));
   const [collapseSignal, setCollapseSignal] = useState(0);
   const [groupPendingApproval, setGroupPendingApproval] = useState<QuestionRequest | null>(null);
 
   const groupAggregateState = useMemo<ToolCallInfo['state']>(() => {
     if (visible.some((tc) => tc.state === 'error')) return 'error';
-    if (summary.live) return 'loading';
+    if (isGroupLive) return 'loading';
     return 'complete';
-  }, [summary.live, visible]);
+  }, [isGroupLive, visible]);
 
   const { onUserToggle: markGroupUserToggled } = useAutoCollapseAfterSuccess({
     open,
@@ -3288,6 +3303,12 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     state: groupAggregateState,
     defaultOpen: false,
   });
+
+  useEffect(() => {
+    if (isGroupLive && !hasUserToggledRef.current) {
+      setOpen(true);
+    }
+  }, [isGroupLive]);
 
   useEffect(() => {
     if (groupAggregateState === 'error' && !open) {
@@ -3358,7 +3379,7 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     return null;
   }
 
-  if (visible.length === 1) {
+  if (visible.length === 1 && !turnStreaming) {
     const first = visible[0];
     if (!first) return null;
     if (hasCua) {
@@ -3389,7 +3410,7 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
       ref={ref}
       className="oa-activity-group"
       data-open={open}
-      data-state={summary.live ? 'loading' : 'complete'}
+      data-state={isGroupLive ? 'loading' : 'complete'}
       data-background-active={detachedGroupToolCallIds.length > 0 ? 'true' : undefined}
       data-background-hovered={detachedHovered ? 'true' : undefined}
     >
@@ -3398,6 +3419,7 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
           type="button"
           className="oa-activity-trigger"
           onClick={() => {
+            hasUserToggledRef.current = true;
             markGroupUserToggled();
             setOpen((value) => {
               const next = !value;
@@ -3409,14 +3431,14 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
           }}
         >
           <ToolHeaderLayout
-            mentions={summary.mentions}
+            mentions={effectiveSummary.mentions}
             maxVisible={3}
             title={(
               <div className="oa-inline-disclosure-row min-w-0 flex flex-1 items-center">
                 <div className="min-w-0">
                   <TextShimmer
                     text={headerText}
-                    active={summary.shimmer}
+                    active={effectiveSummary.shimmer}
                     className="oa-activity-title"
                   />
                 </div>

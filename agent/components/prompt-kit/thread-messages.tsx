@@ -365,6 +365,9 @@ export function groupMessageParts(parts: ChatMessage['parts']): MessagePartGroup
 
   for (const part of parts) {
     if (part.kind === 'text') {
+      if (!part.content.trim()) {
+        continue;
+      }
       nextGroups.push({ type: 'text', content: part.content });
       continue;
     }
@@ -1512,6 +1515,7 @@ function MessageBubbleInner({
                   <ToolCallGroup
                     toolCalls={group.toolCalls}
                     knownToolCallIds={knownToolCallIds}
+                    turnStreaming={Boolean(!isUser && isStreaming && i === renderedGroups.length - 1)}
                     allowOrphanApprovals={
                       orphanApprovalAnchor?.kind === 'activity-group'
                       && orphanApprovalAnchor.messageId === msg.id

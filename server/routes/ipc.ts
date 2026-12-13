@@ -334,8 +334,8 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
   // ========== Newsletter ==========
   newsletter: {
     subscribe: async ([email]: [string]) => {
-      const { distributionProductConfig } = await import('../../shared/productConfig');
-      const apiUrl = distributionProductConfig.newsletterUrl;
+      const { getNewsletterUrl } = await import('../../shared/productConfig');
+      const apiUrl = getNewsletterUrl();
       if (!apiUrl) {
         throw new Error('Newsletter subscription is not configured for this distribution.');
       }
@@ -372,6 +372,14 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     setDismissed: async ([dismissed]: [boolean]) => {
       await configStore.setWhatsNewDismissed(dismissed);
       return { success: true };
+    },
+    getState: async () => {
+      const { getWhatsNewState } = await import('../handlers/whatsNew');
+      return getWhatsNewState();
+    },
+    markSeen: async ([version]: [string?]) => {
+      const { markWhatsNewSeen } = await import('../handlers/whatsNew');
+      return markWhatsNewSeen(version);
     },
   },
 
@@ -1073,6 +1081,10 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     requestAccessibilityPermission: async () => {
       const { requestInterpreterOverlayAccessibilityPermission } = await import('../handlers/settings');
       return requestInterpreterOverlayAccessibilityPermission();
+    },
+    resetAccessibilityPermission: async () => {
+      const { resetInterpreterOverlayAccessibilityPermission } = await import('../handlers/settings');
+      return resetInterpreterOverlayAccessibilityPermission();
     },
     requestScreenRecordingPermission: async () => {
       const { requestInterpreterOverlayScreenRecordingPermission } = await import('../handlers/settings');

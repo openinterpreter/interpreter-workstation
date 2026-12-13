@@ -218,6 +218,7 @@ const HEADLESS_BROWSER_TOOL_NAMES = new Set([
   'interpreter_whole_computer_state_get',
   'interpreter_browser_tab_activate',
   'interpreter_browser_page_inspect',
+  'interpreter_browser_page_eval',
   'interpreter_browser_page_trace',
   'interpreter_browser_page_click',
   'interpreter_browser_page_type',

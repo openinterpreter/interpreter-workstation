@@ -41,6 +41,7 @@ import {
   type CodexSandboxMode,
 } from '@/lib/codex/sandbox-ui';
 import { trackSettingChanged } from '@/utils/telemetry';
+import { formatWindowsSandboxSetupError } from '@/lib/codex/windows-sandbox-setup-error';
 
 type ApprovalPolicy = 'never' | 'on-failure' | 'on-request' | 'untrusted';
 type FileReadAccess = 'folder' | 'anywhere';
@@ -615,6 +616,38 @@ export function NativeToolsSection() {
               requestRuntimeChange({ kind: 'temporary-files', value: nextValue });
             }}
           />
+        </SettingsRow>
+      ) : null}
+
+      {!isMac && getRuntimeSystemInfo().platform === 'win32' ? (
+        <SettingsRow
+          label="Windows sandbox"
+          description="Creates local sandbox accounts and folder permissions for isolated command execution on Windows."
+          contentClassName="sm:justify-end"
+        >
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={isApplying}
+            onClick={() => {
+              void (async () => {
+                setErrorMessage(null);
+                try {
+                  const res = await nativeTools.setupWindowsSandbox('elevated');
+                  if (!res.success) {
+                    setErrorMessage(formatWindowsSandboxSetupError(res.error));
+                  } else if (typeof window !== 'undefined') {
+                    window.localStorage.setItem('codex-windows-sandbox-setup-notice-v1', 'completed');
+                  }
+                } catch (err) {
+                  setErrorMessage(formatWindowsSandboxSetupError(err instanceof Error ? err.message : null));
+                }
+              })();
+            }}
+          >
+            Set up Windows sandbox
+          </Button>
         </SettingsRow>
       ) : null}
 
