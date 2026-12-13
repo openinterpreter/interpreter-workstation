@@ -52,6 +52,20 @@ import type { BrowserAccessPolicy } from '../shared/browserAccessPolicy';
 import type { CuaAccessPolicy } from '../shared/cuaAccessPolicy';
 import type { FileThumbnailData } from '../shared/types/fileThumbnail';
 import type { ProjectRunnerState } from '../shared/types/projectRunner';
+import type {
+  CodexPluginDetail,
+  CodexPluginListResult,
+  MarketplaceAddRequest,
+  MarketplaceAddResult,
+  MarketplaceRemoveRequest,
+  MarketplaceUpgradeRequest,
+  PluginInstallRequest,
+  PluginInstallResult,
+  PluginReadRequest,
+  PluginSetEnabledRequest,
+  PluginsListRequest,
+  PluginUninstallRequest,
+} from '../shared/types/plugin';
 import type { McpDiscoveryResult, DiscoveredMcp } from '../shared/types/mcpDiscovery';
 import {
   marketingDemoApprovalsIpc,
@@ -66,6 +80,7 @@ import {
   marketingDemoLocaleIpc,
   marketingDemoMcpDiscoveryIpc,
   marketingDemoPdfIpc,
+  marketingDemoPluginsIpc,
   marketingDemoPrimaryColorIpc,
   marketingDemoProgrammaticTasksIpc,
   marketingDemoProfilesIpc,
@@ -1113,7 +1128,21 @@ export const auth = client.auth;
 export const terminal = client.terminal;
 // Codex Server IPC removed - Codex Server profile removed in model system redesign
 // export const codex = client.codex;
+export interface PluginsIpc {
+  list(request?: PluginsListRequest): Promise<{ success: boolean; data?: CodexPluginListResult }>;
+  read(request: PluginReadRequest): Promise<{ success: boolean; data?: CodexPluginDetail }>;
+  install(request: PluginInstallRequest): Promise<{ success: boolean; data?: PluginInstallResult }>;
+  uninstall(request: PluginUninstallRequest): Promise<{ success: boolean }>;
+  setEnabled(request: PluginSetEnabledRequest): Promise<{ success: boolean }>;
+  addMarketplace(request: MarketplaceAddRequest): Promise<{ success: boolean; data?: MarketplaceAddResult }>;
+  removeMarketplace(request: MarketplaceRemoveRequest): Promise<{ success: boolean }>;
+  upgradeMarketplace(request?: MarketplaceUpgradeRequest): Promise<{ success: boolean }>;
+}
+
 export const skills = isMarketingDemoMode() ? marketingDemoSkillsIpc : client.skills;
+export const plugins: PluginsIpc = (
+  isMarketingDemoMode() ? marketingDemoPluginsIpc : client.plugins
+) as PluginsIpc;
 export const skillSettings = client.skillSettings;
 export const desktopNotification = isMarketingDemoMode()
   ? marketingDemoDesktopNotificationIpc

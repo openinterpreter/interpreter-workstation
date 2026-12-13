@@ -398,8 +398,13 @@ export async function ensureOpenAIOAuthAccountReady(
     return;
   }
 
-  const { account } = await service.getAccount(true);
-  if (account?.type !== 'chatgpt') {
+  const cached = await service.getAccount(false);
+  if (cached.account?.type === 'chatgpt') {
+    return;
+  }
+
+  const refreshed = await service.getAccount(true);
+  if (refreshed.account?.type !== 'chatgpt') {
     throw new Error('OpenAI account is not connected. Sign in with OpenAI in Settings > Models and try again.');
   }
 }

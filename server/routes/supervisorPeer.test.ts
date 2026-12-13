@@ -885,4 +885,75 @@ describe('enrolled supervisor peer route seam', () => {
     expect((await fetch(`${deniedBase}/submissions/unknown-1`)).status).toBe(403);
     expect(reads).toHaveLength(6);
   });
+
+  it('reads and updates thread models only with exact thread-model capabilities', async () => {
+    const readCalls: string[] = [];
+    const updateCalls: Array<{ threadId: string; body: unknown }> = [];
+    let currentCapabilities: VerifiedSupervisorGrant['capabilities'] = ['thread-model:read'];
+    const app = express();
+    app.use(express.json({ limit: '2kb' }));
+    app.use('/peer', createSupervisorPeerRouter({
+      targetComputer: 'target-1',
+      verify: async () => ({ ...grant, capabilities: currentCapabilities }),
+      readGoal: async () => { throw new Error('unused'); },
+      resumeGoal: async () => { throw new Error('unused'); },
+      readTerminal: async () => { throw new Error('unused'); },
+      readThreadModel: async id => {
+        readCalls.push(id);
+        return { ok: true, changed: false, body: {
+          threadId: id, model: 'gpt-6.2-sol', reasoningEffort: 'high',
+          modelProvider: 'openai', status: 'idle', target: 'gpt-6.3-astra', offered: ['gpt-6.3-astra'],
+        } };
+      },
+      setThreadModel: async (id, body) => {
+        updateCalls.push({ threadId: id, body });
+        return { ok: true, changed: true, body: {
+          threadId: id,
+          previous: { model: 'gpt-6.2-sol', reasoningEffort: 'high' },
+          current: { model: 'gpt-6.3-astra', reasoningEffort: 'max' },
+          appliesFrom: 'next_turn',
+        } };
+      },
+    }));
+    server = createServer(app);
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/peer/threads/${threadId}`;
+
+    const readRes = await fetch(`${base}/model`);
+    expect(readRes.status).toBe(200);
+    expect(readRes.headers.get('cache-control')).toBe('no-store');
+    expect(await readRes.json()).toMatchObject({ available: true, threadId, model: 'gpt-6.2-sol', target: 'gpt-6.3-astra' });
+    expect(readCalls).toEqual([threadId]);
+
+    const deniedUpdate = await fetch(`${base}/model`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-6.3-astra', reasoningEffort: 'max',
+        expected: { model: 'gpt-6.2-sol', reasoningEffort: 'high' } }),
+    });
+    expect(deniedUpdate.status).toBe(403);
+    expect(updateCalls).toHaveLength(0);
+
+    currentCapabilities = ['thread-model:update'];
+    const deniedRead = await fetch(`${base}/model`);
+    expect(deniedRead.status).toBe(403);
+    expect(readCalls).toHaveLength(1);
+
+    const payload = { model: 'gpt-6.3-astra', reasoningEffort: 'max',
+      expected: { model: 'gpt-6.2-sol', reasoningEffort: 'high' } };
+    const okUpdate = await fetch(`${base}/model`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(okUpdate.status).toBe(200);
+    expect(await okUpdate.json()).toMatchObject({
+      available: true,
+      threadId,
+      previous: { model: 'gpt-6.2-sol', reasoningEffort: 'high' },
+      current: { model: 'gpt-6.3-astra', reasoningEffort: 'max' },
+      appliesFrom: 'next_turn',
+    });
+    expect(updateCalls).toEqual([{ threadId, body: payload }]);
+  });
 });

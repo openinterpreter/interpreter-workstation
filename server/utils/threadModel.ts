@@ -5,12 +5,13 @@ import { validateRuntimeModelId } from './runtimeModelValidation';
 
 /** The recommended target model. A daily model-currency check reports it beside
  * each thread's current model and the floor-satisfying models on offer. */
-export const THREAD_MODEL_TARGET = 'gpt-6.2-sol';
+export const THREAD_MODEL_TARGET = 'gpt-6.3-astra';
 
-/** The model floor: GPT-6.1 or later in the Sol, Luna or Terra families. */
+/** The model floor: GPT-6.1 (Sol, Luna or Terra) or GPT-6.2 and later in Sol, Luna, Terra or Astra. */
 const THREAD_MODEL_FLOOR = [
   /^gpt-6\.1-(sol|luna|terra)$/,
-  /^gpt-6\.[2-9](\.\d+)?-(sol|luna|terra)$/,
+  /^gpt-6\.[2-9](\.\d+)?-(sol|luna|terra|astra)$/,
+  /^gpt-[7-9](\.\d+)*-(sol|luna|terra|astra)$/,
 ];
 
 /** Effort values the runtime accepts when the catalogue has no entry. */
@@ -144,7 +145,7 @@ export async function setThreadModel(
   }
   if (!meetsThreadModelFloor(model)) {
     return fail(422, 'model_below_floor',
-      `Model '${model}' is below the floor (GPT-6.1 or later, Sol, Luna or Terra).`);
+      `Model '${model}' is below the floor (GPT-6.1 Sol/Luna/Terra or GPT-6.2+ Sol/Luna/Terra/Astra).`);
   }
 
   let thread: v2.Thread;

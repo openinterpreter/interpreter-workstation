@@ -1716,6 +1716,26 @@ function Window-Id {
   return ('hwnd-{0:x}' -f $Handle)
 }
 
+function Normalize-Window-Id {
+  param($RawWindowId)
+  if ($null -eq $RawWindowId) { return $null }
+  $text = ([string]$RawWindowId).Trim()
+  if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+  if ($text -match '^(?i)hwnd-([0-9a-f]+)$') {
+    return ('hwnd-{0}' -f $Matches[1].ToLowerInvariant())
+  }
+  if ($text -match '^(?i)0x([0-9a-f]+)$') {
+    return ('hwnd-{0}' -f $Matches[1].ToLowerInvariant())
+  }
+  if ($text -match '^\d+$') {
+    $parsed = 0L
+    if ([long]::TryParse($text, [ref]$parsed)) {
+      return ('hwnd-{0:x}' -f $parsed)
+    }
+  }
+  return $text
+}
+
 function Pattern-Or-Null {
   param(
     [System.Windows.Automation.AutomationElement]$Element,
@@ -2144,7 +2164,8 @@ function Resolve-Window {
   param($InputArgs)
   $windows = Top-Level-Windows -IncludeProtected
   if ($InputArgs.window_id) {
-    $match = $windows | Where-Object { $_.window_id -eq [string]$InputArgs.window_id } | Select-Object -First 1
+    $normalizedWindowId = Normalize-Window-Id $InputArgs.window_id
+    $match = $windows | Where-Object { $_.window_id -eq $normalizedWindowId } | Select-Object -First 1
     if ($match) {
       Assert-Not-Protected-Interpreter-Window $match
       return $match

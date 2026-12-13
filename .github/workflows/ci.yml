@@ -43,6 +43,7 @@ jobs:
       - run: pnpm typecheck
       - run: node --test scripts/ci/e2e-diagnostics.test.mjs
       - run: node --test scripts/ci/release-workflow.test.mjs
+      - run: node --test scripts/ci/codesign-retry.test.mjs
       - run: node --test scripts/ci/release-platform-mode.test.mjs
       - run: node --test scripts/ci/write-macos-outcome.test.mjs
       - run: node --test scripts/ci/wait-for-published-manifest.test.mjs
