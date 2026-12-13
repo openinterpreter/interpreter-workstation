@@ -1,57 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
-import * as ipc from '@/ipc';
-import type { PhoneCommand, PhoneStatus } from '../../../shared/types/primaryPhone';
+import { usePhoneConnection } from '@/hooks/usePhoneConnection';
 import { SettingsRow } from './SettingsSection';
 
 const button = 'rounded-md border px-3 py-1.5 text-ui-sm hover:bg-muted disabled:opacity-50';
 
 export function ConnectPhone() {
-  const bridge = 'primaryDesktop' in ipc ? ipc.primaryDesktop : undefined;
-  const [status, setStatus] = useState<PhoneStatus>();
-  const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(false);
-  const current = useRef(0);
-  const pending = useRef<string | null>(null);
-  const invite = status?.invitation;
-
-  useEffect(() => () => {
-    current.current++;
-    if (pending.current) void bridge?.phone({ action: 'hide', id: pending.current }).catch(() => {});
-    pending.current = null;
-  }, [bridge]);
-
-  async function run(command: PhoneCommand) {
-    if (!bridge) return;
-    const seq = ++current.current;
-    setBusy(true);
-    setNote('');
-    try {
-      if (pending.current) {
-        await bridge.phone({ action: 'hide', id: pending.current });
-        pending.current = null;
-      }
-      if (seq !== current.current) return;
-      const result = await bridge.phone(command);
-      if (seq !== current.current) {
-        if (result.invitation) await bridge.phone({ action: 'hide', id: result.invitation.id });
-        return;
-      }
-      pending.current = result.invitation?.id ?? null;
-      setStatus(result);
-    } catch {
-      setStatus(undefined);
-      setNote('Connection update not confirmed. Check the desktop and refresh.');
-    } finally { if (seq === current.current) setBusy(false); }
-  }
-
-  useEffect(() => {
-    if (!invite) return;
-    const timer = setTimeout(() => {
-      setStatus(prev => prev && { ...prev, invitation: undefined });
-      setNote('Link expired. Refresh to check connected phones.');
-    }, Math.max(0, Date.parse(invite.expiresAt) - Date.now()));
-    return () => clearTimeout(timer);
-  }, [invite]);
+  const { bridge, status, note, setNote, busy, invite, run } = usePhoneConnection();
 
   if (!bridge) return null;
   return <SettingsRow label="Connect iPhone" className="!flex-col !items-stretch !gap-2"

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useDeferredValue, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, PanelsTopLeft, X } from 'lucide-react';
-import * as desktopIpc from '@/ipc';
+import { usePrimaryConversation } from '@/hooks/usePrimaryConversation';
 import { useLayout } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
 import { usePendingApprovalsByAgent } from '../hooks/usePendingApprovalsByAgent';
@@ -804,19 +804,8 @@ export function ConversationHistoryPanel({
     updateTabLabel,
     openInterface,
   } = useLayout();
-  const bridge = !readOnly && 'primaryDesktop' in desktopIpc ? desktopIpc.primaryDesktop : undefined;
-  const [primaryId, setPrimaryId] = useState<string | null>(null);
+  const { bridge, primaryId, setPrimaryId } = usePrimaryConversation(readOnly);
   const [primaryError, setPrimaryError] = useState(false);
-  useEffect(() => {
-    if (!bridge) return;
-    let alive = true;
-    const refresh = () => void desktopIpc.simplePrimaryThread.get().then(({threadId}) => {
-      if (alive) setPrimaryId(threadId);
-    }).catch(() => { if (alive) setPrimaryId(null); });
-    refresh();
-    window.addEventListener('simple-workspace:changed', refresh);
-    return () => { alive = false; window.removeEventListener('simple-workspace:changed', refresh); };
-  }, [bridge]);
   const activityMap = useAgentActivityMap();
   const pendingApprovalsByAgent = usePendingApprovalsByAgent();
   const [conversationList, setConversationList] = useState<ConversationPreview[]>(
