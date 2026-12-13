@@ -513,7 +513,7 @@ describe('selectAgentRuntimeLogEvent', () => {
 });
 
 describe('ensureOpenAIOAuthAccountReady', () => {
-  test('proactively refreshes ChatGPT auth for OpenAI OAuth profiles', async () => {
+  test('uses cached ChatGPT auth without forcing an OAuth refresh when already connected', async () => {
     const refreshRequests: boolean[] = [];
     await ensureOpenAIOAuthAccountReady({
       async getAccount(refreshToken?: boolean) {
@@ -529,13 +529,36 @@ describe('ensureOpenAIOAuthAccountReady', () => {
       },
     }, true);
 
-    expect(refreshRequests).toEqual([true]);
+    expect(refreshRequests).toEqual([false]);
   });
 
-  test('fails before the turn when an OpenAI OAuth profile has no connected account', async () => {
+  test('falls back to refreshing when cached ChatGPT account is absent', async () => {
+    const refreshRequests: boolean[] = [];
+    await ensureOpenAIOAuthAccountReady({
+      async getAccount(refreshToken?: boolean) {
+        refreshRequests.push(Boolean(refreshToken));
+        if (!refreshToken) {
+          return { account: null, requiresOpenaiAuth: true };
+        }
+        return {
+          account: {
+            type: 'chatgpt',
+            email: 'user@example.com',
+            planType: 'plus' as any,
+          },
+          requiresOpenaiAuth: false,
+        };
+      },
+    }, true);
+
+    expect(refreshRequests).toEqual([false, true]);
+  });
+
+  test('fails before the turn when both cached and refreshed OpenAI OAuth checks find no connected account', async () => {
+    const refreshRequests: boolean[] = [];
     await expect(ensureOpenAIOAuthAccountReady({
       async getAccount(refreshToken?: boolean) {
-        expect(refreshToken).toBe(true);
+        refreshRequests.push(Boolean(refreshToken));
         return {
           account: null,
           requiresOpenaiAuth: true,
@@ -544,6 +567,8 @@ describe('ensureOpenAIOAuthAccountReady', () => {
     }, true)).rejects.toThrow(
       'OpenAI account is not connected. Sign in with OpenAI in Settings > Models and try again.',
     );
+
+    expect(refreshRequests).toEqual([false, true]);
   });
 
   test('does not read account state for non-OpenAI-OAuth profiles', async () => {
