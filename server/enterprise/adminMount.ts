@@ -16,7 +16,7 @@ type ScopedAdminMount = Readonly<{
   /** The same operator-pinned identity mapping used by the OIDC callback.
    * A production admin surface cannot be composed from independent pins. */
   oidc?: Pick<OidcConfiguration, 'organizationId' | 'issuer' | 'accountDomain' | 'redirectUri'>;
-  directory: EnterpriseDirectory & Pick<ServerDirectory, 'deactivateMember' | 'demoteAdministrator' | 'revokeMemberSessions' | 'revokeOrganizationSessions' | 'revokeSession' | 'verifyBoundSession' | 'verifyBoundSessionForDomainRenewal' | 'listAudit' | 'listAuditPage' | 'recordTenantDenial' | 'beginDomainProof' | 'confirmDomainProof' | 'domainProofStatus' | 'listWorkspaces' | 'createWorkspace' | 'deactivateWorkspace' | 'listWorkspaceGrants' | 'setRuntimeGrant'>;
+  directory: EnterpriseDirectory & Pick<ServerDirectory, 'deactivateMember' | 'restoreMember' | 'demoteAdministrator' | 'revokeMemberSessions' | 'revokeOrganizationSessions' | 'revokeSession' | 'verifyBoundSession' | 'verifyBoundSessionForDomainRenewal' | 'listAudit' | 'listAuditPage' | 'recordTenantDenial' | 'beginDomainProof' | 'confirmDomainProof' | 'domainProofStatus' | 'listWorkspaces' | 'createWorkspace' | 'deactivateWorkspace' | 'listWorkspaceGrants' | 'setRuntimeGrant'>;
   verifySession: (token: string) => Promise<VerifiedIdentity | null>;
   /** Separately opt in to setup; no login or SSO activation follows. */
   enableDomainSetup?: boolean;
@@ -71,6 +71,7 @@ export function mountEnterpriseAdminRoutes(app: Application, options?: ScopedAdm
       (options.enableWorkspaceAdministration === true && (typeof options.directory.listWorkspaces !== 'function' ||
         typeof options.directory.createWorkspace !== 'function' || typeof options.directory.deactivateWorkspace !== 'function' ||
         typeof options.directory.listWorkspaceGrants !== 'function' || typeof options.directory.setRuntimeGrant !== 'function')) ||
+      typeof options.directory.restoreMember !== 'function' ||
       typeof options.directory.demoteAdministrator !== 'function' ||
       (!isolatedTest && (!options.accountDomain ||
         verifiedDomainName(options.accountDomain) !== options.accountDomain ||

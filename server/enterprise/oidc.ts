@@ -39,7 +39,16 @@ function basicComponent(value: string): string {
 }
 
 async function boundedJSON(response: Response, maximum: number): Promise<Record<string, unknown>> {
-  if (!response.ok || !response.body) throw new Error('OIDC endpoint unavailable');
+  if (!response.ok || !response.body) {
+    discardResponse(response);
+    throw new Error('OIDC endpoint unavailable');
+  }
+  const declared = response.headers.get('content-length');
+  if (declared !== null && (!/^(?:0|[1-9]\d*)$/.test(declared) ||
+      !Number.isSafeInteger(Number(declared)) || Number(declared) > maximum)) {
+    discardResponse(response);
+    throw new Error('OIDC response too large');
+  }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -48,13 +57,24 @@ async function boundedJSON(response: Response, maximum: number): Promise<Record<
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > maximum) throw new Error('OIDC response too large');
+      if (size > maximum) {
+        // Do not hold the login/callback open while a hostile peer stalls the
+        // cancellation promise. The transport timeout is a separate backstop.
+        void reader.cancel().catch(() => {});
+        throw new Error('OIDC response too large');
+      }
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
   const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid OIDC response');
   return parsed as Record<string, unknown>;
+}
+
+function discardResponse(response: Response): void {
+  // A rejected status or media type must not leave its body streaming, nor
+  // wait for a remote peer to acknowledge cancellation before failing closed.
+  if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
 }
 
 /** OIDC Discovery 1.0 appends this path to the issuer, including issuer paths.
@@ -102,6 +122,7 @@ export class OidcIntegration {
       method: 'GET', redirect: 'error', signal: AbortSignal.timeout(5000), headers: { Accept: 'application/json' },
     });
     if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')) {
+      discardResponse(response);
       throw new Error('Invalid OIDC provider metadata type');
     }
     const metadata = await boundedJSON(response, 65_536);

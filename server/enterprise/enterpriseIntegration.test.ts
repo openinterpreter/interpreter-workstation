@@ -404,6 +404,39 @@ describe('server-owned directory and local OIDC fixture', () => {
     }
     expect(JSON.parse(await readFile(file, 'utf8')).attempts).toEqual({});
   });
+  test('rejected provider streams cancel promptly without waiting for stalled cancellation', async () => {
+    const { directory: store, file } = await directory();
+    for (const rejection of ['http-denial', 'wrong-type', 'declared-oversize', 'overflow'] as const) {
+      let cancels = 0;
+      let releaseCancel: (() => void) | undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (rejection === 'overflow') controller.enqueue(new Uint8Array(65_537));
+        },
+        cancel() {
+          cancels++;
+          return new Promise<void>((resolve) => { releaseCancel = resolve; });
+        },
+      });
+      const response = new Response(stream, {
+        status: rejection === 'http-denial' ? 403 : 200,
+        headers: { 'Content-Type': rejection === 'wrong-type' ? 'text/html' : 'application/json',
+          ...(rejection === 'declared-oversize' ? { 'Content-Length': '65537' } : {}) },
+      });
+      const integration = new OidcIntegration(config, store, async (input) => {
+        expect(String(input)).toBe(providerMetadataUri(config.issuer));
+        return response;
+      });
+      const result = await Promise.race([
+        integration.begin().then(() => 'unexpected success', () => 'rejected'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('stalled on cancellation'), 100)),
+      ]);
+      releaseCancel?.();
+      expect(result).toBe('rejected');
+      expect(cancels).toBe(1);
+    }
+    expect(JSON.parse(await readFile(file, 'utf8')).attempts).toEqual({});
+  });
   test('signed OIDC login creates opaque revocable session and tenant-scoped admin view', async () => {
     const { directory: first, file } = await directory();
     const idp = await mockIdP(first);
@@ -432,6 +465,31 @@ describe('server-owned directory and local OIDC fixture', () => {
     const onDisk = await readFile(file, 'utf8');
     expect(onDisk).not.toContain(result.token);
     expect((await stat(file)).mode & 0o077).toBe(0);
+  });
+
+  test('restoration fences pre-existing pending and exchanged codes across hosts while preserving active sessions', async () => {
+    const { directory: store, file } = await directory();
+    const second = new ServerDirectory(file);
+    const admin = await store.createSession(config.issuer, 'org-a', 'alice', Date.now() + 60_000);
+    await store.setMember(admin.identity, { organizationId: 'org-a', subject: 'dave',
+      displayName: 'Dave', role: 'member', active: true });
+    const idp = await mockIdP(store, { sub: 'dave' }, async () => {
+      // Another host deactivates and restores after consumeAttempt, before session issuance.
+      await second.deactivateMember(admin.identity, 'dave');
+      const target = await second.getMember('org-a', 'dave');
+      await second.restoreMember(admin.identity, 'dave', target!.deactivationId!);
+    });
+    const pending = await idp.begin();
+    const current = await idp.begin();
+    await expect(idp.integration.complete({ code: 'old', state: current.state,
+      browserBinding: current.browserBinding })).rejects.toThrow('login epoch mismatch');
+    await expect(idp.integration.complete({ code: 'pending', state: pending.state,
+      browserBinding: pending.browserBinding })).rejects.toThrow('state invalid');
+    expect(await second.verifySession(admin.token)).not.toBeNull();
+    const fresh = await mockIdP(store, { sub: 'dave' });
+    const next = await fresh.begin();
+    const session = await fresh.integration.complete({ code: 'new', state: next.state, browserBinding: next.browserBinding });
+    expect((await second.verifySession(session.token))?.subject).toBe('dave');
   });
 
   test('organization kill fences an OIDC code exchange already in flight, not a new login', async () => {

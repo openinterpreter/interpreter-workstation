@@ -54,6 +54,7 @@ describe('explicit tenant-scoped admin route mount', () => {
     const app = express();
     expect(mountEnterpriseAdminRoutes(app)).toBe(false);
     expect((await request(app).get('/api/enterprise/organizations/a/overview')).status).toBe(404);
+    expect((await request(app).post('/api/enterprise/organizations/a/members/b/restore')).status).toBe(404);
     const config = { enabled: true as const, applicationOrigin: 'http://example.invalid', accountDomain: 'example.test',
       organizationId: 'a', issuer: 'https://issuer.invalid/a', directory: new ServerDirectory('/nonexistent'),
       oidc: { organizationId: 'a', issuer: 'https://issuer.invalid/a', accountDomain: 'example.test',
