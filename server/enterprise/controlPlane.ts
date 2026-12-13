@@ -14,6 +14,8 @@ export type OrganizationMember = Readonly<{
   displayName: string;
   role: 'admin' | 'member';
   active: boolean;
+  /** Concurrency marker issued only by an administrator deactivation. */
+  deactivationId?: string;
 }>;
 
 export interface EnterpriseDirectory {

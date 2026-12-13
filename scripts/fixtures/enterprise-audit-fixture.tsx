@@ -5,7 +5,7 @@ import { EnterpriseAdminDashboard } from '../../src/components/settings/Enterpri
 import '../../src/index.css';
 
 const organizationId = 'synthetic-org';
-const members = [
+const members: { subject: string; displayName: string; role: string; active: boolean; deactivationId?: string }[] = [
   { subject: 'alice', displayName: 'Alice Admin', role: 'admin', active: true },
   { subject: 'dave', displayName: 'Dave Admin', role: 'admin', active: true },
   { subject: 'bob', displayName: 'Bob Member', role: 'member', active: true },
@@ -60,12 +60,21 @@ window.fetch = async (input, init) => {
     denied = true;
     sessionStorage.setItem('enterprise-fixture-denied', '1');
     return new Response(null, { status: 204 });
-  } else if (init?.method === 'POST' && (suffix === 'deactivate' || suffix === 'revoke-sessions' || suffix === 'demote')) {
+  } else if (init?.method === 'POST' && ['deactivate', 'restore', 'revoke-sessions', 'demote'].includes(suffix)) {
     const subject = decodeURIComponent(url.split('/').slice(-2)[0]!);
     const member = members.find((item) => item.subject === subject);
-    if (!member || !member.active || subject === 'alice' ||
+    if (!member || subject === 'alice' || (suffix === 'restore' ? member.active || !member.deactivationId ||
+        new Headers(init.headers).get('If-Match') !== `"${member.deactivationId}"` : !member.active) ||
         (suffix === 'demote' && member.role !== 'admin')) return new Response(null, { status: 403 });
-    if (suffix === 'deactivate') member.active = false;
+    if (suffix === 'deactivate') {
+      member.active = false;
+      member.deactivationId = crypto.randomUUID().replaceAll('-', '');
+    }
+    if (suffix === 'restore') {
+      member.active = true;
+      member.role = 'member';
+      delete member.deactivationId;
+    }
     if (suffix === 'demote') member.role = 'member';
     events.push({ organizationId, subject: 'alice', action: `organization.member.${suffix}`, outcome: 'allowed', at: new Date().toISOString() });
     return new Response(null, { status: 204 });

@@ -101,6 +101,17 @@ const clearRuntimeGrants = (org: Data['organizations'][string], subject: string)
     }
   }
 };
+// The subject isn't authenticated at login start. Fence the tenant's pending
+// attempts, including callbacks already exchanging a code on another host.
+function invalidatePendingLogins(data: Data, organizationId: string): void {
+  const org = data.organizations[organizationId];
+  const next = (org.authEpoch ?? 0) + 1;
+  if (!Number.isSafeInteger(next)) throw new Error('Organization login epoch exhausted');
+  org.authEpoch = next;
+  for (const [state, attempt] of Object.entries(data.attempts)) {
+    if (attempt.organizationId === organizationId) delete data.attempts[state];
+  }
+}
 /** Exact DNS ownership name; never infer a tenant from an email suffix. */
 export function verifiedDomainName(value: string): string | null {
   if (typeof value !== 'string' || value.length > 253 || value !== value.trim() || value.endsWith('.')) return null;
@@ -258,6 +269,8 @@ export function validateDirectoryState(data: Data): void {
     for (const [subject, member] of Object.entries(org.members)) {
       if (!subjectIdentifier(subject) || !record(member) || member.organizationId !== id || member.subject !== subject ||
           typeof member.displayName !== 'string' || !member.displayName.trim() ||
+          (member.deactivationId !== undefined && (member.active || typeof member.deactivationId !== 'string' ||
+            !/^[a-f0-9]{32}$/.test(member.deactivationId))) ||
           !['admin', 'member'].includes(member.role as string) || typeof member.active !== 'boolean') {
         throw new Error('Directory membership is invalid');
       }
@@ -770,7 +783,9 @@ export class ServerDirectory implements EnterpriseDirectory {
         const members = Object.values(org.members);
         if (members.some((entry) => entry.organizationId !== identity.organizationId)) throw new Error('Cross-tenant directory records');
         if (view === 'members') {
-          payload = { organizationId: identity.organizationId, members: members.map(({ subject, displayName, role, active }) => ({ subject, displayName, role, active })) };
+          payload = { organizationId: identity.organizationId,
+            members: members.map(({ subject, displayName, role, active, deactivationId }) =>
+              ({ subject, displayName, role, active, ...(deactivationId ? { deactivationId } : {}) })) };
         } else {
           const audit = auditSummaryView(data, identity.organizationId);
           payload = {
@@ -826,7 +841,7 @@ export class ServerDirectory implements EnterpriseDirectory {
   }
 
   async setMember(actor: VerifiedIdentity, member: OrganizationMember): Promise<void> {
-    if (!subjectIdentifier(member.subject) || !member.displayName.trim() || !['admin', 'member'].includes(member.role) ||
+    if (member.deactivationId !== undefined || !subjectIdentifier(member.subject) || !member.displayName.trim() || !['admin', 'member'].includes(member.role) ||
         typeof member.active !== 'boolean' || actor.organizationId !== member.organizationId) throw new Error('Invalid member or tenant mismatch');
     await this.changeForIdentity(actor, (data) => {
       const org = data.organizations[actor.organizationId];
@@ -864,7 +879,7 @@ export class ServerDirectory implements EnterpriseDirectory {
           action: 'organization.member.deactivate', outcome: 'denied', at: new Date().toISOString() });
         return false;
       }
-      org.members[subject] = { ...target, active: false };
+      org.members[subject] = { ...target, active: false, deactivationId: randomBytes(16).toString('hex') };
       clearRuntimeGrants(org, subject);
       for (const session of Object.values(data.sessions)) {
         if (session.organizationId === actor.organizationId && session.subject === subject) session.revoked = true;
@@ -873,6 +888,36 @@ export class ServerDirectory implements EnterpriseDirectory {
         action: 'organization.member.deactivate', outcome: 'allowed', at: new Date().toISOString() });
       return true;
     }, (_data, permitted) => permitted); // Recovery: only an allowed deactivation may use the reserve.
+    if (!allowed) throw new EnterpriseAccessDenied();
+  }
+
+  /** Undo exactly one admin suspension. Never undo external provisioning
+   * decisions, restore privileges, or reopen pre-suspension sessions. */
+  async restoreMember(actor: VerifiedIdentity, subject: string, deactivationId: string): Promise<void> {
+    if (!subjectIdentifier(subject) || typeof deactivationId !== 'string' ||
+        !/^[a-f0-9]{32}$/.test(deactivationId)) throw new EnterpriseAccessDenied();
+    const allowed = await this.changeForIdentity(actor, (data) => {
+      const org = data.organizations[actor.organizationId];
+      const member = org?.members[actor.subject];
+      if (!org || org.issuer !== actor.issuer || !member?.active ||
+          member.organizationId !== actor.organizationId || !this.active(data, actor)) throw new EnterpriseAccessDenied();
+      const target = org.members[subject];
+      const permitted = subject !== actor.subject && target?.active === false && target.subject === subject &&
+        target.organizationId === actor.organizationId && target.deactivationId === deactivationId &&
+        evaluateTenantPolicy({ identity: actor, organizationId: actor.organizationId,
+          issuer: org.issuer, member, sessionActive: true, action: 'member.manage' });
+      appendScopedAudit(data, { organizationId: actor.organizationId, subject: actor.subject, targetSubject: subject,
+        action: 'organization.member.restore', outcome: permitted ? 'allowed' : 'denied', at: new Date().toISOString() });
+      if (!permitted) return false;
+      invalidatePendingLogins(data, actor.organizationId);
+      org.members[subject] = { organizationId: actor.organizationId, subject, displayName: target.displayName,
+        role: 'member', active: true };
+      clearRuntimeGrants(org, subject);
+      for (const session of Object.values(data.sessions)) {
+        if (session.organizationId === actor.organizationId && session.subject === subject) session.revoked = true;
+      }
+      return true;
+    });
     if (!allowed) throw new EnterpriseAccessDenied();
   }
 
@@ -952,14 +997,7 @@ export class ServerDirectory implements EnterpriseDirectory {
           action: 'organization.sessions.revoke-all', outcome: 'denied', at: new Date().toISOString() });
         return null;
       }
-      const epoch = org.authEpoch ?? 0; // Legacy state without an epoch starts at zero.
-      if (!Number.isSafeInteger(epoch + 1)) throw new Error('Organization login epoch exhausted');
-      org.authEpoch = epoch + 1;
-      // A callback which already consumed its attempt is still fenced at
-      // createSession below, after its possibly slow IdP code exchange.
-      for (const [state, attempt] of Object.entries(data.attempts)) {
-        if (attempt.organizationId === actor.organizationId) delete data.attempts[state];
-      }
+      invalidatePendingLogins(data, actor.organizationId);
       let count = 0;
       for (const session of Object.values(data.sessions)) {
         if (session.organizationId === actor.organizationId && !session.revoked) {
@@ -1210,8 +1248,8 @@ export class ServerDirectory implements EnterpriseDirectory {
   /** Record a cross-tenant URL probe only in the authenticated actor's own
    * ledger. A forged/stale identity cannot attribute a denial to another org. */
   async recordTenantDenial(actor: VerifiedIdentity, targetOrganizationId: string,
-    view: 'overview' | 'members' | 'activity' | 'export' | 'deactivate' | 'demote' | 'revoke-sessions' | 'revoke-all-sessions' | 'logout' | 'domain.challenge' | 'domain.verify' | 'domain.status' | 'workspace.read' | 'workspace.create' | 'workspace.deactivate' | 'workspace.grants.read' | 'workspace.grants.change'): Promise<void> {
-    if (!key(targetOrganizationId) || !['overview', 'members', 'activity', 'export', 'deactivate', 'demote', 'revoke-sessions', 'revoke-all-sessions', 'logout', 'domain.challenge', 'domain.verify', 'domain.status', 'workspace.read', 'workspace.create', 'workspace.deactivate', 'workspace.grants.read', 'workspace.grants.change'].includes(view)) {
+    view: 'overview' | 'members' | 'activity' | 'export' | 'deactivate' | 'restore' | 'demote' | 'revoke-sessions' | 'revoke-all-sessions' | 'logout' | 'domain.challenge' | 'domain.verify' | 'domain.status' | 'workspace.read' | 'workspace.create' | 'workspace.deactivate' | 'workspace.grants.read' | 'workspace.grants.change'): Promise<void> {
+    if (!key(targetOrganizationId) || !['overview', 'members', 'activity', 'export', 'deactivate', 'restore', 'demote', 'revoke-sessions', 'revoke-all-sessions', 'logout', 'domain.challenge', 'domain.verify', 'domain.status', 'workspace.read', 'workspace.create', 'workspace.deactivate', 'workspace.grants.read', 'workspace.grants.change'].includes(view)) {
       throw new EnterpriseAccessDenied();
     }
     await this.changeForIdentity(actor, (data) => {
