@@ -46,6 +46,32 @@ enabling the Settings UI. General device pairing is a separate capability.
   or project binding changed; explicitly pair again. 429: throttled. 503:
   unavailable. Never fall back to General pairing or a different conversation.
 
+## Optional iPhone dictation in the Primary pill
+
+The authenticated shell does not request audio, expose a microphone API or
+send drafts over the interface bridge. Dictation requires a live Primary stream
+and an iOS capability announcement. Only the isolated iOS main-frame listener
+may request native confirmation, on a trusted tap at the authenticated shell.
+Neither a DOM event nor a session ID is authorization. Never install a handler
+in page JavaScript, the preview, pairing page or General.
+
+- At document bubble, the trusted `#dictate` click has synchronously assigned
+  `data-session` (fresh lowercase UUID). Prompt on every attempt. Stop
+  (`#dictationStop`) retains the ID for the final result. Cancel
+  (`#dictationCancel`), typing or completion removes it. Native must stop
+  on ID removal/change, disconnect (`data-disconnected="true"`), navigation,
+  teardown or loss of authorization.
+- Native dispatches `primary-dictation` on the document with JSON string detail
+  `{type,id,text?}`. Availability (`available` / `unavailable`) uses an empty ID.
+  `started`, `partial`, `final`, `cancel` and `error` echo the attempt ID. Only
+  partial and final carry text, always the full replacement, never audio.
+- Test with synthetic input only. Verify permission refusal, Stop → editable
+  final, Cancel → original selection, typing during a partial, late callbacks
+  after switching or revocation, and a new attempt. No automatic send, logging
+  or storage. Only explicit Send transmits the reviewed message. A page test
+  does not establish native isolation, consent, speech availability or audio
+  lifecycle behavior.
+
 ## Restricted preview and shared state
 
 The authenticated shell advertises a single HTTPS CSP frame-src and an
