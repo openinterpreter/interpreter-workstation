@@ -39,6 +39,55 @@ async function fixture() {
 }
 
 describe('unmounted same-origin member deactivation', () => {
+  test('only a current tenant admin can undo one specific deactivation, with no privilege or cookie revival', async () => {
+    const { directory, admin, member, identity, post, app } = await fixture();
+    const base = '/api/enterprise/organizations/org-a/members';
+    const path = base + '/dave/restore';
+    const foreign = (await directory.auditSummary('org-b')).eventCount;
+    await directory.setMember(identity, { organizationId: 'org-a', subject: 'dave',
+      displayName: 'Dave', role: 'admin', active: true });
+    await directory.createWorkspace(identity, 'ops', 'Operations');
+    await directory.setRuntimeGrant(identity, 'ops', 'dave', 'agent.execute', true);
+    const old = await directory.createSession(issuer, 'org-a', 'dave', Date.now() + 60_000);
+    expect((await post(base + '/dave/deactivate')).status).toBe(204);
+    const listed = await request(app).get(base).set('Host', '127.0.0.1:39394')
+      .set('Cookie', `interpreter-enterprise-session=${admin}`);
+    expect(listed.status).toBe(200);
+    const id = listed.body.members.find((m: { subject: string }) => m.subject === 'dave').deactivationId;
+    expect(id).toMatch(/^[a-f0-9]{32}$/);
+    const restore = (token = admin, url = path) => post(url, token).set('If-Match', `"${id}"`);
+    expect((await post(path)).status).toBe(403);
+    expect((await post(path).set('If-Match', '*')).status).toBe(403);
+    expect((await restore().unset('Origin')).status).toBe(403);
+    expect((await restore().unset('X-Interpreter-CSRF')).status).toBe(403);
+    expect((await restore(member)).status).toBe(403);
+    expect((await restore(old.token)).status).toBe(403);
+    expect((await restore(admin, path.replace('org-a', 'org-b'))).status).toBe(403);
+    expect((await restore(admin, base + '/unknown/restore')).status).toBe(403);
+    await directory.setMember(identity, { organizationId: 'org-a', subject: 'external',
+      displayName: 'Externally disabled', role: 'member', active: false });
+    expect((await restore(admin, base + '/external/restore')).status).toBe(403);
+    expect((await directory.getMember('org-a', 'external'))?.active).toBe(false);
+    expect((await restore(admin, base + '/alice/restore')).status).toBe(403);
+    expect((await directory.getMember('org-a', 'dave'))?.active).toBe(false);
+    expect((await restore()).status).toBe(204);
+    expect((await restore()).status).toBe(403);
+    expect(await directory.getMember('org-a', 'dave')).toEqual({ organizationId: 'org-a',
+      subject: 'dave', displayName: 'Dave', role: 'member', active: true });
+    expect(await directory.listWorkspaceGrants(identity, 'ops')).toEqual([]);
+    expect(await directory.verifySession(old.token)).toBeNull();
+    expect(await directory.verifySession(member)).not.toBeNull();
+    const fresh = await directory.createSession(issuer, 'org-a', 'dave', Date.now() + 60_000, 1);
+    expect(await directory.readAdmin(fresh.identity, 'overview')).toBeNull();
+    expect((await post(base + '/dave/deactivate')).status).toBe(204);
+    expect((await restore()).status).toBe(403); // Stale admin tab cannot undo the second suspension.
+    expect((await directory.getMember('org-a', 'dave'))?.active).toBe(false);
+    expect((await directory.auditSummary('org-b')).eventCount).toBe(foreign);
+    const events = (await directory.listAudit(identity)).filter((e) => e.action === 'organization.member.restore');
+    expect(events.filter((e) => e.outcome === 'allowed')).toMatchObject([{ subject: 'alice', targetSubject: 'dave' }]);
+    expect(events.find((e) => e.subject === 'carol')).toMatchObject({ outcome: 'denied' });
+    expect(JSON.stringify(events)).not.toContain(id);
+  });
   test('opaque OIDC subjects survive encoded admin URLs without crossing tenant or prototype boundaries', async () => {
     const { directory, identity, post } = await fixture();
     const foreignBefore = (await directory.auditSummary('org-b')).eventCount;

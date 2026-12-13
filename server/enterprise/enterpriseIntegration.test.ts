@@ -467,6 +467,31 @@ describe('server-owned directory and local OIDC fixture', () => {
     expect((await stat(file)).mode & 0o077).toBe(0);
   });
 
+  test('restoration fences pre-existing pending and exchanged codes across hosts while preserving active sessions', async () => {
+    const { directory: store, file } = await directory();
+    const second = new ServerDirectory(file);
+    const admin = await store.createSession(config.issuer, 'org-a', 'alice', Date.now() + 60_000);
+    await store.setMember(admin.identity, { organizationId: 'org-a', subject: 'dave',
+      displayName: 'Dave', role: 'member', active: true });
+    const idp = await mockIdP(store, { sub: 'dave' }, async () => {
+      // Another host deactivates and restores after consumeAttempt, before session issuance.
+      await second.deactivateMember(admin.identity, 'dave');
+      const target = await second.getMember('org-a', 'dave');
+      await second.restoreMember(admin.identity, 'dave', target!.deactivationId!);
+    });
+    const pending = await idp.begin();
+    const current = await idp.begin();
+    await expect(idp.integration.complete({ code: 'old', state: current.state,
+      browserBinding: current.browserBinding })).rejects.toThrow('login epoch mismatch');
+    await expect(idp.integration.complete({ code: 'pending', state: pending.state,
+      browserBinding: pending.browserBinding })).rejects.toThrow('state invalid');
+    expect(await second.verifySession(admin.token)).not.toBeNull();
+    const fresh = await mockIdP(store, { sub: 'dave' });
+    const next = await fresh.begin();
+    const session = await fresh.integration.complete({ code: 'new', state: next.state, browserBinding: next.browserBinding });
+    expect((await second.verifySession(session.token))?.subject).toBe('dave');
+  });
+
   test('organization kill fences an OIDC code exchange already in flight, not a new login', async () => {
     const { directory: store, file } = await directory();
     const admin = await store.createSession(config.issuer, 'org-a', 'alice', Date.now() + 60_000);

@@ -10,6 +10,43 @@ const overview = { organization: { id: 'org-a', name: 'Acme' }, users: { total: 
 const auditResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
 describe('admin dashboard shell', () => {
+  test.each([204, 403, 503])('restoration confirms a specific suspension and refreshes or hides the directory (%i)', async (status) => {
+    let restored = false;
+    const id = 'a'.repeat(32);
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith('/members/team%2Fdave/restore')) {
+        restored = status === 204;
+        return { status };
+      }
+      return { ok: true, json: async () => url.endsWith('/members')
+        ? { organizationId: 'org-a', members: [
+          { subject: 'alice', displayName: 'Alice', role: 'admin', active: true },
+          { subject: 'inactive', displayName: 'Unmanaged', role: 'member', active: false },
+          { subject: 'team/dave', displayName: 'Dave', role: restored ? 'member' : 'admin',
+            active: restored, deactivationId: restored ? undefined : id },
+        ] } : { ...overview, users: { total: 3, active: restored ? 2 : 1, admins: 1 } } };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<EnterpriseAdminDashboard organizationId="org-a" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore as member' }));
+    expect(screen.getByText(/Pending sign-ins across this organization/)).toHaveTextContent('team/dave');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Restore as member' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Confirm restoration' })); });
+    expect(fetchMock.mock.calls[2]).toMatchObject(['/api/enterprise/organizations/org-a/members/team%2Fdave/restore',
+      { method: 'POST', credentials: 'same-origin', body: '{}',
+        headers: { 'X-Interpreter-CSRF': '1', 'If-Match': `"${id}"` } }]);
+    if (status === 204) {
+      expect(screen.getByRole('button', { name: 'Deactivate' })).toBeInTheDocument();
+      expect(screen.getByText(/A new sign-in is required/)).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    } else {
+      expect(screen.getByRole('alert')).toHaveTextContent('change was not confirmed');
+      expect(screen.queryByText('Dave')).not.toBeInTheDocument();
+    }
+    expect(screen.queryByRole('button', { name: 'Restore as member' })).not.toBeInTheDocument();
+  });
   test('an administrator can end another admin session without silently demoting them or ending their own', async () => {
     let revoked = false;
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {

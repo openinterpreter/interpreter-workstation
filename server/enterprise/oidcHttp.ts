@@ -307,7 +307,7 @@ export function createEnterpriseAdminMutationRouter(options: Readonly<{
   applicationOrigin: string;
   allowInsecureLoopbackForTests?: boolean;
   verifySession: (token: string) => Promise<VerifiedIdentity | null>;
-  directory: Pick<ServerDirectory, 'deactivateMember' | 'demoteAdministrator' | 'revokeMemberSessions' | 'revokeOrganizationSessions' | 'recordTenantDenial'>;
+  directory: Pick<ServerDirectory, 'deactivateMember' | 'restoreMember' | 'demoteAdministrator' | 'revokeMemberSessions' | 'revokeOrganizationSessions' | 'recordTenantDenial'>;
 }>): Router {
   const origin = new URL(options.applicationOrigin);
   const loopback = options.allowInsecureLoopbackForTests === true;
@@ -318,7 +318,7 @@ export function createEnterpriseAdminMutationRouter(options: Readonly<{
   }
   const sessionName = loopback ? 'interpreter-enterprise-session' : '__Host-interpreter-enterprise-session';
   const router = Router();
-  async function mutate(req: Request, res: Response, action: 'deactivate' | 'demote' | 'revoke-sessions' | 'revoke-all-sessions'): Promise<void> {
+  async function mutate(req: Request, res: Response, action: 'deactivate' | 'restore' | 'demote' | 'revoke-sessions' | 'revoke-all-sessions'): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Vary', 'Origin, Sec-Fetch-Site');
     // Requiring both exact Origin and a non-simple header prevents a form POST
@@ -341,7 +341,11 @@ export function createEnterpriseAdminMutationRouter(options: Readonly<{
         return void res.status(403).end();
       }
       if (action === 'deactivate') await options.directory.deactivateMember(identity, req.params.subject);
-      else if (action === 'demote') await options.directory.demoteAdministrator(identity, req.params.subject);
+      else if (action === 'restore') {
+        const match = /^"([0-9a-f]{32})"$/.exec(req.get('if-match') ?? '');
+        if (!match) return void res.status(403).end();
+        await options.directory.restoreMember(identity, req.params.subject, match[1]);
+      } else if (action === 'demote') await options.directory.demoteAdministrator(identity, req.params.subject);
       else if (action === 'revoke-sessions') await options.directory.revokeMemberSessions(identity, req.params.subject);
       else {
         await options.directory.revokeOrganizationSessions(identity);
@@ -354,6 +358,8 @@ export function createEnterpriseAdminMutationRouter(options: Readonly<{
   }
   router.post('/organizations/:organizationId/members/:subject/deactivate', json({ limit: '2kb', strict: true }),
     (req, res) => void mutate(req, res, 'deactivate'));
+  router.post('/organizations/:organizationId/members/:subject/restore', json({ limit: '2kb', strict: true }),
+    (req, res) => void mutate(req, res, 'restore'));
   router.post('/organizations/:organizationId/members/:subject/demote', json({ limit: '2kb', strict: true }),
     (req, res) => void mutate(req, res, 'demote'));
   router.post('/organizations/:organizationId/members/:subject/revoke-sessions', json({ limit: '2kb', strict: true }),

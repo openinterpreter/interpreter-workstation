@@ -9,7 +9,10 @@ type Overview = {
   identity: { issuer: string; subject: string; status: string };
   controls: { policy: string; provisioning: string; modelRegistry: string };
 };
-type Member = { subject: string; displayName: string; role: 'admin' | 'member'; active: boolean };
+type Member = { subject: string; displayName: string; role: 'admin' | 'member'; active: boolean; deactivationId?: string };
+type AccessChange = 'deactivate' | 'demote' | 'revoke-sessions' | 'restore';
+const restorable = (member: Member) => member.active === false && typeof member.deactivationId === 'string' &&
+  /^[a-f0-9]{32}$/.test(member.deactivationId);
 type Activity = { organizationId: string; subject: string; targetSubject?: string; targetOrganizationId?: string; targetDomain?: string;
   action: string; outcome: 'allowed' | 'denied'; at: string };
 type AuditPage = { organizationId: string; upperId: number; nextId: number | null; pendingCount: number;
@@ -74,7 +77,7 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
   const [view, setView] = useState<{ overview: Overview; members: Member[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [pendingAction, setPendingAction] = useState<{ subject: string; kind: 'deactivate' | 'demote' | 'revoke-sessions' } | null>(null);
+  const [pendingAction, setPendingAction] = useState<{ subject: string; kind: AccessChange } | null>(null);
   const [pendingOrganizationKill, setPendingOrganizationKill] = useState(false);
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -248,13 +251,13 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
     }
   }
 
-  async function changeAccess(subject: string, kind: 'deactivate' | 'demote' | 'revoke-sessions') {
+  async function changeAccess(subject: string, kind: AccessChange) {
     if (!view || busy || exporting || pendingAction?.subject !== subject || pendingAction.kind !== kind) return;
-    const target = view.members.find((member) => member.subject === subject && member.active);
-    if (!target || (target.role === 'admin'
-      ? target.subject === view.overview.identity.subject ||
-        (kind !== 'revoke-sessions' && view.overview.users.admins <= 1)
-      : kind === 'demote')) return;
+    const target = view.members.find((member) => member.subject === subject);
+    if (!target || subject === view.overview.identity.subject) return;
+    if (kind === 'restore' ? !restorable(target) : !target.active ||
+        (kind === 'demote' && target.role !== 'admin') ||
+        (target.role === 'admin' && kind !== 'revoke-sessions' && view.overview.users.admins <= 1)) return;
     setBusy(true);
     activityRequest.current?.abort();
     setActivity(null);
@@ -263,10 +266,12 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
     try {
       const response = await fetch(`/api/enterprise/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(subject)}/${kind}`, {
         method: 'POST', credentials: 'same-origin', cache: 'no-store',
-        headers: { 'Content-Type': 'application/json', 'X-Interpreter-CSRF': '1' }, body: '{}',
+        headers: { 'Content-Type': 'application/json', 'X-Interpreter-CSRF': '1',
+          ...(kind === 'restore' ? { 'If-Match': `"${target.deactivationId}"` } : {}) }, body: '{}',
       });
       if (response.status !== 204) throw new Error('Access denied');
-      setNotice(kind === 'deactivate' ? 'Member access deactivated.' : kind === 'demote'
+      setNotice(kind === 'restore' ? 'Member access restored. A new sign-in is required.' :
+        kind === 'deactivate' ? 'Member access deactivated.' : kind === 'demote'
         ? 'Administrator role removed and existing sessions ended. The person can sign in as a member.'
         : 'Sessions ended. This person can sign in again until access is deactivated.');
       setRevision((value) => value + 1); // Refetch authoritative tenant and session state.
@@ -373,20 +378,26 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
                   <td className="block py-1 font-medium text-foreground sm:table-cell sm:px-4 sm:py-3">{member.displayName}</td>
                   <td className="block py-1 capitalize text-muted-foreground sm:table-cell sm:px-4 sm:py-3"><span className="mr-2 text-xs font-semibold uppercase sm:hidden">Role</span>{member.role}</td>
                   <td className="block py-1 text-muted-foreground sm:table-cell sm:px-4 sm:py-3"><span className="mr-2 text-xs font-semibold uppercase sm:hidden">Status</span>{member.active ? 'Active' : 'Inactive'}</td>
-                  <td className="block py-1 text-muted-foreground sm:table-cell sm:px-4 sm:py-3">{member.active &&
-                    (member.role === 'member' || (member.role === 'admin' && member.subject !== view.overview.identity.subject)) ?
+                  <td className="block py-1 text-muted-foreground sm:table-cell sm:px-4 sm:py-3">{member.subject !== view.overview.identity.subject &&
+                    (member.role === 'member' || member.role === 'admin') && (member.active === true || restorable(member)) ?
                     pendingAction?.subject === member.subject ? <span className="flex flex-wrap items-center gap-2">
-                      <span>{pendingAction.kind === 'deactivate' ? member.role === 'admin'
+                      <span className="break-words [overflow-wrap:anywhere]">{pendingAction.kind === 'restore'
+                        ? `Restore ${member.displayName} (${JSON.stringify(member.subject)}) as a member? They must sign in again. No admin role or workspace grants return. Pending sign-ins across this organization must restart.`
+                        : pendingAction.kind === 'deactivate' ? member.role === 'admin'
                         ? `Deactivate administrator ${member.displayName} and end their sessions? They cannot sign in again.`
                         : `Remove ${member.displayName}'s access?` :
                         pendingAction.kind === 'demote' ? `Remove ${member.displayName}'s administrator role and end their sessions?` :
                           `End ${member.displayName}'s current sessions? They can sign in again.`}</span>
                       <button type="button" disabled={busy || exporting} className="rounded-md border border-destructive/50 px-2 py-1 text-red-700 dark:text-red-300 disabled:opacity-50"
                         onClick={() => void changeAccess(member.subject, pendingAction.kind)}>{pendingAction.kind === 'deactivate'
-                          ? 'Confirm deactivation' : pendingAction.kind === 'demote' ? 'Confirm demotion' : 'Confirm end sessions'}</button>
+                          ? 'Confirm deactivation' : pendingAction.kind === 'demote' ? 'Confirm demotion' :
+                            pendingAction.kind === 'restore' ? 'Confirm restoration' : 'Confirm end sessions'}</button>
                       <button type="button" disabled={busy || exporting} className="rounded-md border border-border px-2 py-1 disabled:opacity-50"
                         onClick={() => setPendingAction(null)}>Cancel</button>
-                    </span> : member.role === 'admin' ? <span className="inline-flex flex-wrap gap-2">
+                    </span> : !member.active ?
+                      <button type="button" disabled={busy || exporting} className="rounded-md border border-border px-2 py-1 hover:bg-muted disabled:opacity-50"
+                        onClick={() => setPendingAction({ subject: member.subject, kind: 'restore' })}>Restore as member</button>
+                    : member.role === 'admin' ? <span className="inline-flex flex-wrap gap-2">
                       <button type="button" disabled={busy || exporting} className="rounded-md border border-border px-2 py-1 hover:bg-muted disabled:opacity-50"
                         onClick={() => setPendingAction({ subject: member.subject, kind: 'revoke-sessions' })}>End sessions</button>
                       {view.overview.users.admins > 1 && <button type="button" disabled={busy || exporting}
