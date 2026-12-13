@@ -294,7 +294,7 @@ describe('runCodexSubagent', () => {
       expect(result.completed).toBe(true);
       expect(result.threadId).toBe('thr_subagent');
       expect(result.agentId).toBe('codex-agent-test');
-      expect(accountRefreshCalls).toEqual([true]);
+      expect(accountRefreshCalls).toEqual([false]);
       expect(runTurnCalls).toHaveLength(1);
       expect(runTurnCalls[0].config.reasoning_summary).toBe('none');
       expect(runTurnCalls[0].effort).toBe('medium');
