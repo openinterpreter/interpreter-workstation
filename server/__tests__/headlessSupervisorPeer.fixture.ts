@@ -25,6 +25,7 @@ const realCodexService = await import('../../src/lib/codex/service');
 mock.module('../../src/lib/codex/service', () => ({
   ...realCodexService,
   getCodexService: () => ({
+    captureSupervisorObservation: () => () => true,
     async resumeThreadGoalWithRevision(id: string, expected: State & { goalId: string;
       missionRevision: number }) {
       const { revision } = await this.setThreadGoalWithRevision(id, expected);

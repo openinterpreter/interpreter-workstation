@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { verifyGoalDocument } from '../../src/lib/codex/goal-document';
-import { verifyThreadGoalRevision } from '../../src/lib/codex/goal-revision';
+import { type ReportGoalRead, verifyThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import type { getCodexService } from '../../src/lib/codex/service';
 
 type Reader = Pick<ReturnType<typeof getCodexService>,
@@ -30,37 +30,68 @@ function stableFields(goal: NativeGoal | null) {
 /** Bind complete managed mission bytes to the same native Goal revision on
  * either side of the document read. A deadline does not cancel the native RPC. */
 export async function readStableSupervisorGoal(reader: Reader, threadId: string,
-  maxWaitMs = 3_000) {
+  maxWaitMs = 3_000, scope?: { sameOwner: () => boolean; report?: ReportGoalRead }) {
   if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 1 || maxWaitMs > 3_000) {
     throw Error('Goal read unavailable.');
   }
-  const first = await reader.getThreadGoalWithRevision(threadId, maxWaitMs);
+  // The authenticated peer snapshot shares a single owner and cutoff.
+  // Other callers retain their existing per-read budgets.
+  const expiresAt = scope ? performance.now() + maxWaitMs : Infinity;
+  let expired = false;
+  const failed: ReportGoalRead | undefined = scope?.report && (stage => {
+    try {
+      if (!expired && scope.sameOwner()) scope.report?.(stage);
+    } catch { /* Diagnostics must never prevent a timeout or expose a thrown value. */ }
+  });
+  const remaining = () => {
+    const budget = Math.min(maxWaitMs, Math.ceil(expiresAt - performance.now()));
+    if (expired || budget < 1 || (scope && !scope.sameOwner())) throw Error('Goal read unavailable.');
+    return budget;
+  };
+  const readRevision = () => reader.getThreadGoalWithRevision(threadId, remaining(), expiresAt, failed);
+  const first = await readRevision();
+  remaining();
   verifyThreadGoalRevision(first.goal, first.revision, threadId);
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let document: Awaited<ReturnType<Reader['getThreadGoalDocument']>>;
   try {
+    const waitMs = remaining();
     document = await Promise.race([
-      reader.getThreadGoalDocument(threadId),
+      reader.getThreadGoalDocument(threadId, failed),
       new Promise<never>((_, reject) => {
-        deadline = setTimeout(() => reject(Error('Goal read unavailable.')), maxWaitMs);
+        deadline = setTimeout(() => {
+          failed?.('document_deadline');
+          expired = true;
+          reject(Error('Goal read unavailable.'));
+        }, waitMs);
       }),
     ]);
   } finally { if (deadline) clearTimeout(deadline); }
-  const last = await reader.getThreadGoalWithRevision(threadId, maxWaitMs);
+  const last = await readRevision();
+  remaining();
   verifyThreadGoalRevision(last.goal, last.revision, threadId);
-  const expected = stableFields(first.goal);
+  const fields = (goal: NativeGoal | null) => {
+    try { return stableFields(goal); }
+    catch (error) {
+      failed?.('projection');
+      throw error;
+    }
+  };
+  const expected = fields(first.goal);
   if (!isDeepStrictEqual(first.revision, last.revision) ||
-      !isDeepStrictEqual(expected, stableFields(last.goal)) ||
-      !isDeepStrictEqual(expected, stableFields(document.goal)) ||
+      !isDeepStrictEqual(expected, fields(last.goal)) ||
+      !isDeepStrictEqual(expected, fields(document.goal)) ||
       (first.goal === null && document.document !== null) ||
       // An objective change advances the mission revision without writing a
       // document, so a Goal may have none, or one from an earlier revision.
       // A document can never be newer than the Goal it belongs to.
       (first.goal !== null && document.document !== null &&
         document.document.missionRevision > (first.revision?.missionRevision ?? -1))) {
+    failed?.('snapshot_check');
     throw Error('Goal read unavailable.');
   }
   verifyGoalDocument(threadId, document.document, document.content);
+  remaining();
   return { goal: last.goal === null ? null : projectGoal(last.goal),
     revision: last.revision, document: document.document ? {
     content: document.content!, sha256: document.document.sha256,
