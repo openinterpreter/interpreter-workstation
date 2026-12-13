@@ -143,7 +143,12 @@ export class PrimaryGateway {
       return;
     }
     const binding = await this.authorize(device);
-    if (method === 'GET' && path === '/primary/') return send(phonePage);
+    if (method === 'GET' && path === '/primary/') {
+      if (this.source.preview) {
+        res.setHeader('X-Interpreter-Primary-Preview-Subject', Buffer.from(device.id, 'utf8').toString('base64url'));
+      }
+      return send(phonePage);
+    }
     if (method === 'GET' && path === '/primary/app.js') return send(phoneScript, 'text/javascript');
     if (method === 'GET' && path === '/primary/events') return this.stream(res, device, binding);
     if (method === 'POST' && path?.startsWith('/primary/interface/')) {

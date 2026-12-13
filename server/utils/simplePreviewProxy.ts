@@ -30,6 +30,8 @@ import {
   simplePreviewUpgradeResponseHead,
 } from './simplePreviewHeaders';
 
+import { primaryBridge } from '../deviceConnections/primaryBridge';
+
 export const SIMPLE_PREVIEW_PROXY_PORT_ENV = 'INTERPRETER_SIMPLE_PREVIEW_PROXY_PORT';
 export const SIMPLE_PREVIEW_PUBLIC_ORIGIN_ENV = 'INTERPRETER_SIMPLE_PREVIEW_PUBLIC_ORIGIN';
 export const SIMPLE_PREVIEW_COOKIE = 'interpreter_preview_session';
@@ -155,6 +157,8 @@ async function authorizePreviewRequest(
   const ticket = url.searchParams.get(SIMPLE_PREVIEW_TICKET_PARAM);
   let strippedUrl: string | null = null;
   if (ticket !== null) {
+    if (access.allowProject && (request.method !== 'GET' ||
+        request.url !== '/?' + SIMPLE_PREVIEW_TICKET_PARAM + '=' + ticket)) return { allowed: false };
     url.searchParams.delete(SIMPLE_PREVIEW_TICKET_PARAM);
     // Collapse leading slashes so the redirect can never be scheme-relative.
     strippedUrl = `/${url.pathname.replace(/^[/\\]+/, '')}${url.search}`;
@@ -168,6 +172,7 @@ async function authorizePreviewRequest(
       };
     }
   }
+  if (access.allowProject && ticket !== null) return { allowed: false };
   const verified = await verifyToken('p1', cookieValue(request, SIMPLE_PREVIEW_COOKIE), access);
   return verified ? { allowed: true, subject: verified.subject, strippedUrl, cookie: null } : { allowed: false };
 }
@@ -346,7 +351,9 @@ async function forwardRequest(
     const asset = /^\/(?:_next\/static|assets)\/[a-zA-Z0-9_.\/-]+$/.test(rawPath) &&
       !rawPath.split('/').some(segment => segment === '..' || segment === '.');
     if (access.allowProject && (request.method !== 'GET' && request.method !== 'HEAD' ||
-        (rawPath !== '/' && !asset) || request.headers['sec-fetch-dest'] === 'document' ||
+        (rawPath !== '/' && !asset && request.url !== '/__interpreter/bridge.js') ||
+        (rawPath === '/' && request.url !== '/' && !request.url?.startsWith('/?' + SIMPLE_PREVIEW_TICKET_PARAM + '=')) ||
+        request.headers['sec-fetch-dest'] === 'document' ||
         request.headers['sec-fetch-dest'] === 'serviceworker')) {
       request.resume();
       respondUnauthorized(response);
@@ -367,6 +374,13 @@ async function forwardRequest(
     subject = authorization.subject;
     if (authorization.strippedUrl !== null) {
       request.resume();
+      if (access.allowProject) {
+        const target = await resolveUpstream(upstream);
+        if (!target || !await access.allowProject(subject, target.cookieScope)) {
+          respondUnauthorized(response);
+          return;
+        }
+      }
       response.writeHead(302, {
         Location: authorization.strippedUrl,
         'Cache-Control': 'no-store',
@@ -390,6 +404,16 @@ async function forwardRequest(
     respondUnauthorized(response);
     return;
   }
+  if (access?.allowProject && request.url === '/__interpreter/bridge.js') {
+    request.resume();
+    if (!frameAncestor) return respondUnauthorized(response);
+    response.writeHead(200, {
+      'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin',
+    });
+    response.end(primaryBridge(frameAncestor));
+    return;
+  }
   const upstreamHost = `${LOOPBACK_HOST}:${port}`;
   const proxied = http.request({
     host: LOOPBACK_HOST,
@@ -400,6 +424,12 @@ async function forwardRequest(
   }, (upstreamResponse) => {
     const headers = { ...upstreamResponse.headers };
     if (access?.allowProject) {
+      if (request.url === '/' && (upstreamResponse.statusCode !== 200 ||
+          !/^text\/html(?:\s*;|$)/i.test(headers['content-type'] ?? ''))) {
+        upstreamResponse.resume();
+        return respondUnavailable(response);
+      }
+      delete headers['set-cookie'];
       headers['cache-control'] = 'no-store';
       headers['referrer-policy'] = 'no-referrer';
       headers['content-security-policy'] = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";

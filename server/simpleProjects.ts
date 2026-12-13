@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
-import { getSimpleProjectSetting, setSimpleProjectSetting } from './configStore';
+import { getSimpleProjectSetting, setSimpleProjectSetting, loadConfig, type AppConfig } from './configStore';
+import { primaryProject, primaryKey } from './primaryProjects';
 import { isAppSourceOrBundlePath } from './workspacePersistence';
 import {
   getCurrentWindowSessionKey,
@@ -273,11 +274,12 @@ export function listWorkspaceInterfaceProjects(workspacePath: string): SimplePro
   return results.sort((a, b) => Date.parse(b.metadata.createdAt) - Date.parse(a.metadata.createdAt));
 }
 
-function nextDefaultProjectPath(controlPath: string): string {
+function nextDefaultProjectPath(controlPath: string, reserved: string[]): string {
   const parent = dirname(controlPath);
   const base = `${basename(controlPath)} Interface`;
   for (let suffix = 0; suffix < 100; suffix += 1) {
     const candidate = join(parent, suffix === 0 ? base : `${base} ${suffix + 1}`);
+    if (reserved.includes(candidate) || (existsSync(candidate) && canonicalDirectory(candidate) !== candidate)) continue;
     if (!existsSync(candidate)) return candidate;
     const metadata = readMetadata(candidate);
     if (metadata) return candidate;
@@ -287,19 +289,44 @@ function nextDefaultProjectPath(controlPath: string): string {
 
 async function getOrCreateDefaultProject(): Promise<SimpleProject> {
   const controlPath = await getSimpleWorkspacePath();
-  const projectPath = nextDefaultProjectPath(controlPath);
+  const config = await loadConfig();
+  if (config.simpleWorkspacePath !== controlPath) throw new Error('Workspace changed');
+  const projectPath = nextDefaultProjectPath(controlPath, [
+    ...Object.values(config.primaryProjects ?? {}), ...Object.values(config.conversationInterfaces ?? {}),
+  ]);
   const metadata = readMetadata(projectPath);
   if (metadata) {
     syncSimpleProjectManagedFiles(projectPath);
-    await setSimpleProjectSetting(projectPath);
+    await setSimpleProjectSetting(projectPath, {workspace: controlPath});
     return { path: projectPath, metadata, legacy: false };
   }
   mkdirSync(projectPath, { recursive: false });
-  return createSimpleProject(projectPath);
+  const project = await createSimpleProject(projectPath, {activate: false});
+  await setSimpleProjectSetting(project.path, {workspace: controlPath});
+  return project;
+}
+
+function canonicalSelection(config: AppConfig) {
+  const key = primaryKey(config);
+  if (!key || !config.simpleWorkspacePath) return undefined;
+  const selected = primaryProject(config);
+  if (!selected) {
+    if (config.primaryProjects?.[key]) throw new Error('Conflicting Primary interface');
+    // Standalone, unbound interface windows have no Primary and cannot issue phone credentials.
+    if (!config.simplePrimaryThreads?.[config.simpleWorkspacePath] && !config.primaryProjects) return undefined;
+    return null;
+  }
+  if (canonicalDirectory(selected) !== selected || !readMetadata(selected) ||
+      selected === config.simpleWorkspacePath || isChild(config.simpleWorkspacePath, selected)) {
+    throw new Error('Invalid Primary interface');
+  }
+  return selected;
 }
 
 /** Resolve the project owned by this window, or create a standalone first-run project. */
 export async function getActiveSimpleProject(): Promise<SimpleProject> {
+  const selected = canonicalSelection(await loadConfig());
+  if (selected !== undefined) return selected ? readSimpleProject(selected) : getOrCreateDefaultProject();
   const sessionProjectPath = getWindowSessionSimpleProject(getCurrentWindowSessionKey());
   if (sessionProjectPath && existsSync(sessionProjectPath)) {
     try {
@@ -327,6 +354,8 @@ export type SimpleProjectSelection = { path: string; scope: 'session' | 'global'
  */
 export async function peekSelectedSimpleProject(sessionKey: string | null | undefined): Promise<SimpleProjectSelection | null> {
   try {
+    const selected = canonicalSelection(await loadConfig());
+    if (selected !== undefined) return selected ? {path: selected, scope: 'global'} : null;
     const sessionProjectPath = sessionKey ? getWindowSessionSimpleProject(sessionKey) : null;
     if (sessionProjectPath && existsSync(sessionProjectPath)) {
       return { path: canonicalDirectory(sessionProjectPath), scope: 'session' };

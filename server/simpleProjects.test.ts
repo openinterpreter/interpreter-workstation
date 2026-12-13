@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearConfigCache, setInterpreterHomeDir } from './configStore';
+import { clearConfigCache, setInterpreterHomeDir, loadConfig, saveConfig } from './configStore';
+import { bindSimplePrimaryThread } from './handlers/simplePrimaryThread';
+import { primaryProject } from './primaryProjects';
+import { peekSelectedSimpleProject } from './simpleProjects';
 import { createSimpleProject, getActiveSimpleProject, openSimpleProject, syncSimpleProjectManagedFiles } from './simpleProjects';
 import { SIMPLE_INTERFACE_MANAGED_AGENTS_MARKER } from './simpleInterfaceSkill';
 import { registerWindowSession, runWithWindowSessionOverride, unregisterWindowSession } from './utils/windowSessions';
@@ -110,6 +113,31 @@ describe('standalone Simple interface projects', () => {
     expect(project.path.startsWith(`${controlPath}/`)).toBe(false);
     expect(existsSync(join(controlPath, 'interface'))).toBe(false);
     expect(existsSync(join(project.path, '.interpreter', 'project.json'))).toBe(true);
+  });
+
+  test('one profile A→B→A ignores retained global and window A when B has its own Primary', async () => {
+    const a = join(temp, 'Workspace A'), b = join(temp, 'Workspace B');
+    for (const path of [a, b]) mkdirSync(path);
+    await setSimpleWorkspacePath(a);
+    const first = await getActiveSimpleProject();
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-a' });
+    await setSimpleWorkspacePath(b);
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-b' });
+    await saveConfig({ ...await loadConfig(), simpleProjectPath: first.path });
+    registerWindowSession({ sessionKey: 'old-window', windowId: 550, workspacePath: a, simpleProjectPath: first.path });
+    try {
+      expect(await peekSelectedSimpleProject('old-window')).toBeNull();
+      const second = await runWithWindowSessionOverride('old-window', getActiveSimpleProject);
+      expect(second.path).not.toBe(first.path);
+      await saveConfig({ ...await loadConfig(), simpleProjectPath: first.path });
+      clearConfigCache();
+      expect(primaryProject(await loadConfig())).toBe(second.path);
+      expect((await peekSelectedSimpleProject('old-window'))?.path).toBe(second.path);
+      expect((await runWithWindowSessionOverride('old-window', getActiveSimpleProject)).path).toBe(second.path);
+      await expect(openSimpleProject(first.path)).rejects.toThrow('another conversation');
+      await setSimpleWorkspacePath(a);
+      expect((await getActiveSimpleProject()).path).toBe(first.path);
+    } finally { unregisterWindowSession(550); }
   });
 
   test('rejects nonempty and nested project folders', async () => {

@@ -2,6 +2,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getInterpreterAppDataDir, loadConfig } from '../configStore';
+import { primaryProject } from '../primaryProjects';
+import { peekSelectedSimpleProject } from '../simpleProjects';
 import { getWorkstationHostPolicy } from '../workstationConnection';
 import { sanitizePublicThreadText } from '../utils/publicThreadSnapshot';
 import { getPrimaryPreviewTarget, simplePreviewCookieScope } from '../handlers/simpleProjectRuntime';
@@ -40,17 +42,16 @@ export function phonePersistence(dir: string): DevicePersistence {
 
 async function binding(): Promise<PrimaryBinding | null> {
   if (getWorkstationHostPolicy().access !== 'read-write') return null;
-  return phoneBinding(await loadConfig());
+  const target = phoneBinding(await loadConfig());
+  return target && (await peekSelectedSimpleProject(null))?.path === target.project ? target : null;
 }
 
 export function phoneBinding(config: Pick<Awaited<ReturnType<typeof loadConfig>>,
-  'simpleWorkspacePath' | 'simplePrimaryThreads' | 'simpleProjectPath' | 'conversationInterfaces'>): PrimaryBinding | null {
+  'simpleWorkspacePath' | 'simplePrimaryThreads' | 'primaryProjects' | 'simpleProjectPath' | 'conversationInterfaces'>): PrimaryBinding | null {
   const workspace = config.simpleWorkspacePath;
   const threadId = workspace && config.simplePrimaryThreads?.[workspace];
-  const project = config.simpleProjectPath;
-  // An explicit Advanced chat owner takes precedence over global selection:
-  // selecting its project elsewhere must never make it a phone capability.
-  if (!workspace || !threadId || !project || Object.values(config.conversationInterfaces ?? {}).includes(project)) return null;
+  const project = primaryProject(config);
+  if (!workspace || !threadId || !project) return null;
   return { workspace, threadId, project };
 }
 

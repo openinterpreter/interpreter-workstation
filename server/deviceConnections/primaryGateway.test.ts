@@ -121,7 +121,8 @@ test('QR round trip, isolated sessions, exact authenticated reopen and no Genera
 test('Advanced and Simple reopen one Primary while a phone streams; other chat owns a distinct interface', async () => {
   const a = await desktop('one');
   const { workspace, threadId, project } = a.target;
-  let stored = { agents: {}, simpleWorkspacePath: workspace, simpleProjectPath: project, advancedMode: true } as AppConfig;
+  let stored = { agents: {}, simpleWorkspacePath: workspace, simpleProjectPath: project,
+    primaryProjects: { [JSON.stringify([workspace, null])]: project }, advancedMode: true } as AppConfig;
   let creates = 0;
   const interfaces: {path: string; metadata: {name: string}}[] = [];
   const deps = {
@@ -214,7 +215,12 @@ test('interface state uses only the paired project; no client routing or other b
     const call = (action: string, body = {}) => a.request('/primary/interface/' + action, cookie, 'POST', body);
     expect((await call('state-get')).status).toBe(403);
     const calls: unknown[] = [];
+    expect((await a.request('/primary/', cookie)).headers.has('x-interpreter-primary-preview-subject')).toBe(false);
     a.source.preview = { origin: 'https://preview.example.invalid', ticket: async () => null };
+    const shell = await a.request('/primary/', cookie);
+    expect(shell.headers.get('content-security-policy')?.split('; ').filter(d => d.startsWith('frame-src'))).toEqual(['frame-src https://preview.example.invalid']);
+    expect(shell.headers.get('x-interpreter-primary-preview-subject')).toBe(Buffer.from((await a.gateway.manage({action:'status'})).phones[0].id).toString('base64url'));
+    expect((await a.request('/primary/pair')).headers.has('x-interpreter-primary-preview-subject')).toBe(false);
     a.source.state = async (binding, action, value, key, check) => {
       await check();
       calls.push([binding.project, action, key, value]);

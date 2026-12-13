@@ -70,6 +70,7 @@ describe('Simple preview proxy', () => {
     let scope = primaryScope, active = true, reads = 0;
     const port = await listen(http.createServer((_req, res) => {
       reads++;
+      res.setHeader('Content-Type', 'text/html');
       res.end('canvas');
     }));
     const publicOrigin = 'https://preview.example.invalid';
@@ -86,8 +87,20 @@ describe('Simple preview proxy', () => {
     const path = new URL(withSimplePreviewTicket(publicOrigin, createSimplePreviewTicket('phone', signingKey))).search;
     const exchange = await send(proxy.port, { path: '/' + path });
     expect(exchange.status).toBe(302);
+    expect(exchange.headers.location).toBe('/');
+    expect(exchange.headers['cache-control']).toBe('no-store');
     const cookie = exchange.headers['set-cookie']![0].split(';')[0];
     const headers = { cookie };
+    for (const suffix of [path, path + 'x', path + '&extra=1', '?interpreter_preview_ticket=']) {
+      const replay = await send(proxy.port, { path: '/' + suffix, headers });
+      expect(replay.status).toBe(401);
+      expect(replay.headers.location).toBeUndefined();
+    }
+    const bridge = await send(proxy.port, {path: '/__interpreter/bridge.js', headers});
+    expect(bridge.headers['cache-control']).toBe('no-store');
+    expect(bridge.body).toContain('window.Interpreter');
+    expect(bridge.body).not.toContain('sendMessage');
+    expect(bridge.body).not.toContain('fetch(');
     const ok = await send(proxy.port, { headers });
     expect(ok.body).toBe('canvas');
     expect(ok.headers['cache-control']).toBe('no-store');
@@ -98,9 +111,14 @@ describe('Simple preview proxy', () => {
     expect((await send(proxy.port, { headers, method: 'POST' })).status).not.toBe(200);
     expect((await send(proxy.port, { headers: { cookie, 'sec-fetch-dest': 'document' } })).status).not.toBe(200);
     scope = 'b'.repeat(24);
+    const fresh = () => '/' + new URL(withSimplePreviewTicket(publicOrigin, createSimplePreviewTicket('phone', signingKey))).search;
+    expect((await send(proxy.port, { path: fresh(), headers })).status).toBe(401);
+    expect((await send(proxy.port, { path: '/__interpreter/bridge.js', headers })).status).toBe(401);
     expect((await send(proxy.port, { headers })).status).not.toBe(200);
     scope = primaryScope;
     active = false;
+    expect((await send(proxy.port, { path: fresh(), headers })).status).toBe(401);
+    expect((await send(proxy.port, { path: '/__interpreter/bridge.js', headers })).status).toBe(401);
     expect((await send(proxy.port, { headers })).status).not.toBe(200);
     expect(reads).toBe(1);
   });

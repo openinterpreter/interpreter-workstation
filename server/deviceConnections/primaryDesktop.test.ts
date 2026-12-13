@@ -10,10 +10,13 @@ test('an Advanced interface selected globally cannot be paired or reauthorized a
     simpleWorkspacePath: '/workspace',
     simplePrimaryThreads: { '/workspace': 'primary-id' },
     simpleProjectPath: '/primary',
+    primaryProjects: { [JSON.stringify(['/workspace', 'primary-id'])]: '/primary' },
     conversationInterfaces: { [JSON.stringify(['/workspace', 'other-id'])]: '/other' },
   };
   expect(phoneBinding(config)).toEqual({ workspace: '/workspace', project: '/primary', threadId: 'primary-id' });
-  expect(phoneBinding({ ...config, simpleProjectPath: '/other' })).toBeNull();
+  expect(phoneBinding({ ...config, simpleProjectPath: '/other' })?.project).toBe('/primary');
+  expect(phoneBinding({ ...config, primaryProjects: {} })).toBeNull();
+  expect(phoneBinding({ ...config, conversationInterfaces: { other: '/primary' } })).toBeNull();
   expect(phoneBinding({ ...config, simpleWorkspacePath: '/unbound' })).toBeNull();
 });
 
