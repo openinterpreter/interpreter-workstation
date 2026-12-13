@@ -243,6 +243,12 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           '/api/enterprise/organizations/rls-a/members/admin-d/deactivate')).status).toBe(204);
         expect((await aOther.getMember('rls-a', 'admin-d'))).toMatchObject({ role: 'admin', active: false });
         expect(await aOther.verifySession(disabledAdmin.token)).toBeNull();
+        const suspension = (await aOther.getMember('rls-a', 'admin-d'))!.deactivationId;
+        const restoreDisabled = (token: string) => demote(token,
+          '/api/enterprise/organizations/rls-a/members/admin-d/restore').set('If-Match', `"${suspension}"`);
+        expect((await restoreDisabled(worker.token)).status).toBe(403);
+        expect((await heldA()).at(-1)).toMatchObject({ organizationId: 'rls-a', subject: 'worker',
+          action: 'organization.member.restore', outcome: 'denied', count: 1 });
         await expect(a.createSession('https://issuer.invalid/a', 'rls-a', 'admin-d', Date.now() + 60_000))
           .rejects.toThrow('Unprovisioned identity');
         expect((await aOther.getMember('rls-a', 'alice'))?.active).toBe(true);
@@ -348,9 +354,11 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           .set('Host', '127.0.0.1:39394').set('Origin', origin).set('Sec-Fetch-Site', 'same-origin')
           .set('X-Interpreter-CSRF', '1').set('Cookie', `interpreter-enterprise-session=${worker.token}`)
           .set('Content-Type', 'application/json').send({})).status).toBe(403);
-        expect(auditEvent((await poolA.query('SELECT content FROM public.interpreter_enterprise_rls_audit WHERE organization_id = $1 ORDER BY id DESC LIMIT 1', ['rls-a']))
-          .rows[0])).toMatchObject({ organizationId: 'rls-a', subject: 'worker',
-          action: 'organization.member.deactivate', outcome: 'denied' });
+        // A member denial stays in the durable open window until rotation,
+        // unlike the administrator's immediate export ledger row above.
+        expect((await heldA()).at(-1)).toMatchObject({ organizationId: 'rls-a', subject: 'worker',
+          action: 'organization.member.deactivate', outcome: 'denied', count: 1,
+          targetDigest: `member:${createHash('sha256').update('alice').digest('hex').slice(0, 16)}` });
         // A real PostgreSQL audit-write failure must roll back the session
         // mutation, not merely produce a 503 after revocation committed.
         const rollbackBinding = 'audit-outage-browser';
@@ -365,6 +373,8 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           { encoding: 'utf8' });
         expect(auditGrant('REVOKE').status).toBe(0);
         try {
+          expect((await restoreDisabled(sessionA.token)).status).toBe(503);
+          expect(await aOther.getMember('rls-a', 'admin-d')).toMatchObject({ active: false, deactivationId: suspension });
           const deniedKill = await request(httpA).post('/api/enterprise/organizations/rls-a/sessions/revoke-all')
             .set('Host', '127.0.0.1:39394').set('Origin', origin).set('Sec-Fetch-Site', 'same-origin')
             .set('X-Interpreter-CSRF', '1').set('Content-Type', 'application/json')
@@ -657,6 +667,31 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
         attempt.expiresAt === pending.expiresAt)).toHaveLength(1);
       await b.putAttempt('tenant-b-not-starved', { ...pending, organizationId: 'rls-b', issuer: 'https://issuer.invalid/b' });
       expect((await b.takeAttempt('tenant-b-not-starved', 'wrong'))).toBeNull();
+      // An admin suspension can be undone exactly once across pools. No old
+      // role, login attempt, or session can regain access in that transaction.
+      const suspended = await a.getMember('rls-a', 'admin-d');
+      expect(suspended?.deactivationId).toMatch(/^[a-f0-9]{32}$/);
+      const restoreHttp = setupApp.listen(0, '127.0.0.1');
+      try {
+        const restore = (token: string, tenant = 'rls-a') => request(restoreHttp)
+          .post(`/api/enterprise/organizations/${tenant}/members/admin-d/restore`)
+          .set('Host', '127.0.0.1:39394').set('Origin', origin).set('Sec-Fetch-Site', 'same-origin')
+          .set('X-Interpreter-CSRF', '1').set('If-Match', `"${suspended!.deactivationId}"`)
+          .set('Cookie', `interpreter-enterprise-session=${token}`).send({});
+        expect((await restore(worker.token)).status).toBe(403);
+        expect((await restore(sessionB.token)).status).toBe(403);
+        expect((await restore(fresh.token, 'rls-b')).status).toBe(403);
+        expect((await a.getMember('rls-a', 'admin-d'))?.active).toBe(false);
+        const race = await Promise.all([restore(fresh.token), restore(fresh.token)]);
+        expect(race.map((r) => r.status).sort()).toEqual([204, 403]);
+        expect(await a.getMember('rls-a', 'admin-d')).toMatchObject({ active: true, role: 'member' });
+        expect(await attemptsA()).toHaveLength(0);
+        await expect(a.createSession('https://issuer.invalid/a', 'rls-a', 'admin-d', Date.now() + 60_000, 0))
+          .rejects.toThrow('login epoch mismatch');
+        const member = await a.createSession('https://issuer.invalid/a', 'rls-a', 'admin-d', Date.now() + 60_000, 1);
+        expect(await aOther.readAdmin(member.identity, 'overview')).toBeNull();
+        expect(await b.verifySession(sessionB.token)).not.toBeNull();
+      } finally { restoreHttp.close(); }
       // The fixture operator can simulate loss of one audit record. The app
       // role cannot delete it, and the next locked authorization must deny.
       const tamper = spawnSync('/usr/lib/postgresql/14/bin/psql', ['-X', '-q', '-v', 'ON_ERROR_STOP=1',
