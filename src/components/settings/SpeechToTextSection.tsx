@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type KeyboardEvent } from 'react';
-import { Trans, useTranslation } from 'react-i18next';
+import { useTranslation } from 'react-i18next';
 import { getRuntimeSystemInfo, stt, voiceExtension } from '@/ipc';
 import { Loader2 } from 'lucide-react';
 import { trackSttBackendChanged, trackSettingChanged } from '@/utils/telemetry';
@@ -7,7 +7,6 @@ import { Input } from '../ui/input';
 import { NativeSelect } from '../ui/NativeSelect';
 import { Switch } from '../ui/switch';
 import { SettingsGroup, SettingsRow } from './SettingsSection';
-import { ExperimentalBadge } from '../onboarding/components/ExperimentalBadge';
 import { Button } from '../ui/button';
 import {
   DEFAULT_AMBIENT_END_PHRASES,
@@ -88,63 +87,6 @@ function toDraftValues(settings: SttSettings): Record<NumericSttField, string> &
     ambientPrimaryEndPhrase: getPrimaryAmbientPhrase(ambientEndPhrases, DEFAULT_AMBIENT_END_PHRASES[0]),
     ambientEndAliases: joinAliasPhrases(ambientEndPhrases.slice(1)),
   };
-}
-
-const VOICE_MODE_NOTE_KEYS = [
-  {
-    descriptionKey: 'settings.stt.modeNoteConversational',
-    modeKey: 'settings.stt.voiceModeConversational',
-  },
-  {
-    descriptionKey: 'settings.stt.modeNotePushToTalk',
-    modeKey: 'settings.stt.voiceModePushToTalk',
-  },
-  {
-    descriptionKey: 'settings.stt.modeNoteAmbient',
-    modeKey: 'settings.stt.voiceModeAmbient',
-  },
-] as const;
-
-export function VoiceModesOverviewCard() {
-  const { t } = useTranslation();
-
-  return (
-    <section
-      className="overflow-hidden rounded-[18px] bg-[color-mix(in_srgb,var(--oa-bg-app,var(--background))_95%,var(--oa-bg-subtle,var(--muted))_5%)] shadow-[0_12px_36px_-28px_var(--shadow-color)]"
-      style={{
-        borderWidth: 'var(--border-width)',
-        borderStyle: 'solid',
-        borderColor: 'color-mix(in srgb, var(--oa-border, var(--border)) 58%, transparent)',
-      }}
-    >
-      <div className="flex flex-wrap items-start justify-between gap-3 px-5 py-4 sm:px-6">
-        <div className="min-w-0 flex-1">
-          <p className="text-ui-sm font-medium text-foreground">
-            {t('settings.stt.modeNoteTitle')}
-          </p>
-          <p className="mt-1 text-ui-sm leading-6 text-muted-foreground text-pretty">
-            {t('settings.stt.modeNoteDescription')}
-          </p>
-        </div>
-        <ExperimentalBadge />
-      </div>
-      <div className="[border-top:var(--border-width)_solid_var(--border)] [&>*+*]:[border-top:var(--border-width)_solid_var(--border)]">
-        {VOICE_MODE_NOTE_KEYS.map(({ descriptionKey, modeKey }) => (
-          <div key={descriptionKey} className="px-5 py-4 sm:px-6">
-            <p className="text-ui-sm leading-6 text-muted-foreground text-pretty">
-              <Trans
-                i18nKey={descriptionKey}
-                values={{ mode: t(modeKey) }}
-                components={{
-                  strong: <span className="font-medium text-foreground" />,
-                }}
-              />
-            </p>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
 }
 
 export function SpeechToTextSectionContent() {

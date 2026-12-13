@@ -439,6 +439,7 @@ function insertTabMention(editor: Editor, mentionData: ComposerTabMentionData) {
 }
 
 export interface BaseTiptapComposerRef {
+  beginDictation: () => { update: (text: string) => void; dispose: () => void } | null;
   focus: () => void;
   insertText: (text: string) => void;
   setContent: (text: string) => void;
@@ -577,6 +578,45 @@ export const BaseTiptapComposer = forwardRef<BaseTiptapComposerRef, BaseTiptapCo
 
   // Expose methods to parent
   useImperativeHandle(ref, () => ({
+    beginDictation: () => {
+      const editor = editorInstance;
+      if (!editor) return null;
+      // Track the live range through surrounding edits, without serializing
+      // mentions or attachments. A manual edit inside it wins over ASR.
+      let { from, to } = editor.state.selection;
+      let updating = false;
+      let detached = false;
+      const mapRange = ({ transaction }: { transaction: Editor['state']['tr'] }) => {
+        if (updating || !transaction.docChanged) return;
+        for (const map of transaction.mapping.maps) {
+          map.forEach((start, end) => {
+            if (start < to && end > from) detached = true;
+          });
+          const collapsed = from === to;
+          from = map.map(from, 1);
+          to = collapsed ? from : map.map(to, -1);
+        }
+      };
+      editor.on('transaction', mapRange);
+      return {
+        update: (text: string) => {
+          if (!text || detached || editor.isDestroyed) return;
+          updating = true;
+          try {
+            const { doc } = editor.state;
+            const before = doc.textBetween(Math.max(0, from - 1), from);
+            const after = doc.textBetween(to, Math.min(to + 1, doc.content.size));
+            if (/[\p{L}\p{N}]$/u.test(before) && /^[\p{L}\p{N}]/u.test(text)) text = ' ' + text;
+            if (/^[\p{L}\p{N}]/u.test(after) && !/\s$/.test(text)) text += ' ';
+            editor.view.dispatch(editor.state.tr.insertText(text, from, to));
+            to = from + text.length;
+          } finally {
+            updating = false;
+          }
+        },
+        dispose: () => { editor.off('transaction', mapRange); },
+      };
+    },
     focus: () => {
       if (editorInstance) {
         editorInstance.commands.focus();
@@ -1582,7 +1622,7 @@ export const BaseTiptapComposer = forwardRef<BaseTiptapComposerRef, BaseTiptapCo
             <div className="flex items-center gap-1">
               {settingsContent}
               {!viewMode && (
-                <div className="flex h-11 w-11 shrink-0 items-center justify-center">
+                <div className="flex h-11 min-w-11 shrink-0 items-center justify-center">
                   {renderSendButton ? (
                     renderSendButton({
                       onSend: handleSend,

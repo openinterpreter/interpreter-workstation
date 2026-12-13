@@ -1,6 +1,7 @@
-import { render, screen, within } from '@testing-library/react';
-import { describe, expect, test, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { combineMoonshineDraftText } from './composerDictation';
 import { ComposerArea } from './ComposerArea';
 import type { ComposerVoiceAdapter } from './composerVoiceAdapter';
 import { MAIN_COMPOSER_SEND_BUTTON_ID, MAIN_COMPOSER_VOICE_BUTTON_ID } from '../../shared/element-ids';
@@ -15,12 +16,13 @@ vi.mock('../../src/ipc', async (importOriginal) => ({
     get: async () => ({ workspace: null }),
     onChanged: () => () => {},
   },
+  files: { isDirectory: async () => ({ isDirectory: true }) },
   nativeTools: {
     getSandboxMode: async () => ({ mode: 'workspace-write' }),
   },
   stt: {
     getSettings: async () => ({
-      settings: (await import('../../shared/types/stt')).DEFAULT_STT_SETTINGS,
+      settings: { ...(await import('../../shared/types/stt')).DEFAULT_STT_SETTINGS, voiceMode: mode, previewBeforeSendMs: 0 },
     }),
     onSettingsChanged: () => () => {},
   },
@@ -54,98 +56,131 @@ vi.mock('../../src/contexts/ToastContext', () => ({
   useToast: () => ({ showToast: () => {} }),
 }));
 
-const VOICE_OVERRIDE_LABEL = 'Start live voice';
-const STOP_TITLE = 'Stop';
-
-function renderComposer({
-  isStreaming,
-  withOverride,
-  withAdapter = false,
-}: {
-  isStreaming: boolean;
-  withOverride: boolean;
-  withAdapter?: boolean;
-}) {
-  return render(
-    <ComposerArea
-      isTerminal={false}
-      agentId="agent-voice-while-working"
-      messageCount={1}
-      isStreaming={isStreaming}
-      voiceAdapter={withAdapter ? ({} as ComposerVoiceAdapter) : undefined}
-      onAgentSend={() => {}}
-      showSuggestionChips={false}
-      showQueuedMessages={false}
-      showResizeHandle={false}
-      voiceButtonOverride={withOverride ? (
-        <button type="button" aria-label={VOICE_OVERRIDE_LABEL}>voice</button>
-      ) : undefined}
-    />,
-  );
+let mode = 'conversational';
+function renderComposer(isStreaming = false, native = true, draft = '') {
+  const send = vi.fn();
+  const stop = vi.fn();
+  let receive: (pcm: Uint8Array) => void;
+  let text = '';
+  let isSpeech = true;
+  const adapter = {
+    QwenStreamingCaptureSession: class {
+      constructor(options: { onPcmChunk: typeof receive }) { receive = options.onPcmChunk; }
+      start() {}
+      stop = stop;
+    },
+    QwenVoiceStreamBridge: class {
+      async snapshotUtterance() { return { transcript: text }; }
+      async ensureSession() { return 'fake'; }
+      async waitForQueuedChunks() {}
+      reset() {}
+      abort() {}
+      async enqueueChunk(_: Uint8Array, update: (value: object) => void) {
+        update({ transcript: text, isSpeech });
+      }
+    },
+    checkEndOfTurn: async () => ({ done: true }),
+    warmVoiceStreamSession: async () => {},
+    finishVoiceStreamSession: async () => 'final words',
+    emitVoiceLatencyEvent: vi.fn(),
+    trackVoiceModeStarted: vi.fn(),
+    trackVoiceModeStopped: vi.fn(),
+  } as unknown as ComposerVoiceAdapter;
+  const view = render(<ComposerArea isTerminal={false} agentId="agent-voice-while-working" messageCount={1}
+    workspacePath="/workspace" isStreaming={isStreaming} initialDraft={draft} voiceAdapter={native ? adapter : undefined}
+    onAgentSend={send} showSuggestionChips={false} showQueuedMessages={false} showResizeHandle={false} />);
+  return { ...view, send, stop, speak(transcript: string, speaking = true) {
+    text = transcript;
+    isSpeech = speaking;
+    act(() => receive(new Uint8Array([1])));
+  }};
 }
 
-// Let the mount-time bridge reads resolve so their state updates land inside
-// the test rather than after it.
-async function settle() {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-describe('ComposerArea voice override while a turn runs', () => {
-  test('does not offer native voice when the embedder omits the adapter', async () => {
-    renderComposer({ isStreaming: false, withOverride: false });
-    await settle();
-    expect(screen.queryByTestId(MAIN_COMPOSER_VOICE_BUTTON_ID)).not.toBeInTheDocument();
+describe('desktop composer voice', () => {
+  beforeEach(() => {
+    mode = 'conversational';
+    Object.defineProperties(Range.prototype, {
+      getClientRects: { configurable: true, value: () => [] },
+      getBoundingClientRect: { configurable: true, value: () => new DOMRect() },
+    });
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(Range.prototype, 'getClientRects');
+    Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+  });
+  test('merges cumulative and incremental Moonshine updates', () => {
+    expect(combineMoonshineDraftText('hello', 'hello world')).toBe('hello world');
+    expect(combineMoonshineDraftText('hello world', 'hello')).toBe('hello world');
+    expect(combineMoonshineDraftText('hello', 'world')).toBe('hello world');
+  });
+  test('does not offer native voice to embedders', () => {
+    renderComposer(false, false);
+    expect(screen.queryByTestId(MAIN_COMPOSER_VOICE_BUTTON_ID)).toBeNull();
     expect(screen.getByTestId(MAIN_COMPOSER_SEND_BUTTON_ID)).toBeDisabled();
   });
-
-  test('retains the desktop voice affordance when its adapter is supplied', async () => {
-    renderComposer({ isStreaming: false, withOverride: false, withAdapter: true });
-    await settle();
-    expect(screen.getByTestId(MAIN_COMPOSER_VOICE_BUTTON_ID)).toBeInTheDocument();
+  test('keeps both controls beside Stop while working', async () => {
+    renderComposer(true);
+    expect(await screen.findByRole('button', { name: 'Dictate' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Voice' })).toBeEnabled();
+    expect(screen.getByTestId(MAIN_COMPOSER_SEND_BUTTON_ID)).toBeEnabled();
   });
-
-  test('keeps the replacement voice control beside the stop control while streaming with an empty composer', async () => {
-    renderComposer({ isStreaming: true, withOverride: true });
-
-    const wrapper = await screen.findByTestId('composer-voice-while-working');
-    await settle();
-
-    const voice = screen.getByRole('button', { name: VOICE_OVERRIDE_LABEL });
-    const stop = screen.getByTestId(MAIN_COMPOSER_SEND_BUTTON_ID);
-
-    expect(voice).toBeInTheDocument();
-    expect(stop).toBeInTheDocument();
-    expect(stop).toHaveAttribute('data-help-title', STOP_TITLE);
-    expect(stop).toBeEnabled();
-
-    expect(wrapper).toContainElement(voice);
-    expect(wrapper).toContainElement(stop);
-    expect(within(wrapper).getByRole('button', { name: VOICE_OVERRIDE_LABEL })).toBe(voice);
-
-    // The replacement takes the place of the built-in transcription control.
-    expect(screen.queryByTestId(MAIN_COMPOSER_VOICE_BUTTON_ID)).not.toBeInTheDocument();
+  test('replaces interim words in place without interpreting commands or sending', async () => {
+    const { send, speak, stop, container } = renderComposer(false, true, 'before after');
+    const editor = container.querySelector('.ProseMirror')!;
+    await waitFor(() => expect(editor).toHaveTextContent('before after'));
+    const tiptap = (editor as HTMLElement & { editor: import('@tiptap/core').Editor }).editor;
+    act(() => { tiptap.commands.setTextSelection(8); });
+    fireEvent.click(screen.getByRole('button', { name: 'Dictate' }));
+    const finish = await screen.findByRole('button', { name: 'Stop dictation' });
+    speak('draft');
+    expect(editor.textContent).toContain('draft');
+    speak('make it so');
+    expect(editor.textContent).toBe('before make it so after');
+    fireEvent.click(finish);
+    await waitFor(() => expect(editor.textContent).toBe('before final words after'));
+    expect(stop).toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
   });
-
-  test('shows only the replacement voice control when idle with an empty composer', async () => {
-    renderComposer({ isStreaming: false, withOverride: true });
-
-    expect(await screen.findByRole('button', { name: VOICE_OVERRIDE_LABEL })).toBeInTheDocument();
-    await settle();
-
-    expect(screen.queryByTestId('composer-voice-while-working')).not.toBeInTheDocument();
-    expect(screen.queryByTestId(MAIN_COMPOSER_SEND_BUTTON_ID)).not.toBeInTheDocument();
-    expect(screen.queryByTestId(MAIN_COMPOSER_VOICE_BUTTON_ID)).not.toBeInTheDocument();
+  test.each(['blur', 'switch'])('cancels push to talk without sending on %s', async reason => {
+    mode = 'push-to-talk';
+    const { stop, speak, send, container } = renderComposer();
+    container.dataset.persistentTab = 'agent';
+    container.dataset.persistentVisible = 'true';
+    fireEvent.click(await screen.findByRole('button', { name: 'Voice' }));
+    await screen.findByRole('button', { name: 'Exit voice mode' });
+    fireEvent.keyDown(document.body, { code: 'Space' });
+    speak('unfinished thought');
+    if (reason === 'blur') fireEvent(window, new Event('blur'));
+    else delete container.dataset.persistentVisible;
+    await waitFor(() => expect(stop).toHaveBeenCalled());
+    fireEvent.keyUp(document.body, { code: 'Space' });
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Exit voice mode' })).toBeNull();
   });
-
-  test('shows the stop control without the wrapper when no replacement voice control is supplied', async () => {
-    renderComposer({ isStreaming: true, withOverride: false });
-
-    const stop = await screen.findByTestId(MAIN_COMPOSER_SEND_BUTTON_ID);
-    await settle();
-
-    expect(stop).toHaveAttribute('data-help-title', STOP_TITLE);
-    expect(stop).toBeEnabled();
-    expect(screen.queryByTestId('composer-voice-while-working')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: VOICE_OVERRIDE_LABEL })).not.toBeInTheDocument();
+  test.each(['conversational', 'push-to-talk', 'ambient'])('Voice starts and stops %s directly', async selected => {
+    mode = selected;
+    const { stop, speak, send, container } = renderComposer(false, true, 'keep this draft');
+    const editor = container.querySelector('.ProseMirror')!;
+    await waitFor(() => expect(editor).toHaveTextContent('keep this draft'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Voice' }));
+    const exit = await screen.findByRole('button', { name: 'Exit voice mode' });
+    speak('no trigger');
+    expect(send).not.toHaveBeenCalled();
+    if (selected === 'push-to-talk') {
+      fireEvent.keyDown(document.body, { code: 'Space' });
+      speak('do this make it so');
+      expect(send).not.toHaveBeenCalled();
+      fireEvent.keyUp(document.body, { code: 'Space' });
+    } else if (selected === 'ambient') {
+      speak('Interpreter do this make it so');
+    } else {
+      speak('no trigger', false);
+    }
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0][0]).toContain(selected === 'ambient' ? 'do this' : 'final words');
+    fireEvent.click(exit);
+    expect(stop).toHaveBeenCalled();
+    expect(editor).toHaveTextContent('keep this draft');
+    expect(send.mock.calls[0][0]).not.toContain('keep this draft');
   });
 });

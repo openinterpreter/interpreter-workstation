@@ -10,7 +10,7 @@ import React, { useState, useEffect, useCallback, useRef, useContext, useImperat
 import { useTranslation } from 'react-i18next';
 import { BaseTiptapComposer, BaseTiptapComposerRef } from './composer/BaseTiptapComposer';
 import { SendButtonWithMenu } from './composer/SendButtonWithMenu';
-import { ButtonWithHoverMenu, type HoverMenuItem } from './composer/ButtonWithHoverMenu';
+import { combineMoonshineDraftText, createDictation } from './composerDictation';
 import {
   buildSuggestionChipMessageSource,
   describeVoiceError,
@@ -19,7 +19,6 @@ import {
   isLikelyMicrophonePermissionError,
   primeMicrophonePermission,
   getVoiceSendBehavior,
-  normalizeWindowVoiceSelectedText,
   resolveComposerMessageSource,
   shouldHandleManualTtsPlayRequest,
   shouldAdoptWindowWorkspaceForIdleComposer,
@@ -36,7 +35,6 @@ import { LayoutContext } from '../../src/contexts/LayoutContext';
 import {
   files,
   getRuntimeSystemInfo,
-  interpreterOverlay,
   nativeTools,
   openPathDialog,
   pathDirname,
@@ -67,7 +65,7 @@ import {
   peekPendingAgentComposerSeed,
   type AgentSeedComposerDetail,
 } from '../../shared/agentEvents';
-import { ArrowUp, AudioLines, Check, Keyboard, Loader2, MessageSquare, Plus, Radio, Square, X } from 'lucide-react';
+import { ArrowUp, AudioLines, Loader2, Mic, Plus, Square } from 'lucide-react';
 import { Tooltip, TooltipTrigger, TooltipContent } from '../../src/components/ui/tooltip';
 import { MAIN_COMPOSER_SEND_BUTTON_ID, MAIN_COMPOSER_VOICE_BUTTON_ID, VOICE_OVERLAY_TEXT_ID } from '../../shared/element-ids';
 import { Button } from '../../src/components/ui/button';
@@ -92,7 +90,7 @@ import {
 import {
   buildTolerantPhraseSetPattern,
   mergeStreamingVoiceTranscript,
-  normalizeVoiceText,
+
 } from '../utils/voiceTranscript';
 import { sanitizeTranscriptForLanguage } from '../../shared/utils/sttTranscriptSanitizer';
 import { playSound } from '../../src/utils/sounds';
@@ -162,8 +160,6 @@ export interface ComposerAreaProps {
   composerPlaceholder?: string;
   /** Simple mode sends into a running turn as steering and names the hover choices plainly. */
   conciseStreamingActions?: boolean;
-  /** Replaces Advanced mode's transcription control (used by Simple GPT Live). */
-  voiceButtonOverride?: React.ReactNode;
   /** Desktop voice behavior is supplied by app-owned entry points, never by an embedder import. */
   voiceAdapter?: ComposerVoiceAdapter;
   initialDraft?: string;
@@ -181,8 +177,6 @@ const AGENT_RUNTIME_STEER_EVENT = 'agent-runtime:steer';
 const MOONSHINE_MODEL_NAME = 'model/base';
 // Keep Moonshine in its starting state long enough that Windows cold starts do
 // not show "ready" before the first utterance can be transcribed reliably.
-const MIN_MOONSHINE_VOICE_MODE_READY_MS = 4000;
-const MIN_QWEN_VOICE_MODE_READY_MS = 5000;
 const MOONSHINE_STT_DOWNLOAD_BYTES = 63011933;
 const QWEN_STT_DOWNLOAD_BYTES = 1880546725;
 const VOICE_MODELS_MODAL_STYLE: React.CSSProperties = {
@@ -313,7 +307,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   compactLayout = false,
   composerPlaceholder,
   conciseStreamingActions = false,
-  voiceButtonOverride,
   voiceAdapter,
   initialDraft,
   onDraftChange,
@@ -333,7 +326,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     emitVoiceLatencyEvent,
     trackVoiceModeStarted,
     trackVoiceModeStopped,
-    trackVoiceModeChanged,
   } = voiceAdapter ?? unavailableVoiceAdapter;
 
   const { t, i18n } = useTranslation();
@@ -395,7 +387,9 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   const sttSettingsRef = useRef<SttSettings>(DEFAULT_STT_SETTINGS);
   const isPushToTalkHeldRef = useRef(false);
   const isPushToTalkAwaitingSpeechStartRef = useRef(false);
-  const pendingVoiceModeRef = useRef<VoiceMode | undefined>(undefined);
+  const dictationRef = useRef<ReturnType<typeof createDictation> | null>(null);
+  const [dictationState, setDictationState] = useState<'idle' | 'recording' | 'finishing'>('idle');
+  const pendingVoiceModeRef = useRef<'voice' | 'dictate' | undefined>(undefined);
   const pendingManualTtsPlaybackRef = useRef<AssistantTtsManualPlayRequestDetail | null>(null);
   const isVoiceModeStartWaitingForInstallRef = useRef(false);
   const ambientNativeBridgeRef = useRef<QwenVoiceStreamBridge | null>(null);
@@ -497,6 +491,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   const isVoiceWorking = isVoiceReactive || isPushToTalkFinishing;
 
   useImperativeHandle(forwardedRef, () => ({
+    beginDictation: () => composerRef.current?.beginDictation() ?? null,
     focus: () => composerRef.current?.focus(),
     insertText: (text: string) => composerRef.current?.insertText(text),
     setContent: (text: string) => composerRef.current?.setContent(text),
@@ -1435,6 +1430,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     text: string,
     submission?: SerializedComposerSubmission,
   ) => {
+    if (dictationRef.current || isVoiceModeActiveRef.current) return false;
     if (isStreaming && !isTerminal && !isThreadGoalCommand(text)) {
       return handleSteer(text, submission);
     }
@@ -1472,22 +1468,15 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     moonshinePartialTextRef.current = '';
   }, []);
 
-  const clearVoicePreviewComposer = useCallback(() => {
-    const currentComposerText = normalizeVoiceText(composerRef.current?.getContent() ?? '');
-    if (!currentComposerText || currentComposerText === voiceRenderedTextRef.current) {
-      composerRef.current?.clearContent();
-    }
-  }, [normalizeVoiceText]);
-
   const resetPushToTalkCaptureState = useCallback(() => {
     clearMoonshineSilenceTimeout();
     resetMoonshineDraft();
     resetVoiceRenderedText();
-    clearVoicePreviewComposer();
+
     setIsSpeechDetected(false);
   }, [
     clearMoonshineSilenceTimeout,
-    clearVoicePreviewComposer,
+
     resetMoonshineDraft,
     resetVoiceRenderedText,
   ]);
@@ -1506,57 +1495,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     qwenStreamBridgeRef.current?.reset();
     console.log('[VoiceMode] Push-to-talk armed backend="qwen"');
   }, [resetPushToTalkCaptureState]);
-
-  const combineMoonshineDraftText = useCallback((committedText: string, partialText: string) => {
-    const committed = normalizeVoiceText(committedText);
-    const partial = normalizeVoiceText(partialText);
-
-    if (!committed) return partial;
-    if (!partial) return committed;
-    if (partial.startsWith(committed)) return partial;
-    if (committed.startsWith(partial) || committed.endsWith(partial) || committed.includes(partial)) {
-      return committed;
-    }
-    if (partial.includes(committed)) return partial;
-    return `${committed} ${partial}`;
-  }, [normalizeVoiceText]);
-
-  const getChangedTokenRanges = useCallback((previousText: string, nextText: string) => {
-    const previousTokens = previousText.match(/\S+/g) ?? [];
-    const nextTokensWithIndex = Array.from(nextText.matchAll(/\S+/g)).map(match => ({
-      token: match[0],
-      start: match.index ?? 0,
-      end: (match.index ?? 0) + match[0].length,
-    }));
-
-    if (nextTokensWithIndex.length === 0) return [];
-
-    let prefix = 0;
-    while (
-      prefix < previousTokens.length
-      && prefix < nextTokensWithIndex.length
-      && previousTokens[prefix] === nextTokensWithIndex[prefix]?.token
-    ) {
-      prefix += 1;
-    }
-
-    let previousSuffix = previousTokens.length - 1;
-    let nextSuffix = nextTokensWithIndex.length - 1;
-    while (
-      previousSuffix >= prefix
-      && nextSuffix >= prefix
-      && previousTokens[previousSuffix] === nextTokensWithIndex[nextSuffix]?.token
-    ) {
-      previousSuffix -= 1;
-      nextSuffix -= 1;
-    }
-
-    if (nextSuffix < prefix) return [];
-
-    return nextTokensWithIndex
-      .slice(prefix, nextSuffix + 1)
-      .map(({ start, end }) => ({ start, end }));
-  }, []);
 
   const waitForPreview = useCallback((durationMs: number) => {
     return new Promise<void>((resolve) => {
@@ -1594,7 +1532,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
 
   const executeVoiceNewChat = useCallback(() => {
     resetVoiceRenderedText();
-    composerRef.current?.clearContent();
     // Full reset: clear conversation and restart voice mode (same as TTS voice reset)
     if (agentId) {
       layout?.resetAgentTab(agentId, { autoStartVoiceMode: true });
@@ -1640,11 +1577,8 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       if (voiceCmd.command === 'newChat') {
         // Send any text before the command, then start new chat
         if (voiceCmd.strippedText) {
-          const previousRendered = voiceRenderedTextRef.current;
-          const changedRanges = getChangedTokenRanges(previousRendered, voiceCmd.strippedText);
           voiceRenderedTextRef.current = voiceCmd.strippedText;
           setVoiceOverlayText(voiceCmd.strippedText);
-          composerRef.current?.setContentWithTokenFlash(voiceCmd.strippedText, changedRanges);
           await waitForPreview(sttSettingsRef.current.previewBeforeSendMs);
           if (!isVoiceModeActiveRef.current) return;
           // `new chat` replaces the tab immediately, so queued send paths would
@@ -1663,15 +1597,12 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
         const finalText = voiceCmd.strippedText;
         if (!finalText) {
           resetVoiceRenderedText();
-          composerRef.current?.clearContent();
           return;
         }
         text = finalText;
       }
     }
 
-    const previousRendered = voiceRenderedTextRef.current;
-    const changedRanges = getChangedTokenRanges(previousRendered, text);
     voiceRenderedTextRef.current = text;
     setVoiceOverlayText(text);
     emitVoiceLatencyEvent('voice-send-triggered', {
@@ -1679,7 +1610,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       backend,
       text,
     });
-    composerRef.current?.setContentWithTokenFlash(text, changedRanges);
     await waitForPreview(sttSettingsRef.current.previewBeforeSendMs);
 
     if (!isVoiceModeActiveRef.current) return;
@@ -1690,12 +1620,10 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     }
 
     resetVoiceRenderedText();
-    composerRef.current?.clearContent();
     composerRef.current?.focus();
   }, [
     detectVoiceCommand,
     executeVoiceNewChat,
-    getChangedTokenRanges,
     handleSend,
     resetVoiceRenderedText,
     sanitizeVoiceTranscript,
@@ -1714,11 +1642,10 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       moonshinePartialTextRef.current,
     );
     const normalizedDraft = sanitizeVoiceTranscript(draftText);
-    const currentComposerText = normalizeVoiceText(composerRef.current?.getContent() ?? '');
-    if (normalizedDraft === currentComposerText) return;
+    if (normalizedDraft === voiceRenderedTextRef.current) return;
 
     // Check if interim text ends with a voice command — trigger immediately
-    if (normalizedDraft) {
+    if (normalizedDraft && currentMode === 'conversational') {
       const voiceCmd = detectVoiceCommand(normalizedDraft);
       if (voiceCmd && !isVoiceSendInFlightRef.current) {
         isVoiceSendInFlightRef.current = true;
@@ -1738,22 +1665,16 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       }
     }
 
-    const previousRendered = voiceRenderedTextRef.current;
     voiceRenderedTextRef.current = normalizedDraft;
     setVoiceOverlayText(normalizedDraft);
-    if (!normalizedDraft) {
-      composerRef.current?.clearContent();
-      return;
-    }
+    if (!normalizedDraft) return;
 
-    const changedRanges = getChangedTokenRanges(previousRendered, normalizedDraft);
     emitVoiceLatencyEvent('composer-text-updated', {
       surface: 'main-composer',
       backend: 'moonshine',
       text: normalizedDraft,
     });
-    composerRef.current?.setContentWithTokenFlash(normalizedDraft, changedRanges);
-  }, [clearMoonshineSilenceTimeout, combineMoonshineDraftText, detectVoiceCommand, executeVoiceNewChat, getChangedTokenRanges, normalizeVoiceText, resetMoonshineDraft, sanitizeVoiceTranscript, sendVoiceText]);
+  }, [clearMoonshineSilenceTimeout, detectVoiceCommand, executeVoiceNewChat, resetMoonshineDraft, sanitizeVoiceTranscript, sendVoiceText]);
 
   const previewVoiceText = useCallback((text: string) => {
     const normalized = sanitizeVoiceTranscript(text);
@@ -1763,7 +1684,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     // Check if interim text ends with a voice command — trigger immediately.
     // Skip in ambient mode — ambient has its own end-phrase detection logic.
     const currentMode = sttSettingsRef.current.voiceMode ?? 'conversational';
-    if (currentMode !== 'ambient') {
+    if (currentMode === 'conversational') {
       const voiceCmd = detectVoiceCommand(normalized);
       if (voiceCmd && !isVoiceSendInFlightRef.current) {
         isVoiceSendInFlightRef.current = true;
@@ -1780,8 +1701,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       }
     }
 
-    const previousRendered = voiceRenderedTextRef.current;
-    const changedRanges = getChangedTokenRanges(previousRendered, normalized);
     voiceRenderedTextRef.current = normalized;
     setVoiceOverlayText(normalized);
     emitVoiceLatencyEvent('composer-text-updated', {
@@ -1789,8 +1708,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       backend: 'qwen',
       text: normalized,
     });
-    composerRef.current?.setContentWithTokenFlash(normalized, changedRanges);
-  }, [detectVoiceCommand, executeVoiceNewChat, getChangedTokenRanges, sanitizeVoiceTranscript, sendVoiceText]);
+  }, [detectVoiceCommand, executeVoiceNewChat, sanitizeVoiceTranscript, sendVoiceText]);
 
   const interruptAssistantForBargeIn = useCallback(() => {
     if (!isAssistantTtsPlayingRef.current) return;
@@ -1824,7 +1742,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       resetMoonshineDraft();
       clearMoonshineSilenceTimeout();
     }
-  }, [clearMoonshineSilenceTimeout, combineMoonshineDraftText, resetMoonshineDraft, sanitizeVoiceTranscript, sendVoiceText]);
+  }, [clearMoonshineSilenceTimeout, resetMoonshineDraft, sanitizeVoiceTranscript, sendVoiceText]);
 
   const scheduleMoonshineSend = useCallback(() => {
     clearMoonshineSilenceTimeout();
@@ -1841,7 +1759,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     moonshineSilenceTimeoutRef.current = setTimeout(() => {
       void commitMoonshineDraft();
     }, silenceTimeoutMs);
-  }, [clearMoonshineSilenceTimeout, combineMoonshineDraftText, commitMoonshineDraft, sanitizeVoiceTranscript]);
+  }, [clearMoonshineSilenceTimeout, commitMoonshineDraft, sanitizeVoiceTranscript]);
 
   const getVoiceTelemetryContext = useCallback((mode?: VoiceMode) => ({
     mode: mode ?? sttSettingsRef.current.voiceMode ?? 'conversational',
@@ -1878,6 +1796,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
 
   const stopVoiceMode = useCallback(() => {
     trackActiveVoiceModeStopped();
+
     clearMoonshineSilenceTimeout();
     resetMoonshineDraft();
     resetVoiceRenderedText();
@@ -1932,70 +1851,52 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     setAmbientPhase('waiting');
   }, [clearMoonshineSilenceTimeout, resetMoonshineDraft, resetVoiceRenderedText, trackActiveVoiceModeStopped]);
 
-  const setVoiceMode = useCallback(async (voiceMode: VoiceMode) => {
-    if (sttSettingsRef.current.voiceMode === voiceMode) return;
-    const telemetryContext = getVoiceTelemetryContext(voiceMode);
-    if (voiceModeSessionTelemetryRef.current) {
-      voiceModeSessionTelemetryRef.current = {
-        ...voiceModeSessionTelemetryRef.current,
-        mode: voiceMode,
-      };
-    }
-    trackVoiceModeChanged(voiceMode, {
-      backend: telemetryContext.backend,
-      surface: 'main_composer',
-    });
-    applySttSettings({
-      ...sttSettingsRef.current,
-      voiceMode,
-    });
+  // A running capture owns its detector and timers. Never change its
+  // sending policy underneath it when another settings surface writes.
+  useEffect(() => {
+    const active = voiceModeSessionTelemetryRef.current;
+    if (active && active.mode !== sttSettingsForUi.voiceMode) stopVoiceMode();
+  }, [isVoiceModeActive, sttSettingsForUi.voiceMode, stopVoiceMode]);
+
+  const endDictation = useCallback(() => {
+    const session = dictationRef.current;
+    dictationRef.current = null;
+    session?.dispose();
+    setDictationState('idle');
+  }, []);
+
+  const finishDictation = useCallback(async () => {
+    const session = dictationRef.current;
+    if (!session) return;
+    setDictationState('finishing');
     try {
-      await stt.setSettings({ settings: { voiceMode } as Partial<SttSettings> });
+      await session.finish();
     } catch (error) {
-      console.error('[VoiceMode] Failed to update voice mode:', error);
+      showToast(describeVoiceError(error, 'Could not finish dictation.'), 'error', 8000);
+    } finally {
+      if (dictationRef.current === session) endDictation();
     }
-  }, [applySttSettings, getVoiceTelemetryContext]);
+  }, [endDictation, showToast]);
 
   const startVoiceMode = useCallback(async (
-    requestedVoiceMode?: VoiceMode,
+    action: 'voice' | 'dictate' = 'voice',
     options?: { resumeAfterInstall?: boolean },
   ) => {
     const resumeAfterInstall = options?.resumeAfterInstall === true;
-    const resolvedVoiceMode = requestedVoiceMode ?? sttSettingsRef.current.voiceMode ?? 'conversational';
-    if (!voiceAdapter || isTerminal || isVoiceModeActiveRef.current || isVoiceModelInstallPending) return;
+    if (!voiceAdapter || isTerminal || dictationRef.current || isVoiceModeActiveRef.current || isVoiceModelInstallPending) return;
     if (isVoiceModeStarting && !resumeAfterInstall) return;
 
     setIsVoiceModeStarting(true);
     isVoiceModeStartWaitingForInstallRef.current = false;
-    const selectedText = normalizeWindowVoiceSelectedText(window.getSelection()?.toString());
-
-    try {
-      const result = await interpreterOverlay.startWindowVoiceMode({ selectedText });
-      if (!result.success) {
-        showToast(result.error ?? 'Could not start Interpreter Overlay voice mode.', 'error', 8000);
-      } else {
-        emitVoiceLatencyEvent('overlay-window-voice-started', {
-          surface: 'main-composer',
-          selectedTextLength: selectedText?.length ?? 0,
-        });
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      showToast(`Could not start Interpreter Overlay voice mode. ${message}`, 'error', 8000);
-    } finally {
-      if (isMountedRef.current) {
-        setIsVoiceModeStarting(false);
-      }
-    }
-    return;
-
     if (!resumeAfterInstall) {
       const requirement = await loadVoiceModelRequirement();
       if (requirement !== null) {
-        const currentRequirement = requirement!;
+        const currentRequirement = action === 'dictate'
+          ? { ...requirement, ttsInstalled: true, ttsInstallRequired: false, ttsDownloadBytes: 0 }
+          : requirement;
         const missingRequiredVoiceModel = !currentRequirement.sttInstalled || !currentRequirement.ttsInstalled;
         if (missingRequiredVoiceModel) {
-          pendingVoiceModeRef.current = resolvedVoiceMode;
+          pendingVoiceModeRef.current = action;
           isVoiceModeStartWaitingForInstallRef.current = true;
           setVoiceModelRequirement(currentRequirement);
           setIsVoiceModelsModalOpen(true);
@@ -2005,23 +1906,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     }
 
     const voiceModeStartAt = Date.now();
-    const awaitMoonshineWarmupFloor = async () => {
-      const remainingMs = MIN_MOONSHINE_VOICE_MODE_READY_MS - (Date.now() - voiceModeStartAt);
-      if (remainingMs <= 0) return;
-      console.log(`[VoiceMode] Delaying ready state for moonshine warmup by ${remainingMs}ms`);
-      await new Promise<void>((resolve) => {
-        window.setTimeout(() => resolve(), remainingMs);
-      });
-    };
-    const awaitQwenWarmupFloor = async () => {
-      const remainingMs = MIN_QWEN_VOICE_MODE_READY_MS - (Date.now() - voiceModeStartAt);
-      if (remainingMs <= 0) return;
-      console.log(`[VoiceMode] Delaying ready state for qwen warmup by ${remainingMs}ms`);
-      await new Promise<void>((resolve) => {
-        window.setTimeout(() => resolve(), remainingMs);
-      });
-    };
-
     setIsPushToTalkFinishing(false);
     clearMoonshineSilenceTimeout();
     resetMoonshineDraft();
@@ -2030,12 +1914,20 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
 
     try {
       if (!isMountedRef.current || isVoiceModeActiveRef.current) return;
-      if (resolvedVoiceMode) {
-        await setVoiceMode(resolvedVoiceMode);
+      if (action === 'dictate') {
+        const range = composerRef.current?.beginDictation();
+        if (!range) throw new Error('Composer is not ready.');
+        const session = createDictation(voiceAdapter, range, sanitizeVoiceTranscript, error => {
+          showToast(describeVoiceError(error, 'Check microphone permissions and speech model setup.'), 'error', 8000);
+          endDictation();
+        });
+        dictationRef.current = session;
+        setDictationState('recording');
+        await session.start(shouldUseMoonshineVoiceBackend(sttSettingsRef.current.backend));
+        return;
       }
-      if (!isMountedRef.current || isVoiceModeActiveRef.current) return;
 
-      const activeVoiceMode = sttSettingsRef.current.voiceMode ?? resolvedVoiceMode;
+      const activeVoiceMode = sttSettingsRef.current.voiceMode ?? 'conversational';
       const currentVoiceMode = activeVoiceMode;
       const activeVoiceBackend: 'moonshine' | 'qwen' = shouldUseMoonshineVoiceBackend(sttSettingsRef.current.backend)
         ? 'moonshine'
@@ -2069,7 +1961,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       };
       const clearAmbientPreview = () => {
         resetVoiceRenderedText();
-        composerRef.current?.clearContent();
       };
       const resetAmbientState = () => {
         ambientState = 'waiting';
@@ -2451,7 +2342,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
               // tests do not finish playback before VAD is attached to the stream.
               await moonshineTranscriber.load();
               await moonshineTranscriber.start();
-              await awaitMoonshineWarmupFloor();
             })(),
             startupErrorSignal,
           ]);
@@ -2511,7 +2401,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
         qwenStreamBridgeRef.current = streamBridge;
         const sessionId = await streamBridge.ensureSession();
         await warmVoiceStreamSession(sessionId);
-        await awaitQwenWarmupFloor();
       }
       if (!isMountedRef.current || isVoiceModeActiveRef.current) {
         const streamBridge = qwenStreamBridgeRef.current;
@@ -2682,7 +2571,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
                 source: actionSource,
               });
               resetVoiceRenderedText();
-              composerRef.current?.clearContent();
               return;
             }
 
@@ -3017,7 +2905,10 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       isVoiceModeActiveRef.current = true;
       await voiceSession.start();
 
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || voiceCaptureSessionRef.current !== voiceSession) {
+        voiceSession.stop();
+        return;
+      }
       setIsVoiceModeActive(true);
       trackActiveVoiceModeStarted(activeVoiceMode);
       emitVoiceLatencyEvent('voice-mode-started', {
@@ -3037,7 +2928,8 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       console.error('[VoiceMode] Failed to start:', errorMessage, error);
       const backendLabel = shouldUseMoonshineVoiceBackend(sttSettingsRef.current.backend) ? 'Moonshine' : 'qwen_asr';
       showToast(`Could not start voice mode. Check microphone permissions and ${backendLabel} setup. ${errorMessage}`, 'error', 8000);
-      stopVoiceMode();
+      if (action === 'dictate') endDictation();
+      else stopVoiceMode();
     } finally {
       if (isMountedRef.current && !isVoiceModeStartWaitingForInstallRef.current) {
         setIsVoiceModeStarting(false);
@@ -3050,14 +2942,15 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     isVoiceModeStarting,
     interruptAssistantForBargeIn,
     loadVoiceModelRequirement,
-    normalizeVoiceText,
+
     resetMoonshineDraft,
     resetPushToTalkCaptureState,
     resetVoiceRenderedText,
     sanitizeVoiceTranscript,
     scheduleMoonshineSend,
     sendVoiceText,
-    setVoiceMode,
+    endDictation,
+    voiceAdapter,
     showToast,
     stopVoiceMode,
     syncMoonshineDraftPreview,
@@ -3153,14 +3046,39 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
 
   // Push to Talk: spacebar hold/release
   useEffect(() => {
-    if (!isVoiceModeActive) return;
-    if (sttSettingsRef.current.voiceMode !== 'push-to-talk') return;
+    if (!isVoiceModeActive || sttSettingsForUi.voiceMode !== 'push-to-talk') return;
+
+    const wrapper = wrapperRef.current;
+    const visible = () => {
+      if (!wrapper?.isConnected || document.hidden || wrapper.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+      const tab = wrapper.closest<HTMLElement>('[data-persistent-tab]');
+      return !tab || (tab.dataset.persistentVisible === 'true' && tab.style.visibility !== 'hidden');
+    };
+    const cancel = () => {
+      if (isVoiceModeActiveRef.current) stopVoiceMode();
+    };
+    const checkOwner = () => {
+      if (!visible()) cancel();
+    };
+    if (!wrapper || !visible()) { cancel(); return; }
+    // Only the most recently started visible session owns window-level Space.
+    window.dispatchEvent(new Event('composer:claim-push-to-talk'));
+    window.addEventListener('composer:claim-push-to-talk', cancel);
+    window.addEventListener('blur', cancel);
+    document.addEventListener('visibilitychange', checkOwner);
+    const observer = new MutationObserver(checkOwner);
+    for (let node: HTMLElement | null = wrapper; node; node = node.parentElement) {
+      observer.observe(node, { attributeFilter: ['data-persistent-visible', 'hidden', 'inert', 'aria-hidden', 'style'] });
+    }
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat) return;
+      if (e.code !== 'Space' || e.repeat || e.defaultPrevented || !isVoiceModeActiveRef.current) return;
+      if (!visible()) { cancel(); return; }
       // Don't intercept if user is typing in an input/textarea
       const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) return;
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return;
+      if (target.isContentEditable && !wrapperRef.current?.contains(target)) return;
+      if (target.closest?.('button') || isVoiceSendInFlightRef.current) return;
       e.preventDefault();
       armPushToTalkCapture();
       isPushToTalkHeldRef.current = true;
@@ -3168,9 +3086,8 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code !== 'Space') return;
-      const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) return;
+      if (e.code !== 'Space' || !isPushToTalkHeldRef.current) return;
+      if (!visible()) { cancel(); return; }
       e.preventDefault();
       isPushToTalkHeldRef.current = false;
       isPushToTalkAwaitingSpeechStartRef.current = false;
@@ -3198,6 +3115,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
           await bridge.waitForQueuedChunks();
           const finalTranscript = sanitizeVoiceTranscript(await finishVoiceStreamSession(sessionId));
 
+          if (qwenStreamBridgeRef.current !== bridge || !isVoiceModeActiveRef.current) return;
           qwenStreamBridgeRef.current = new QwenVoiceStreamBridge((error) => {
             console.error('[VoiceMode] Stream bridge error:', error);
             showToast('Voice transcription connection lost. Reconnecting...', 'error', 3000);
@@ -3208,7 +3126,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
           }
 
           // Start a fresh session for next push-to-talk
-          void qwenStreamBridgeRef.current!.ensureSession().catch(() => {});
+          void qwenStreamBridgeRef.current?.ensureSession().catch(() => {});
         } catch (error) {
           console.error('[VoiceMode] Push to talk send failed:', error);
           showToast('Voice transcription failed.', 'error', 5000);
@@ -3222,10 +3140,14 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     return () => {
+      observer.disconnect();
+      window.removeEventListener('composer:claim-push-to-talk', cancel);
+      window.removeEventListener('blur', cancel);
+      document.removeEventListener('visibilitychange', checkOwner);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [armPushToTalkCapture, commitMoonshineDraft, isVoiceModeActive, sanitizeVoiceTranscript, sendVoiceText, showToast]);
+  }, [sttSettingsForUi.voiceMode, stopVoiceMode, armPushToTalkCapture, commitMoonshineDraft, isVoiceModeActive, sanitizeVoiceTranscript, sendVoiceText, showToast]);
 
   const handleEditPendingInput = useCallback((pendingInputId: string) => {
     if (!agentId) {
@@ -3377,8 +3299,14 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   }, [agentId, layout]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      dictationRef.current?.dispose();
+      dictationRef.current = null;
+      qwenStreamBridgeRef.current?.abort();
+      ambientNativeBridgeRef.current?.abort();
+      if (ambientCycleTimerRef.current) clearInterval(ambientCycleTimerRef.current);
       if (!isTerminal && agentId) {
         window.dispatchEvent(new CustomEvent(VOICE_MODE_CHANGED_EVENT, {
           detail: { agentId, isActive: false },
@@ -3461,11 +3389,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       );
     }
 
-    if (!isStreaming && disabled && voiceButtonOverride) {
-      return voiceButtonOverride;
-    }
-
-    const isBusy = isVoiceModeStarting;
     const isActive = isVoiceModeActive;
 
     // When voice is active AND streaming, show stop agent button (separate from voice exit)
@@ -3476,6 +3399,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
             <button
               type="button"
               data-testid={MAIN_COMPOSER_SEND_BUTTON_ID}
+              aria-label={t('composer.stopAgent')}
               className="composer-send-button flex size-9 items-center justify-center rounded-full"
               style={{
                 background: 'var(--brand-accent, var(--oa-primary, var(--foreground)))',
@@ -3492,8 +3416,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       );
     }
 
-    // When voice is active but not streaming, keep the same control available
-    // and turn it into an exit affordance on hover/focus.
+    // Always expose Stop, including without hover.
     if (isActive) {
       const exitVoiceTitle = t('help.composer.exitVoice.title');
       const exitVoiceDescription = t('help.composer.exitVoice.description');
@@ -3528,10 +3451,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
               {isPushToTalkFinishing ? (
                 <Loader2 className="size-4 animate-spin" />
               ) : (
-                <span className="relative flex size-4 items-center justify-center">
-                  <AudioLines className="size-4 transition-[opacity,transform] duration-150 group-hover:scale-75 group-hover:opacity-0 group-focus-visible:scale-75 group-focus-visible:opacity-0" />
-                  <X className="absolute size-4 scale-75 opacity-0 transition-[opacity,transform] duration-150 group-hover:scale-100 group-hover:opacity-100 group-focus-visible:scale-100 group-focus-visible:opacity-100" />
-                </span>
+                <Square className="size-4 fill-current" />
               )}
             </button>
           </TooltipTrigger>
@@ -3539,99 +3459,6 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
             {isPushToTalkFinishing ? t('help.composer.voice.finishingTranscription') : exitVoiceTitle}
           </TooltipContent>
         </Tooltip>
-      );
-    }
-
-    // Voice mode starting or idle (no input, not streaming) — show a direct voice start button
-    const showVoiceControls = Boolean(voiceAdapter) && (isBusy || (!isStreaming && disabled));
-
-    if (showVoiceControls) {
-      const currentVoiceMode = sttSettingsForUi.voiceMode ?? 'conversational';
-      const conversationalModeLabel = t('settings.stt.voiceModeConversational');
-      const pushToTalkModeLabel = t('settings.stt.voiceModePushToTalk');
-      const ambientModeLabel = t('settings.stt.voiceModeAmbient');
-      const ambientModeDescription = t('help.composer.voice.modeAmbientDescription', {
-        trigger: getPrimaryAmbientPhrase(sttSettingsForUi.ambientTriggerPhrases, 'Interpreter'),
-        endPhrase: getPrimaryAmbientPhrase(sttSettingsForUi.ambientEndPhrases, 'make it so'),
-      });
-      const voiceModeMenuItems: HoverMenuItem[] = [
-        {
-          key: 'conversational',
-          icon: <MessageSquare className="size-4" />,
-          label: conversationalModeLabel,
-          helpTitle: conversationalModeLabel,
-          helpDescription: t('help.composer.voice.modeConversationalDescription'),
-          description: (
-            <div className="text-ui-sm leading-5 text-pretty">
-              {t('help.composer.voice.modeConversationalDescription')}
-            </div>
-          ),
-          trailing: currentVoiceMode === 'conversational' ? <Check className="size-4" /> : undefined,
-          onClick: () => {
-            void startVoiceMode('conversational');
-          },
-        },
-        {
-          key: 'push-to-talk',
-          icon: <Keyboard className="size-4" />,
-          label: pushToTalkModeLabel,
-          helpTitle: pushToTalkModeLabel,
-          helpDescription: t('help.composer.voice.modePushToTalkDescription'),
-          description: (
-            <div className="text-ui-sm leading-5 text-pretty">
-              {t('help.composer.voice.modePushToTalkDescription')}
-            </div>
-          ),
-          trailing: currentVoiceMode === 'push-to-talk' ? <Check className="size-4" /> : undefined,
-          onClick: () => {
-            void startVoiceMode('push-to-talk');
-          },
-        },
-        {
-          key: 'ambient',
-          icon: <Radio className="size-4" />,
-          label: ambientModeLabel,
-          helpTitle: ambientModeLabel,
-          helpDescription: ambientModeDescription,
-          description: (
-            <div className="text-ui-sm leading-5 text-pretty">
-              {ambientModeDescription}
-            </div>
-          ),
-          trailing: currentVoiceMode === 'ambient' ? <Check className="size-4" /> : undefined,
-          onClick: () => {
-            void startVoiceMode('ambient');
-          },
-        },
-      ];
-
-      return (
-        <ButtonWithHoverMenu
-          menuItems={voiceModeMenuItems}
-          menuHeader={t('onboarding.common.experimental')}
-          menuEnabled={!isBusy}
-          hoverDelayMs={400}
-          buttonIcon={isBusy ? <Loader2 className="size-4 animate-spin" /> : <AudioLines className="size-4" />}
-          onButtonClick={() => {
-            void startVoiceMode();
-          }}
-          disabled={isBusy}
-          testId={MAIN_COMPOSER_VOICE_BUTTON_ID}
-          helpTitle={t('help.composer.voice.title')}
-          helpDescription={t('help.composer.voice.description')}
-          buttonStyle={{
-            background: isBusy
-              ? 'var(--oa-bg-subtle, var(--hover-bg))'
-              : 'var(--brand-accent, var(--oa-primary, var(--foreground)))',
-            color: isBusy
-              ? 'var(--oa-text-faint, var(--text-muted))'
-              : 'var(--brand-accent-foreground, var(--oa-primary-foreground, var(--background)))',
-            boxShadow: isBusy
-              ? 'none'
-              : 'var(--oa-shadow-sm, 0 8px 30px rgba(0,0,0,0.08))',
-          }}
-          buttonClassName="composer-send-button flex size-9 items-center justify-center rounded-full transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-50"
-        />
       );
     }
 
@@ -3659,19 +3486,31 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       />
     );
 
-    // An agent that works continuously would otherwise never offer the
-    // replacement voice control: keep it beside the stop control while a turn
-    // runs and the composer is empty.
-    if (isStreaming && disabled && voiceButtonOverride) {
-      return (
-        <span className="inline-flex items-center gap-1.5" data-testid="composer-voice-while-working">
-          {voiceButtonOverride}
-          {sendMenu}
-        </span>
-      );
-    }
-
-    return sendMenu;
+    if (!voiceAdapter) return sendMenu;
+    const dictating = dictationState !== 'idle';
+    const dictateTitle = dictating ? t('composer.stopDictation') : t('composer.dictate');
+    const buttonClass = 'flex size-9 shrink-0 items-center justify-center rounded-full hover:bg-foreground/10 disabled:opacity-50';
+    return (
+      <span className="inline-flex items-center gap-1" data-testid="composer-voice-controls">
+        <button type="button" aria-label={dictateTitle} title={dictateTitle} aria-pressed={dictating}
+          disabled={dictationState === 'finishing' || (!dictating && isVoiceModeStarting)}
+          className={buttonClass}
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => { void (dictating ? finishDictation() : startVoiceMode('dictate')); }}>
+          {dictationState === 'finishing' ? <Loader2 className="size-4 animate-spin" />
+            : dictating ? <Square className="size-4 fill-current" /> : <Mic className="size-4" />}
+        </button>
+        {!dictating && (
+          <button type="button" aria-label={t('composer.voice')} title={t('composer.voice')}
+            data-testid={MAIN_COMPOSER_VOICE_BUTTON_ID} disabled={isVoiceModeStarting}
+            className={buttonClass + ' bg-[var(--brand-accent)] text-[var(--brand-accent-foreground)]'}
+            onClick={() => { void startVoiceMode(); }}>
+            {isVoiceModeStarting ? <Loader2 className="size-4 animate-spin" /> : <AudioLines className="size-4" />}
+          </button>
+        )}
+        {!dictating && (isStreaming || !disabled) && sendMenu}
+      </span>
+    );
   }, [
     hasQueue,
     handleQueue,
@@ -3680,10 +3519,11 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     handleStop,
     conciseStreamingActions,
     isPushToTalkFinishing,
-    isVoiceReactive,
+    dictationState,
+    finishDictation,
+    voiceAdapter,
     isVoiceWorking,
     isStreaming,
-    voiceButtonOverride,
     isTerminal,
     isVoiceModeActive,
     isVoiceModeStarting,
@@ -3766,7 +3606,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     </div>
   ) : undefined;
 
-  const voiceExitLeadingControl = isVoiceModeActive ? (
+  const voiceExitLeadingControl = isVoiceModeActive && isStreaming ? (
     <Tooltip>
       <TooltipTrigger asChild>
         <ComposerSecondaryButton
@@ -3869,7 +3709,8 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
           opacity: 0.52;
         }
 
-        /* In voice mode, hide the editor text area contents but preserve layout */
+        .oa-composer-body.voice-mode-active { min-height: 8rem; }
+        /* Voice has its own transcript. Never replace or submit the editable draft. */
         .voice-mode-active .main-composer-content,
         .voice-mode-active .oa-main-composer-preview,
         .voice-mode-active .oa-main-composer-placeholder {
@@ -3925,13 +3766,14 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       {/* Voice mode: overlay voice transcript on top of the editor content area */}
       {isVoiceModeActive && (
         <div
-          className="absolute left-0 right-0 z-10 overflow-hidden pointer-events-none"
+          className="absolute left-0 right-0 z-10 overflow-y-auto pointer-events-auto"
           style={{
             top: 0,
-            bottom: '2.75rem', // leave space for controls bar
-            paddingLeft: '0.75rem',
+            bottom: compactLayout ? 0 : '2.75rem',
+            right: compactLayout ? '4rem' : 0,
+            paddingLeft: compactLayout ? '3rem' : '0.75rem',
             paddingRight: '0.75rem',
-            paddingTop: '0.75rem',
+            paddingTop: compactLayout ? '0.5rem' : '0.75rem',
           }}
         >
           <div className="flex min-h-full flex-1 min-w-0 flex-col pointer-events-auto">
@@ -4019,7 +3861,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
         leadingControl={voiceExitLeadingControl}
         contextContent={isVoiceModeActive ? undefined : composerContextContent}
         renderSendButton={renderSendButton}
-        onQueueShortcut={isStreaming && conciseStreamingActions ? () => { void handleQueue(); } : undefined}
+        onQueueShortcut={!isVoiceModeActive && dictationState === 'idle' && isStreaming && conciseStreamingActions ? () => { void handleQueue(); } : undefined}
         settingsContent={settingsContent}
         skillsWorkspacePath={effectiveWorkspacePath ?? null}
       />

@@ -69,13 +69,11 @@ vi.mock("../../../agent/components/ComposerArea", () => ({
     onAgentSend,
     onDraftChange,
     settingsContent,
-    voiceButtonOverride,
     modelConfig,
   }: {
     onAgentSend: (text: string) => void;
     onDraftChange?: (text: string) => void;
     settingsContent?: React.ReactNode;
-    voiceButtonOverride?: React.ReactNode;
     modelConfig?: { reasoningEffort?: string };
   }) => (
     <div>
@@ -91,7 +89,6 @@ vi.mock("../../../agent/components/ComposerArea", () => ({
       >
         Change draft
       </button>
-      {voiceButtonOverride}
       {settingsContent}
     </div>
   ),
@@ -146,9 +143,12 @@ vi.mock("@/ipc", () => ({
       };
     },
   },
-  simpleLive: {
-    status: async () => ({ configured: false, source: "none" }),
-    createSession: async () => ({ answerSdp: "answer", sessionId: "session" }),
+  stt: {
+    getSettings: async () => ({ settings: (await import('../../../shared/types/stt')).DEFAULT_STT_SETTINGS }),
+    onSettingsChanged: () => () => {},
+    setSettings: async ({ settings }: { settings: object }) => ({
+      success: true, settings: { ...(await import('../../../shared/types/stt')).DEFAULT_STT_SETTINGS, ...settings },
+    }),
   },
 }));
 vi.mock("./simpleInterfaceClient", () => ({
@@ -178,9 +178,6 @@ vi.mock("../settings/ExperienceSection", () => ({
 }));
 vi.mock("../settings/ProfilesSection", () => ({
   ProfilesSectionContent: () => <div>Model management</div>,
-}));
-vi.mock("./SimpleConnectionsSettings", () => ({
-  SimpleConnectionsSettings: () => <div>Connections settings</div>,
 }));
 
 import {
@@ -464,18 +461,16 @@ describe("Simple shell", () => {
     ).not.toBeInTheDocument();
   });
 
-  test("keeps the GPT Live control icon-only and focuses model setup when no Realtime key is available", async () => {
+  test('desktop Voice settings offer three modes without requiring a Realtime key', async () => {
     const user = userEvent.setup();
-    render(<SimpleShell {...props} voiceAdapter={{} as ComposerVoiceAdapter} />);
-    const liveButton = await screen.findByRole("button", {
-      name: "Start GPT Live",
-    });
-    await waitFor(() => expect(liveButton).toBeEnabled());
-    await user.click(liveButton);
-    expect(await screen.findByLabelText('Models')).toBeInTheDocument();
-    expect(screen.getByText(/GPT Live needs an OpenAI API key with Realtime access/)).toBeInTheDocument();
-    expect(liveButton).toHaveClass('w-9');
-    expect(screen.queryByText("Live failed")).not.toBeInTheDocument();
+    render(<SimpleShell {...props} settingsOpen voiceAdapter={{} as ComposerVoiceAdapter} />);
+    const modes = (await screen.findAllByRole('radio')).filter(input => input.tagName === 'INPUT');
+    expect(modes.map(input => input.getAttribute('value'))).toEqual(['conversational', 'push-to-talk', 'ambient']);
+    await waitFor(() => expect(modes[0]).toBeChecked());
+    for (const radio of modes.slice(1)) {
+      await user.click(radio);
+      await waitFor(() => expect(radio).toBeChecked());
+    }
   });
 
   test('expands the durable conversation and reveals quiet activity detail on demand', async () => {
