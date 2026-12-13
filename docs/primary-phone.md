@@ -110,3 +110,54 @@ Open a second Advanced conversation's interface; its state
 must stay independent. Check invalidation, expiry, session revocation, origin
 and route refusal, stream closure and absence of links in persisted metadata.
 Do not use or record real links. A fixture pass is not simulator acceptance.
+
+## Disposable paired UI fixture
+
+Run only with the matching iPhone `PairedWebKit` scheme on a fresh English,
+headless iOS Simulator named `Disposable-Primary-<unique suffix>`. Build
+the test first. Disable pasteboard sharing, screenshots, attachments and
+diagnostic capture. No personal simulator, real profile, real link, General
+gateway, DNS change or Mac trust change. Check that the following names
+resolve to loopback on the simulator and ports are free on the Mac:
+
+| Workspace | Shell | Restricted preview |
+| --- | --- | --- |
+| A | shell.pair-a.localhost:55674 | preview.pair-a.localhost:55675 |
+| B | shell.pair-b.localhost:55679 | preview.pair-b.localhost:55680 |
+
+Use one temporary server leaf PEM with all four DNS SANs (no wildcard),
+its matching private key PEM, and an issuer trusted **only** inside this
+disposable simulator. Keep these outside the checkout. The fixture does not
+provision trust. From the verified Workstation root with locked dependencies,
+Node 22 and a private temporary directory, run in the foreground:
+
+```sh
+TMPDIR="$PRIVATE_TMP" node --import tsx scripts/primary-simulator.ts "$UDID" "$LEAF_PEM" "$KEY_PEM"
+```
+
+Use the exact booted simulator UUID. Wait for **Fixture ready: A delivered**.
+Run the single paired UI test once against that simulator, without clones.
+Invitations go through simulator pasteboard stdin only: A first, then B
+decoded from the actual QR PNG after A's claim. B's claim clears the input.
+Never print or retain either payload. Stop on refusal; do not retry a claim.
+
+For each workspace the initial turn runs until Edit and through the mode
+switch. The fixture checks Advanced → Simple → Advanced Primary resolution on
+one active subscription, refuses a stale write and commits the desktop return.
+Only the component that initiated Edit can acknowledge that return on the
+original stream. A reload before acknowledgement cannot satisfy the check.
+Expect both **same mounted interface** receipts, A's restored state and
+revocation, then B's restored state. Require the separate, non-skipped UI test
+to verify visible chat, interface, history and revoked-session refusal.
+
+Always stop the fixture with SIGINT or SIGTERM after the case, including on
+failure. Require exit 0 and **Primary fixture checks complete** for success.
+Premature stop, failed pasteboard delivery or the ten-minute deadline fails
+the fixture. Verify listeners closed, clear only the disposable pasteboard,
+delete the simulator and remove owned temporary state, certificates, results
+and build products. Report fixed stages and counts only.
+
+The restricted gateway, preview exchange, bridge, React hook and file state
+operations are real. The desktop settings, mode transitions and native history
+are synthetic inputs to the production resolvers, not a running desktop UI or
+model. This tests QR payload decoding, not camera capture.
