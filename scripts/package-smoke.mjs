@@ -13,7 +13,7 @@ const PNPM_BIN = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
 const DIST_DIR = path.join(ROOT, 'dist');
 const PRODUCT_NAME = 'Interpreter';
 const PACKAGE_SMOKE_SENTINEL = '[package-smoke] js_repl runtime ok';
-const PACKAGE_SMOKE_SENTRY_SENTINEL = '[package-smoke] sentry runtime ok';
+const PACKAGE_SMOKE_SENTRY_SENTINEL = '[package-smoke] oo-editors sentry shim runtime ok';
 const PACKAGE_SMOKE_PROJECT_RUNTIME_SENTINEL = '[package-smoke] bundled project runtime ok';
 const REQUIRED_LICENSE_RESOURCES = [
   'NOTICE',
@@ -191,7 +191,7 @@ process.stdout.write(${JSON.stringify(`${PACKAGE_SMOKE_SENTINEL} version=`)} + p
 function runSentryRuntimeSmoke() {
   const resourcesRoot = findBundledResourcesRoot();
   const appBinary = resolvePackagedAppBinary(resourcesRoot);
-  const appNodeModulesDir = path.join(resourcesRoot, 'app.asar', 'node_modules');
+  const appNodeModulesDir = path.join(resourcesRoot, 'app.asar', 'resources', 'oo-editors-shims', 'node_modules');
   const smokeScriptPath = path.join(resourcesRoot, '__package-smoke-sentry.mjs');
 
   writeFileSync(smokeScriptPath, `

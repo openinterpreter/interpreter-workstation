@@ -1,30 +1,10 @@
 import { Router, Request, Response } from 'express';
-import * as Sentry from '@sentry/node';
 import { clearServerJWT, setServerJWT, getServerJWT } from '../lib/jwtStore';
 import { emitServerAuthChanged } from '../lib/auth-events';
 import { getAuthTokens, setAuthTokens, clearAuthTokens } from '../configStore';
 import { DISK_SPACE_FULL_WARNING, type DiskSpaceFullWarning, isDiskSpaceFullError } from '../../shared/diskSpace';
 
 const router = Router();
-
-/**
- * Set Sentry user context from JWT access token
- */
-function setSentryUser(accessToken: string | null): void {
-  if (!accessToken) {
-    Sentry.setUser(null);
-    return;
-  }
-  try {
-    const payload = JSON.parse(Buffer.from(accessToken.split('.')[1], 'base64url').toString());
-    Sentry.setUser({
-      id: payload.sub,
-      email: payload.email,
-    });
-  } catch {
-    Sentry.setUser(null);
-  }
-}
 
 // =============================================================================
 // Auth Routes
@@ -59,7 +39,6 @@ const pendingSessions = new Map<string, PendingSession>();
 router.post('/logout', async (_req: Request, res: Response) => {
   console.log('[Auth Route] Logout requested, clearing all auth stores');
   clearServerJWT();
-  setSentryUser(null);
   await clearAuthTokens();
   emitServerAuthChanged({ authenticated: false });
   res.json({ success: true });
@@ -96,7 +75,6 @@ router.post('/update-jwt', async (req: Request, res: Response) => {
 
   // Update in-memory cache (for immediate use by server)
   setServerJWT(accessToken);
-  setSentryUser(accessToken);
 
   // Write-through to config file (only in dev/test for CI bootstrapping)
   if (process.env.NODE_ENV !== 'production') {
@@ -203,7 +181,6 @@ router.get('/transfer-session', async (req: Request, res: Response) => {
 
     // Update server cache
     setServerJWT(sessionData.access_token);
-    setSentryUser(sessionData.access_token);
 
     // Write-through to config file (only in dev/test for CI bootstrapping)
     if (process.env.NODE_ENV !== 'production') {

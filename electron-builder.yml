@@ -43,6 +43,8 @@ extraResources:
     to: js-repl-runtime/node_modules
     filter:
       - "**/*"
+      - "!**/*.map"
+      - "!**/*.d.ts"
   - from: resources/js-repl-runtime/kernel
     to: js-repl-runtime/kernel
     filter:
@@ -65,6 +67,8 @@ extraResources:
     filter:
       - "**/*"
       - "!**/*.map"
+      - "!next/dist/docs/**"
+      - "!**/@next/swc-*/README.md"
   - from: resources/codex-skills
     to: codex-skills
     filter:
@@ -146,6 +150,26 @@ files:
   - "!node_modules/lowlight/**"
   - "!node_modules/@xterm/**"
   - "!node_modules/@tailwindcss/**"
+  - "!node_modules/lightningcss*/**"
+  - "!node_modules/@oxc-parser/**"
+  - "!node_modules/pdf-lib/**"
+  - "!node_modules/styled-exceljs/**"
+  - "!node_modules/openai/**"
+  - "!node_modules/zod/**"
+  - "!node_modules/@radix-ui/**"
+  - "!node_modules/radix-ui/**"
+  - "!node_modules/@tanstack/**"
+  - "!node_modules/grammy/**"
+  - "!node_modules/pg/**"
+  - "!node_modules/pg-*/**"
+  - "!node_modules/i18next/**"
+  - "!node_modules/react-i18next/**"
+  - "!node_modules/react-markdown/**"
+  - "!node_modules/marked/**"
+  - "!node_modules/remark-*/**"
+  - "!node_modules/mdast-*/**"
+  - "!node_modules/micromark*/**"
+  - "!node_modules/redux/**"
   - "!src/**"
   - "!test/**"
   - "!tests/**"

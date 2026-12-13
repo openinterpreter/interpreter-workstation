@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import type { ErrorEvent, EventHint } from '@sentry/node';
+import type { ErrorEvent, ErrorEventHint as EventHint } from '../../shared/errorReportingTypes';
 
 import {
   buildMainProcessFatalErrorHandler,
