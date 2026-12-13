@@ -51,6 +51,14 @@ export const CLIENT_METHOD = {
   threadBackgroundTerminalsList: "thread/backgroundTerminals/list",
   skillsList: "skills/list",
   skillsConfigWrite: "skills/config/write",
+  pluginList: "plugin/list",
+  pluginInstalled: "plugin/installed",
+  pluginRead: "plugin/read",
+  pluginInstall: "plugin/install",
+  pluginUninstall: "plugin/uninstall",
+  marketplaceAdd: "marketplace/add",
+  marketplaceRemove: "marketplace/remove",
+  marketplaceUpgrade: "marketplace/upgrade",
   windowsSandboxSetupStart: "windowsSandbox/setupStart",
   turnStart: "turn/start",
   turnSteer: "turn/steer",
@@ -277,6 +285,38 @@ export type RequestMap = {
   [CLIENT_METHOD.skillsConfigWrite]: {
     params: v2.SkillsConfigWriteParams;
     result: v2.SkillsConfigWriteResponse;
+  };
+  [CLIENT_METHOD.pluginList]: {
+    params: v2.PluginListParams;
+    result: v2.PluginListResponse;
+  };
+  [CLIENT_METHOD.pluginInstalled]: {
+    params: v2.PluginInstalledParams;
+    result: v2.PluginInstalledResponse;
+  };
+  [CLIENT_METHOD.pluginRead]: {
+    params: v2.PluginReadParams;
+    result: v2.PluginReadResponse;
+  };
+  [CLIENT_METHOD.pluginInstall]: {
+    params: v2.PluginInstallParams;
+    result: v2.PluginInstallResponse;
+  };
+  [CLIENT_METHOD.pluginUninstall]: {
+    params: v2.PluginUninstallParams;
+    result: v2.PluginUninstallResponse;
+  };
+  [CLIENT_METHOD.marketplaceAdd]: {
+    params: v2.MarketplaceAddParams;
+    result: v2.MarketplaceAddResponse;
+  };
+  [CLIENT_METHOD.marketplaceRemove]: {
+    params: v2.MarketplaceRemoveParams;
+    result: v2.MarketplaceRemoveResponse;
+  };
+  [CLIENT_METHOD.marketplaceUpgrade]: {
+    params: v2.MarketplaceUpgradeParams;
+    result: v2.MarketplaceUpgradeResponse;
   };
   [CLIENT_METHOD.windowsSandboxSetupStart]: {
     params: v2.WindowsSandboxSetupStartParams;

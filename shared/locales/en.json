@@ -1847,7 +1847,7 @@
   "onboarding.plugins.pluginBadge": "Plugin",
   "onboarding.plugins.scanning": "Scanning Claude and Codex plugins...",
   "onboarding.plugins.emptyTitle": "No plugins detected on this computer",
-  "onboarding.plugins.emptyDescription": "You can add connectors and skills anytime from Settings → Plugins.",
+  "onboarding.plugins.emptyDescription": "You can install plugins anytime from the Plugins tab.",
   "onboarding.overlayPermissions.enableCardTitle": "Global Overlay",
   "onboarding.overlayPermissions.enableCardSubtitle": "Press {{shortcut}} anywhere to capture your selection and send it directly to Interpreter.",
   "onboarding.overlayPermissions.readyToVerify": "Ready to verify",

@@ -1358,6 +1358,42 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     },
   },
 
+  // ========== Plugins (Codex/OIX native plugins & marketplaces) ==========
+  plugins: {
+    list: async ([request]: [import('../../shared/types/plugin').PluginsListRequest?] = []) => {
+      const { listCodexPlugins } = await import('../handlers/plugins');
+      return { success: true, data: await listCodexPlugins(request) };
+    },
+    read: async ([request]: [import('../../shared/types/plugin').PluginReadRequest]) => {
+      const { readCodexPlugin } = await import('../handlers/plugins');
+      return { success: true, data: await readCodexPlugin(request) };
+    },
+    install: async ([request]: [import('../../shared/types/plugin').PluginInstallRequest]) => {
+      const { installCodexPlugin } = await import('../handlers/plugins');
+      return { success: true, data: await installCodexPlugin(request) };
+    },
+    uninstall: async ([request]: [import('../../shared/types/plugin').PluginUninstallRequest]) => {
+      const { uninstallCodexPlugin } = await import('../handlers/plugins');
+      return uninstallCodexPlugin(request);
+    },
+    setEnabled: async ([request]: [import('../../shared/types/plugin').PluginSetEnabledRequest]) => {
+      const { setCodexPluginEnabled } = await import('../handlers/plugins');
+      return setCodexPluginEnabled(request);
+    },
+    addMarketplace: async ([request]: [import('../../shared/types/plugin').MarketplaceAddRequest]) => {
+      const { addCodexMarketplace } = await import('../handlers/plugins');
+      return { success: true, data: await addCodexMarketplace(request) };
+    },
+    removeMarketplace: async ([request]: [import('../../shared/types/plugin').MarketplaceRemoveRequest]) => {
+      const { removeCodexMarketplace } = await import('../handlers/plugins');
+      return removeCodexMarketplace(request);
+    },
+    upgradeMarketplace: async ([request]: [import('../../shared/types/plugin').MarketplaceUpgradeRequest?] = []) => {
+      const { upgradeCodexMarketplace } = await import('../handlers/plugins');
+      return upgradeCodexMarketplace(request);
+    },
+  },
+
   // ========== Skill Settings ==========
   skillSettings: {
     getFolders: async () => {

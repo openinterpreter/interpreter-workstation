@@ -1,90 +1,139 @@
 import { describe, expect, test } from 'bun:test';
 import type { ToolServer } from '../api';
 import type { McpStoreEntry } from '../components/tools/mcpStoreData';
+import type { CodexPluginMarketplace } from '../../shared/types/plugin';
 import type { SkillOption } from '../../shared/types/skill';
-import { buildUnifiedPlugins, getPluginCapabilityLabel } from './pluginsCatalog';
+import { buildUnifiedPlugins } from './pluginsCatalog';
+
+function makeSkill(name: string, source: SkillOption['source'] = 'global'): SkillOption {
+  return {
+    id: `skill-${name}`,
+    name,
+    title: name,
+    description: `${name} skill description`,
+    filePath: `/tmp/skills/${name}/SKILL.md`,
+    dirPath: `/tmp/skills/${name}`,
+    source,
+  };
+}
 
 describe('pluginsCatalog', () => {
-  test('merges matching connector and skill into a single Skill + Connector plugin', () => {
+  test('curates sensible built-in plugins and hides internal runtime plumbing and bundled skill fragmentation', () => {
     const servers: ToolServer[] = [
-      {
-        id: 'linear',
-        name: 'Linear',
-        description: 'Linear MCP connector',
-        state: { status: 'connected' },
-        config: { transport: 'http', url: 'https://mcp.linear.app/mcp' },
-      },
-      {
-        id: 'builtin-files',
-        name: 'Files',
-        description: 'Read and edit files',
-        state: { status: 'connected' },
-      },
+      { id: 'builtin-interpreter', name: 'Interpreter CLI', description: 'Internal', state: { status: 'connected' } },
+      { id: 'builtin-ask-user', name: 'Ask User', description: 'Internal', state: { status: 'connected' } },
+      { id: 'builtin-cua-driver', name: 'Computer Use', description: 'CUA', state: { status: 'connected' } },
+      { id: 'builtin-transcribe', name: 'Transcribe', description: 'Whisper', state: { status: 'connected' } },
+      { id: 'linear', name: 'Linear', description: 'Linear MCP', state: { status: 'connected' }, config: { transport: 'http', url: 'https://mcp.linear.app/mcp' } },
     ];
 
     const skills: SkillOption[] = [
-      {
-        id: 'skill-linear',
-        name: 'linear',
-        title: 'Linear',
-        description: 'Linear workflow skill',
-        filePath: '/tmp/.agents/skills/linear/SKILL.md',
-        dirPath: '/tmp/.agents/skills/linear',
-        source: 'project',
-      },
-      {
-        id: 'skill-pdf',
-        name: 'pdf-review',
-        title: 'PDF Review',
-        description: 'Review PDF contracts',
-        filePath: '/tmp/.agents/skills/pdf-review/SKILL.md',
-        dirPath: '/tmp/.agents/skills/pdf-review',
-        source: 'global',
-      },
+      makeSkill('pdf'),
+      makeSkill('doc'),
+      makeSkill('spreadsheets'),
+      makeSkill('slides'),
+      makeSkill('browser-control'),
+      makeSkill('playwright'),
+      makeSkill('computer-use'),
+      makeSkill('screenshot'),
+      makeSkill('transcribe'),
+      makeSkill('media-creation'),
+      makeSkill('settings'),
+      makeSkill('skill-creator'),
+      makeSkill('team-standup', 'project'),
     ];
 
     const storeEntries: McpStoreEntry[] = [
+      { id: 'linear', name: 'Linear', description: 'Issues', url: 'https://mcp.linear.app/mcp', domain: 'linear.app', transport: 'http', category: 'productivity' },
+      { id: 'atlassian', name: 'Atlassian', description: 'Jira', url: 'https://mcp.atlassian.com/v1/mcp', domain: 'atlassian.com', transport: 'http', category: 'productivity' },
+    ];
+
+    const codexMarketplaces: CodexPluginMarketplace[] = [
       {
-        id: 'linear',
-        name: 'Linear',
-        description: 'Issues & projects',
-        url: 'https://mcp.linear.app/mcp',
-        domain: 'linear.app',
-        transport: 'http',
-        category: 'productivity',
-      },
-      {
-        id: 'notion',
-        name: 'Notion',
-        description: 'Pages & databases',
-        url: 'https://mcp.notion.com/mcp',
-        domain: 'notion.com',
-        transport: 'http',
-        category: 'productivity',
+        name: 'openai-curated-remote',
+        path: null,
+        displayName: 'OpenAI Marketplace',
+        isRemote: true,
+        totalPluginCount: 1,
+        plugins: [
+          {
+            id: 'app-atlassian@openai-curated-remote',
+            remotePluginId: 'plugin_atlassian',
+            version: '2.0.0',
+            localVersion: null,
+            name: 'atlassian',
+            marketplaceName: 'openai-curated-remote',
+            marketplacePath: null,
+            source: { type: 'remote' },
+            installed: false,
+            installedAt: null,
+            enabled: false,
+            installPolicy: 'AVAILABLE',
+            authPolicy: 'ON_INSTALL',
+            availability: 'AVAILABLE',
+            eligiblePlanTypes: null,
+            interface: {
+              displayName: 'Atlassian',
+              shortDescription: 'Jira, Confluence, Loom & more',
+              longDescription: null,
+              developerName: 'Atlassian Pty Ltd',
+              category: 'Productivity',
+              capabilities: [],
+              websiteUrl: 'https://www.atlassian.com',
+              privacyPolicyUrl: null,
+              termsOfServiceUrl: null,
+              defaultPrompt: null,
+              brandColor: null,
+              composerIcon: null,
+              composerIconUrl: null,
+              logo: null,
+              logoDark: null,
+              logoUrl: 'https://example.com/atlassian-light.png',
+              logoUrlDark: 'https://example.com/atlassian-dark.png',
+              screenshots: [],
+              screenshotUrls: [],
+            },
+            keywords: ['jira'],
+            featured: true,
+          },
+        ],
       },
     ];
 
-    const plugins = buildUnifiedPlugins({ servers, storeEntries, skills });
-    const linear = plugins.find((p) => p.slug === 'linear');
-    const pdf = plugins.find((p) => p.slug === 'pdf-review');
-    const notion = plugins.find((p) => p.slug === 'notion');
-    const files = plugins.find((p) => p.slug === 'files');
+    const plugins = buildUnifiedPlugins({
+      servers,
+      storeEntries,
+      skills,
+      codexMarketplaces,
+    });
 
-    expect(linear).toBeDefined();
-    expect(linear?.capabilities).toEqual(['connector', 'skill']);
-    expect(getPluginCapabilityLabel(linear!.capabilities)).toBe('Skill + Connector');
-    expect(linear?.installed).toBe(true);
+    const ids = plugins.map((p) => p.id);
+    // Built-in core capabilities grouped cleanly
+    expect(ids).toContain('builtin:office-documents');
+    expect(ids).toContain('builtin:browser-control');
+    expect(ids).toContain('builtin:computer-use');
+    expect(ids).toContain('builtin:audio-transcription');
+    expect(ids).toContain('builtin:media-studio');
 
-    expect(pdf?.capabilities).toEqual(['skill']);
-    expect(getPluginCapabilityLabel(pdf!.capabilities)).toBe('Skill');
-    expect(pdf?.source).toBe('personal');
+    // Internal plumbing never leaked
+    expect(plugins.some((p) => p.name === 'Interpreter CLI' || p.name === 'Ask User')).toBe(false);
+    expect(plugins.some((p) => p.slug === 'settings' || p.slug === 'skill-creator')).toBe(false);
+    // Bundled office skills grouped inside Office Documents, not separate cards
+    expect(plugins.some((p) => p.id === 'skill:skill-pdf' || p.id === 'skill:skill-doc')).toBe(false);
+    const office = plugins.find((p) => p.id === 'builtin:office-documents');
+    expect(office?.skills.map((s) => s.name)).toEqual(['doc', 'spreadsheets', 'slides', 'pdf']);
+    expect(office?.iconKey).toBe('office-documents');
 
-    expect(notion?.capabilities).toEqual(['connector']);
-    expect(notion?.installed).toBe(false);
-    expect(notion?.source).toBe('catalog');
+    // User workspace custom skill preserved cleanly
+    expect(plugins.some((p) => p.slug === 'team-standup' && p.source === 'workspace')).toBe(true);
 
-    expect(files?.source).toBe('builtin');
-    // Installed Skill + Connector sorts first among installed items
-    expect(plugins[0].slug).toBe('linear');
+    // Atlassian deduplicated in favor of Codex marketplace plugin with rich logoUrlDark
+    const atlassians = plugins.filter((p) => p.slug === 'atlassian');
+    expect(atlassians).toHaveLength(1);
+    expect(atlassians[0].logoUrlDark).toBe('https://example.com/atlassian-dark.png');
+    expect(atlassians[0].codexPlugin?.id).toBe('app-atlassian@openai-curated-remote');
+
+    // Every plugin has a defined iconKey
+    expect(plugins.every((p) => Boolean(p.iconKey))).toBe(true);
   });
 });

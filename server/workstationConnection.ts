@@ -194,7 +194,7 @@ const READ_ONLY_IPC_OPERATIONS = new Set([
   'nativeTools.getSandboxMode', 'nativeTools.getReadAccessMode',
   'nativeTools.getMacosTempAccess', 'nativeTools.getMacosScreenshotAccess',
   'nativeTools.getCuaAccessPolicy', 'nativeTools.getApprovalAutoApproveForTests',
-  'skills.list', 'skillSettings.getFolders', 'skillSettings.getAllowModelSkillEditing',
+  'skills.list', 'plugins.list', 'plugins.read', 'skillSettings.getFolders', 'skillSettings.getAllowModelSkillEditing',
   'skillSettings.getGlobalFolder',
 ]);
 
