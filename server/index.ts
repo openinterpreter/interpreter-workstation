@@ -195,7 +195,12 @@ if (process.env.INTERPRETER_SUPERVISOR_VERIFY_URL &&
       targetComputer,
       ...(SUPERVISOR_SIGNER ?? {}),
     }),
-    readGoal: (id) => readStableSupervisorGoal(getCodexService(), id),
+    readGoal: (id, report) => {
+      const reader = getCodexService();
+      return readStableSupervisorGoal(reader, id, 3_000, {
+        sameOwner: reader.captureSupervisorObservation(), report,
+      });
+    },
     resumeGoal: async (id, expected) => {
       const { revision, continuation } = await getCodexService().resumeThreadGoalWithRevision(id, expected);
       return { revision, continuation };

@@ -2499,6 +2499,13 @@ export class CodexAppServerClient {
     return this.rpcRequest(CLIENT_METHOD.threadGoalGet, params);
   }
 
+  /** Pin the complete supervisor observation, not just each individual RPC. */
+  captureSupervisorObservation() {
+    const generation = this.disconnectSequence;
+    const connected = this.initialized;
+    return () => connected && this.initialized && this.disconnectSequence === generation;
+  }
+
   /** Owner inspection is read-only and must not launch or reconnect a native runtime. */
   async threadGoalRevisionGet(params: v2.ThreadGoalGetParams): Promise<v2.ThreadGoalGetResponse> {
     if (!this.initialized) throw new Error('Native Goal revision read is unavailable.');

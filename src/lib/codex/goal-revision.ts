@@ -20,6 +20,27 @@ const GOAL_STATUSES: readonly string[] = [
 ];
 const GOAL_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
+/** Content-free local failure boundary. Never derive a stage from a thrown value. */
+export const goalReadStages = [
+  'revision_rpc', 'revision_deadline', 'revision_missing', 'revision_invalid',
+  'document_rpc', 'document_deadline', 'document_invalid', 'snapshot_check', 'projection',
+] as const;
+export type GoalReadStage = typeof goalReadStages[number];
+export type ReportGoalRead = (stage: GoalReadStage) => void;
+
+/** Omission on a complete, same-thread JSON Goal is distinct from an
+ * absent Goal, explicit null, wrong owner, or malformed response. */
+export function omittedGoalRevision(result: Partial<v2.ThreadGoalGetResponse>, threadId: string): boolean {
+  if (!result || typeof result !== 'object' || Array.isArray(result) || 'revision' in result) return false;
+  const goal = result.goal;
+  return !!goal && typeof goal === 'object' && !Array.isArray(goal) &&
+    goal.threadId === threadId && GOAL_STATUSES.includes(goal.status) &&
+    typeof goal.objective === 'string' && !!goal.objective.trim() &&
+    (goal.tokenBudget === null || (Number.isSafeInteger(goal.tokenBudget) && goal.tokenBudget > 0)) &&
+    [goal.tokensUsed, goal.timeUsedSeconds, goal.createdAt, goal.updatedAt]
+      .every(value => Number.isSafeInteger(value) && value >= 0);
+}
+
 function validRevision(value: Partial<ThreadGoalRevision>): value is ThreadGoalRevision {
   return typeof value.goalId === 'string' && GOAL_ID.test(value.goalId) &&
     typeof value.status === 'string' && GOAL_STATUSES.includes(value.status) &&

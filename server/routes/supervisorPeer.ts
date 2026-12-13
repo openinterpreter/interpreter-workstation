@@ -1,7 +1,7 @@
 import { Router, type Request } from 'express';
 import { createHash } from 'node:crypto';
 import { GoalRevisionConflictError, goalCasExpectedParams, verifyThreadGoalRevision,
-  type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
+  goalReadStages, type GoalReadStage, type ReportGoalRead, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import type { v2 } from '../handlers/codex-generated-types/index';
 import { type NativeTerminalStatusRequest, validateNativeTerminalRequest,
   boundNativeTerminalStatus, type NativeTerminalStatusResponse } from '../../src/lib/codex/native-terminal-status';
@@ -32,7 +32,7 @@ type GoalState = { goal: v2.ThreadGoal | null; revision: ThreadGoalRevision | nu
 export function createSupervisorPeerRouter(options: Readonly<{
   targetComputer: string;
   verify: (request: Request) => Promise<VerifiedSupervisorGrant | null>;
-  readGoal: (threadId: string) => Promise<GoalState>;
+  readGoal: (threadId: string, report?: ReportGoalRead) => Promise<GoalState>;
   createGoal?: (threadId: string, input: SupervisorGoalCreateInput) =>
     ReturnType<typeof createSupervisorGoal>;
   resumeGoal: (threadId: string, expected: ThreadGoalRevision) =>
@@ -84,10 +84,17 @@ export function createSupervisorPeerRouter(options: Readonly<{
   });
   router.get('/threads/:threadId/goal', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    let failure: GoalReadStage | undefined;
     try {
       const scope = await authorize(req, 'goal:read');
       if (scope !== 'allowed') return void res.status(403).json(denied(scope));
-      const state = await options.readGoal(req.params.threadId);
+      // Express also dispatches HEAD to this handler. Only the explicitly
+      // authorized GET receives a request-local failure channel.
+      const report: ReportGoalRead | undefined = req.method === 'GET' ? stage => {
+        if (goalReadStages.includes(stage)) failure ??= stage;
+      } : undefined;
+      const state = await options.readGoal(req.params.threadId, report);
+      if (report) failure = 'projection';
       if (!state || (state.goal === null) !== (state.revision === null)) throw new Error('unavailable');
       verifyThreadGoalRevision(state.goal, state.revision, req.params.threadId);
       // An objective change advances the mission revision without a document,
@@ -101,7 +108,10 @@ export function createSupervisorPeerRouter(options: Readonly<{
       // Never return a partially observed mission or a revision from a different Goal.
       if (state.goal && JSON.stringify(state.goal).length > 256 * 1024) throw new Error('too large');
       return void res.json({ available: true, ...state });
-    } catch { return void res.status(503).json(denied('read_unavailable')); }
+    } catch {
+      if (failure) res.setHeader('x-blue-goal-read-stage', failure);
+      return void res.status(503).json(denied('read_unavailable'));
+    }
   });
   router.post('/threads/:threadId/goal/create', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
