@@ -52,7 +52,7 @@ export const phonePage = head(`
 </button>
 <button id="dictationStop" type="button" aria-label="Stop dictation" hidden>Stop</button>
 <button id="dictationCancel" type="button" aria-label="Cancel dictation" hidden>Cancel</button>
-<button id="send" disabled>Send</button></form></main>
+<button id="send" type="button" disabled>Send</button></form></main>
 <script src="/primary/app.js"></script></body></html>`;
 
 export const phoneScript = `(() => {
@@ -79,8 +79,8 @@ export const phoneScript = `(() => {
     } catch {}
     status.textContent = 'Disconnect not confirmed. Revoke in desktop Settings.';
   };
-  // Enter activates the default submit button too. Never send on an
-  // unsolicited form submission, script click or recognition callback.
+  // No default submit button: composer Return must never activate Send.
+  // Suppress implicit submission without interfering with IME confirmation.
   $('form').onsubmit = e => e.preventDefault();
   send.onclick = async e => {
     e.preventDefault();

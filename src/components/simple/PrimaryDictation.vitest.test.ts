@@ -48,6 +48,8 @@ test('authenticated shell only: no capability by default, no microphone API or p
   expect(phoneScript).not.toMatch(/getUserMedia|SpeechRecognition|messageHandlers|localStorage|sessionStorage|indexedDB|console\./);
   expect(p.mic.hidden).toBe(true);
   expect(p.mic.type).toBe('button');
+  expect(p.send.type).toBe('button');
+  expect(p.submit()).toBe(false);
   expect(p.mic.getAttribute('aria-label')).toBe('Dictate message');
   p.live();
   expect(p.mic.hidden).toBe(true);

@@ -68,7 +68,11 @@ in page JavaScript, the preview, pairing page or General.
 - Test with synthetic input only. Verify permission refusal, Stop → editable
   final, Cancel → original selection, typing during a partial, late callbacks
   after switching or revocation, and a new attempt. No automatic send, logging
-  or storage. Only explicit Send transmits the reviewed message. A page test
+  or storage. Return in the composer never sends, including after IME input.
+  Tap Send or activate the focused Send button to transmit the reviewed text.
+  Run `node --import tsx --test scripts/fixtures/primarySend.browser.ts` with
+  Chrome installed for the isolated Return and explicit activation matrix.
+  A page test
   does not establish native isolation, consent, speech availability or audio
   lifecycle behavior.
 
