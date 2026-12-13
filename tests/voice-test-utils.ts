@@ -13,7 +13,6 @@ import {
   waitForResponseWithErrorCheck,
 } from './helpers';
 import type { TtsModelId } from '../shared/types/tts';
-import { DEFAULT_INTERPRETER_OVERLAY_SETTINGS } from '../apps/interpreter-overlay/shared/settings';
 
 export const TEST_QWEN_INSTALL_ROOT = path.join(os.tmpdir(), 'workstation-test-qwen-install');
 export const TEST_MOONSHINE_INSTALL_ROOT = path.join(os.tmpdir(), 'workstation-test-moonshine-install');
@@ -228,18 +227,45 @@ export async function configureConversationalVoice(page: Page, backend = getPref
   }, { backend });
 }
 
-export async function configureOverlayVoiceForTest(page: Page): Promise<void> {
-  await page.evaluate(async ({ settings }) => {
-    const response = await window.electron.overlaySettings.set({
-      ...settings,
-      enabled: true,
-      permissionSetupPending: false,
-      advancedVoiceEnabled: true,
-    });
-    if (!response.success) {
-      throw new Error('Failed to enable overlay voice settings for test');
+// Never route composer checks through a live overlay, microphone or provider.
+export function useComposerAudioFixture(transcript: string): () => void {
+  const previous = snapshotEnv(['TEST_FAKE_AUDIO_FILE', 'TEST_FAKE_ASR_TEXT']);
+  applyEnv({
+    TEST_FAKE_AUDIO_FILE: path.resolve('tests/fixtures/audio/voice-mode-send.wav'),
+    TEST_FAKE_ASR_TEXT: transcript,
+  });
+  return () => {
+    applyEnv(previous);
+  };
+}
+
+export async function prepareVoiceComposer(page: Page, mode: 'ambient' | 'conversational' | 'push-to-talk') {
+  await ensureAgentComposerReady(page);
+  await ensureQwenVoiceAssets(page);
+  if (mode === 'ambient') await configureAmbientVoice(page, 'qwen');
+  else await configureConversationalQwenVoice(page);
+  await page.evaluate(async selected => {
+    if (selected === 'push-to-talk') {
+      const result = await window.electron.stt.setSettings({ settings: { voiceMode: selected } });
+      if (!result.success) throw new Error(result.error);
     }
-  }, { settings: DEFAULT_INTERPRETER_OVERLAY_SETTINGS });
+    const sent: string[] = [];
+    Object.assign(window, { composerVoiceSends: sent });
+    window.addEventListener('agent-runtime:send', event => {
+      event.stopImmediatePropagation();
+      sent.push((event as CustomEvent).detail.text);
+    }, true);
+  }, mode);
+  const composer = page.locator(sel('mainComposerInput')).first();
+  await composer.click();
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+  await page.keyboard.press('Backspace');
+  return {
+    composer,
+    sent: () => page.evaluate(() => (window as Window & { composerVoiceSends?: string[] }).composerVoiceSends),
+    voice: page.locator(sel('mainComposerVoiceButton')).first(),
+    exit: page.getByRole('button', { name: 'Exit voice mode' }).first(),
+  };
 }
 
 export async function configureAmbientVoice(page: Page, backend = getPreferredTestVoiceBackend()): Promise<void> {

@@ -9,13 +9,9 @@ import {
 } from "react";
 import {
   ArrowLeft,
-  AudioLines,
   Check,
   ChevronRight,
-  CircleAlert,
-  Loader2,
   Settings2,
-  X,
 } from "lucide-react";
 import { animate, motion, useDragControls, useMotionValue } from "motion/react";
 import { AgentThread } from "../../../agent/components/AgentThread";
@@ -38,9 +34,8 @@ import {
   simpleComposerState,
   windowIpc,
 } from "@/ipc";
-import { useSimpleLive } from "./useSimpleLive";
 import { useSimpleStoredProfile } from "./useSimpleStoredProfile";
-import { SimpleConnectionsSettings } from "./SimpleConnectionsSettings";
+import { VoiceModePicker } from "../settings/VoiceModePicker";
 import { SimpleThemeSettings } from "./SimpleThemeSettings";
 import { SimpleFeedbackSettings } from "./SimpleFeedbackSettings";
 import { SimpleWhatsNew } from "./SimpleWhatsNew";
@@ -143,7 +138,6 @@ export function SimpleShell({
     Exclude<SimpleSurfaceMode, "compact">
   >(settingsOpen ? "settings" : "conversation");
   const [settingsView, setSettingsView] = useState<SimpleSettingsView>("main");
-  const [voiceSetupRequired, setVoiceSetupRequired] = useState(false);
   const [threadId, setThreadId] = useState<string | null>(initialThreadId);
   const [approvalCount, setApprovalCount] = useState(0);
   const [whatsNewVisible, setWhatsNewVisible] = useState(false);
@@ -197,13 +191,6 @@ export function SimpleShell({
   const dragY = useMotionValue(0);
   const callerToken = useMemo(() => createAgentCallerToken(), []);
   const readOnly = isWorkstationReadOnly();
-  const handleLiveDelegate = useCallback(
-    (text: string) => {
-      sendSimpleMessage(text, workspacePath, "GPT Live");
-    },
-    [workspacePath],
-  );
-  const live = useSimpleLive({ onDelegate: handleLiveDelegate, enabled: Boolean(voiceAdapter) });
 
   useEffect(() => {
     setThreadId(initialThreadId);
@@ -584,41 +571,6 @@ export function SimpleShell({
         initialDraft={initialDraft}
         onDraftChange={persistComposerDraft}
         conciseStreamingActions={true}
-        voiceButtonOverride={voiceAdapter ? (
-          <button
-            type="button"
-            aria-label={
-              live.state === "active" || live.state === "connecting"
-                ? "Stop GPT Live"
-                : live.state === "error"
-                  ? "Retry GPT Live"
-                  : "Start GPT Live"
-            }
-            aria-pressed={live.state === "active"}
-            title={live.error ?? undefined}
-            onClick={() => {
-              if (live.state === "active" || live.state === "connecting") { live.stop(); return; }
-              if (live.configured === false) {
-                setVoiceSetupRequired(true);
-                openSettings();
-                setSettingsView("models");
-                return;
-              }
-              void live.start();
-            }}
-            className="simple-live-button flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--brand-accent)] text-[var(--brand-accent-foreground)] transition-[scale,filter] duration-150 hover:brightness-110 active:scale-[0.95]"
-          >
-            {live.state === "connecting" ? (
-              <Loader2 className="size-[18px] animate-spin" />
-            ) : live.state === "active" ? (
-              <X className="size-[18px]" />
-            ) : live.state === "error" ? (
-              <CircleAlert className="size-[18px]" />
-            ) : (
-              <AudioLines className="size-[18px]" />
-            )}
-          </button>
-        ) : undefined}
         settingsContent={<></>}
         onAgentSend={(text, options) => {
           window.dispatchEvent(
@@ -692,7 +644,6 @@ export function SimpleShell({
                 aria-label="Primary conversation"
                 data-simple-conversation="true"
                 data-surface-mode={surfaceMode}
-                data-live-state={live.state}
                 drag
                 dragListener={false}
                 dragControls={dragControls}
@@ -702,7 +653,6 @@ export function SimpleShell({
                 style={{
                   x: dragX,
                   y: dragY,
-                  ["--simple-live-position" as string]: `${20 + live.level * 25}%`,
                   ["--simple-surface-fill" as string]:
                     "var(--oa-pill-surface, color-mix(in srgb, var(--oa-composer-surface, var(--background)) 82%, transparent))",
                 }}
@@ -735,21 +685,6 @@ export function SimpleShell({
                 backdrop-filter: blur(28px) saturate(1.18);
                 -webkit-backdrop-filter: blur(28px) saturate(1.18);
               }
-              @keyframes simple-live-grain {
-                0%, 100% { background-position: 0% 50%; }
-                50% { background-position: 100% 50%; }
-              }
-              [data-simple-conversation][data-live-state="active"] .simple-composer-capsule {
-                background:
-                  radial-gradient(circle at var(--simple-live-position) 35%, color-mix(in srgb, var(--oa-primary) 32%, transparent), transparent 36%),
-                  radial-gradient(circle at 78% 70%, rgba(255, 255, 255, 0.14), transparent 40%),
-                  color-mix(in srgb, var(--oa-composer-surface, var(--background)) 70%, transparent);
-                background-size: 125% 125%;
-                animation: simple-live-grain 2.8s ease-in-out infinite;
-              }
-              [data-simple-conversation][data-live-state="active"] .oa-main-composer-preview {
-                background: transparent !important;
-              }
               [data-simple-conversation] .oa-composer-body {
                 display: block !important;
                 min-height: 46px;
@@ -775,10 +710,8 @@ export function SimpleShell({
                 display: flex;
                 align-items: center;
               }
-              [data-simple-conversation][data-surface-mode="compact"][data-live-state="connecting"] .oa-composer-body > div:first-child,
-              [data-simple-conversation][data-surface-mode="compact"][data-live-state="active"] .oa-composer-body > div:first-child,
-              [data-simple-conversation][data-surface-mode="compact"][data-live-state="error"] .oa-composer-body > div:first-child {
-                padding-right: 16.5rem !important;
+              [data-simple-conversation] .oa-composer-body:has([data-testid="composer-voice-controls"]) > div:first-child {
+                padding-right: 8.5rem !important;
               }
               [data-simple-conversation] .oa-composer-body > div:first-child > div > div {
                 min-height: 1.5rem !important;
@@ -1004,9 +937,6 @@ export function SimpleShell({
                           onMessageCountChange={(_id, count) =>
                             setMessageCount(count)
                           }
-                          onLatestAssistantMessage={(text) => {
-                            live.sendResult(text);
-                          }}
                         />
                       </div>
                     </motion.div>
@@ -1202,17 +1132,9 @@ export function SimpleShell({
                       />
                       {getHostCapabilities().onboardingSteps.whatsapp &&
                         <SimpleChannelsSettings threadId={threadId} />}
-                      <div className="mt-7 border-t border-foreground/[0.08] pt-5">
-                        <SimpleConnectionsSettings />
-                        {live.error && (
-                          <p
-                            role="alert"
-                            className="mt-2 text-ui-sm text-destructive"
-                          >
-                            {live.error}
-                          </p>
-                        )}
-                      </div>
+                      {voiceAdapter && <div className="mt-7 border-t border-foreground/[0.08] pt-5">
+                        <VoiceModePicker />
+                      </div>}
                     </motion.div>
                   )}
 
@@ -1243,9 +1165,6 @@ export function SimpleShell({
                           Models
                         </h1>
                       </div>
-                      {voiceSetupRequired && <div role="status" className="mb-4 rounded-xl border border-foreground/[0.12] p-3 text-ui-sm leading-5 text-foreground">
-                        GPT Live needs an OpenAI API key with Realtime access. Add an API-key model below, then return to the microphone button. ChatGPT sign-in may support text responses but does not establish Realtime access.
-                      </div>}
                       <ProfilesSectionContent
                         selectedProfileId={selectedProfileId}
                         onProfileUpdate={() => {

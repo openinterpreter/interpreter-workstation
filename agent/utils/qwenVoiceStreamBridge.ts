@@ -83,7 +83,7 @@ export class QwenVoiceStreamBridge {
         const now = Date.now();
         if (now - this._lastLogAt > 2000 || (transcript && transcript !== this.latestTranscript)) {
           this._lastLogAt = now;
-          console.log(`[VoiceBridge] chunk#${chunkNum} ${elapsed}ms speech=${isSpeech} queued=${chunkNum - this._chunksCompleted} transcript="${transcript.slice(-50)}"`);
+          console.log(`[VoiceBridge] chunk#${chunkNum} ${elapsed}ms speech=${isSpeech} queued=${chunkNum - this._chunksCompleted} chars=${transcript.length}`);
         }
 
         if (!transcript && !isSpeech) return;
@@ -101,7 +101,7 @@ export class QwenVoiceStreamBridge {
         const silenceTimeoutMs = getAdaptiveVoiceSilenceTimeoutMs(currentTranscript);
         emitVoiceLatencyEvent('transcript-updated', {
           backend: 'qwen',
-          transcript: currentTranscript,
+          transcriptLength: currentTranscript.length,
           silenceTimeoutMs,
           isSpeech,
         });
