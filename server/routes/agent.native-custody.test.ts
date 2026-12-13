@@ -607,6 +607,12 @@ describe('native custody diagnostic authentication', () => {
       });
       expect(second?.requestId).not.toBe(first?.requestId);
       expect(await reopened.lookup(id, clientUserMessageId)).toEqual(first);
+      // Verify the platform's append path too: preflight never started a turn.
+      await reopened.advance(first!, 'terminal_no_turn', null);
+      expect(await new NativeSubmissionJournal(root).lookup(id, clientUserMessageId)).toMatchObject({
+        requestId: first!.requestId, phase: 'terminal_no_turn', turnId: null,
+      });
+      expect((await submit(id)).status).toBe(409);
       nativeSubmissionJournal.begin = async () => { throw new Error('fresh thread must not reserve'); };
       expect((await submit(null)).status).toBe(200);
     } finally {

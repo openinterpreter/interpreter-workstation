@@ -50,6 +50,61 @@ describe('forward native submission journal', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+  test('Windows exclusive receipt survives a directory flush refusal only with exact readback', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'native-win-claim-'));
+    const directory = path.join(root, 'native-submission-receipts');
+    const make = () => Object.defineProperty(new NativeSubmissionJournal(root), 'windows', { value: true });
+    let fault = 'unsupported', creates = 0;
+    const actualOpen = fs.open;
+    const open = spyOn(fs, 'open').mockImplementation(async (filename, flags, mode) => {
+      if (filename === directory) {
+        return {
+          sync: async () => {
+            throw Object.assign(new Error('directory flush'), {
+              code: fault === 'io' ? 'EIO' : 'EPERM', syscall: 'fsync',
+            });
+          },
+          close: async () => {},
+        } as unknown as fs.FileHandle;
+      }
+      if (typeof flags !== 'string') throw Object.assign(new Error('numeric flags'), { code: 'ENOENT' });
+      if (flags === 'wx') creates++;
+      const handle = await actualOpen(filename, flags, mode);
+      if (flags === 'r' && fault === 'mismatch') {
+        Object.defineProperty(handle, 'readFile', { value: async () => Buffer.from('other') });
+      }
+      if (flags === 'wx' && fault === 'file') {
+        Object.defineProperty(handle, 'sync', { value: async () => {
+          throw Object.assign(new Error('file flush'), { code: 'EPERM', syscall: 'fsync' });
+        } });
+      }
+      return handle;
+    });
+    try {
+      const results = await Promise.all([make().begin(thread, 'race'), make().begin(thread, 'race')]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const winner = results[0] ?? results[1]!;
+      expect(await make().lookup(thread, 'race')).toEqual(winner);
+      await make().advance(winner, 'turn_started', 'turn1');
+      expect((await make().lookup(thread, 'race'))?.turnId).toBe('turn1');
+      const [winnerName] = await readdir(directory);
+      for (const [failure, stage] of [
+        ['io', 'directory_sync'], ['file', 'receipt_sync'], ['mismatch', 'receipt_verify'],
+      ]) {
+        fault = failure;
+        await expect(make().begin(thread, fault)).rejects.toMatchObject({ stage });
+        expect(await make().begin(thread, fault)).toBeNull();
+      }
+      expect(creates).toBe(8);
+      fault = 'unsupported';
+      await fs.link(path.join(directory, winnerName), path.join(root, 'other-link'));
+      await expect(make().lookup(thread, 'race')).rejects.toThrow('Invalid submission receipt');
+      await expect(make().advance(winner, 'terminal_failure', 'turn1')).rejects.toThrow('Invalid submission receipt');
+    } finally {
+      open.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   test('records before acknowledgement, survives restart, rejects concurrent and restarted duplicates', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'native-receipt-'));
     try {
