@@ -50,6 +50,8 @@ const MAX_UPGRADE_RESPONSE_HEAD_BYTES = 64 * 1024;
  */
 export type SimplePreviewAccess = {
   signingKey: string;
+  /** Restricted viewers must prove the exact resolved project on every request. */
+  allowProject?: (subject: string, cookieScope: string) => Promise<boolean>;
   isSubjectActive?: (subject: string) => boolean | Promise<boolean>;
   now?: () => number;
 };
@@ -139,7 +141,7 @@ function cookieValue(request: http.IncomingMessage, name: string): string | null
 
 type PreviewAuthorization =
   | { allowed: false }
-  | { allowed: true; strippedUrl: string | null; cookie: string | null };
+  | { allowed: true; subject: string; strippedUrl: string | null; cookie: string | null };
 
 /**
  * Accepts a valid ticket (issuing a cookie) or a valid cookie. `strippedUrl`
@@ -160,14 +162,14 @@ async function authorizePreviewRequest(
     if (verified && consumeTicket(verified.nonce, verified.expiresAt, verified.nowSeconds)) {
       const now = access.now?.() ?? Date.now();
       return {
-        allowed: true,
+        allowed: true, subject: verified.subject,
         strippedUrl,
         cookie: createToken('p1', verified.subject, SIMPLE_PREVIEW_COOKIE_SECONDS, access.signingKey, now),
       };
     }
   }
   const verified = await verifyToken('p1', cookieValue(request, SIMPLE_PREVIEW_COOKIE), access);
-  return verified ? { allowed: true, strippedUrl, cookie: null } : { allowed: false };
+  return verified ? { allowed: true, subject: verified.subject, strippedUrl, cookie: null } : { allowed: false };
 }
 
 function previewCookieHeader(value: string): string {
@@ -336,7 +338,20 @@ async function forwardRequest(
   frameAncestor: string | null,
   publicOrigin: string | null,
 ): Promise<void> {
+  let subject: string | undefined;
   if (access) {
+    // The restricted frame only needs the root and static production assets.
+    // Never pass arbitrary app routes or Next control endpoints to the runner.
+    const rawPath = request.url?.split('?')[0] ?? '';
+    const asset = /^\/(?:_next\/static|assets)\/[a-zA-Z0-9_.\/-]+$/.test(rawPath) &&
+      !rawPath.split('/').some(segment => segment === '..' || segment === '.');
+    if (access.allowProject && (request.method !== 'GET' && request.method !== 'HEAD' ||
+        (rawPath !== '/' && !asset) || request.headers['sec-fetch-dest'] === 'document' ||
+        request.headers['sec-fetch-dest'] === 'serviceworker')) {
+      request.resume();
+      respondUnauthorized(response);
+      return;
+    }
     if (publicOrigin && exactOriginRequired(request, publicOrigin)) {
       request.resume();
       response.writeHead(403, { 'Cache-Control': 'no-store', 'Content-Length': '0' });
@@ -349,6 +364,7 @@ async function forwardRequest(
       respondUnauthorized(response);
       return;
     }
+    subject = authorization.subject;
     if (authorization.strippedUrl !== null) {
       request.resume();
       response.writeHead(302, {
@@ -369,6 +385,11 @@ async function forwardRequest(
     return;
   }
   const { port, cookieScope } = target;
+  if (access?.allowProject && (!subject || !await access.allowProject(subject, cookieScope))) {
+    request.resume();
+    respondUnauthorized(response);
+    return;
+  }
   const upstreamHost = `${LOOPBACK_HOST}:${port}`;
   const proxied = http.request({
     host: LOOPBACK_HOST,
@@ -378,6 +399,14 @@ async function forwardRequest(
     headers: requestHeaders(request.rawHeaders, upstreamHost, cookieScope),
   }, (upstreamResponse) => {
     const headers = { ...upstreamResponse.headers };
+    if (access?.allowProject) {
+      headers['cache-control'] = 'no-store';
+      headers['referrer-policy'] = 'no-referrer';
+      headers['content-security-policy'] = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
+      delete headers.location;
+      delete headers.refresh;
+      delete headers.link;
+    }
     // Project cookies are stored under that project's own namespace (see simplePreviewHeaders).
     const setCookies = namespacedSimplePreviewSetCookies(headers['set-cookie'], cookieScope);
     if (setCookies.length > 0) headers['set-cookie'] = setCookies;
@@ -489,9 +518,11 @@ export async function startSimplePreviewProxy(options: {
   if (access && !publicOrigin) throw new Error('Public preview access requires its exact origin.');
   const frameAncestor = options.frameAncestorOrigin ?? null;
   const server = http.createServer((request, response) => {
-    void forwardRequest(request, response, options.upstream, access, frameAncestor, publicOrigin);
+    void forwardRequest(request, response, options.upstream, access, frameAncestor, publicOrigin)
+      .catch(() => response.headersSent ? response.destroy() : respondUnauthorized(response));
   });
   server.on('upgrade', (request, socket, head) => {
+    if (access?.allowProject) { socket.destroy(); return; }
     void forwardUpgrade(request, socket, head, options.upstream, access, publicOrigin);
   });
   await new Promise<void>((resolve, reject) => {

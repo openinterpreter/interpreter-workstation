@@ -131,6 +131,7 @@ export interface AppConfig {
   lastWorkspace?: string | null; // Last opened workspace path
   /** The durable Simple conversation is scoped to its workspace, not an Advanced tab. */
   simplePrimaryThreads?: Record<string, string>;
+  conversationInterfaces?: Record<string, string>;
   simpleWorkspacePath?: string; // Durable control workspace for the Simple agent
   simpleProjectPath?: string; // Active standalone interface project
   simpleRecentProjectPaths?: string[];

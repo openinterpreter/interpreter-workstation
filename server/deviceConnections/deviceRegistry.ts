@@ -123,6 +123,11 @@ export class DeviceRegistry {
     return this.pending.some((entry) => entry.id === id);
   }
 
+  cancelPairingCode(id: string): void {
+    const index = this.pending.findIndex((entry) => entry.id === id);
+    if (index >= 0) this.pending.splice(index, 1);
+  }
+
   /** Whether claim requests must be refused until the wrong-code cooldown ends. */
   isClaimRateLimited(): boolean {
     return this.now() < this.blockedUntil;

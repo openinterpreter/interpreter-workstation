@@ -361,6 +361,11 @@ export interface ElectronAPI {
     unarchiveThread: (threadId: string) => Promise<AgentThreadsUnarchiveResponse>;
   };
 
+  primaryDesktop: {
+    interfaceOwner: (path: string) => Promise<string | null>;
+    phone: (command: import('../shared/types/primaryPhone').PhoneCommand) => Promise<import('../shared/types/primaryPhone').PhoneStatus>;
+    conversation: (command: import('../shared/types/primaryPhone').ConversationAction) => Promise<import('../shared/types/primaryPhone').ConversationTarget>;
+  };
   simplePrimaryThread: {
     get: () => Promise<{ threadId: string | null }>;
     bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }>;
@@ -979,6 +984,11 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_THREADS_UNARCHIVE, { threadId }),
   },
 
+  primaryDesktop: {
+    interfaceOwner: (path: string) => ipcRenderer.invoke(IPC_CHANNELS.PRIMARY_INTERFACE_OWNER, path),
+    phone: (command: import('../shared/types/primaryPhone').PhoneCommand) => ipcRenderer.invoke(IPC_CHANNELS.PRIMARY_PHONE, command),
+    conversation: (command: import('../shared/types/primaryPhone').ConversationAction) => ipcRenderer.invoke(IPC_CHANNELS.PRIMARY_CONVERSATION, command),
+  },
   simplePrimaryThread: {
     get: () => ipcRenderer.invoke(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_GET),
     bind: (request: { threadId: string; expectedThreadId?: string | null }) =>

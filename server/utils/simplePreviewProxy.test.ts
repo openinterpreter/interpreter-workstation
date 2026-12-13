@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import http from 'node:http';
 import net from 'node:net';
 import {
+  createSimplePreviewTicket,
+  withSimplePreviewTicket,
   parseSimplePreviewProxyPort,
   parseSimplePreviewPublicOrigin,
   resolveSimplePreviewRuntimeUrl,
@@ -63,6 +65,45 @@ function send(port: number, options: { method?: string; path?: string; headers?:
 }
 
 describe('Simple preview proxy', () => {
+  test('restricted preview rechecks project and subject before forwarding static reads only', async () => {
+    const primaryScope = 'a'.repeat(24);
+    let scope = primaryScope, active = true, reads = 0;
+    const port = await listen(http.createServer((_req, res) => {
+      reads++;
+      res.end('canvas');
+    }));
+    const publicOrigin = 'https://preview.example.invalid';
+    const signingKey = 'synthetic-test-key';
+    const proxy = await startSimplePreviewProxy({
+      port: 0, publicOrigin, frameAncestorOrigin: 'https://phone.example.invalid',
+      upstream: () => ({ port, cookieScope: scope }),
+      access: {
+        signingKey, isSubjectActive: subject => active && subject === 'phone',
+        allowProject: async (subject, project) => subject === 'phone' && project === primaryScope,
+      },
+    });
+    closers.push(() => proxy.close());
+    const path = new URL(withSimplePreviewTicket(publicOrigin, createSimplePreviewTicket('phone', signingKey))).search;
+    const exchange = await send(proxy.port, { path: '/' + path });
+    expect(exchange.status).toBe(302);
+    const cookie = exchange.headers['set-cookie']![0].split(';')[0];
+    const headers = { cookie };
+    const ok = await send(proxy.port, { headers });
+    expect(ok.body).toBe('canvas');
+    expect(ok.headers['cache-control']).toBe('no-store');
+    expect(ok.headers['content-security-policy']).toContain('frame-ancestors https://phone.example.invalid');
+    for (const path of ['/api/agent', '/_next/static/../data', '/other']) {
+      expect((await send(proxy.port, { path, headers })).status).not.toBe(200);
+    }
+    expect((await send(proxy.port, { headers, method: 'POST' })).status).not.toBe(200);
+    expect((await send(proxy.port, { headers: { cookie, 'sec-fetch-dest': 'document' } })).status).not.toBe(200);
+    scope = 'b'.repeat(24);
+    expect((await send(proxy.port, { headers })).status).not.toBe(200);
+    scope = primaryScope;
+    active = false;
+    expect((await send(proxy.port, { headers })).status).not.toBe(200);
+    expect(reads).toBe(1);
+  });
   test('binds loopback and forwards a request with the upstream Host and Origin', async () => {
     let seen: { method?: string; url?: string; host?: string; origin?: string; body?: string } = {};
     const upstream = http.createServer((request, response) => {

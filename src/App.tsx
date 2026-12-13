@@ -1015,7 +1015,8 @@ function AppContent() {
                 simplePrimaryThread?: { bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }> };
               }).simplePrimaryThread;
               if (!primaryThread) throw new Error('Primary conversation persistence is unavailable.');
-              await primaryThread.bind({ threadId, expectedThreadId: simpleThreadId });
+              if (simpleThreadId && threadId !== simpleThreadId) throw new Error('Primary conversation changed.');
+              await primaryThread.bind({ threadId, expectedThreadId: null });
               setSimpleThreadId(threadId);
             }}
             settingsOpen={simpleSettingsOpen} onOpenSettings={() => setSimpleSettingsOpen(true)}

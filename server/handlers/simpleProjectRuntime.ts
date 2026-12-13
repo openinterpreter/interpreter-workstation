@@ -488,6 +488,19 @@ export function simplePreviewCookieScope(projectPath: string): string {
  * The running Simple project server for the preview proxy, or null when it is
  * not running: its loopback port and the cookie scope of that project.
  */
+// The phone follows the persisted Primary, not whichever window last reported
+// an Advanced preview. Never start a project on behalf of a remote caller.
+export async function getPrimaryPreviewTarget(): Promise<{ port: number; cookieScope: string } | null> {
+  const selected = await peekSelectedSimpleProject(null);
+  if (selected?.scope !== 'global') return null;
+  const { port } = await resolveSimplePreviewTargetPort({ ...selected, sessionKey: null }, {
+    selected: peekSelectedSimpleProject,
+    status: async path => (await trustedProjectRunner.status(path)).state,
+    isCurrent: () => true, // immutable target; resolver rechecks selection after status
+  });
+  return port === null ? null : { port, cookieScope: simplePreviewCookieScope(selected.path) };
+}
+
 export async function getSimplePreviewTarget(): Promise<{ port: number; cookieScope: string } | null> {
   const target = previewProject;
   const { port, stale } = await resolveSimplePreviewTargetPort(target, {
