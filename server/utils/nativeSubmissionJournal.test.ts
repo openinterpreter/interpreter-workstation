@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test';
+import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -105,6 +106,63 @@ describe('forward native submission journal', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+  test('Windows overlapping transitions cannot overwrite a terminal receipt', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'native-overlap-'));
+    const make = () => Object.defineProperty(new NativeSubmissionJournal(root), 'windows', { value: true });
+    try {
+      const entry = (await make().begin(thread, 'overlap_id'))!;
+      const results = await Promise.allSettled([
+        make().advance(entry, 'terminal_refused', null, { reason: 'subagent_direct_input_unsupported' }),
+        make().advance(entry, 'turn_started', 'turn_1'),
+      ]);
+      expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected']);
+      expect((await make().lookup(thread, 'overlap_id'))?.phase).toBe('terminal_refused');
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  for (const change of ['swap', 'refusal', 'rewrite', 'disappear'] as const) {
+    test('Windows advance refuses a receipt change without writing: ' + change, async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'native-advance-'));
+      const journal = Object.defineProperty(new NativeSubmissionJournal(root), 'windows', { value: true });
+      const directory = path.join(root, 'native-submission-receipts');
+      try {
+        const entry = (await journal.begin(thread, 'advance_id'))!;
+        const file = path.join(directory, (await readdir(directory))[0]);
+        const initial = await readFile(file, 'utf8');
+        const replacement = initial.replace(entry.requestId, 'z'.repeat(entry.requestId.length));
+        const refused = initial + JSON.stringify({ ...entry, phase: 'terminal_refused',
+          reason: 'subagent_direct_input_unsupported' }) + '\n';
+        const actualOpen = fs.open;
+        let changed = false;
+        const open = spyOn(fs, 'open').mockImplementation(async (filename, flags, mode) => {
+          if (filename === file && change === 'disappear' && (flags === 'a' || flags === 'r+')) {
+            await fs.unlink(file);
+            changed = true;
+          }
+          const handle = await actualOpen(filename, flags, mode);
+          if (filename === file && !changed && change !== 'disappear') {
+            const read = handle.readFile.bind(handle);
+            Object.defineProperty(handle, 'readFile', { value: async (encoding?: BufferEncoding) => {
+              const bytes = encoding ? await read(encoding) : await read();
+              if (!changed) {
+                changed = true;
+                if (change === 'swap') await fs.rename(file, path.join(root, 'original'));
+                await writeFile(file, change === 'refusal' ? refused : replacement);
+              }
+              return bytes;
+            } });
+          }
+          return handle;
+        });
+        try {
+          await expect(journal.advance(entry, 'turn_started', 'turn_1')).rejects.toThrow();
+        } finally { open.mockRestore(); }
+        expect(changed).toBe(true);
+        if (change === 'disappear') expect(existsSync(file)).toBe(false);
+        else expect(await readFile(file, 'utf8')).toBe(change === 'refusal' ? refused : replacement);
+        if (change === 'swap') expect(await readFile(path.join(root, 'original'), 'utf8')).toBe(initial);
+      } finally { await rm(root, { recursive: true, force: true }); }
+    });
+  }
   test('records before acknowledgement, survives restart, rejects concurrent and restarted duplicates', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'native-receipt-'));
     try {
