@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ComponentType } from 'react';
+import { useCallback, useState, type ComponentType } from 'react';
 import {
   Bell,
   Blocks,
@@ -17,9 +17,10 @@ import type {
   ChangelogIconName,
   ChangelogRelease,
 } from '../../shared/changelog';
-import { quickActions, whatsNew } from '@/ipc';
+import { whatsNew } from '@/ipc';
+import { useEscapeKeyClose } from '@/hooks/useEscapeKeyClose';
 import { useLayoutActions } from '@/hooks/useLayout';
-import { WHATS_NEW_OPEN_EVENT } from '@/utils/feedback';
+import { useWhatsNewFeed } from '@/hooks/useWhatsNewFeed';
 import { Button } from './ui/button';
 
 const ICON_MAP: Record<ChangelogIconName, ComponentType<{ className?: string }>> = {
@@ -68,73 +69,29 @@ export function WhatsNewModal({ firstRunSession, isOnboarding }: WhatsNewModalPr
     }
   }, [latestVersion, markSeenUpToLatest]);
 
-  useEffect(() => {
-    if (isOnboarding === null || isOnboarding === true) {
-      return;
-    }
+  useWhatsNewFeed({
+    firstRunSession,
+    isOnboarding,
+    onFirstRunStamp: (currentVersion) => {
+      setLatestVersion(currentVersion);
+      // First-time installers should never see upgrade banners right after onboarding.
+      void markSeenUpToLatest(currentVersion);
+    },
+    onInitialUpgrade: (unseenReleases, currentVersion) => {
+      setLatestVersion(currentVersion);
+      setReleases(unseenReleases);
+      setManualView(false);
+      setOpen(true);
+    },
+    onManualOpen: (allReleases, currentVersion) => {
+      setLatestVersion(currentVersion);
+      setReleases(allReleases);
+      setManualView(true);
+      setOpen(true);
+    },
+  });
 
-    let cancelled = false;
-    void whatsNew
-      .getState?.()
-      .then((state) => {
-        if (cancelled || !state) return;
-        setLatestVersion(state.currentVersion);
-        if (firstRunSession) {
-          // First-time installers should never see upgrade banners right after onboarding.
-          void markSeenUpToLatest(state.currentVersion);
-          return;
-        }
-        if (state.unseenReleases.length > 0) {
-          setReleases(state.unseenReleases);
-          setManualView(false);
-          setOpen(true);
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-    };
-  }, [firstRunSession, isOnboarding, markSeenUpToLatest]);
-
-  const openFullChangelog = useCallback(() => {
-    void whatsNew
-      .getState?.()
-      .then((state) => {
-        if (!state) return;
-        setLatestVersion(state.currentVersion);
-        setReleases(state.allReleases);
-        setManualView(true);
-        setOpen(true);
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    const onCustomOpen = () => {
-      openFullChangelog();
-    };
-    window.addEventListener(WHATS_NEW_OPEN_EVENT, onCustomOpen);
-    const unsubscribeMenu =
-      typeof quickActions.onOpenWhatsNew === 'function'
-        ? quickActions.onOpenWhatsNew(openFullChangelog)
-        : undefined;
-    return () => {
-      window.removeEventListener(WHATS_NEW_OPEN_EVENT, onCustomOpen);
-      unsubscribeMenu?.();
-    };
-  }, [openFullChangelog]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        closeModal();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [closeModal, open]);
+  useEscapeKeyClose(open, closeModal);
 
   const handleAction = useCallback(
     (action: ChangelogHighlightAction) => {

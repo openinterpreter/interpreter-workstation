@@ -8,6 +8,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef, type MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useWindowsSandboxNeeded } from '../../hooks/useWindowsSandboxState';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 
 import { OnboardingProvider, useOnboarding } from './OnboardingContext';
@@ -56,12 +57,10 @@ import {
   showContextMenu,
   getHostCapabilities,
   getRuntimeSystemInfo,
-  nativeTools,
   type ContextMenuItem,
 } from '../../ipc';
 import { useAuth } from '../../contexts/AuthContext';
 import { distributionProductConfig, hasNewsletter } from '../../../shared/productConfig';
-import { DEFAULT_CODEX_SANDBOX_MODE } from '../../lib/codex/sandbox-ui';
 
 const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 
@@ -218,36 +217,10 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     !simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery,
   );
   const runtimePlatform = getRuntimeSystemInfo().platform;
-  const [windowsSandboxNeeded, setWindowsSandboxNeeded] = useState(runtimePlatform === 'win32');
+  const windowsSandboxNeeded = useWindowsSandboxNeeded(
+    runtimePlatform === 'win32' && hostCapabilities.workspace === 'filesystem',
+  );
   const restoredStepFromProgressRef = useRef(false);
-
-  useEffect(() => {
-    if (runtimePlatform !== 'win32' || hostCapabilities.workspace !== 'filesystem') {
-      setWindowsSandboxNeeded(false);
-      return;
-    }
-    if (
-      typeof window !== 'undefined' &&
-      window.localStorage.getItem('codex-windows-sandbox-setup-notice-v1') === 'completed'
-    ) {
-      setWindowsSandboxNeeded(false);
-      return;
-    }
-    let active = true;
-    void nativeTools
-      .getSandboxMode()
-      .then((res) => {
-        if (!active) return;
-        const mode = res?.mode ?? DEFAULT_CODEX_SANDBOX_MODE;
-        setWindowsSandboxNeeded(mode !== 'danger-full-access');
-      })
-      .catch(() => {
-        if (active) setWindowsSandboxNeeded(true);
-      });
-    return () => {
-      active = false;
-    };
-  }, [hostCapabilities.workspace, runtimePlatform]);
 
   useEffect(() => {
     if (!simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery) return;

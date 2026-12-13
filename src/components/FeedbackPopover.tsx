@@ -7,6 +7,7 @@ import { Input } from './ui/input';
 import { Checkbox } from './ui/checkbox';
 import { Label } from './ui/label';
 import { useAuth } from '../contexts/AuthContext';
+import { useEscapeKeyClose } from '../hooks/useEscapeKeyClose';
 import { useToast } from '../contexts/ToastContext';
 import { isBrowserDevMode } from '@/ipc';
 import { FEEDBACK_BUTTON_ID, FEEDBACK_POPOVER_ID } from '../../shared/element-ids';
@@ -97,18 +98,11 @@ export function FeedbackPopover({ className, iconOnly = false, triggerless = fal
   const fileInputRef = useRef<HTMLInputElement>(null);
   const wasOpenRef = useRef(false);
 
-  useEffect(() => {
-    if (!triggerless || !isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsOpen(false);
-        setReportPasscode('');
-        onOpenChange?.(false);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onOpenChange, triggerless]);
+  useEscapeKeyClose(Boolean(triggerless && isOpen), () => {
+    setIsOpen(false);
+    setReportPasscode('');
+    onOpenChange?.(false);
+  });
   const feedbackMessagePlaceholder = t('feedback.messagePlaceholder', {
     shortcut: formatPrimaryShortcut('V'),
   });

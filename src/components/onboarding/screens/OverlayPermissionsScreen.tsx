@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useOverlayPermissionsPolling } from '../../../hooks/useOverlayPermissionsPolling';
 import { Check, Layers, Monitor, MousePointer2, RefreshCw, RotateCcw, Sparkles } from 'lucide-react';
 
 import {
@@ -250,34 +251,7 @@ export function OverlayPermissionsScreen({ onNext }: OverlayPermissionsScreenPro
     }
   }, []);
 
-  useEffect(() => {
-    void fetchStatusSilently();
-  }, [fetchStatusSilently]);
-
-  // Auto-poll & refresh on window focus while the macOS permission checklist is open.
-  useEffect(() => {
-    if (!isMac || !showPermissionSetup) {
-      return;
-    }
-    const intervalId = window.setInterval(() => {
-      void fetchStatusSilently();
-    }, 1500);
-    const handleFocus = () => {
-      void fetchStatusSilently();
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void fetchStatusSilently();
-      }
-    };
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      window.clearInterval(intervalId);
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [fetchStatusSilently, isMac, showPermissionSetup]);
+  useOverlayPermissionsPolling(fetchStatusSilently, isMac && showPermissionSetup);
 
   const persistOverlayChoice = useCallback(async (enabled: boolean) => {
     if (typeof overlaySettings.set !== 'function') return;

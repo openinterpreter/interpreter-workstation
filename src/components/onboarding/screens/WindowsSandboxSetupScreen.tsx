@@ -1,20 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Loader2, Shield } from 'lucide-react';
 
 import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
-import { nativeTools } from '../../../ipc';
 import {
-  CODEX_SANDBOX_MODE_CHANGED_EVENT,
-  DEFAULT_CODEX_SANDBOX_MODE,
-  type CodexSandboxMode,
-} from '../../../lib/codex/sandbox-ui';
+  useWindowsSandboxSetupState,
+  WINDOWS_SANDBOX_STORAGE_KEY,
+} from '../../../hooks/useWindowsSandboxState';
+import { nativeTools } from '../../../ipc';
+import { CODEX_SANDBOX_MODE_CHANGED_EVENT } from '../../../lib/codex/sandbox-ui';
 import { formatWindowsSandboxSetupError } from '../../../lib/codex/windows-sandbox-setup-error';
 import { cn } from '../../../lib/utils';
 import { Button } from '../../ui/button';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
-
-const WINDOWS_SANDBOX_STORAGE_KEY = 'codex-windows-sandbox-setup-notice-v1';
 
 interface WindowsSandboxSetupScreenProps {
   onNext: () => void;
@@ -22,42 +20,11 @@ interface WindowsSandboxSetupScreenProps {
 
 export function WindowsSandboxSetupScreen({ onNext }: WindowsSandboxSetupScreenProps) {
   const { t } = useTranslation();
-  const [ready, setReady] = useState(false);
-  const [checking, setChecking] = useState(true);
+  const { ready, setReady, checking } = useWindowsSandboxSetupState();
   const [settingUp, setSettingUp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const onNextRef = useRef(onNext);
   onNextRef.current = onNext;
-
-  useEffect(() => {
-    let active = true;
-    async function checkState() {
-      try {
-        const storedReady =
-          typeof window !== 'undefined' && window.localStorage.getItem(WINDOWS_SANDBOX_STORAGE_KEY) === 'completed';
-        if (storedReady) {
-          if (active) {
-            setReady(true);
-            setChecking(false);
-          }
-          return;
-        }
-        const result = await nativeTools.getSandboxMode();
-        const mode = (result.mode ?? DEFAULT_CODEX_SANDBOX_MODE) as CodexSandboxMode;
-        if (active) {
-          setReady(mode === 'danger-full-access');
-        }
-      } catch {
-        // Leave not ready so user can run setup or skip.
-      } finally {
-        if (active) setChecking(false);
-      }
-    }
-    void checkState();
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const handleSetUp = useCallback(async () => {
     setSettingUp(true);
