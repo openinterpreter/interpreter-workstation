@@ -41,10 +41,10 @@ test('@voice Dictate inserts editable text but never sends a command', async ({ 
   for (let i = 0; i < 'after'.length; i++) await page.keyboard.press('ArrowLeft');
   await expect(group.locator('button')).toHaveCount(3);
   await expect.poll(controlsFit).toBe(true);
-  await page.getByRole('button', { name: 'Dictate', exact: true }).first().click();
+  await tab.getByRole('button', { name: 'Dictate', exact: true }).click();
   await expect(composer).toContainText('before hello make it so after', { timeout: 15000 });
-  await page.getByRole('button', { name: 'Stop dictation' }).first().click();
-  await expect(page.getByRole('button', { name: 'Dictate', exact: true }).first()).toBeEnabled();
+  await tab.getByRole('button', { name: 'Stop dictation' }).click();
+  await expect(tab.getByRole('button', { name: 'Dictate', exact: true })).toBeEnabled();
   await expect(composer).toContainText('before hello make it so after');
   expect(await sent()).toEqual([]);
 });

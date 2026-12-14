@@ -112,6 +112,26 @@ describe('QwenVoiceStreamBridge', () => {
     expect(updates).not.toHaveBeenCalled();
   });
 
+  test('Stop discards the prior hypothesis while a snapshot waits for its final chunk', async () => {
+    const bridge = new QwenVoiceStreamBridge();
+    appendVoiceStreamChunkMock.mockImplementationOnce(async () => ({ text: 'earlier', isSpeech: true }));
+    await bridge.enqueueChunk(new Uint8Array([1]), () => {});
+    expect((await bridge.snapshotUtterance()).transcript).toBe('earlier');
+    const started = Promise.withResolvers<void>();
+    const upload = Promise.withResolvers<{ text: string; isSpeech: boolean }>();
+    appendVoiceStreamChunkMock.mockImplementationOnce(() => {
+      started.resolve();
+      return upload.promise;
+    });
+    void bridge.enqueueChunk(new Uint8Array([2]), () => {});
+    await started.promise;
+    const pending = bridge.snapshotUtterance();
+    bridge.abort();
+    upload.resolve({ text: '', isSpeech: false });
+    expect(await pending).toEqual({ transcript: '', delta: '' });
+    expect(await bridge.snapshotUtterance('earlier')).toEqual({ transcript: '', delta: '' });
+  });
+
   test('abort reclaims a session still being created', async () => {
     const opening = Promise.withResolvers<string>();
     startVoiceStreamSessionMock.mockImplementationOnce(() => opening.promise);

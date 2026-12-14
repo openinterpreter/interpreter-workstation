@@ -155,6 +155,7 @@ export class QwenVoiceStreamBridge {
 
   async snapshotUtterance(preferredTranscript = ''): Promise<{ transcript: string; delta: string }> {
     await this.waitForQueuedChunks();
+    if (this.closed) return { transcript: '', delta: '' };
 
     const transcript = normalizeVoiceText(preferredTranscript || this.latestTranscript);
     if (!transcript) {
@@ -185,6 +186,7 @@ export class QwenVoiceStreamBridge {
   abort(): void {
     if (this.closed) return;
     this.closed = true;
+    this.reset();
     // Stop accepting audio immediately, but let an in-flight upload finish
     // before deleting its session. Also reclaim sessions still starting up.
     void Promise.allSettled([this.chunkQueue, this.startPromise]).then(async () => {

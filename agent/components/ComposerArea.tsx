@@ -2677,6 +2677,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       }
 
       const doFinishAndSend = () => {
+        if (voiceCaptureSessionRef.current !== voiceSession) return;
         if (!isVoiceModeActiveRef.current || isVoiceSendInFlightRef.current) return;
         const oldBridge = qwenStreamBridgeRef.current;
         if (!oldBridge) return;
@@ -2685,12 +2686,10 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
         void (async () => {
           try {
             const { transcript } = await oldBridge.snapshotUtterance();
-            if (!transcript) {
-              isVoiceSendInFlightRef.current = false;
-              return;
-            }
+            if (!transcript || qwenStreamBridgeRef.current !== oldBridge) return;
 
             const sessionId = await oldBridge.ensureSession();
+            if (qwenStreamBridgeRef.current !== oldBridge) return;
 
             // Switch to new bridge BEFORE finishing old session.
             // This prevents race: chunks arriving during finishVoiceStreamSession
@@ -2699,6 +2698,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
             await oldBridge.waitForQueuedChunks();
 
             const finalTranscript = sanitizeVoiceTranscript(await finishVoiceStreamSession(sessionId));
+            if (voiceCaptureSessionRef.current !== voiceSession) return;
 
             lastTranscriptText = '';
             lastTranscriptChangeAt = 0;
@@ -2709,6 +2709,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
 
             await sendVoiceText(textToSend, 'qwen');
           } catch (error) {
+            if (voiceCaptureSessionRef.current !== voiceSession) return;
             const errorMessage = describeVoiceError(error, 'Voice transcription failed while sending.');
             console.error('[VoiceMode] qwen_asr streaming transcription failed:', errorMessage, error);
             showToast(`Voice transcription failed: ${errorMessage}`, 'error', 8000);
