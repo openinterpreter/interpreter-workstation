@@ -33,6 +33,18 @@ function buildSse(events: Array<{ event: string; payload: unknown }>): string {
     .join('');
 }
 
+// Existing-thread POSTs require a bound turn, not just a text delta and EOF.
+// Use the same turn identity as the persisted history across a reload.
+function completedStream(threadId: string, ordinal: number, text: string): string {
+  const turnId = `turn-${threadId}-${ordinal}`;
+  return buildSse([
+    { event: 'thread', payload: { threadId } },
+    { event: 'turn', payload: { threadId, turnId, status: 'inProgress' } },
+    { event: 'delta', payload: { text } },
+    { event: 'completed', payload: { turnId, status: 'completed', error: null } },
+  ]);
+}
+
 function buildThreadReadResponse(
   threadId: string,
   turns: Array<{ userText: string; assistantText: string }>,
@@ -202,10 +214,7 @@ test.describe('Reasoning and profile switching', () => {
         await route.fulfill({
           status: 200,
           headers: { 'Content-Type': 'text/event-stream' },
-          body: buildSse([
-            { event: 'thread', payload: { threadId } },
-            { event: 'delta', payload: { text: responseText } },
-          ]),
+          body: completedStream(threadId, streamRequests.length, responseText),
         });
       });
 
@@ -666,10 +675,7 @@ test.describe('Reasoning and profile switching', () => {
         await route.fulfill({
           status: 200,
           headers: { 'Content-Type': 'text/event-stream' },
-          body: buildSse([
-            { event: 'thread', payload: { threadId } },
-            { event: 'delta', payload: { text: responseText } },
-          ]),
+          body: completedStream(threadId, streamRequests.length, responseText),
         });
       });
       await page.route(`**/api/agent/threads/${threadId}**`, async (route) => {

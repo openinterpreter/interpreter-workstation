@@ -8,8 +8,7 @@ const THREAD_UNAVAILABLE_ERROR_MARKERS = [
   'invalid thread id',
 ] as const;
 
-export function requiresFreshThread(thread: v2.Thread): boolean {
-  const lastTurn = thread.turns[thread.turns.length - 1];
+export function requiresFreshThread(lastTurn: v2.Turn | null | undefined): boolean {
   return lastTurn?.status === 'failed'
     && lastTurn.error?.message?.includes(ARRAY_ABOVE_MAX_LENGTH_CODE) === true;
 }

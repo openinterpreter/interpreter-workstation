@@ -5,7 +5,7 @@ import { join } from 'path';
 import { app, BrowserWindow } from 'electron';
 import http from 'node:http';
 import https from 'node:https';
-import * as Sentry from '@sentry/electron/main';
+import { addErrorBreadcrumb, captureErrorException, captureErrorMessage, setErrorTag } from '../utils/errorReporter';
 import { sendTelemetry } from '../../server/telemetry';
 import { distributionProductConfig } from '../../shared/productConfig';
 import { shouldUpdateOoEditors } from '../utils/officeExtensionUpdate';
@@ -132,7 +132,7 @@ function trackOoEditorsEvent(
   level: OoEditorsEventLevel,
   data?: Record<string, unknown>
 ): void {
-  Sentry.addBreadcrumb({
+  addErrorBreadcrumb({
     category: 'oo-editors',
     message,
     level,
@@ -831,7 +831,7 @@ async function doStartupOoEditors(): Promise<void> {
       const stderrDecision = classifyOoEditorsStderr(msg);
       switch (stderrDecision.action) {
         case 'capture':
-          Sentry.captureMessage(`oo-editors stderr: ${msg}`, 'error');
+          void captureErrorMessage(`oo-editors stderr: ${msg}`, { level: 'error', processKind: 'oo-editors' });
           trackOoEditorsEvent('Stderr error', 'error', {
             stderr: msg,
             reason: stderrDecision.reason,
@@ -852,7 +852,7 @@ async function doStartupOoEditors(): Promise<void> {
       const isWindowsPermissionError = isWindowsOoEditorsSpawnPermissionError(error);
       console.error('[OfficeExtension] Server process error:', error);
       if (!isWindowsPermissionError) {
-        Sentry.captureException(error, { tags: { process: 'oo-editors' } });
+        void captureErrorException(error, { processKind: 'oo-editors', tags: { process: 'oo-editors' } });
       }
       trackOoEditorsEvent('Process error', isWindowsPermissionError ? 'warning' : 'error', {
         error: error.message,
@@ -876,8 +876,13 @@ async function doStartupOoEditors(): Promise<void> {
         stderr: ooEditorsStderrBuffer.join('\n'),
       });
       if (exitDecision.shouldCapture) {
-        Sentry.captureMessage(`oo-editors exited with code ${code}`, {
+        void captureErrorMessage(`oo-editors exited with code ${code}`, {
           level: 'error',
+          processKind: 'oo-editors',
+          tags: {
+            process: 'oo-editors',
+            ...(code !== null ? { code: String(code) } : {}),
+          },
           extra: {
             exitCode: code,
             signal,
@@ -917,7 +922,7 @@ async function doStartupOoEditors(): Promise<void> {
 
     const runningVersion = await getInstalledOoEditorsVersion();
     if (runningVersion) {
-      Sentry.setTag('oo-editors.version', runningVersion);
+      setErrorTag('oo-editors.version', runningVersion);
     }
 
     trackOoEditorsEvent('Startup success', 'info', { pid: serverProcess?.pid, version: runningVersion });

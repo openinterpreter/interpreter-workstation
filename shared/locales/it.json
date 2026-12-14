@@ -209,7 +209,7 @@
   "crashReport.sendButton": "Invia rapporto",
   "crashReport.consentTitle": "Interpreter si è bloccato",
   "crashReport.consentMessage": "Interpreter si è bloccato l'ultima volta che era aperto.",
-  "crashReport.consentDetail": "Possiamo inviare un rapporto sull'arresto anomalo per aiutare a risolverlo? Questo invia dati diagnostici tecnici a Open Interpreter tramite Sentry.",
+  "crashReport.consentDetail": "Possiamo inviare un rapporto sull'arresto anomalo per aiutare a risolverlo? Questo invia dati diagnostici tecnici a Open Interpreter.",
   "crashReport.disabledTitle": "Rapporto sull'arresto anomalo non inviato",
   "crashReport.disabledMessage": "Interpreter si è bloccato l'ultima volta che era aperto.",
   "crashReport.disabledDetail": "L'analisi dell'utilizzo della condivisione è disattivata, quindi non è stato inviato alcun rapporto sugli arresti anomali. Puoi attivarlo nelle Impostazioni se desideri condividere i rapporti sugli arresti anomali in futuro.",

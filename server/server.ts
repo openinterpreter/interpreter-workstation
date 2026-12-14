@@ -5,32 +5,45 @@ import "./logger";
 import dotenv from "dotenv";
 dotenv.config();
 
-import * as Sentry from "@sentry/node";
-import { WORKSTATION_SENTRY_DSN } from "../shared/constants/sentry";
+import { WORKSTATION_ERROR_REPORTING_URL } from "../shared/constants/errorReporting";
+import { APP_VERSION } from "../shared/version";
+import {
+  buildWireErrorPayload,
+  parseErrorToExceptionValues,
+  postWireErrorEvent,
+} from "../electron/utils/errorReporter";
 
-// Initialize Sentry for Express server
-// In Electron: uses SENTRY_ENVIRONMENT set by main process (development/internal/production)
-// In sidecar: falls back to NODE_ENV
-const sentryEnvironment = process.env.SENTRY_ENVIRONMENT ||
+const serverErrorEnvironment = process.env.WORKSTATION_ERROR_ENVIRONMENT ||
   (process.env.NODE_ENV === 'production' ? 'production' : 'development');
-Sentry.init({
-  dsn: WORKSTATION_SENTRY_DSN,
-  environment: sentryEnvironment,
-  enabled: sentryEnvironment !== 'development' && Boolean(WORKSTATION_SENTRY_DSN),
-  beforeSend: async (event) => {
-    try {
-      const { getTelemetryEnabled } = await import('./configStore');
-      return (await getTelemetryEnabled()) ? event : null;
-    } catch {
-      return null;
+
+async function reportUnhandledExpressError(err: unknown): Promise<void> {
+  if (serverErrorEnvironment === 'development' || !WORKSTATION_ERROR_REPORTING_URL) {
+    return;
+  }
+  try {
+    const { getTelemetryEnabled } = await import('./configStore');
+    if ((await getTelemetryEnabled()) !== true) {
+      return;
     }
-  },
-  // Keep the server's existing no-auto-instrumentation policy under Sentry 11.
-  // Runtime channel injection can register module hooks; neither that nor
-  // OpenTelemetry setup belongs in the packaged Electron sidecar.
-  enableRuntimeChannelInjection: false,
-  enableOpenTelemetrySetup: false,
-});
+    const { json } = buildWireErrorPayload(
+      {
+        level: 'error',
+        exception: { values: parseErrorToExceptionValues(err, 'auto.http.express') },
+        tags: { process: 'server', environment: serverErrorEnvironment },
+      },
+      {
+        release: `interpreter-workstation@${APP_VERSION}`,
+        platform: process.platform,
+        arch: process.arch,
+        processKind: 'server',
+        environment: serverErrorEnvironment,
+      },
+    );
+    await postWireErrorEvent(WORKSTATION_ERROR_REPORTING_URL, json);
+  } catch {
+    // Error telemetry must never interfere with Express responses.
+  }
+}
 
 import express from "express";
 import { ToolManager } from "./tools/toolManager";
@@ -1031,8 +1044,16 @@ app.post('/api/approvals/:id/deny', (req, res) => {
   }
 });
 
-// Sentry error handler - must be after all routes
-Sentry.setupExpressErrorHandler(app);
+// First-party error handler - must be after all routes
+app.use((err: any, _req: express.Request, _res: express.Response, next: express.NextFunction) => {
+  const status = typeof err?.status === 'number'
+    ? err.status
+    : (typeof err?.statusCode === 'number' ? err.statusCode : 500);
+  if (status >= 500) {
+    void reportUnhandledExpressError(err);
+  }
+  next(err);
+});
 app.use(jsonErrorHandler);
 
 export { app, toolManager, approvalManager, agentTabManager };

@@ -806,6 +806,11 @@ class ApprovalManager {
     return Array.from(this.requests.keys()).sort();
   }
 
+  /** Presence only, for an exact caller transition, not approval routing. */
+  hasPendingForThread(threadId: string): boolean {
+    return Array.from(this.requests.values()).some(req => req.owner?.identity.threadId === threadId);
+  }
+
   /** Exact-ID metadata only; never return arguments, questions, or request context. */
   getPendingApprovalCustody(
     id: string,
