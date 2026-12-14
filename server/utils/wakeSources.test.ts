@@ -17,7 +17,7 @@ import { resumeBlockedGoalOnInput } from './goalInputResumeRuntime';
 /** No background interval or follow-up timer: every pass is an explicit tick(). */
 const MANUAL = { intervalMs: 0, followUpMs: 0 };
 
-async function fixture() {
+async function fixture(onGoalInput?: WakeNative['onGoalInput']) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'wake-test-'));
   const wakes: WakeSources[] = [];
   const messages: string[] = [];
@@ -27,6 +27,7 @@ async function fixture() {
   // Observes each native offer at the moment it is made, before it is recorded.
   let onOffer: ((threadId: string, message: string) => void) | undefined;
   const native: WakeNative = {
+    onGoalInput,
     inspect: async () => ({ activeTurnId, messages }),
     steer: async (thread, _turn, message) => { onOffer?.(thread, message); steers++; messages.push(message); return 'turn-1'; },
     start: async (thread, message) => { onOffer?.(thread, message); starts++; messages.push(message); return 'turn-2'; },
@@ -53,6 +54,81 @@ async function settle(done: () => boolean, attempts = 300): Promise<void> {
 }
 
 describe('wake ledger replacement', () => {
+  test('seven-day compaction preserves permanent receipts, in-flight work and restart fencing', async () => {
+    const f = await fixture(async () => true);
+    const file = path.join(f.root, 'wake-sources.json');
+    const source = THREAD_INPUT_SOURCE;
+    try {
+      const wake = await f.make(MANUAL);
+      await wake.ingest('t', source, 'id', 'private input');
+      await wake.tick();
+      await wake.tick();
+      await wake.stop();
+      const state = JSON.parse(await readFile(file, 'utf8'));
+      const event = state.events[0];
+      expect(event.status).toBe('admitted');
+      expect(event.goalInputPending).toBe(false);
+      const turnId = event.turnId;
+      const now = Date.now();
+      setSystemTime(now);
+      event.admittedAt = new Date(now - 7 * 86_400_000 - 1).toISOString();
+      state.events.push({ ...event, eventId: 'goal', goalInputPending: true },
+        { ...event, eventId: 'edge', admittedAt: new Date(now - 7 * 86_400_000).toISOString() },
+        { ...event, eventId: 'undated', admittedAt: undefined },
+        { ...event, eventId: 'watch', sender: { computer: 'test' }, outcomeWatched: undefined },
+        ...['pending', 'offered', 'held', 'refused'].map(status => ({ ...event, status, eventId: status })));
+      await writeFile(file, JSON.stringify(state));
+      const reopened = await f.make(MANUAL);
+      expect(reopened.list('t').events.map(e => e.eventId)).toEqual(
+        ['goal', 'edge', 'undated', 'watch', 'pending', 'offered', 'held', 'refused']);
+      expect(reopened.find('t', source, 'id')).toMatchObject({ turnId, status: 'admitted' });
+      await reopened.stop();
+      const index = file + '.receipts';
+      const bytes = await readFile(index);
+      expect(bytes.toString()).not.toContain('private input');
+      const hot = await readFile(file);
+      await rm(file);
+      await expect(f.make(MANUAL)).rejects.toThrow('Missing wake source state');
+      await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(index)).toEqual(bytes);
+      expect(f.counts().starts).toBe(1);
+      await writeFile(file, hot);
+      // A crash before committing a new prefix must not invalidate the old one.
+      await writeFile(index, Buffer.concat([bytes, Buffer.from('uncommitted')]));
+      const restarted = await f.make(MANUAL);
+      expect((await restarted.whenSettled('t', source, 'id', 0))?.status).toBe('admitted');
+      expect(restarted.storedInput('t', source, 'id', 'private input')?.turnId).toBe(turnId);
+      expect((await restarted.ingest('t', source, 'id', 'private input')).status).toBe('admitted');
+      await expect(restarted.ingest('t', source, 'id', 'changed')).rejects.toThrow(WakeContentConflictError);
+      expect(f.counts().starts).toBe(1);
+      await restarted.stop();
+      await writeFile(index, bytes.subarray(1));
+      await expect(f.make(MANUAL)).rejects.toThrow('Wake receipt index mismatch');
+      await rm(index);
+      await expect(f.make(MANUAL)).rejects.toThrow();
+    } finally { setSystemTime(); await f.cleanup(); }
+  }, 20_000);
+
+  test('hourly maintenance rolls old settled IDs into successive committed prefixes', async () => {
+    const f = await fixture(async () => true);
+    try {
+      const wake = await f.make(MANUAL);
+      for (const id of ['a', 'b']) {
+        await wake.ingest('t', 'provider', id, 'message');
+        await wake.tick();
+        await wake.tick();
+        await settle(() => wake.storedInput('t', 'provider', id, 'message')?.goalInputPending === false);
+        setSystemTime(Date.now() + 8 * 86_400_000);
+        await wake.tick();
+        expect(wake.list('t').events).toEqual([]);
+      }
+      await wake.stop();
+      const restarted = await f.make(MANUAL);
+      for (const id of ['a', 'b']) expect((await restarted.ingest('t', 'provider', id, 'new')).status).toBe('admitted');
+      expect(f.counts().starts).toBe(2);
+    } finally { setSystemTime(); await f.cleanup(); }
+  }, 20_000);
+
   test.each([
     ['win32', 'temporary-sync', false, false],
     ['win32', 'rename', false, false],
