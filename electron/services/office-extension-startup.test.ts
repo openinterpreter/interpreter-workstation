@@ -1,6 +1,5 @@
 import { describe, expect, mock, test } from 'bun:test';
 
-import { WORKSTATION_SENTRY_DSN } from '../../shared/constants/sentry';
 import {
   buildOoEditorsServerEnv,
   ensureOfficeExtensionInstalledInBackground,
@@ -26,11 +25,10 @@ describe('ensureOfficeExtensionInstalledInBackground', () => {
     )).toEqual({
       PATH: '/usr/bin',
       ELECTRON_RUN_AS_NODE: '1',
-      NODE_PATH: '/Applications/Interpreter.app/Contents/Resources/app.asar/node_modules',
+      NODE_PATH: '/Applications/Interpreter.app/Contents/Resources/app.asar/resources/oo-editors-shims/node_modules',
       NODE_ENV: 'development',
       PORT: '38123',
       FONT_DATA_DIR: '/tmp/fontdata',
-      OO_EDITOR_SENTRY_DSN: WORKSTATION_SENTRY_DSN,
     });
 
     expect(buildOoEditorsServerEnv(
@@ -60,11 +58,10 @@ describe('ensureOfficeExtensionInstalledInBackground', () => {
     )).toEqual({
       ELECTRON_RUN_AS_NODE: '1',
       PATH: '/usr/bin',
-      NODE_PATH: '/Applications/Interpreter.app/Contents/Resources/app.asar/node_modules',
+      NODE_PATH: '/Applications/Interpreter.app/Contents/Resources/app.asar/resources/oo-editors-shims/node_modules',
       NODE_ENV: 'production',
       PORT: '38123',
       FONT_DATA_DIR: '/tmp/fontdata',
-      OO_EDITOR_SENTRY_DSN: WORKSTATION_SENTRY_DSN,
     });
   });
 
@@ -72,7 +69,7 @@ describe('ensureOfficeExtensionInstalledInBackground', () => {
     expect(getOoEditorsAppNodeModulesPath(
       '/Applications/Interpreter.app/Contents/Resources/app.asar',
     )).toBe(
-      '/Applications/Interpreter.app/Contents/Resources/app.asar/node_modules',
+      '/Applications/Interpreter.app/Contents/Resources/app.asar/resources/oo-editors-shims/node_modules',
     );
   });
 
@@ -80,7 +77,7 @@ describe('ensureOfficeExtensionInstalledInBackground', () => {
     expect(getOoEditorsAppNodeModulesPath(
       'C:\\Program Files\\Interpreter\\resources\\app.asar',
     )).toBe(
-      'C:\\Program Files\\Interpreter\\resources\\app.asar\\node_modules',
+      'C:\\Program Files\\Interpreter\\resources\\app.asar\\resources\\oo-editors-shims\\node_modules',
     );
   });
 
@@ -95,7 +92,7 @@ describe('ensureOfficeExtensionInstalledInBackground', () => {
         port: 38123,
         fontDataDir: '/tmp/fontdata',
       },
-    ).NODE_PATH).toBe('/Applications/Interpreter.app/Contents/Resources/app.asar/node_modules');
+    ).NODE_PATH).toBe('/Applications/Interpreter.app/Contents/Resources/app.asar/resources/oo-editors-shims/node_modules');
   });
 
   test('runs Electron-as-Node from the executable directory', () => {

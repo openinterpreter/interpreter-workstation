@@ -29,7 +29,7 @@ compatible document engine. Users can still use direct providers or local
 models without signing in.
 
 The official profile contains no server authority. Supabase anonymous keys,
-Sentry DSNs, service URLs, and update-feed coordinates are visible in every
+Error-reporting URLs, service URLs, and update-feed coordinates are visible in every
 installed client and are therefore public configuration. Authentication,
 authorization, rate limits, billing, and data access must be enforced by the
 services, never by hiding a client value.
@@ -101,7 +101,7 @@ engine:
       "storageKey": "example-auth-token"
     },
     "telemetry": {
-      "sentryDsn": "",
+      "errorReportingUrl": "",
       "eventsUrl": "",
       "eventsAnonKey": ""
     },
