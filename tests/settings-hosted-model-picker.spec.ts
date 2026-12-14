@@ -34,7 +34,7 @@ test('Settings > Models hides hosted inference and persists API model selection'
       modelId: 'claude-sonnet-5-5',
       isBuiltin: false,
       provider: 'api',
-      providerId: 'builtin:anthropic',
+      codexProfileId: 'anthropic',
       apiPreset: 'anthropic',
       apiFormat: 'anthropic',
       apiKey: 'sk-ant-test-picker-key',

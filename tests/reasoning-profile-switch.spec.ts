@@ -139,7 +139,6 @@ async function createApiProfile(page: import('@playwright/test').Page, profile: 
     modelId: profile.modelId,
     isBuiltin: false,
     provider: 'api',
-    providerId: 'builtin:openai',
     apiPreset: 'openai',
     apiFormat: 'openai',
     apiKey: 'sk-test-reasoning-key',
