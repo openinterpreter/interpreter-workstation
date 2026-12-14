@@ -33,6 +33,7 @@ if (exact) {
 let initialization: Promise<void> | undefined;
 mock.module('../utils/wakeSourcesRuntime', () => ({
   wakeSources,
+  wakeReceiptFormat: () => wakeSources.receiptFormat(),
   readyWakeSources: () => initialization ??= wakeSources.initialize(),
   stopWakeSources: () => wakeSources.stop(),
   startWakeSources: () => {},

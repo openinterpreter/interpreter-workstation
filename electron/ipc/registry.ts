@@ -60,6 +60,7 @@ export const IPC_CHANNELS = {
   OPEN_FOLDER_DIALOG: 'open-folder-dialog',
   OPEN_PATH_DIALOG: 'open-path-dialog',
   SAVE_PATH_DIALOG: 'save-path-dialog',
+  OPEN_ORGANIZATION: 'open-organization',
   OPEN_EXTERNAL: 'open-external',
   OPEN_PATH: 'open-path',
   CLIPBOARD_WRITE_TEXT: 'clipboard:write-text',

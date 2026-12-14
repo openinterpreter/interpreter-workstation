@@ -2,11 +2,12 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import express from 'express';
 import request from 'supertest';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ServerDirectory } from './serverDirectory';
-import { createEnterpriseAdminMutationRouter, createEnterpriseBrowserRouter, createEnterpriseLogoutRouter } from './oidcHttp';
+import { createEnterpriseAdminMutationRouter, createEnterpriseBrowserRouter, createEnterpriseLogoutRouter, createEnterpriseWorkspaceRouter } from './oidcHttp';
+import { enterpriseTargetPath } from '../../shared/enterpriseTarget';
 
 const origin = 'http://127.0.0.1:39394';
 const issuer = 'https://idp.example/tenant';
@@ -30,13 +31,71 @@ async function fixture() {
     verifySession: (token: string) => directory.verifySession(token), directory };
   app.use('/api/enterprise', createEnterpriseBrowserRouter(options));
   app.use('/api/enterprise', createEnterpriseAdminMutationRouter(options));
+  app.use('/api/enterprise', createEnterpriseWorkspaceRouter(options));
   app.use('/api/enterprise', createEnterpriseLogoutRouter(options));
   const path = '/api/enterprise/organizations/org-a/members/carol/deactivate';
-  const post = (url = path, token = admin) => request(app).post(url).set('Host', '127.0.0.1:39394')
+  const post = (url = path, token = admin, body: object = {}) => request(app).post(url).set('Host', '127.0.0.1:39394')
     .set('Origin', origin).set('Sec-Fetch-Site', 'same-origin').set('X-Interpreter-CSRF', '1')
-    .set('Cookie', `interpreter-enterprise-session=${token}`).set('Content-Type', 'application/json').send({});
-  return { directory, app, admin, member, identity, path, post };
+    .set('Cookie', `interpreter-enterprise-session=${token}`).set('Content-Type', 'application/json').send(body);
+  return { directory, app, admin, member, identity, path, post, file: join(parent, 'private', 'directory.json') };
 }
+
+describe('opaque enterprise targets', () => {
+  for (const subject of ['.', '..']) test(`round trips ${subject} through grant, revoke, session termination and restore`, async () => {
+    const { directory, admin, member, identity, app, post, file } = await fixture();
+    const root = '/api/enterprise/organizations/org-a';
+    const url = (kind: string, id: string, action: string) =>
+      new URL(`${root}/${kind}/${enterpriseTargetPath(id)}/${action}`, origin).pathname;
+    const target = (action: string) => url('members', subject, action);
+    const grants = url('workspaces', subject, 'grants');
+    const read = () => request(app).get(grants).set('Host', '127.0.0.1:39394')
+      .set('Cookie', `interpreter-enterprise-session=${admin}`);
+    expect((await post(root + '/workspaces', admin, { id: subject, name: 'Reserved' })).status).toBe(403);
+    expect(await directory.listWorkspaces(identity)).toEqual([]);
+    // Seed an inventory created before the reserved-ID check. Existing
+    // entries still need to be manageable, including grant removal.
+    const snapshot = JSON.parse(await readFile(file, 'utf8'));
+    snapshot.organizations['org-a'].workspaces = { [subject]: { id: subject, name: 'Previous', active: true } };
+    await writeFile(file, JSON.stringify(snapshot));
+    await directory.enrollMember(identity, subject, 'Opaque');
+    const session = await directory.createSession(issuer, 'org-a', subject, Date.now() + 60_000, 1);
+    const grant = { subject, action: 'simple.execute', granted: true };
+    expect((await post(grants, member, grant)).status).toBe(403);
+    expect((await post(grants, admin, grant)).status).toBe(204);
+    expect((await read()).body).toEqual({ organizationId: 'org-a', workspaceId: subject,
+      grants: [{ subject, actions: [grant.action] }] });
+    expect((await post(grants, admin, { ...grant, granted: false })).status).toBe(204);
+    expect((await read()).body.grants).toEqual([]);
+    expect((await post(root + '/members/opaque/2f/revoke-sessions')).status).toBe(403);
+    expect((await post(target('revoke-sessions'), member)).status).toBe(403);
+    expect(await directory.verifySession(session.token)).not.toBeNull();
+    expect((await post(target('revoke-sessions'))).status).toBe(204);
+    expect(await directory.verifySession(session.token)).toBeNull();
+    expect((await post(target('deactivate'))).status).toBe(204);
+    const suspended = await directory.getMember('org-a', subject);
+    expect(suspended?.active).toBe(false);
+    expect((await post(target('restore')).set('If-Match', `"${suspended?.deactivationId}"`)).status).toBe(204);
+    expect((await directory.getMember('org-a', subject))?.active).toBe(true);
+    expect(await directory.verifySession(session.token)).toBeNull();
+    expect(await directory.verifySession(member)).not.toBeNull();
+    expect((await post(url('workspaces', subject, 'deactivate'))).status).toBe(204);
+    expect(await directory.listWorkspaces(identity)).toEqual([{ id: subject, name: 'Previous', active: false }]);
+  });
+
+  test('opaque aliases never shadow literal subjects', async () => {
+    const { directory, identity, post } = await fixture();
+    for (const subject of ['.', 'opaque/2e', '%2e', '2e', 'opaque']) {
+      await directory.setMember(identity, { organizationId: 'org-a', subject, displayName: 'Test', role: 'member', active: true });
+    }
+    const path = (id: string) => new URL('/api/enterprise/organizations/org-a/members/' +
+      enterpriseTargetPath(id) + '/deactivate', origin).pathname;
+    for (const id of ['opaque/2e', '%2e', '2e', 'opaque']) {
+      expect((await post(path(id))).status).toBe(204);
+      expect((await directory.getMember('org-a', id))?.active).toBe(false);
+      expect((await directory.getMember('org-a', '.'))?.active).toBe(true);
+    }
+  });
+});
 
 describe('unmounted same-origin member deactivation', () => {
   test('only a current tenant admin can undo one specific deactivation, with no privilege or cookie revival', async () => {

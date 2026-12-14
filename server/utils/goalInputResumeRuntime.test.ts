@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { describe, expect, setSystemTime, test } from 'bun:test';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { GoalInputRevisionGate, resumeBlockedGoalOnInput, type GoalInputResumeDeps } from './goalInputResumeRuntime';
@@ -28,6 +28,9 @@ function fixture(status: 'blocked' | 'paused' | 'usageLimited' | 'budgetLimited'
   let now = Date.parse('2026-12-03T00:00:00.000Z');
   const custodyNotices: unknown[] = [];
   const ledger: GoalInputLedger = {
+    waitingForRevision: () => {},
+    revisionDue: async () => true,
+    revisionFailed: async () => {},
     custodyRetry: async () => {
       if (retry) retry = expireGoalInputCustodyRetry(retry, now);
       return retry && { ...retry, goal: { ...retry.goal } };
@@ -76,7 +79,7 @@ function fixture(status: 'blocked' | 'paused' | 'usageLimited' | 'budgetLimited'
 }
 
 describe('blocked Goal resume on a native input receipt', () => {
-  test('durable recovery rechecks the revision, not the already admitted native input', async () => {
+  test.each(['confirmed', 'reserved'])('recover %s intent, not expired revision retry', async phase => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'goal-input-revision-'));
     const f = fixture();
     const receipts: string[] = [];
@@ -113,14 +116,78 @@ describe('blocked Goal resume on a native input receipt', () => {
       expect(f.resumes()).toBe(0);
       f.deps.read = read;
       f.advance(60_000);
+      setSystemTime(Date.now() + 61_000);
+      const notice = f.deps.notice;
+      f.deps.notice = async () => { throw Error('notice store offline'); };
+      const interrupted = await pass();
+      expect(interrupted).toMatchObject(pending);
+      expect(interrupted?.goalInputRevisionRetry).toBeUndefined();
+      const file = path.join(root, 'wake-sources.json');
+      const state = JSON.parse(await readFile(file, 'utf8'));
+      expect(state.goalResumeAttempts[0].phase).toBe('confirmed');
+      // Recover a legacy snapshot with stale retry fields beside an intent.
+      state.events[0].goalInputRevisionRetry = { attemptCount: 1,
+        nextAttemptAt: Date.now(), deadlineAt: Date.now() + GOAL_INPUT_CUSTODY_DEADLINE_MS };
+      if (phase === 'reserved') {
+        state.goalResumeAttempts[0].phase = phase;
+        delete state.goalResumeAttempts[0].resultUpdatedAt;
+      }
+      await writeFile(file, JSON.stringify(state));
+      setSystemTime(Date.now() + GOAL_INPUT_CUSTODY_DEADLINE_MS + 1);
+      f.deps.notice = notice;
       expect(await pass()).toMatchObject({ ...pending, goalInputPending: false });
       expect(await pass()).toMatchObject({ ...pending, goalInputPending: false });
       expect(receipts).toHaveLength(1);
       expect(f.reads()).toBe(1);
       expect(f.resumes()).toBe(1);
-      expect(f.notices).toEqual(['resumed_on_input']);
-    } finally { await rm(root, { recursive: true, force: true }); }
+      expect(f.notices).toEqual([phase === 'confirmed' ? 'resumed_on_input' : 'resume_result_unconfirmed']);
+    } finally { setSystemTime(); await rm(root, { recursive: true, force: true }); }
   });
+
+  test.each(['deadline', 'attempts'])('revision failure cohort persists to %s without replay', async bound => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'goal-backoff-'));
+    const f = fixture();
+    let probes = 0;
+    f.deps.read = async () => { probes++; throw Error('private'); };
+    const native: WakeNative = {
+      inspect: async () => { throw Error('unexpected inspect'); },
+      start: async () => { throw Error('unexpected start'); },
+      steer: async () => { throw Error('unexpected steer'); },
+      onGoalInput: (a, ledger) => resumeBlockedGoalOnInput(a, ledger, f.deps),
+    };
+    const pass = async () => {
+      f.deps.revisions = new GoalInputRevisionGate();
+      const wake = new WakeSources(native, root, 30_000, { intervalMs: 0, followUpMs: 0, retryMs: 0 });
+      try { await wake.initialize(); } finally { await wake.stop(); }
+      return wake.list(THREAD).events;
+    };
+    try {
+      setSystemTime(f.now());
+      await writeFile(path.join(root, 'wake-sources.json'), JSON.stringify({ sources: [],
+        events: Array.from({ length: 64 }, (_, i) => ({ ...f.admission, eventId: 'id-' + i, createdAt: new Date().toISOString(),
+          status: 'admitted', message: '', goalInputPending: true })) }));
+      const first = await pass();
+      expect(first.map(e => e.goalInputRevisionRetry?.attemptCount)).toEqual(Array(64).fill(1));
+      expect(await pass()).toEqual(first);
+      expect(probes).toBe(1);
+      let events = first;
+      for (let i = 1; i < GOAL_INPUT_CUSTODY_MAX_ATTEMPTS; i++) {
+        setSystemTime(bound === 'deadline' ? f.now() + GOAL_INPUT_CUSTODY_DEADLINE_MS :
+          events[0]!.goalInputRevisionRetry!.nextAttemptAt);
+        events = await pass();
+        if (bound === 'deadline') break;
+        expect(events.map(e => e.goalInputRevisionRetry?.attemptCount)).toEqual(Array(64).fill(i + 1));
+      }
+      for (const event of events) {
+        expect(event.goalInputPending).toBe(true);
+        expect(event.goalInputRevisionRetry?.notice?.reason).toBe('resume_revision_unavailable');
+      }
+      expect(await pass()).toEqual(events);
+      expect(probes).toBe(bound === 'deadline' ? 1 : GOAL_INPUT_CUSTODY_MAX_ATTEMPTS);
+      expect(f.custodyReads() + f.resumes()).toBe(0);
+      expect(JSON.stringify(events)).not.toContain('private');
+    } finally { setSystemTime(); await rm(root, { recursive: true, force: true }); }
+  }, 30_000);
 
   test('an unavailable revision coalesces concurrent inputs without losing their admissions', async () => {
     const f = fixture();
@@ -220,13 +287,15 @@ describe('blocked Goal resume on a native input receipt', () => {
     expect(f.resumes()).toBe(0);
   });
 
-  test('a same-named unrelated error does not trip the revision gate', async () => {
+  test('any pre-custody read exception trips the gate without relying on its name', async () => {
     const f = fixture();
     const read = f.deps.read;
     const error = Object.assign(Error('unrelated'), { name: 'GoalRevisionUnavailableError' });
     f.deps.read = async () => { throw error; };
-    await expect(resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).rejects.toBe(error);
+    expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(false);
     f.deps.read = read;
+    expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(false);
+    f.advance(60_000);
     expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(true);
     expect(f.resumes()).toBe(1);
   });

@@ -170,6 +170,11 @@ export function withBoundedWakeStart(native: WakeNative, service = getCodexServi
 export let wakeSources: WakeSources = defaultWakeSources;
 let initialization: Promise<void> | undefined;
 let stopping = false;
+/** Never acquire ownership or initialize the ledger for a version check. */
+export function wakeReceiptFormat(): 1 | null {
+  return stopping ? null : wakeSources.receiptFormat();
+}
+
 export function readyWakeSources(): Promise<void> {
   if (stopping) return Promise.reject(new Error('Wake admission is draining for restart'));
   const instance = wakeSources;

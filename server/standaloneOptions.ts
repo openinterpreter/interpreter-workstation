@@ -16,6 +16,7 @@ export type CliOptions = {
   threadId?: string;
   timeoutMs?: number;
   workspace?: string;
+  workerProfile?: string;
   home?: string;
   port?: number | 'auto';
   host?: string;
@@ -104,6 +105,11 @@ export function parseCliOptions(argv: string[]): CliOptions {
         break;
       case '--thread-id':
         options.threadId = nextValue(index, arg);
+        index += 1;
+        break;
+      case '--worker-profile':
+        if (options.workerProfile !== undefined) throw new Error('Duplicate --worker-profile');
+        options.workerProfile = nextValue(index, arg);
         index += 1;
         break;
       case '--profile-id':

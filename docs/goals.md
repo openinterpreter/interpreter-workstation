@@ -116,6 +116,29 @@ tracked only because a turn failed on the limit), and every thread no longer
 tracked is logged once as `dropped` with its reason (for example
 `goal=blocked`, `goal=cleared`, `goal=none`).
 
+If the revision read itself fails before custody, pending inputs waiting on
+that thread share one failed observation, never a revision or a mutation.
+The same backoff, 12-attempt cap and six-hour deadline apply across restarts.
+Without a verified Goal identity the terminal notice is local:
+`goalInputNotice: resume_revision_unavailable` on input custody. The admission
+remains delivered, pending and fenced; nothing is sent to the input sender.
+A prior custody retry keeps its original deadline and frozen notice target.
+
+At startup and hourly, admissions older than seven days with no outstanding
+handover move to a deduplication index. Pending, ambiguous, held, undated and
+unwatched inputs stay live. The owner writes `wake-sources.json` even on
+first initialization. Its optional `receipts` record commits the byte count
+and SHA-256 of the valid prefix of `wake-sources.json.receipts`. Ignore an
+uncommitted suffix. Missing or damaged committed data or a hot event that
+duplicates a committed receipt stops startup.
+
+For a managed switch, verify that both builds support the same paired format
+and use the same data directory. Quiesce the owner and back up both files
+together before starting the new reader. To roll back, drain the new owner
+and open the **latest** pair in place with the verified rollback reader.
+Do not restore the pre-switch snapshot: it lacks later admissions. If either
+reader is unverified or the current pair is incomplete, stop the switch.
+
 ### Notices to the agent that assigned the work
 
 When another agent host handed work to the thread (a sender-attributed task,
