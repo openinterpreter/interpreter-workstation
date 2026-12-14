@@ -17,10 +17,13 @@ import {
 import type { SubmissionSender } from './nativeSubmissionJournal';
 import {
   LEGACY_ASSIGNER_PROOF_BEFORE,
+  OUTCOME_RETURN_LIMIT,
   OutcomeReturns,
+  outcomeReturnId,
   goalNoticeId,
   goalNoticeSummary,
   type GoalAssigner,
+  type GoalRefusal,
   type GoalNotice,
   type GoalUnroutedReason,
 } from './outcomeReturns';
@@ -38,6 +41,7 @@ type Timer = { at: number; callback: () => void; cleared: boolean };
 type Recorded = { threadId: string; sender?: SubmissionSender; unrouted?: GoalUnroutedReason; notice: GoalNotice };
 
 function harness(options: { sender?: SubmissionSender | null; settleMs?: number; store?: OutcomeReturns;
+  refuse?: () => boolean;
   capacityState?: (threadId: string) => GoalAutoResumeState | null;
   refreshTerminal?: (threadId: string, autoResume: Map<string, GoalAutoResumeState>) => Promise<void>;
   goalRead?: (goal: ObservedGoal | null) => Promise<ObservedGoal | null>;
@@ -58,7 +62,15 @@ function harness(options: { sender?: SubmissionSender | null; settleMs?: number;
   let revision: ThreadGoalRevision | null = null;
   if (options.sender !== null) senders.set(thread, options.sender ?? sender);
   const store = options.store;
+  let onRoom: (() => void) | undefined;
+  let refused: GoalRefusal[] = [];
   const notices = new GoalNotices({
+    recovery: store ?? {
+      onGoalRoom: listener => { onRoom = listener; return () => { onRoom = undefined; }; },
+      refusedGoals: async () => ({ rows: refused, room: 1 }),
+      forgetRefusal: async () => { refused = []; },
+      supersedeRefusal: async () => {},
+    },
     now: () => now,
     setTimer: (callback, delayMs) => {
       const timer = { at: now + delayMs, callback, cleared: false };
@@ -74,6 +86,11 @@ function harness(options: { sender?: SubmissionSender | null; settleMs?: number;
       const to = senders.get(threadId);
       return to ? { threadId, goalCreatedAt, sender: to, source: 'sole_sender' } : null;
     },
+    existingAssigner: (threadId, goalCreatedAt, goalId) => {
+      if (store) return store.existingGoalAssigner(threadId, goalCreatedAt, goalId);
+      const to = senders.get(threadId);
+      return assigners.get(threadId) ?? (to ? { threadId, goalCreatedAt, goalId, sender: to, source: 'sole_sender' } : null);
+    },
     lastNotice: async threadId => {
       if (store) {
         const last = store.lastGoalNotice(threadId);
@@ -82,13 +99,23 @@ function harness(options: { sender?: SubmissionSender | null; settleMs?: number;
       return [...recorded].reverse().find(item => item.threadId === threadId)?.notice ?? null;
     },
     record: async (threadId, assigner, notice, recordOptions) => {
+      if (options.refuse?.()) {
+        if (recordOptions?.retainOnFull && 'sender' in assigner && notice.goalId &&
+            notice.missionRevision !== undefined && notice.lifecycleRevision !== undefined) {
+          refused = [{ token: GOAL_ID, threadId, sender: assigner.sender,
+            perRecipient: !!recordOptions.perRecipient, notice: notice as GoalRefusal['notice'] }];
+        }
+        return false;
+      }
+      if (recordOptions?.recovery) refused = [];
       if (store) return store.noticeGoal(threadId, assigner, notice, recordOptions);
       recorded.push('sender' in assigner ? { threadId, sender: assigner.sender, notice }
         : { threadId, unrouted: assigner.unrouted, notice });
     },
     readRevision: async threadId => {
       const read = options.revisionRead ? await options.revisionRead(revision) : revision;
-      return read && { createdAt: goals.get(threadId)?.createdAt ?? CREATED, revision: read };
+      return read && { createdAt: goals.get(threadId)?.createdAt ?? CREATED,
+        updatedAt: goals.get(threadId)?.updatedAt ?? updatedAt, revision: read };
     },
     autoResumeState: threadId => options.capacityState ? options.capacityState(threadId) : autoResume.get(threadId) ?? null,
     refreshAutoResumeIdentity: async threadId => { await options.refreshTerminal?.(threadId, autoResume); },
@@ -107,6 +134,7 @@ function harness(options: { sender?: SubmissionSender | null; settleMs?: number;
     notices.handleNotification({ method, params } as unknown as AppServerNotification);
   return {
     notices, recorded, autoResume, goals, reads, unreadable, logs, senders, timers, assigners, binds,
+    release: async () => { onRoom?.(); await flush(); },
     setRevision: (value: ThreadGoalRevision | null) => { revision = value; },
     advance: async (ms: number) => {
       now += ms;
@@ -447,6 +475,73 @@ describe('goal notices', () => {
     h.setRevision(startupExpected);
     h.goals.set(thread, startupGoal);
     h.autoResume.set(thread, { state: 'exhausted', reason: 'capacity', expected: startupExpected, outcome: 'unconfirmed' });
+  }
+
+  for (const change of ['none', 'already-recorded', 'new-resume', 'missing-revision'] as const) {
+    test(`refused live block rechecks identity and dedup without a second binding: ${change}`, async () => {
+      let attempts = 0;
+      const h = harness({ refuse: () => ++attempts === 1 });
+      h.setRevision(change === 'missing-revision' ? null : startupExpected);
+      h.goal('blocked', 'failed', thread, GOAL_ID);
+      h.failedTurn('failed');
+      await h.advance(GOAL_NOTICE_SETTLE_MS);
+      const binds = h.binds.length;
+      if (change === 'already-recorded') h.recorded.push({ threadId: thread, sender,
+        notice: { ...startupGoal, ...startupExpected, reason: 'turn_error' } });
+      if (change === 'new-resume') h.autoResume.set(thread, { state: 'waiting', attempt: 1 });
+      await h.advance(300_000);
+      expect(attempts).toBe(1);
+      await h.release();
+      expect(attempts).toBe(change === 'none' ? 2 : 1);
+      expect(h.binds).toHaveLength(binds);
+      if (change === 'none') expect(h.recorded[0]).toMatchObject({
+        sender, notice: { ...startupExpected, reason: 'turn_error' },
+      });
+      expect(h.timers.some(timer => !timer.cleared)).toBe(false);
+    });
+  }
+
+  for (const change of ['none', 'full', 'clear', 'stop', 'replacement', 'revision', 'recipient', 'episode',
+    'read-error', 'during-read'] as const) {
+    test(`refused startup capacity block has one exact readmission opportunity: ${change}`, async () => {
+      let attempts = 0;
+      let retry = false;
+      let reads = 0;
+      const h = harness({
+        refuse: () => ++attempts === 1 || change === 'full',
+        revisionRead: async revision => {
+          if (retry) {
+            reads++;
+            if (change === 'read-error') throw Error(OBJECTIVE);
+            if (change === 'during-read') h.cleared();
+          }
+          return revision;
+        },
+      });
+      restoreTerminal(h);
+      await h.notices.reconcile();
+      expect(attempts).toBe(1);
+      retry = true;
+      if (change === 'clear') h.cleared();
+      if (change === 'stop') h.notices.stop();
+      if (change === 'replacement') h.setRevision({ ...startupExpected, goalId: thread });
+      if (change === 'revision') h.setRevision({ ...startupExpected, lifecycleRevision: 6 });
+      if (change === 'recipient') h.senders.set(thread, { ...sender, thread: 'other' });
+      if (change === 'episode') h.autoResume.delete(thread);
+      await h.advance(300_000);
+      expect(attempts).toBe(1);
+      await h.release();
+      await h.advance(600_000);
+      expect(attempts).toBe(change === 'none' || change === 'full' ? 2 : 1);
+      expect(reads).toBeLessThanOrEqual(1);
+      expect(h.binds).toHaveLength(1);
+      expect(h.logs.join(' ')).not.toContain(OBJECTIVE);
+      expect(h.recorded).toHaveLength(change === 'none' ? 1 : 0);
+      if (change === 'none') expect(h.recorded[0]).toMatchObject({
+        sender, notice: { ...startupExpected, reason: 'resume_result_unconfirmed' },
+      });
+      expect(h.timers.some(timer => !timer.cleared)).toBe(false);
+    });
   }
 
   test('startup and backoff never reconnect or send a CAS while disconnected', async () => {
@@ -807,7 +902,267 @@ async function rewriteAssigners(root: string, goalAssigners: unknown[]) {
 
 const goalEntries = (store: OutcomeReturns) => store.list().flatMap(entry => 'kind' in entry ? [entry] : []);
 
+// Saturate with unrelated watches. The original binding survives outside
+// the recent-sender scan; only an actual delivery frees an admission slot.
+async function saturatedStore(root: string, recent = false) {
+  const seed = new OutcomeReturns({ root, command: undefined, recheckMs: 0 });
+  await seed.initialize();
+  try {
+    await seed.watch(thread, 'assign', sender, 'handoff_1');
+    await seed.bindGoalAssigner(thread, CREATED, 'assign', GOAL_ID);
+  } finally { await seed.stop(); }
+  const file = path.join(root, 'outcome-returns-2.json');
+  const state = JSON.parse(await readFile(file, 'utf8'));
+  const assignment = state.entries[0];
+  state.entries = Array.from({ length: OUTCOME_RETURN_LIMIT }, (_, i) => ({
+    ...state.entries[0], threadId: 'other', turnId: `turn_${i}`, clientUserMessageId: `fill_${i}`,
+    id: outcomeReturnId('other', `turn_${i}`, `fill_${i}`),
+  }));
+  if (recent) state.entries[state.entries.length - 1] = assignment;
+  await writeFile(file, JSON.stringify(state));
+}
+
 describe('goal notices with the outcome-return store', () => {
+  for (const mode of ['available', 'full', 'idless', 'unknown', 'different'] as const) {
+    test(`refusal supersession: offline completion or ambiguous refresh: ${mode}`, async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'refused-successor-'));
+      const command = JSON.stringify([process.execPath, '-e', "require('node:fs').readFileSync(0)"]);
+      const before = new OutcomeReturns({ root, command, recheckMs: 0 });
+      const cold = new OutcomeReturns({ root, command, recheckMs: 0 });
+      const revision = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 6 };
+      const notice = { ...revision, reason: 'turn_error' as const, createdAt: CREATED, updatedAt: CREATED + 1 };
+      const next = { ...revision, status: 'complete' as const, lifecycleRevision: 7,
+        ...(mode === 'different' && { goalId: thread, lifecycleRevision: 1 }) };
+      const recipient = mode === 'different' ? { ...sender, thread: 'new_owner' } : sender;
+      let h: ReturnType<typeof harness> | undefined;
+      try {
+        await saturatedStore(root, true);
+        await before.initialize();
+        expect(await before.noticeGoal(thread, { sender }, notice, { retainOnFull: true })).toBe(false);
+        if (mode === 'available' || mode === 'unknown' || mode === 'different') {
+          await before.turnEnded('other', 'turn_0', 'failed', '', []);
+          await before.deliverDue();
+        }
+        await before.stop();
+        if (mode === 'different') await rewriteAssigners(root, [
+          { threadId: thread, goalCreatedAt: CREATED, goalId: GOAL_ID, sender, source: 'turn' },
+          { threadId: thread, goalCreatedAt: CREATED, goalId: thread, sender: recipient, source: 'turn' },
+        ]);
+        await cold.initialize();
+        expect(cold.recentSenderThreads(50)).toContain(thread);
+        h = harness({ store: cold });
+        h.goals.set(thread, { ...next, createdAt: CREATED, updatedAt: CREATED + 10 });
+        h.setRevision(mode === 'unknown' ? null : mode === 'idless' ? revision : next);
+        await h.notices.reconcile();
+        if (mode === 'unknown') {
+          expect((await cold.refusedGoals()).rows).toMatchObject([{ notice }]);
+          expect(goalEntries(cold)).toHaveLength(0);
+          expect(h.binds).toHaveLength(0);
+          return;
+        }
+        if (mode === 'full' || mode === 'idless') {
+          if (mode === 'idless') {
+            h.goal('blocked');
+            await h.advance(GOAL_NOTICE_SETTLE_MS);
+            expect((await cold.refusedGoals()).rows).toMatchObject([{ notice }]);
+          }
+          expect(goalEntries(cold)).toHaveLength(0);
+          await cold.turnEnded('other', 'turn_0', 'failed', '', []);
+          await cold.deliverDue();
+          await waitFor(() => goalEntries(cold).length > 0);
+        }
+        expect(goalEntries(cold)).toMatchObject([{ sender: recipient, goal: mode === 'idless' ? notice :
+          { ...next, updatedAt: CREATED + 10, reason: 'unknown' } }]);
+        expect((await cold.refusedGoals()).rows).toEqual([]);
+      } finally {
+        h?.notices.stop();
+        await before.stop();
+        await cold.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    }, 30_000);
+  }
+
+  for (const scenario of ['restart', 'sustained'] as const) {
+    test(`durable refusal: ${scenario} then ordinary capacity recovery`, async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'durable-refusal-'));
+      const output = path.join(root, 'received.jsonl');
+      const command = JSON.stringify([process.execPath, '-e',
+        "require('node:fs').appendFileSync(process.argv[1],require('node:fs').readFileSync(0,'utf8')+'\\n')", output]);
+      const open = () => new OutcomeReturns({ root, command, recheckMs: 0 });
+      let store = open();
+      let h = harness({ store });
+      const status = scenario === 'restart' ? 'complete' as const : 'blocked' as const;
+      const revision = { goalId: GOAL_ID, status, missionRevision: 2, lifecycleRevision: 6 };
+      try {
+        await saturatedStore(root);
+        await store.initialize();
+        h.setRevision(revision);
+        h.goal(status, 'finish', thread, GOAL_ID);
+        await h.advance(GOAL_NOTICE_SETTLE_MS);
+        await waitFor(() => h.logs.length > 0);
+        expect(h.logs[0]).toContain('cause=store_full');
+        if (scenario === 'restart') {
+          h.notices.stop();
+          await store.stop();
+          store = open();
+          await store.initialize();
+          h = harness({ store });
+          h.setRevision(revision);
+          await h.notices.reconcile();
+          expect(h.binds).toHaveLength(0);
+        }
+        await h.advance(900_000);
+        await h.advance(900_000);
+        expect(h.timers.filter(t => !t.cleared)).toEqual([]);
+        expect((await store.refusedGoals()).rows).toHaveLength(1);
+        expect(goalEntries(store)).toHaveLength(0);
+        await store.turnEnded('other', 'turn_0', 'failed', '', []);
+        await store.deliverDue();
+        await waitFor(() => goalEntries(store).length > 0);
+        expect(goalEntries(store)).toMatchObject([{ threadId: thread, sender,
+          goal: { ...revision, reason: 'changed_during_turn' } }]);
+        await store.deliverDue();
+        h.notices.stop();
+        await store.stop();
+        store = open();
+        await store.initialize();
+        h = harness({ store });
+        h.setRevision(revision);
+        await h.notices.reconcile();
+        await store.deliverDue();
+        const payloads = (await readFile(output, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+        expect(payloads.filter(p => p.kind === 'goal')).toHaveLength(1);
+      } finally {
+        h.notices.stop();
+        await store.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    }, 30_000);
+  }
+  for (const change of ['none', 'mission', 'lifecycle', 'replacement', 'recipient', 'clear', 'sync'] as const) {
+    test(`durable refusal: slot released before startup, then reopen: ${change}`, async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'refused-reopen-'));
+      const command = JSON.stringify([process.execPath, '-e', "require('node:fs').readFileSync(0)"]);
+      let store = new OutcomeReturns({ root, command, recheckMs: 0 });
+      let h: ReturnType<typeof harness> | undefined;
+      const revision = { goalId: GOAL_ID, status: 'complete' as const, missionRevision: 2, lifecycleRevision: 6 };
+      const notice = { ...revision, reason: 'changed_during_turn' as const, createdAt: CREATED, updatedAt: CREATED + 1 };
+      const id = goalNoticeId(thread, notice);
+      const expected = change === 'none' || change === 'sync' ? [id] : [];
+      const reopen = async () => {
+        h?.notices.stop();
+        await store.stop();
+        if (change === 'recipient') await rewriteAssigners(root, [{ threadId: thread, goalCreatedAt: CREATED,
+          goalId: GOAL_ID, sender: { ...sender, thread: 'other' }, source: 'turn' }]);
+        store = new OutcomeReturns({ root, command: undefined, recheckMs: 0 });
+        await store.initialize();
+        return harness({ store });
+      };
+      try {
+        await saturatedStore(root);
+        await store.initialize();
+        expect(await store.noticeGoal(thread, { sender }, notice, { retainOnFull: true })).toBe(false);
+        const held = (await store.refusedGoals()).rows[0]!;
+        expect(held).toMatchObject({ notice, sender });
+        if (change === 'clear') {
+          h = harness({ store });
+          h.cleared();
+          expect((await store.refusedGoals()).rows).toHaveLength(0);
+          h.notices.stop();
+        }
+        await store.turnEnded('other', 'turn_0', 'failed', '', []);
+        await store.deliverDue();
+        h = await reopen();
+        h.setRevision({ ...revision, ...(change === 'mission' && { missionRevision: 3 }),
+          ...(change === 'lifecycle' && { lifecycleRevision: 7 }), ...(change === 'replacement' && { goalId: thread }) });
+        const internals = store as unknown as { syncDirectory(): Promise<void> };
+        const sync = internals.syncDirectory.bind(store);
+        if (change === 'sync') {
+          // A different payload cannot use the original admission token.
+          expect(await store.noticeGoal(thread, { sender }, { ...notice, updatedAt: CREATED + 2 },
+            { recovery: { token: held.token, current: () => true } })).toBe(false);
+          // An unbound live refresh cannot consume the free slot instead.
+          await expect(store.noticeGoal(thread, { sender }, { ...notice, lifecycleRevision: undefined },
+            { retainOnFull: true })).rejects.toThrow('Exact Goal refusal already retained');
+          internals.syncDirectory = async () => { throw Error(OBJECTIVE); };
+        }
+        await h.notices.reconcile();
+        expect(h.binds).toHaveLength(0);
+        expect(h.logs.join(' ')).not.toContain(OBJECTIVE);
+        if (change === 'sync') {
+          expect(goalEntries(store)).toHaveLength(0);
+          const disk = JSON.parse(await readFile(path.join(root, 'outcome-returns-2.json'), 'utf8'));
+          expect(disk.refusedGoals).toBeUndefined();
+          expect(disk.entries.filter((e: { id: string }) => e.id === id)).toHaveLength(1);
+          internals.syncDirectory = sync;
+        }
+        h = await reopen();
+        h.setRevision(revision);
+        await h.notices.reconcile();
+        expect((await store.refusedGoals()).rows).toEqual([]);
+        expect(goalEntries(store).map(e => e.id)).toEqual(expected);
+        expect(h.binds).toHaveLength(0);
+        expect(h.timers).toHaveLength(0);
+      } finally {
+        h?.notices.stop();
+        await store.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    }, 30_000);
+  }
+
+  test('durable refusal: competing watch, then uncertain command leaves one pending ID across restart', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'refused-race-'));
+    const output = path.join(root, 'attempts');
+    const command = JSON.stringify([process.execPath, '-e',
+      "const fs=require('node:fs'),p=JSON.parse(fs.readFileSync(0,'utf8')); " +
+      "if(p.kind==='goal'){fs.appendFileSync(process.argv[1],p.id);process.exitCode=1}", output]);
+    const open = () => new OutcomeReturns({ root, command, recheckMs: 0 });
+    const revision = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 6 };
+    const notice = { ...revision, reason: 'turn_error' as const, createdAt: CREATED, updatedAt: CREATED + 1 };
+    const store = open();
+    const cold = open();
+    let reads = 0;
+    const h = harness({ store, revisionRead: async () => {
+      if (++reads === 1) await store.watch('other', 'intervening', sender, 'next');
+      return revision;
+    } });
+    try {
+      await saturatedStore(root);
+      await store.initialize();
+      expect(await store.noticeGoal(thread, { sender }, notice, { retainOnFull: true })).toBe(false);
+      const before = await store.refusedGoals();
+      await store.turnEnded('other', 'turn_0', 'failed', '', []);
+      await store.deliverDue();
+      await waitFor(() => store.list().some(e => 'turnId' in e && e.turnId === 'intervening'));
+      expect(await store.refusedGoals()).toEqual(before);
+      expect(goalEntries(store)).toHaveLength(0);
+      await store.turnEnded('other', 'turn_1', 'failed', '', []);
+      await store.deliverDue();
+      await waitFor(() => goalEntries(store).length === 1);
+      expect(reads).toBe(2);
+      await store.deliverDue();
+      h.notices.stop();
+      await store.stop();
+      await cold.initialize();
+      const restarted = harness({ store: cold });
+      restarted.setRevision(revision);
+      await restarted.notices.reconcile();
+      await cold.deliverDue();
+      restarted.notices.stop();
+      expect((await cold.refusedGoals()).rows).toEqual([]);
+      const id = goalNoticeId(thread, notice);
+      expect(goalEntries(cold)).toMatchObject([{ id, status: 'pending', attempts: 1 }]);
+      expect(await readFile(output, 'utf8')).toBe(id);
+    } finally {
+      h.notices.stop();
+      await store.stop();
+      await cold.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test('a lost capacity CAS response is noticed once despite a prior ordinary block and cold reopen', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'goal-capacity-notice-'));
     const before = new OutcomeReturns({ root, recheckMs: 0 });
@@ -1185,6 +1540,59 @@ describe('goal notices with the outcome-return store', () => {
         expect(h.logs.some(line => line.includes('renotice'))).toBe(false);
       } finally { await store.stop(); }
     } finally { await rm(root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  test('a refused completion reaches only its original assigner once after normal store drain and restart', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'goal-drain-'));
+    const output = path.join(root, 'received.jsonl');
+    const command = JSON.stringify([process.execPath, '-e',
+      "require('node:fs').appendFileSync(process.argv[1],require('node:fs').readFileSync(0,'utf8')+'\\n')", output]);
+    const store = new OutcomeReturns({ root, command, recheckMs: 0 });
+    const cold = new OutcomeReturns({ root, command, recheckMs: 0 });
+    const h = harness({ store });
+    const revision = { goalId: GOAL_ID, status: 'complete' as const, missionRevision: 2, lifecycleRevision: 6 };
+    try {
+      await store.initialize();
+      await store.watch(thread, 'assign', sender, 'handoff_1');
+      await store.bindGoalAssigner(thread, CREATED, 'assign', GOAL_ID);
+      for (let i = 1; i < OUTCOME_RETURN_LIMIT; i++) {
+        await store.watch(thread, `turn_${i}`, { ...sender, thread: 'later' }, `fill_${i}`);
+      }
+      expect(store.list()).toHaveLength(OUTCOME_RETURN_LIMIT);
+      h.setRevision(revision);
+      h.goal('complete', 'finish', thread, GOAL_ID);
+      const updatedAt = h.updatedAt();
+      await h.advance(GOAL_NOTICE_SETTLE_MS);
+      await waitFor(() => h.logs.length > 0);
+      expect(h.logs[0]).toContain('cause=store_full');
+      expect(goalEntries(store)).toHaveLength(0);
+      h.goal('complete', 'another', thread, GOAL_ID);
+      await h.advance(600_000);
+      expect(goalEntries(store)).toHaveLength(0);
+      await store.turnEnded(thread, 'turn_1', 'failed', '', []);
+      await store.deliverDue();
+      await waitFor(() => goalEntries(store).length > 0);
+      expect(goalEntries(store)).toMatchObject([{ sender, goal: { ...revision, updatedAt } }]);
+      await store.deliverDue();
+      h.notices.stop();
+      await store.stop();
+      await cold.initialize();
+      const restarted = harness({ store: cold });
+      restarted.setRevision(revision);
+      restarted.goals.set(thread, { goalId: GOAL_ID, status: 'complete', createdAt: CREATED, updatedAt });
+      await restarted.notices.reconcile();
+      await cold.deliverDue();
+      const payloads = (await readFile(output, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      const delivered = payloads.filter(p => p.kind === 'goal');
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({ to: sender, goal: revision, id: goalEntries(cold)[0]!.id });
+      expect(JSON.stringify(payloads)).not.toContain(OBJECTIVE);
+    } finally {
+      h.notices.stop();
+      await store.stop();
+      await cold.stop();
+      await rm(root, { recursive: true, force: true });
+    }
   }, 60_000);
 
   test('a notice the full store refuses is logged as not recorded', async () => {
