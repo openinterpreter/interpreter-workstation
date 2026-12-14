@@ -1001,7 +1001,13 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
         const continuation = audit + `&after=${nextId}&upper=${upperId}`;
         const nextPage = await inspect(session, undefined, origin, continuation);
         expect(nextPage.status).toBe(200);
-        expect(JSON.parse(nextPage.text).upperId).toBe(upperId);
+        const continued = JSON.parse(nextPage.text);
+        expect(continued.organizationId).toBe(organizationId);
+        expect(continued.upperId).toBe(upperId);
+        expect(continued.events).toHaveLength(1);
+        expect(continued.events[0].event.organizationId).toBe(organizationId);
+        expect(continued.events[0].id).toBeGreaterThan(nextId);
+        expect(continued.events[0].id).toBeLessThanOrEqual(upperId);
         await directory.setRuntimeGrant(setup.identity, 'design', 'newbie', 'simple.execute', false);
         expect(JSON.parse((await inspect(memberCookie)).text).access.workspaces).toEqual([]);
         await directory.revokeSession(joined.identity);
