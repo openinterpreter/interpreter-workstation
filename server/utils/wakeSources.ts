@@ -1,6 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdir, readFile, open, rename, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, readFile, open, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { getInterpreterAppDataDir } from '../configStore';
 import { nextCivilDaily } from './civilSchedule';
@@ -708,6 +708,13 @@ export class WakeSources {
       this.state = raw;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // An existing index is evidence of prior admissions. Without the hot
+      // commit record we cannot tell which prefix was durable.
+      const indexFile = await lstat(this.file + '.receipts').catch(err => {
+        if (err.code !== 'ENOENT') throw err;
+        return undefined;
+      });
+      if (indexFile) throw Error('Missing wake source state for existing receipts');
     }
     // The state file commits a prefix. A crash between replacing the index
     // and saving state leaves a longer, uncommitted suffix, never a gap.
@@ -769,6 +776,14 @@ export class WakeSources {
           else if (source.everyMs) source.nextAt = new Date(Date.now() + source.everyMs).toISOString();
           else { source.status = 'delivered'; source.nextAt = undefined; }
         }
+      }
+    }
+    // A reserved mutation owns recovery, even in a snapshot that also
+    // retained a stale pre-custody retry. Never suppress its frozen notice.
+    const reserved = new Set(this.state.goalResumeAttempts?.map(item => item.inputKey));
+    for (const event of this.state.events) {
+      if (event.goalInputRevisionRetry && reserved.has(eventKey(event.threadId, event.sourceId, event.eventId))) {
+        delete event.goalInputRevisionRetry;
       }
     }
     this.retireEarlierHandOvers();
@@ -1131,6 +1146,9 @@ export class WakeSources {
       const inputKey = eventKey(admission.threadId, admission.sourceId, admission.eventId);
       const attempts = this.state.goalResumeAttempts ??= [];
       if (attempts.some(item => item.inputKey === inputKey)) return 'duplicate';
+      const input = this.goalInputEvent(admission);
+      if (!input) throw new Error('Goal input admission unavailable');
+      delete input.goalInputRevisionRetry;
       const withinHour = attempts.filter(item => item.threadId === admission.threadId &&
         item.goalId === intent.goalId && item.phase !== 'bounded' &&
         item.at > now - 3_600_000 && item.at <= now);
@@ -1177,26 +1195,29 @@ export class WakeSources {
         });
         return false;
       },
-      revisionFailed: () => this.exclusive(async () => {
-        // One failed thread observation covers the waiting cohort, not
-        // admissions already in custody, CAS, or notice recovery. Never
-        // manufacture a Goal identity or route this notice to the sender.
-        const now = Date.now();
-        let changed = false;
-        for (const event of this.revisionWaiters) {
-          if (event.threadId !== admission.threadId || !event.goalInputPending) continue;
-          const prior = event.goalInputRevisionRetry;
-          if (prior && (prior.notice || prior.nextAttemptAt > now)) continue;
-          const attemptCount = (prior?.attemptCount ?? 0) + 1;
-          const deadlineAt = prior?.deadlineAt ?? now + GOAL_INPUT_CUSTODY_DEADLINE_MS;
-          const exhausted = now >= deadlineAt || attemptCount >= GOAL_INPUT_CUSTODY_MAX_ATTEMPTS;
-          event.goalInputRevisionRetry = { attemptCount, deadlineAt,
-            nextAttemptAt: Math.min(deadlineAt, now + outcomeRetryDelayMs(attemptCount)),
-            ...(exhausted && { notice: { reason: 'resume_revision_unavailable' as const, at: now } }) };
-          changed = true;
-        }
-        if (changed) await this.save();
-      }),
+      revisionFailed: () => {
+        const cohort = [...this.revisionWaiters];
+        return this.exclusive(async () => {
+          // One failed thread observation covers the waiting cohort, not
+          // admissions already in custody, CAS, or notice recovery. Never
+          // manufacture a Goal identity or route this notice to the sender.
+          const now = Date.now();
+          let changed = false;
+          for (const event of cohort) {
+            if (event.threadId !== admission.threadId || !event.goalInputPending) continue;
+            const prior = event.goalInputRevisionRetry;
+            if (prior && (prior.notice || prior.nextAttemptAt > now)) continue;
+            const attemptCount = (prior?.attemptCount ?? 0) + 1;
+            const deadlineAt = prior?.deadlineAt ?? now + GOAL_INPUT_CUSTODY_DEADLINE_MS;
+            const exhausted = now >= deadlineAt || attemptCount >= GOAL_INPUT_CUSTODY_MAX_ATTEMPTS;
+            event.goalInputRevisionRetry = { attemptCount, deadlineAt,
+              nextAttemptAt: Math.min(deadlineAt, now + outcomeRetryDelayMs(attemptCount)),
+              ...(exhausted && { notice: { reason: 'resume_revision_unavailable' as const, at: now } }) };
+            changed = true;
+          }
+          if (changed) await this.save();
+        });
+      },
       lookup: async () => {
         const attempt = this.state.goalResumeAttempts?.find(item => item.inputKey === key);
         return attempt ? { goalId: attempt.goalId, goalCreatedAt: attempt.goalCreatedAt,
@@ -1220,7 +1241,10 @@ export class WakeSources {
         attempt.phase = 'rejected';
         await this.save();
       }),
-      custodyRetry: () => this.exclusive(async () => {
+      // The handover owns its input exclusively. Only an existing retry
+      // needs a serialized expiry write. Let every fresh input in this
+      // pass join the gate before an immediate rejection can be observed.
+      custodyRetry: () => !input.goalInputCustodyRetry ? Promise.resolve(undefined) : this.exclusive(async () => {
         const event = input;
         const prior = event.goalInputCustodyRetry;
         if (!prior) return undefined;

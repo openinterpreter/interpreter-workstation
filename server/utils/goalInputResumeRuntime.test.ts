@@ -1,5 +1,5 @@
 import { describe, expect, setSystemTime, test } from 'bun:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { GoalInputRevisionGate, resumeBlockedGoalOnInput, type GoalInputResumeDeps } from './goalInputResumeRuntime';
@@ -79,7 +79,7 @@ function fixture(status: 'blocked' | 'paused' | 'usageLimited' | 'budgetLimited'
 }
 
 describe('blocked Goal resume on a native input receipt', () => {
-  test('durable recovery rechecks the revision, not the already admitted native input', async () => {
+  test.each(['confirmed', 'reserved'])('recover %s intent, not expired revision retry', async phase => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'goal-input-revision-'));
     const f = fixture();
     const receipts: string[] = [];
@@ -117,12 +117,30 @@ describe('blocked Goal resume on a native input receipt', () => {
       f.deps.read = read;
       f.advance(60_000);
       setSystemTime(Date.now() + 61_000);
+      const notice = f.deps.notice;
+      f.deps.notice = async () => { throw Error('notice store offline'); };
+      const interrupted = await pass();
+      expect(interrupted).toMatchObject(pending);
+      expect(interrupted?.goalInputRevisionRetry).toBeUndefined();
+      const file = path.join(root, 'wake-sources.json');
+      const state = JSON.parse(await readFile(file, 'utf8'));
+      expect(state.goalResumeAttempts[0].phase).toBe('confirmed');
+      // Recover a legacy snapshot with stale retry fields beside an intent.
+      state.events[0].goalInputRevisionRetry = { attemptCount: 1,
+        nextAttemptAt: Date.now(), deadlineAt: Date.now() + GOAL_INPUT_CUSTODY_DEADLINE_MS };
+      if (phase === 'reserved') {
+        state.goalResumeAttempts[0].phase = phase;
+        delete state.goalResumeAttempts[0].resultUpdatedAt;
+      }
+      await writeFile(file, JSON.stringify(state));
+      setSystemTime(Date.now() + GOAL_INPUT_CUSTODY_DEADLINE_MS + 1);
+      f.deps.notice = notice;
       expect(await pass()).toMatchObject({ ...pending, goalInputPending: false });
       expect(await pass()).toMatchObject({ ...pending, goalInputPending: false });
       expect(receipts).toHaveLength(1);
       expect(f.reads()).toBe(1);
       expect(f.resumes()).toBe(1);
-      expect(f.notices).toEqual(['resumed_on_input']);
+      expect(f.notices).toEqual([phase === 'confirmed' ? 'resumed_on_input' : 'resume_result_unconfirmed']);
     } finally { setSystemTime(); await rm(root, { recursive: true, force: true }); }
   });
 
@@ -146,10 +164,10 @@ describe('blocked Goal resume on a native input receipt', () => {
     try {
       setSystemTime(f.now());
       await writeFile(path.join(root, 'wake-sources.json'), JSON.stringify({ sources: [],
-        events: ['a', 'b'].map(eventId => ({ ...f.admission, eventId, createdAt: new Date().toISOString(),
+        events: Array.from({ length: 64 }, (_, i) => ({ ...f.admission, eventId: 'id-' + i, createdAt: new Date().toISOString(),
           status: 'admitted', message: '', goalInputPending: true })) }));
       const first = await pass();
-      expect(first.map(e => e.goalInputRevisionRetry?.attemptCount)).toEqual([1, 1]);
+      expect(first.map(e => e.goalInputRevisionRetry?.attemptCount)).toEqual(Array(64).fill(1));
       expect(await pass()).toEqual(first);
       expect(probes).toBe(1);
       let events = first;
@@ -158,6 +176,7 @@ describe('blocked Goal resume on a native input receipt', () => {
           events[0]!.goalInputRevisionRetry!.nextAttemptAt);
         events = await pass();
         if (bound === 'deadline') break;
+        expect(events.map(e => e.goalInputRevisionRetry?.attemptCount)).toEqual(Array(64).fill(i + 1));
       }
       for (const event of events) {
         expect(event.goalInputPending).toBe(true);

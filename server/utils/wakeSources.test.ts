@@ -86,6 +86,13 @@ describe('wake ledger replacement', () => {
       const index = file + '.receipts';
       const bytes = await readFile(index);
       expect(bytes.toString()).not.toContain('private input');
+      const hot = await readFile(file);
+      await rm(file);
+      await expect(f.make(MANUAL)).rejects.toThrow('Missing wake source state');
+      await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(index)).toEqual(bytes);
+      expect(f.counts().starts).toBe(1);
+      await writeFile(file, hot);
       // A crash before committing a new prefix must not invalidate the old one.
       await writeFile(index, Buffer.concat([bytes, Buffer.from('uncommitted')]));
       const restarted = await f.make(MANUAL);
