@@ -1016,7 +1016,8 @@ function AppContent() {
                 simplePrimaryThread?: { bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }> };
               }).simplePrimaryThread;
               if (!primaryThread) throw new Error('Primary conversation persistence is unavailable.');
-              await primaryThread.bind({ threadId, expectedThreadId: simpleThreadId });
+              if (simpleThreadId && threadId !== simpleThreadId) throw new Error('Primary conversation changed.');
+              await primaryThread.bind({ threadId, expectedThreadId: null });
               setSimpleThreadId(threadId);
             }}
             settingsOpen={simpleSettingsOpen} onOpenSettings={() => setSimpleSettingsOpen(true)}
@@ -1024,7 +1025,8 @@ function AppContent() {
             feedbackVisible={showSimpleFeedback}
             onFeedbackVisibilityChange={changeFeedbackVisibility}
             onLeaveFeedback={requestFeedback}
-            canvas={<SimpleInterface onMessage={(text, source) => sendSimpleMessage(text, simpleWorkspacePath, source)} />} />
+            canvas={<SimpleInterface primaryKey={JSON.stringify([simpleWorkspacePath, simpleThreadId])}
+              onMessage={(text, source) => sendSimpleMessage(text, simpleWorkspacePath, source)} />} />
         ) : advancedMode === false || advancedMode === null ? (
           <div role={simpleError ? 'alert' : 'status'} className="flex h-full flex-col items-center justify-center gap-3 px-8 text-ui-sm text-muted-foreground">
             <span>{simpleError ?? 'Opening Interpreter…'}</span>

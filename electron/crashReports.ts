@@ -2,7 +2,9 @@ import { app, BrowserWindow, crashReporter, dialog } from 'electron';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import * as Sentry from '@sentry/electron/main';
+import { NATIVE_PROCESS_CRASH_MESSAGE } from '../shared/constants/errorReporting';
+import type { ErrorEvent } from '../shared/errorReportingTypes';
+import { captureApprovedNativeCrashDump, flushErrorReporter } from './utils/errorReporter';
 import { getTelemetryEnabled } from '../server/configStore';
 import { t } from './i18n';
 import { emitOpenSettings } from './ipc/events';
@@ -141,7 +143,7 @@ async function deleteCrashDumpPaths(dumpPaths: string[]): Promise<void> {
 export function buildNativeCrashEvent(
   dumpPath: string,
   context: NativeCrashReporterContext | null = null,
-): Sentry.Event {
+): ErrorEvent {
   const browserProcessTags = context
     ? {
         'browser_process.event_process': context.eventProcess ?? 'unknown',
@@ -154,6 +156,7 @@ export function buildNativeCrashEvent(
 
   return {
     level: 'fatal',
+    message: NATIVE_PROCESS_CRASH_MESSAGE,
     platform: 'native',
     tags: {
       'event.environment': 'native',
@@ -184,16 +187,17 @@ async function uploadNativeCrashReports(dumpPaths: string[]): Promise<boolean> {
   const nativeCrashContext = readNativeCrashReporterContext();
   for (const dumpPath of dumpPaths) {
     const data = await fs.readFile(dumpPath);
-    Sentry.captureEvent(buildNativeCrashEvent(dumpPath, nativeCrashContext), {
-      attachments: [{
-        data,
-        filename: path.basename(dumpPath),
-        attachmentType: 'event.minidump',
-      }],
-    });
+    const uploaded = await captureApprovedNativeCrashDump(
+      buildNativeCrashEvent(dumpPath, nativeCrashContext),
+      data,
+    );
+    if (!uploaded) {
+      return false;
+    }
   }
 
-  return Sentry.flush(5000);
+  await flushErrorReporter(5000);
+  return true;
 }
 
 async function showCrashDialog(

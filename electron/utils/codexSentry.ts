@@ -1,4 +1,4 @@
-import type { ErrorEvent, EventHint } from '@sentry/electron/main';
+import type { ErrorEvent, ErrorEventHint as EventHint } from '../../shared/errorReportingTypes';
 import type { MainProcessUnhandledRejectionIgnoreMatcher } from './transientNetworkErrors';
 
 const GPU_CONTEXT_INTEGRATION = 'GpuContext';

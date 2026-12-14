@@ -1,5 +1,4 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import * as Sentry from '@sentry/electron/renderer';
 import path from 'path';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -266,19 +265,51 @@ import type {
   AppUpdateCheckNowResponse,
 } from './ipc/registry';
 import type { LayoutState } from '../shared/types/layout';
-import { WORKSTATION_SENTRY_DSN } from '../shared/constants/sentry';
+import { RENDERER_ERROR_IPC_CHANNEL, WORKSTATION_ERROR_REPORTING_URL } from '../shared/constants/errorReporting';
 import type {
   BrowserControlActivateTabRequest,
   BrowserControlActivateTabResponse,
   BrowserControlStatus,
 } from '../shared/types/browserControl';
 
-// NOTE(victor): In dev mode, main process has Sentry disabled (enabled: app.isPackaged)
-// so the sentry-ipc:// protocol isn't registered. We detect packaged apps by checking
-// if running from an asar archive - this is the canonical preload pattern since
-// app.isPackaged isn't available in preload context.
 const isPackagedApp = __dirname.includes('app.asar');
-Sentry.init({ enabled: isPackagedApp && Boolean(WORKSTATION_SENTRY_DSN) });
+const preloadGlobal = globalThis as unknown as {
+  addEventListener?: (type: string, listener: (event: Record<string, unknown>) => void) => void;
+};
+if (isPackagedApp && Boolean(WORKSTATION_ERROR_REPORTING_URL) && typeof preloadGlobal.addEventListener === 'function') {
+  preloadGlobal.addEventListener('error', (event: Record<string, unknown>) => {
+    try {
+      const err = event.error instanceof Error ? event.error : null;
+      const eventMessage = typeof event.message === 'string' ? event.message : undefined;
+      ipcRenderer.send(RENDERER_ERROR_IPC_CHANNEL, {
+        name: err?.name ?? 'Error',
+        message: err?.message ?? eventMessage ?? 'Unhandled window error',
+        stack: err?.stack,
+        filename: typeof event.filename === 'string' ? event.filename : undefined,
+        lineno: typeof event.lineno === 'number' ? event.lineno : undefined,
+        colno: typeof event.colno === 'number' ? event.colno : undefined,
+        mechanism: 'auto.browser.onerror',
+      });
+    } catch {
+      // Never throw from preload error hooks.
+    }
+  });
+
+  preloadGlobal.addEventListener('unhandledrejection', (event: Record<string, unknown>) => {
+    try {
+      const reason = event.reason;
+      const err = reason instanceof Error ? reason : null;
+      ipcRenderer.send(RENDERER_ERROR_IPC_CHANNEL, {
+        name: err?.name ?? 'UnhandledRejection',
+        message: err?.message ?? String(reason ?? 'Unhandled promise rejection'),
+        stack: err?.stack,
+        mechanism: 'auto.browser.onunhandledrejection',
+      });
+    } catch {
+      // Never throw from preload error hooks.
+    }
+  });
+}
 const windowSessionKey = parseWindowSessionKeyArg(process.argv) ?? 'window-unknown';
 const windowBootstrapLayout = parseWindowBootstrapLayoutArg(process.argv);
 
@@ -361,6 +392,11 @@ export interface ElectronAPI {
     unarchiveThread: (threadId: string) => Promise<AgentThreadsUnarchiveResponse>;
   };
 
+  primaryDesktop: {
+    interfaceOwner: (path: string) => Promise<string | null>;
+    phone: (command: import('../shared/types/primaryPhone').PhoneCommand) => Promise<import('../shared/types/primaryPhone').PhoneStatus>;
+    conversation: (command: import('../shared/types/primaryPhone').ConversationAction) => Promise<import('../shared/types/primaryPhone').ConversationTarget>;
+  };
   simplePrimaryThread: {
     get: () => Promise<{ threadId: string | null }>;
     bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }>;
@@ -979,6 +1015,11 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_THREADS_UNARCHIVE, { threadId }),
   },
 
+  primaryDesktop: {
+    interfaceOwner: (path: string) => ipcRenderer.invoke(IPC_CHANNELS.PRIMARY_INTERFACE_OWNER, path),
+    phone: (command: import('../shared/types/primaryPhone').PhoneCommand) => ipcRenderer.invoke(IPC_CHANNELS.PRIMARY_PHONE, command),
+    conversation: (command: import('../shared/types/primaryPhone').ConversationAction) => ipcRenderer.invoke(IPC_CHANNELS.PRIMARY_CONVERSATION, command),
+  },
   simplePrimaryThread: {
     get: () => ipcRenderer.invoke(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_GET),
     bind: (request: { threadId: string; expectedThreadId?: string | null }) =>

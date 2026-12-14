@@ -12,7 +12,7 @@ export interface DistributionProductConfig {
     storageKey: string;
   };
   telemetry: {
-    sentryDsn: string;
+    errorReportingUrl: string;
     eventsUrl: string;
     eventsAnonKey: string;
   };

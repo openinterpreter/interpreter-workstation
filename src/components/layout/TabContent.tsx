@@ -23,6 +23,7 @@ import { ScheduledTasksView } from '../ScheduledTasksView';
 import { PluginsView } from '../PluginsView';
 import { getWorkspace } from '../../api';
 import { Button } from '../ui/button';
+import * as desktopIpc from '@/ipc';
 import { workspace as workspaceIpc, pathDirname, pathStartsWith, files } from '@/ipc';
 import { WorkspaceSwitchBanner } from './WorkspaceSwitchBanner';
 
@@ -244,10 +245,16 @@ export const TabContent = React.memo(function TabContent({ activeTab }: TabConte
         <SimpleInterface
           key={projectPath || activeTab.id}
           projectPath={projectPath}
-          onMessage={(message, source) => {
+          onMessage={async (message, source) => {
+            const owner = projectPath && 'primaryDesktop' in desktopIpc
+              ? await desktopIpc.primaryDesktop?.interfaceOwner(projectPath) : null;
             const currentLayout = getState();
             const activePane = currentLayout.activePaneId ? findPaneById(currentLayout.tree, currentLayout.activePaneId) : null;
             const activeCenterTab = activePane?.activeTabId ? currentLayout.tabs[activePane.activeTabId] : null;
+            if (owner && (!activeCenterTab || !isAgentTab(activeCenterTab) ||
+                activeCenterTab.agent.session.codexThreadId !== owner)) {
+              throw new Error('Select the conversation that owns this interface.');
+            }
             if (activeCenterTab && isAgentTab(activeCenterTab)) {
               const attributed = source?.trim() ? `[From ${source.trim()}]\n${message}` : message;
               window.dispatchEvent(new CustomEvent('agent-runtime:send', {

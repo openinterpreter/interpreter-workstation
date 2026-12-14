@@ -17,7 +17,7 @@ import {
   emitSimpleProjectAction,
 } from './ipc/events';
 import { getBooleanUISetting, getRecentFolders, setBooleanUISetting, setZoomFactor } from '../server/configStore';
-import { listSimpleProjects } from '../server/simpleProjects';
+import { listRecentSimpleProjects } from '../server/simpleProjects';
 import {
   clearWorkspaceForWindow,
   setWorkspaceWithConfirmation,
@@ -144,9 +144,9 @@ export async function buildApplicationMenu(): Promise<void> {
       }))
     : [{ label: t('menu.file.noRecentFolders'), enabled: false }];
 
-  const simpleProjects = advancedMode ? null : await listSimpleProjects();
-  const simpleRecentSubmenu: Electron.MenuItemConstructorOptions[] = simpleProjects?.recent.length
-    ? simpleProjects.recent.map(project => ({
+  const recentInterfaces = advancedMode ? [] : await listRecentSimpleProjects();
+  const simpleRecentSubmenu: Electron.MenuItemConstructorOptions[] = recentInterfaces.length
+    ? recentInterfaces.map(project => ({
         label: project.metadata.name,
         sublabel: project.path,
         click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) =>

@@ -121,3 +121,7 @@ scenario-runs/
 public/file-viewer/
 public/vendor/
 public/flyfish-viewer-*.json
+
+# Track zero-dependency oo-editors @sentry/node shim
+!resources/oo-editors-shims/
+!resources/oo-editors-shims/**

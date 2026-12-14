@@ -43,7 +43,7 @@
 			"storageKey": "interpreter-auth-token"
 		},
 		"telemetry": {
-			"sentryDsn": "",
+			"errorReportingUrl": "",
 			"eventsUrl": "",
 			"eventsAnonKey": ""
 		},

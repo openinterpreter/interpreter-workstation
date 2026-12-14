@@ -300,7 +300,7 @@
   "crashReport.sendButton": "レポートを送信",
   "crashReport.consentTitle": "Interpreter がクラッシュしました",
   "crashReport.consentMessage": "前回起動時に Interpreter がクラッシュしました。",
-  "crashReport.consentDetail": "原因調査のためにクラッシュレポートを送信してもよいですか？ 技術的な診断データが Sentry 経由で Open Interpreter に送信されます。",
+  "crashReport.consentDetail": "原因調査のためにクラッシュレポートを送信してもよいですか？ 技術的な診断データが Open Interpreter に送信されます。",
   "crashReport.disabledTitle": "クラッシュレポートは送信されませんでした",
   "crashReport.disabledMessage": "前回起動時に Interpreter がクラッシュしました。",
   "crashReport.disabledDetail": "使用状況分析の共有がオフのため、クラッシュレポートは送信されませんでした。今後共有したい場合は設定で有効にできます。",

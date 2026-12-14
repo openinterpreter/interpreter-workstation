@@ -209,7 +209,7 @@
   "crashReport.sendButton": "Send Report",
   "crashReport.consentTitle": "Interpreter crashed",
   "crashReport.consentMessage": "Interpreter crashed the last time it was open.",
-  "crashReport.consentDetail": "Can we send a crash report to help fix it? This sends technical diagnostic data to Open Interpreter through Sentry.",
+  "crashReport.consentDetail": "Can we send a crash report to help fix it? This sends technical diagnostic data to Open Interpreter.",
   "crashReport.disabledTitle": "Crash report not sent",
   "crashReport.disabledMessage": "Interpreter crashed the last time it was open.",
   "crashReport.disabledDetail": "Share usage analytics is off, so no crash report was sent. You can turn it on in Settings if you want to share crash reports in the future.",

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { getCodexService } from '../../src/lib/codex/service';
-import { GoalRevisionConflictError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
+import { GoalRevisionConflictError, GoalRevisionUnavailableError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import { outcomeReturns, readyOutcomeReturns } from './outcomeReturnsRuntime';
 import type { GoalInputAdmission, GoalInputCustodyFailure, GoalInputCustodyRetry, GoalInputIntent,
   GoalInputLedger } from './wakeSources';
@@ -11,6 +11,7 @@ type Resume = Awaited<ReturnType<ReturnType<typeof getCodexService>['resumeThrea
 type Custody = Awaited<ReturnType<ReturnType<typeof getCodexService>['readNativeCustody']>>;
 
 export type GoalInputResumeDeps = {
+  revisions?: GoalInputRevisionGate;
   custody(threadId: string): Promise<Custody>;
   read(threadId: string): Promise<Read>;
   resume(threadId: string, expected: ThreadGoalRevision): Promise<Resume>;
@@ -18,6 +19,62 @@ export type GoalInputResumeDeps = {
     revision: ThreadGoalRevision, reason: GoalNoticeReason, updatedAt?: number,
     stoppedStatus?: StoppedStatus, custody?: CustodyNotice): Promise<void>;
 };
+
+const MAX_REVISION_BACKOFF_MS = 15 * 60_000;
+
+/** WakeSources owns durable pending flags and the retry clock. Serialize only
+ * the revision probes for one thread: coalesce failures, never share a Goal,
+ * CAS token or completion across admissions. No private timers or replay. */
+export class GoalInputRevisionGate {
+  private readonly tails = new Map<string, Promise<void>>();
+  private readonly failures = new Map<string, { delay: number; until: number }>();
+  private pruneAt = 0;
+  constructor(private readonly now = () => performance.now()) {}
+
+  async read(id: string, deps: GoalInputResumeDeps,
+    canProbeAfterWait?: () => Promise<boolean>): Promise<Read | undefined> {
+    const queued = this.now();
+    // Retired threads may never probe again. Keep a grace period for a
+    // late retry tick, but do not retain old thread IDs for process life.
+    if (queued >= this.pruneAt) {
+      this.pruneAt = queued + MAX_REVISION_BACKOFF_MS;
+      for (const [key, failure] of this.failures) {
+        if (queued - failure.until >= MAX_REVISION_BACKOFF_MS) this.failures.delete(key);
+      }
+    }
+    if (queued < (this.failures.get(id)?.until ?? 0)) return;
+    const previous = this.tails.get(id);
+    let release!: () => void;
+    const tail = new Promise<void>(resolve => { release = resolve; });
+    this.tails.set(id, tail);
+    try {
+      if (previous) {
+        await previous;
+        if (canProbeAfterWait && !await canProbeAfterWait()) return;
+      }
+      const prior = this.failures.get(id);
+      const now = this.now();
+      // Don't let a backlog chain slow reads indefinitely during stop().
+      if (now < (prior?.until ?? 0) || now - queued >= 3_000) return;
+      try {
+        const result = await deps.read(id);
+        this.failures.delete(id);
+        return result;
+      } catch (error) {
+        if (!(error instanceof GoalRevisionUnavailableError)) throw error;
+        const delay = Math.min(MAX_REVISION_BACKOFF_MS, prior ? prior.delay * 2 : 60_000);
+        this.failures.set(id, { delay, until: this.now() + delay });
+        return;
+      }
+    } finally {
+      if (this.tails.get(id) === tail) this.tails.delete(id);
+      release();
+    }
+  }
+}
+
+const nativeRevisions = new GoalInputRevisionGate();
+
 type CustodyNotice = { failure: GoalInputCustodyFailure; attempts: number };
 type StoppedStatus = NonNullable<GoalInputIntent['goalStatus']>;
 
@@ -95,7 +152,23 @@ export async function resumeBlockedGoalOnInput(admission: GoalInputAdmission,
     await noticeCustodyUnknown(admission, retry, ledger, deps);
     return false;
   }
-  const { goal, revision } = await deps.read(admission.threadId);
+  // Only the ledger can expire a custody retry. Check again before a queued
+  // probe and after the probe, without keeping the thread gate during notice I/O.
+  const canProbeAfterWait = retry ? async () => {
+    const current = await ledger.custodyRetry();
+    return !!current && !current.exhaustedAt && !current.noticedAt;
+  } : undefined;
+  const observed = await (deps.revisions ?? nativeRevisions).read(admission.threadId, deps, canProbeAfterWait);
+  if (retry) {
+    const current = await ledger.custodyRetry();
+    if (!current || current.noticedAt) return false;
+    if (current.exhaustedAt) {
+      await noticeCustodyUnknown(admission, current, ledger, deps);
+      return false;
+    }
+  }
+  if (!observed) return false;
+  const { goal, revision } = observed;
   if (!goal || !revision || goal.threadId !== admission.threadId ||
       !RESUMABLE_ON_INPUT.has(goal.status) || revision.status !== goal.status) return true;
   const intent = { goalId: revision.goalId, goalCreatedAt: goal.createdAt,

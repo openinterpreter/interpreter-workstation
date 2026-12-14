@@ -88,7 +88,7 @@ Audit exception (added 2026-11-17):
 Audit exception (tar, revised 2026-12-08):
 
 - The root `pnpm.overrides` sets `"tar@<8.0.2": "8.1.3"`, so
-  app-builder-lib, `@openai/agents-core` and onnxruntime-node resolve the
+  app-builder-lib and onnxruntime-node resolve the
   patched tar 8. The scoped override `"node-gyp>tar": "7.5.24"` keeps
   node-gyp, and only node-gyp, on the newest tar 7 release. tar 8 is a new
   API without Node.js streams: node-gyp downloads the header tarball and
@@ -137,8 +137,7 @@ Audit exception (tar, revised 2026-12-08):
   in `script/install.js`) does not work with tar 8, but it never runs:
   the package is in `ignoredBuiltDependencies` and not in
   `onlyBuiltDependencies`, so pnpm skips it. Keep it that way while tar 8 is
-  forced. app-builder-lib (`create` with `file`, `extract` with `file`) and
-  `@openai/agents-core` (`Header` and `Pax` encoding) were checked against
+  forced. app-builder-lib (`create` with `file`, `extract` with `file`) was checked against
   tar 8.1.3. The application source does not import tar.
 - Remove the scoped override and these ignored advisories, including the
   two added on 2026-12-08, when a node-gyp release depends on tar >= 8.0.2.

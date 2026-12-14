@@ -2,6 +2,7 @@ import { unwatchFile, watchFile } from "node:fs";
 import { access, copyFile, mkdir, readFile, rename, unlink } from "node:fs/promises";
 import { basename, dirname, extname, join as pathJoin, resolve } from "node:path";
 import Conf from 'conf';
+import { primaryProject, setPrimaryProject } from './primaryProjects';
 import { parse as parseToml, type TomlTable } from 'smol-toml';
 import type { McpServerConfig, McpServerConnectionFailure } from "./tools/mcpTypes";
 import type { Profile } from "../shared/types/profile";
@@ -131,6 +132,8 @@ export interface AppConfig {
   lastWorkspace?: string | null; // Last opened workspace path
   /** The durable Simple conversation is scoped to its workspace, not an Advanced tab. */
   simplePrimaryThreads?: Record<string, string>;
+  conversationInterfaces?: Record<string, string>;
+  primaryProjects?: Record<string, string>;
   simpleWorkspacePath?: string; // Durable control workspace for the Simple agent
   simpleProjectPath?: string; // Active standalone interface project
   simpleRecentProjectPaths?: string[];
@@ -2102,6 +2105,7 @@ export async function getSimpleWorkspaceSetting(): Promise<string | null> {
 export async function setSimpleWorkspaceSetting(workspacePath: string): Promise<void> {
   const config = await loadConfig();
   config.simpleWorkspacePath = workspacePath;
+  config.simpleProjectPath = primaryProject(config) ?? undefined;
   await saveConfig(config);
 }
 
@@ -2113,10 +2117,14 @@ export async function getSimpleProjectSetting(): Promise<{ activePath: string | 
   };
 }
 
-export async function setSimpleProjectSetting(projectPath: string, options?: { activate?: boolean }): Promise<void> {
+export async function setSimpleProjectSetting(projectPath: string, options?: { activate?: boolean; workspace?: string }): Promise<void> {
   const config = await loadConfig();
   const recent = [projectPath, ...(config.simpleRecentProjectPaths ?? []).filter((path) => path !== projectPath)].slice(0, 20);
-  if (options?.activate !== false) config.simpleProjectPath = projectPath;
+  if (options?.activate !== false) {
+    if (options?.workspace && options.workspace !== config.simpleWorkspacePath) throw new Error('Workspace changed');
+    setPrimaryProject(config, projectPath);
+    config.simpleProjectPath = projectPath;
+  }
   config.simpleRecentProjectPaths = recent;
   await saveConfig(config);
 }

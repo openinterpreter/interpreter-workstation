@@ -23,6 +23,7 @@ interface QueuedMessagesDisplayProps {
 function getStageLabel(pendingInput: AgentPendingInput): string {
   switch (pendingInput.stage) {
     case 'afterNextTool':
+      if (pendingInput.afterNextToolState === 'unconfirmed') return 'Admission unconfirmed';
       return pendingInput.afterNextToolState === 'submitted'
         ? 'Pending'
         : 'Sending';
@@ -63,7 +64,7 @@ function PendingMessageActions({
   onQueueForEndOfTurn: (pendingInputId: string) => void;
   onSendAfterNextTool: (pendingInputId: string) => void;
 }) {
-  if (pendingInput.stage === 'afterNextTool' && pendingInput.afterNextToolState === 'submitted') {
+  if (isAgentPendingInputSteerLocked(pendingInput)) {
     return null;
   }
 
@@ -98,16 +99,14 @@ function PendingMessageActions({
         >
           send immediately
         </button>
-        {!isAgentPendingInputSteerLocked(pendingInput) ? (
-          <button
-            type="button"
-            className={actionClassName}
-            style={actionStyle}
-            onClick={() => onQueueForEndOfTurn(pendingInput.id)}
-          >
-            send at end of turn
-          </button>
-        ) : null}
+        <button
+          type="button"
+          className={actionClassName}
+          style={actionStyle}
+          onClick={() => onQueueForEndOfTurn(pendingInput.id)}
+        >
+          send at end of turn
+        </button>
       </div>
     );
   }
