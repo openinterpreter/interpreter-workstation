@@ -1,4 +1,4 @@
-import { describe, test } from 'bun:test';
+import { describe, spyOn, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { CodexService, type CodexClient } from './service';
 import { GoalRevisionConflictError, GoalRevisionUnavailableError,
@@ -230,6 +230,33 @@ describe('exact native Goal revision read', () => {
     await assert.rejects(new CodexService(client).getThreadGoalWithRevision(threadId),
       (error: unknown) => error instanceof GoalRevisionUnavailableError &&
         !error.message.includes('PRIVATE'));
+  });
+
+  test('a revision reply winning the timer race at or after the cutoff reports one deadline', async () => {
+    let now = 0;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      for (const elapsed of [999, 1000, 1001]) {
+        const stages: string[] = [];
+        let calls = 0;
+        const client = { subscribe: () => () => {}, threadGoalRevisionGet: async () => {
+          calls++;
+          await Promise.resolve();
+          now += elapsed;
+          return { goal, revision };
+        } } as unknown as CodexClient;
+        const read = new CodexService(client).getThreadGoalWithRevision(
+          threadId, 3000, now + 1000, stage => stages.push(stage));
+        if (elapsed < 1000) {
+          assert.deepEqual(await read, { goal, revision });
+          assert.deepEqual(stages, []);
+        } else {
+          await assert.rejects(read, new GoalRevisionUnavailableError());
+          assert.deepEqual(stages, ['revision_deadline']);
+        }
+        assert.equal(calls, 1);
+      }
+    } finally { clock.mockRestore(); }
   });
 
   test('deadline is content-free and a late native result cannot turn it into success or cause retry', async () => {

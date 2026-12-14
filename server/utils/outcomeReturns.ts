@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename } from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { getInterpreterAppDataDir } from '../configStore';
 import { parseSubmissionSender, SUBMISSION_ID, type SubmissionSender } from './nativeSubmissionJournal';
 
@@ -211,6 +212,26 @@ export const OUTCOME_RETURN_LIMIT = 500;
 export const OUTCOME_MAX_ATTEMPTS = 40;
 /** Goal assigner records kept; the oldest is dropped first. */
 export const GOAL_ASSIGNER_LIMIT = 500;
+/** A definite non-admission, not a delivery entry. One settled change per
+ * thread. The token fences late reads against replacement or cancellation. */
+export type GoalRefusal = {
+  token: string; threadId: string; sender: SubmissionSender; perRecipient: boolean;
+  notice: GoalNotice & { goalId: string; missionRevision: number; lifecycleRevision: number };
+};
+export type GoalRecordOptions = {
+  perRecipient?: boolean;
+  retainOnFull?: boolean;
+  recovery?: { token: string; current(): boolean; successor?: boolean };
+};
+
+/** A new native observation, never a timestamp-only refresh of the refusal. */
+export function supersedesGoalRefusal(old: GoalRefusal['notice'], goal: GoalNotice): boolean {
+  if (!goal.goalId || goal.missionRevision === undefined || goal.lifecycleRevision === undefined ||
+      goal.inputId !== undefined) return false;
+  return goal.goalId !== old.goalId ? goal.createdAt >= old.createdAt :
+    goal.createdAt === old.createdAt && goal.status !== old.status &&
+    goal.lifecycleRevision > old.lifecycleRevision && goal.missionRevision >= old.missionRevision;
+}
 /**
  * No release could bind a Goal assigner before this time (seconds; the
  * binding was introduced in fdbb9b11 on 2026-11-21, less three days of
@@ -414,6 +435,21 @@ function validGoalNotice(value: unknown): value is GoalNotice {
       (goal.status === 'blocked' && goal.goalId !== undefined && goal.inputId === undefined &&
         goal.missionRevision !== undefined && goal.lifecycleRevision !== undefined)) &&
     Object.keys(goal).every(key => GOAL_NOTICE_KEYS.includes(key));
+}
+
+function validGoalRefusal(value: unknown): value is GoalRefusal {
+  const row = value as GoalRefusal;
+  if (!row || typeof row !== 'object' || Object.keys(row).sort().join() !== 'notice,perRecipient,sender,threadId,token' ||
+      typeof row.token !== 'string' || !GOAL_ID.test(row.token) || typeof row.threadId !== 'string' ||
+      !SUBMISSION_ID.test(row.threadId) || !parseSubmissionSender(row.sender)?.thread ||
+      typeof row.perRecipient !== 'boolean' || !validGoalNotice(row.notice)) return false;
+  const n = row.notice;
+  return !!n.goalId && n.missionRevision !== undefined && n.lifecycleRevision !== undefined &&
+    n.inputId === undefined && (n.status === 'complete' || n.status === 'blocked') &&
+    (!row.perRecipient || n.status === 'blocked') &&
+    (['turn_error', 'changed_during_turn', 'changed_outside_turn', 'unknown'].includes(n.reason) ||
+      (n.status === 'blocked' && ['model_capacity_exhausted', 'resume_result_unconfirmed',
+        'capacity_resume_not_submitted'].includes(n.reason)));
 }
 
 function validGoalAssigner(value: unknown): value is GoalAssigner {
@@ -732,7 +768,10 @@ export class OutcomeReturns {
   private entries: StoredEntry[] = [];
   /** Visible Goal admission with unconfirmed directory durability. A cold
    * reopen can also see a replacement that did not finish syncing. */
-  private unconfirmedGoalState?: { entries: StoredEntry[]; startupAssigners?: GoalAssigner[] };
+  private unconfirmedGoalState?: { entries: StoredEntry[]; startupAssigners?: GoalAssigner[]; refused: GoalRefusal[] };
+  private refused: GoalRefusal[] = [];
+  private roomListener?: () => void;
+  private lastRoom = 0;
   private assigners: GoalAssigner[] = [];
   private chain = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
@@ -777,16 +816,20 @@ export class OutcomeReturns {
     };
     const state = await read(this.file);
     if (state) {
+      const refused = state.refusedGoals === undefined ? [] : state.refusedGoals;
       if (state.version !== 2 || !Array.isArray(state.entries) || !state.entries.every(validEntry) ||
+          !Array.isArray(refused) || refused.length > GOAL_ASSIGNER_LIMIT || !refused.every(validGoalRefusal) ||
+          new Set(refused.map(r => r.threadId)).size !== refused.length ||
+          new Set(refused.map(r => r.token)).size !== refused.length ||
           !Array.isArray(state.goalAssigners) || state.goalAssigners.length > GOAL_ASSIGNER_LIMIT ||
           !state.goalAssigners.every(validGoalAssigner)) {
         throw new Error('Invalid outcome return state');
       }
-      if (state.entries.some(entry => entry.kind === 'goal' && entry.status === 'pending')) {
+      if (refused.length || state.entries.some(entry => entry.kind === 'goal' && entry.status === 'pending')) {
         // Seeing the file after a process restart does not establish that the
         // last rename was durable. Fence startup repair, reconciliation and
         // delivery just as for a replacement made in this process.
-        this.unconfirmedGoalState = { entries: state.entries, startupAssigners: state.goalAssigners };
+        this.unconfirmedGoalState = { entries: state.entries, startupAssigners: state.goalAssigners, refused };
       } else {
         this.entries = state.entries;
         this.assigners = state.goalAssigners;
@@ -1337,12 +1380,58 @@ export class OutcomeReturns {
     return false;
   }
 
+  onGoalRoom(listener: () => void): () => void {
+    this.roomListener = listener;
+    return () => { if (this.roomListener === listener) this.roomListener = undefined; };
+  }
+
+  private room(entries: StoredEntry[]): number {
+    return Math.max(0, OUTCOME_RETURN_LIMIT - entries.filter(e => this.owesDelivery(e, entries)).length);
+  }
+
+  /** Snapshot under the durability fence. Native reads happen outside it. */
+  refusedGoals(): Promise<{ rows: GoalRefusal[]; room: number }> {
+    return this.exclusive(async () => ({ rows: structuredClone(this.refused), room: this.room(this.entries) }));
+  }
+
+  async forgetRefusal(token: string): Promise<void> {
+    await this.exclusive(async () => {
+      const next = this.refused.filter(row => row.token !== token);
+      if (next.length !== this.refused.length) await this.commitGoals(this.entries, next);
+    });
+  }
+
+  /** A clear or newer live Goal can arrive even while all slots are owed.
+   * Order cancellation with any already-started refusal write. */
+  async supersedeRefusal(threadId: string, goal?: Pick<GoalNotice, 'createdAt' | 'goalId' | 'status'>): Promise<void> {
+    await this.exclusive(async () => {
+      const row = this.refused.find(r => r.threadId === threadId);
+      if (!row || (goal && row.notice.status === goal.status && row.notice.createdAt === goal.createdAt &&
+          (!goal.goalId || row.notice.goalId === goal.goalId))) return;
+      await this.commitGoals(this.entries, this.refused.filter(r => r !== row));
+    });
+  }
+
+  private matchesBinding(threadId: string, goal: GoalNotice, sender: SubmissionSender): boolean {
+    const bound = this.findGoalAssigner(threadId, goal.createdAt, goal.goalId);
+    return !!bound && 'sender' in bound && bound.sender.computer === sender.computer &&
+      bound.sender.thread === sender.thread;
+  }
+
+  /** The refusal and its admitted replacement must never coexist on disk. */
+  private async commitGoals(entries: StoredEntry[], refused: GoalRefusal[]): Promise<void> {
+    await this.save(entries, () => { this.unconfirmedGoalState = { entries, refused }; }, refused);
+    this.entries = entries;
+    this.refused = refused;
+    this.unconfirmedGoalState = undefined;
+  }
+
   /** Record a Goal notice: pending delivery to its assigner, or unrouted
    * (kept for visibility, never delivered). Idempotent on its ID; false when
    * the store is full of undelivered entries. `perRecipient` gives each
    * recipient of the same change its own entry. */
   async noticeGoal(threadId: string, route: { sender: SubmissionSender } | { unrouted: GoalUnroutedReason },
-    goal: GoalNotice, options: { perRecipient?: boolean } = {}): Promise<boolean> {
+    goal: GoalNotice, options: GoalRecordOptions = {}): Promise<boolean> {
     const checked = 'sender' in route ? parseSubmissionSender(route.sender) : null;
     if (('sender' in route ? !checked : !GOAL_UNROUTED_REASONS.includes(route.unrouted)) || !validGoalNotice(goal)) {
       throw new Error('Invalid Goal notice');
@@ -1356,20 +1445,52 @@ export class OutcomeReturns {
         ? unroutedBoundNoticeId(goalNoticeId(threadId, goal), route.unrouted)
         : goalNoticeId(threadId, goal);
     return this.exclusive(async () => {
+      const held = this.refused.find(row => row.threadId === threadId);
+      const rest = this.refused.filter(row => row !== held);
+      // A startup-era live refresh must not bypass the refusal fence with a
+      // fallback timestamp, an unverified revision or a different recipient.
+      // A newer exact revision may supersede the original after settling.
+      const unboundRefresh = !checked && !goal.goalId && goal.inputId === undefined;
+      if (held && (options.retainOnFull || unboundRefresh) && !options.recovery && held.notice.createdAt === goal.createdAt &&
+          held.notice.status === goal.status && (!goal.goalId || goal.goalId === held.notice.goalId) &&
+          (!checked || !goal.goalId || goal.missionRevision === undefined || goal.lifecycleRevision === undefined ||
+           checked.computer !== held.sender.computer || checked.thread !== held.sender.thread ||
+           !this.matchesBinding(threadId, goal, checked) ||
+           (held.notice.missionRevision === goal.missionRevision &&
+            held.notice.lifecycleRevision === goal.lifecycleRevision))) {
+        throw new Error('Exact Goal refusal already retained');
+      }
+      if (options.recovery) {
+        if (!held || held.token !== options.recovery.token || !checked ||
+            !this.matchesBinding(threadId, goal, checked) || !options.recovery.current()) return false;
+        if (held.notice.goalId === goal.goalId && (held.sender.computer !== checked.computer ||
+            held.sender.thread !== checked.thread)) return false;
+        if (options.recovery.successor ? !supersedesGoalRefusal(held.notice, goal) :
+            held.perRecipient !== !!options.perRecipient || !isDeepStrictEqual(held.notice, goal)) return false;
+      }
       if (this.entries.some(entry => entry.id === id ||
         entry.kind === 'goal' && entry.threadId === threadId && sameBoundRevision(entry.goal, goal) &&
-        sameGoalRecipient(entry, checked ? { sender: checked } : route))) return true;
+        sameGoalRecipient(entry, checked ? { sender: checked } : route))) {
+        if (options.recovery) await this.commitGoals(this.entries, rest);
+        return true;
+      }
       const next = [...this.entries];
-      if (!this.makeRoom(next)) return false;
+      if (!this.makeRoom(next)) {
+        if (options.retainOnFull && !options.recovery && checked && rest.length < GOAL_ASSIGNER_LIMIT &&
+            this.matchesBinding(threadId, goal, checked)) {
+          const row = { threadId, sender: checked, notice: { ...goal }, token: randomUUID(),
+            perRecipient: !!options.perRecipient };
+          if (validGoalRefusal(row)) await this.commitGoals(this.entries, [...rest, row]);
+        }
+        return false;
+      }
       const at = new Date(this.now()).toISOString();
       next.push(checked
         ? { kind: 'goal', id, threadId, sender: checked, goal: { ...goal }, status: 'pending', attempts: 0,
           nextAttemptAt: at, createdAt: at, updatedAt: at }
         : { kind: 'goal', id, threadId, unrouted: (route as { unrouted: GoalUnroutedReason }).unrouted,
           goal: { ...goal }, status: 'unrouted', attempts: 0, createdAt: at, updatedAt: at });
-      await this.save(next, () => { this.unconfirmedGoalState = { entries: next }; });
-      this.entries = next;
-      this.unconfirmedGoalState = undefined;
+      await this.commitGoals(next, options.recovery || options.retainOnFull ? rest : this.refused);
       return true;
     });
   }
@@ -1625,16 +1746,26 @@ export class OutcomeReturns {
     } finally { if (timer) clearTimeout(timer); }
   }
 
-  private async save(entries = this.entries, onReplaced?: () => void): Promise<void> {
+  private async save(entries = this.entries, onReplaced?: () => void, refused = this.refused): Promise<void> {
     await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
     const temp = `${this.file}.${randomUUID()}.tmp`;
     const handle = await open(temp, 'wx', 0o600);
     try { await handle.writeFile(JSON.stringify({ version: 2, entries,
-      goalAssigners: this.assigners })); await handle.sync(); }
+      goalAssigners: this.assigners, ...(refused.length > 0 && { refusedGoals: refused }) })); await handle.sync(); }
     finally { await handle.close(); }
     await rename(temp, this.file);
     onReplaced?.();
     await this.syncDirectory();
+    this.observeRoom(entries, refused);
+  }
+
+  /** Only a durable increase in reusable slots is a recovery signal. Never
+   * wait on native reads or listeners while holding the store write chain. */
+  private observeRoom(entries: StoredEntry[], refused: GoalRefusal[]): void {
+    const room = refused.length ? this.room(entries) : 0;
+    const released = room > this.lastRoom;
+    this.lastRoom = room;
+    if (released && !this.stopping) queueMicrotask(() => this.roomListener?.());
   }
 
   private async syncDirectory(): Promise<void> {
@@ -1666,11 +1797,13 @@ export class OutcomeReturns {
         const staged = this.unconfirmedGoalState;
         await this.syncDirectory();
         this.entries = staged.entries;
+        this.refused = staged.refused;
         this.unconfirmedGoalState = undefined;
         if (staged.startupAssigners) {
           this.assigners = staged.startupAssigners;
           if (this.repairGoalAssigners()) await this.save();
         }
+        this.observeRoom(this.entries, this.refused);
       }
       return await fn();
     } finally { release(); }

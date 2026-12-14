@@ -1,4 +1,4 @@
-import { test, expect, afterEach } from 'bun:test';
+import { test, expect, afterEach, spyOn } from 'bun:test';
 import express from 'express';
 import { createServer, type Server } from 'node:http';
 import { CodexService, type CodexClient } from '../../src/lib/codex/service';
@@ -112,6 +112,22 @@ test('actual service, sampler and HTTP boundaries do not trust error labels or r
   state.revision = () => ({ goal: null, revision: null });
   state.document = () => ({ goal: null, document: null, content: null });
   await check(null, 'RDR', 200);
+});
+
+test('a late revision reply reports a deadline only while the original owner is connected', async () => {
+  const { state, check } = await fixture();
+  let now = 0;
+  const clock = spyOn(performance, 'now').mockImplementation(() => now);
+  try {
+    const late = () => { now += state.maxWait + 1; return { goal, revision }; };
+    state.revision = late;
+    await check('revision_deadline', 'R');
+    let index = 0;
+    state.revision = () => ++index === 1 ? { goal, revision } : late();
+    await check('revision_deadline', 'RDR');
+    state.revision = () => { state.disconnect(); return late(); };
+    await check(null, 'R');
+  } finally { clock.mockRestore(); }
 });
 
 test('local deadlines belong only to the in-flight read, including the trailing revision', async () => {
