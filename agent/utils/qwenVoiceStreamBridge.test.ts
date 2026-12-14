@@ -89,6 +89,61 @@ describe('QwenVoiceStreamBridge', () => {
     ]);
   });
 
+  test('abort waits for the current request, drops queued audio and suppresses late text', async () => {
+    const started = Promise.withResolvers<void>();
+    const upload = Promise.withResolvers<{ text: string; isSpeech: boolean }>();
+    appendVoiceStreamChunkMock.mockImplementationOnce(() => {
+      started.resolve();
+      return upload.promise;
+    });
+    const bridge = new QwenVoiceStreamBridge();
+    const updates = mock(() => {});
+    void bridge.enqueueChunk(new Uint8Array([1]), updates);
+    await started.promise;
+    void bridge.enqueueChunk(new Uint8Array([2]), updates);
+    bridge.abort();
+    bridge.abort();
+    expect(abortVoiceStreamSessionMock).not.toHaveBeenCalled();
+    upload.resolve({ text: 'late', isSpeech: true });
+    await bridge.waitForQueuedChunks();
+    await bridge.enqueueChunk(new Uint8Array([3]), updates);
+    expect(abortVoiceStreamSessionMock).toHaveBeenCalledTimes(1);
+    expect(appendVoiceStreamChunkMock).toHaveBeenCalledTimes(1);
+    expect(updates).not.toHaveBeenCalled();
+  });
+
+  test('Stop discards the prior hypothesis while a snapshot waits for its final chunk', async () => {
+    const bridge = new QwenVoiceStreamBridge();
+    appendVoiceStreamChunkMock.mockImplementationOnce(async () => ({ text: 'earlier', isSpeech: true }));
+    await bridge.enqueueChunk(new Uint8Array([1]), () => {});
+    expect((await bridge.snapshotUtterance()).transcript).toBe('earlier');
+    const started = Promise.withResolvers<void>();
+    const upload = Promise.withResolvers<{ text: string; isSpeech: boolean }>();
+    appendVoiceStreamChunkMock.mockImplementationOnce(() => {
+      started.resolve();
+      return upload.promise;
+    });
+    void bridge.enqueueChunk(new Uint8Array([2]), () => {});
+    await started.promise;
+    const pending = bridge.snapshotUtterance();
+    bridge.abort();
+    upload.resolve({ text: '', isSpeech: false });
+    expect(await pending).toEqual({ transcript: '', delta: '' });
+    expect(await bridge.snapshotUtterance('earlier')).toEqual({ transcript: '', delta: '' });
+  });
+
+  test('abort reclaims a session still being created', async () => {
+    const opening = Promise.withResolvers<string>();
+    startVoiceStreamSessionMock.mockImplementationOnce(() => opening.promise);
+    const bridge = new QwenVoiceStreamBridge();
+    const started = bridge.ensureSession();
+    bridge.abort();
+    opening.resolve('late-session');
+    await started;
+    await bridge.waitForQueuedChunks();
+    expect(abortVoiceStreamSessionMock).toHaveBeenCalledWith('late-session');
+  });
+
   test('waitForQueuedChunks resolves only after queued chunk uploads finish', async () => {
     let resolveChunk: ((result: { text: string; isSpeech: boolean }) => void) | null = null;
     appendVoiceStreamChunkMock.mockImplementation(() => new Promise((resolve) => {
