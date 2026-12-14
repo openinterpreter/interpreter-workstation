@@ -251,7 +251,10 @@ export async function prepareVoiceComposer(page: Page, mode: 'ambient' | 'conver
       throw new Error('Expected a fake microphone and fake ASR.');
     }
     ipcMain.removeHandler('voice-extension:check-installed');
-    ipcMain.handle('voice-extension:check-installed', () => ({ installed: true }));
+    // A reused page must not prewarm real Moonshine before the next setup.
+    ipcMain.handle('voice-extension:check-installed', (_event, request) => ({
+      installed: request?.backend === 'qwen',
+    }));
   });
   await configureTtsModel(page, TTS_TEST_MODEL_ID);
   // Windows preferences support Moonshine only. Keep a valid platform
