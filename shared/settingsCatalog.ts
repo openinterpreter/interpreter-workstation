@@ -135,9 +135,36 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionCatalogEntry[] = [
   { id: 'inbox', tabId: 'inbox', defaultLabel: 'Channels' },
 ] as const;
 
-export const SETTINGS_SECTION_TO_TAB: Record<string, SettingsTabId> = Object.fromEntries(
-  SETTINGS_SECTIONS.map((section) => [section.id, section.tabId]),
-) as Record<string, SettingsTabId>;
+export const SETTINGS_SECTION_TO_TAB: Record<string, SettingsTabId> = {
+  ...Object.fromEntries(SETTINGS_SECTIONS.map((section) => [section.id, section.tabId])),
+  providers: 'models',
+  profiles: 'models',
+} as Record<string, SettingsTabId>;
+
+export const WORKSPACE_SETTINGS_TAB_IDS = new Set<SettingsTabId>([
+  'general',
+  'models',
+  'permissions',
+  'style',
+]);
+
+export function resolveSettingsTabId(
+  sectionOrTab?: string | null,
+  overlaySupported = true,
+): SettingsTabId {
+  if (sectionOrTab) {
+    const mapped =
+      SETTINGS_SECTION_TO_TAB[sectionOrTab] ??
+      (SETTINGS_TABS.some((tab) => tab.id === sectionOrTab) ? (sectionOrTab as SettingsTabId) : undefined);
+    if (mapped) {
+      if (mapped === 'overlay' && !overlaySupported) {
+        return 'general';
+      }
+      return mapped;
+    }
+  }
+  return 'general';
+}
 
 export const INTERPRETER_CONFIG_PATH_ALIASES: readonly InterpreterConfigPathAlias[] = [
   { alias: 'agentAccess.network', raw: 'codexNetworkAccess' },

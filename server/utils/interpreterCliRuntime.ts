@@ -3400,15 +3400,23 @@ export function buildScopedShellEnvironmentPolicy(
   return { ...carrier, set };
 }
 
+const materializedLauncherCache = new Map<string, string>();
+
 export function materializeInterpreterCliLauncher(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
   const shellSafeHomeDir = getInterpreterCliShellHomeDir(platform, env);
+  const cacheKey = `${platform}\0${shellSafeHomeDir}`;
+  const cachedPath = materializedLauncherCache.get(cacheKey);
+  if (cachedPath && existsSync(cachedPath)) {
+    return cachedPath;
+  }
   const launcherPath = ensureInterpreterCliShellSafeLauncher(platform, shellSafeHomeDir);
   if (platform !== 'win32') {
     ensureInterpreterCliShellInit(platform, shellSafeHomeDir);
   }
+  materializedLauncherCache.set(cacheKey, launcherPath);
   return launcherPath;
 }
 

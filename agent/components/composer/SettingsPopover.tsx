@@ -32,14 +32,6 @@ import {
   resolveReasoningEffort,
 } from '../../../src/lib/reasoningCapabilities';
 import {
-  buildProfileFromPreset,
-  getCustomPreset,
-  getProfile as getRuntimeProfile,
-  isCustomPreset,
-  isProfileId,
-} from '../../../src/lib/codex/profiles';
-import { inferProfileIdFromEndpoint } from '../../../src/lib/codex/profile-options';
-import {
   getStoredDefaultReasoningEffort,
   setStoredDefaultReasoningEffort,
 } from '../../../src/utils/reasoningPreference';
@@ -68,118 +60,13 @@ function resolveSelectedProfile(
   return profiles.find((profile) => modelConfigMatchesProfile(modelConfig, profile));
 }
 
-function resolveRuntimeModelProviderFromExplicitSelection(options: {
-  codexProfileId: string;
-  baseURL?: string;
-  apiKey?: string;
-  modelId?: string;
-}): string | null {
-  if (!isProfileId(options.codexProfileId)) {
-    return null;
-  }
-
-  const preset = isCustomPreset(options.codexProfileId)
-    ? getCustomPreset(options.codexProfileId)
-    : undefined;
-
-  return preset
-    ? buildProfileFromPreset(preset, {
-        baseUrl: options.baseURL,
-        apiKey: options.apiKey,
-        model: options.modelId,
-      }).modelProvider
-    : getRuntimeProfile(options.codexProfileId).modelProvider;
-}
-
-function resolveRuntimeModelProviderFromModelConfig(
-  modelConfig: AgentModelConfig,
-): string | null {
-  if (modelConfig.codexProfileId) {
-    return resolveRuntimeModelProviderFromExplicitSelection({
-      codexProfileId: modelConfig.codexProfileId,
-      baseURL: modelConfig.baseURL,
-      apiKey: modelConfig.apiKey,
-      modelId: modelConfig.modelId,
-    });
-  }
-
-  if (modelConfig.provider === 'hosted') {
-    return getRuntimeProfile('interpreter').modelProvider;
-  }
-
-  if (modelConfig.provider === 'openai-oauth') {
-    return getRuntimeProfile('default').modelProvider;
-  }
-
-  if (modelConfig.provider === 'local' || modelConfig.provider === 'api') {
-    const preset = getCustomPreset(inferProfileIdFromEndpoint(modelConfig.baseURL || ''));
-    if (!preset) {
-      return null;
-    }
-
-    return buildProfileFromPreset(preset, {
-      baseUrl: modelConfig.baseURL,
-      apiKey: modelConfig.apiKey,
-      model: modelConfig.modelId,
-    }).modelProvider;
-  }
-
-  return null;
-}
-
-function resolveRuntimeModelProviderFromProfile(profile: Profile): string | null {
-  if (profile.codexProfileId) {
-    return resolveRuntimeModelProviderFromExplicitSelection({
-      codexProfileId: profile.codexProfileId,
-      baseURL: profile.baseURL,
-      apiKey: profile.apiKey,
-      modelId: profile.modelId,
-    });
-  }
-
-  if (profile.provider === 'hosted') {
-    return getRuntimeProfile('interpreter').modelProvider;
-  }
-
-  if (profile.provider === 'openai-oauth') {
-    return getRuntimeProfile('default').modelProvider;
-  }
-
-  if (profile.provider === 'local' || profile.provider === 'api') {
-    const preset = getCustomPreset(inferProfileIdFromEndpoint(profile.baseURL || ''));
-    if (!preset) {
-      return null;
-    }
-
-    return buildProfileFromPreset(preset, {
-      baseUrl: profile.baseURL,
-      apiKey: profile.apiKey,
-      model: profile.modelId,
-    }).modelProvider;
-  }
-
-  return null;
-}
-
-function shouldOpenNewChatTabForProfileSwitch(params: {
+function shouldOpenNewChatTabForProfileSwitch(_params: {
   currentModelConfig: AgentModelConfig;
   nextProfile: Profile;
   hasConversationToPreserve: boolean;
 }): boolean {
-  if (!params.hasConversationToPreserve || isTerminalProfile(params.nextProfile)) {
-    return false;
-  }
-
-  const currentProvider = resolveRuntimeModelProviderFromModelConfig(
-    params.currentModelConfig,
-  );
-  const nextProvider = resolveRuntimeModelProviderFromProfile(params.nextProfile);
-
-  if (!currentProvider || !nextProvider) {
-    return false;
-  }
-
-  return currentProvider !== nextProvider;
+  // Mid-chat model switching (including cross-provider) updates the active chat in place.
+  return false;
 }
 
 export function SettingsPopover({
@@ -552,7 +439,7 @@ export function SettingsPopover({
 
   const handleNavigateToSettings = useCallback(() => {
     setIsOpen(false);
-    openSettings(undefined, 'profiles');
+    openSettings(undefined, 'models');
     window.dispatchEvent(new CustomEvent('settings:blink-profiles'));
   }, [openSettings]);
 

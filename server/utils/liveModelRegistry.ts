@@ -256,7 +256,7 @@ function tierPreferenceBonus(id: string): number {
   if (SPECIALIZED_DEMOTED_RE.test(lower)) bonus -= 1_000_000;
   if (DATED_SNAPSHOT_RE.test(lower)) bonus -= 40;
   if (/preview|exp/i.test(lower)) bonus -= 25;
-  if (/(?:opus|sonnet|pro|sol|astra|neon|carbon|max)/i.test(lower)) bonus += 30;
+  if (/(?:opus|sonnet|pro|sol|astra|fable|terra|neon|carbon|max)/i.test(lower)) bonus += 30;
   if (/(?:mini|flash|haiku|luna|hydrogen|nano)/i.test(lower)) bonus += 15;
   if (/latest$/i.test(lower)) bonus += 5;
   return bonus;
@@ -300,16 +300,60 @@ export function selectLatestProviderModels(
     const versionScore = extractVersionScore(model.id) * 100;
     const releaseScore = extractReleaseDateScore(releaseDate) * 10;
     const tierScore = tierPreferenceBonus(model.id);
-    const defaultScore = model.isDefault ? 1_000_000 : 0;
     return {
       model,
       index,
-      score: defaultScore + versionScore + releaseScore + tierScore,
+      score: versionScore + releaseScore + tierScore,
     };
   });
 
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
   return scored.slice(0, Math.max(1, limit)).map((entry) => entry.model);
+}
+
+function mergeProviderCatalogModels(
+  registryModels: LiveRegistryModelEntry[],
+  oixModels: SupportedOpenAIOAuthModel[],
+): SupportedOpenAIOAuthModel[] {
+  if (oixModels.length === 0) return registryModels;
+  if (registryModels.length === 0) return oixModels;
+
+  const byKey = new Map<string, SupportedOpenAIOAuthModel>();
+  for (const reg of registryModels) {
+    const id = reg.id.trim();
+    if (!id) continue;
+    byKey.set(canonicalModelKey(id), {
+      ...reg,
+      id,
+      name: reg.name?.trim() || id,
+    });
+  }
+
+  for (const oix of oixModels) {
+    const id = oix.id.trim();
+    if (!id) continue;
+    const key = canonicalModelKey(id);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        ...oix,
+        id,
+        name: oix.name?.trim() || id,
+      });
+      continue;
+    }
+    byKey.set(key, {
+      ...oix,
+      ...existing,
+      id: existing.id,
+      name: existing.name || oix.name,
+      isDefault: Boolean(oix.isDefault || existing.isDefault),
+      supportedReasoningEfforts: oix.supportedReasoningEfforts ?? existing.supportedReasoningEfforts,
+      defaultReasoningEffort: oix.defaultReasoningEffort ?? existing.defaultReasoningEffort,
+    });
+  }
+
+  return Array.from(byKey.values());
 }
 
 export async function getLatestModelsForProvider(
@@ -335,6 +379,6 @@ export async function getLatestModelsForProvider(
     }
   }
 
-  const baseModels = oixModels.length > 0 ? oixModels : registryModels;
+  const baseModels = mergeProviderCatalogModels(registryModels, oixModels);
   return selectLatestProviderModels(baseModels, limit, releaseDates);
 }

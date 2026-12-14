@@ -420,6 +420,7 @@ export function useTabOpeners({
           return {
             ...prev,
             tabs,
+            leftSidebar: { ...prev.leftSidebar, isOpen: true },
             tree: setActiveTabInPane(prev.tree, pane.id, existing.id),
             activePaneId: pane.id,
             activeTabRegion: 'main',
@@ -431,6 +432,7 @@ export function useTabOpeners({
       return {
         ...prev,
         tabs: { ...prev.tabs, [newTab.id]: newTab },
+        leftSidebar: { ...prev.leftSidebar, isOpen: true },
         tree: addTabToPane(prev.tree, targetPaneId, newTab.id),
         activePaneId: targetPaneId,
         activeTabRegion: 'main',

@@ -19,7 +19,7 @@ import {
   getOnboardingModelPack,
   type OnboardingModelPack,
 } from '../../../../shared/types/modelDefaults';
-import { hasHostedApi } from '../../../../shared/productConfig';
+import { hasHostedApi, hasHostedInference } from '../../../../shared/productConfig';
 import type { WireApi } from '../../../../shared/types/model';
 import type { Profile } from '../../../../shared/types/profile';
 import {
@@ -118,6 +118,7 @@ const API_PROVIDER_METAS: readonly ApiProviderMeta[] = [
     baseURL: getApiPresetBaseURL('anthropic'),
     apiFormat: 'anthropic',
     wireApi: 'messages',
+    codexProfileId: 'anthropic',
     placeholder: 'sk-ant-...',
     envResultKey: 'anthropic',
   },
@@ -174,7 +175,33 @@ const API_PROVIDER_METAS: readonly ApiProviderMeta[] = [
   },
 ];
 
-const hostedDistributionEnabled = hasHostedApi();
+const hostedDistributionEnabled = hasHostedApi() && hasHostedInference();
+
+function extractModelVersionRank(id: string): number {
+  const match = id.match(/(\d+)(?:\.(\d+)|-(\d{1,2})(?=$|-))?/);
+  if (!match) return 0;
+  const major = Number.parseInt(match[1] ?? '0', 10);
+  const minor = Number.parseInt(match[2] ?? match[3] ?? '0', 10);
+  if (!Number.isFinite(major)) return 0;
+  return major * 100 + (Number.isFinite(minor) && minor < 100 ? minor : 0);
+}
+
+function sortModelsNewestFirst(models: SupportedOpenAIOAuthModel[]): SupportedOpenAIOAuthModel[] {
+  if (models.length <= 1) return models;
+  return models
+    .map((model, index) => ({
+      model,
+      index,
+      score:
+        (/(?:deep-research|image|audio|realtime|tts|transcribe|embedding|moderation|healthcare|safeguard)/i.test(model.id)
+          ? -1_000_000
+          : 0)
+        + extractModelVersionRank(model.id) * 100
+        - (/preview|exp/i.test(model.id) ? 25 : 0),
+    }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((entry) => entry.model);
+}
 
 function toSlug(value: string): string {
   return value
@@ -221,7 +248,7 @@ function renderProviderIcon(id: UnifiedProviderId): ReactNode {
     case 'api:openai':
       return <OpenAIIcon className="h-5 w-5 text-foreground" />;
     case 'hosted':
-      return <InterpreterLogoMark className="h-5 w-5 text-foreground" />;
+      return <InterpreterLogoMark fitSquare size={20} segmentClassName="bg-current" className="text-foreground" />;
     case 'api:anthropic':
       return <AnthropicIcon className="h-5 w-5 text-foreground" />;
     case 'api:google':
@@ -284,14 +311,14 @@ function UnifiedProviderCard({
     <div
       data-testid={testId}
       className={cn(
-        'rounded-[14px] border px-4 py-3 transition-colors',
+        'w-full overflow-hidden rounded-[14px] border px-4 py-3 transition-colors',
         added
           ? 'border-primary/45 bg-primary/[0.04]'
           : 'border-[var(--oa-border)] bg-[color-mix(in_srgb,var(--oa-bg-app)_88%,var(--oa-bg-subtle)_12%)]',
       )}
     >
       <div className="flex items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
           <div
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px]"
             style={{
@@ -302,7 +329,7 @@ function UnifiedProviderCard({
             {icon}
           </div>
 
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-ui-sm font-medium text-[var(--oa-text-strong)]">
                 {title}
@@ -333,7 +360,7 @@ function UnifiedProviderCard({
           data-testid={testId ? `${testId}-toggle` : undefined}
           className={cn(
             'shrink-0 rounded-full',
-            added && 'bg-emerald-500/12 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400',
+            added && 'border-emerald-500/25 bg-emerald-500/12 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400',
           )}
         >
           {busy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
@@ -464,11 +491,11 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
             ? providersIpc.getEnvApiKeys().catch(() => null)
             : Promise.resolve(null),
           capabilities.localRuntimeProbes && typeof providersIpc.getOllamaStatus === 'function'
-            ? providersIpc.getOllamaStatus().catch(() => ({ running: false }))
-            : Promise.resolve({ running: false }),
+            ? providersIpc.getOllamaStatus().catch((): OllamaStatus => ({ running: false }))
+            : Promise.resolve<OllamaStatus>({ running: false }),
           capabilities.localRuntimeProbes && typeof providersIpc.getLmStudioStatus === 'function'
-            ? providersIpc.getLmStudioStatus().catch(() => ({ running: false }))
-            : Promise.resolve({ running: false }),
+            ? providersIpc.getLmStudioStatus().catch((): LmStudioStatus => ({ running: false }))
+            : Promise.resolve<LmStudioStatus>({ running: false }),
           ...API_PROVIDER_METAS.map(async (meta) => [meta.oixProviderId, await fetchProviderModels(meta.oixProviderId)] as const),
         ]);
 
@@ -489,38 +516,32 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
 
         if (isOAuth && typeof providersIpc.listOpenAIOAuthModels === 'function') {
           providersIpc.listOpenAIOAuthModels()
-            .then((res) => { if (active && res?.models) setOauthModels(res.models); })
+            .then((res) => { if (active && res?.models) setOauthModels(sortModelsNewestFirst(res.models)); })
             .catch(() => {});
         }
 
         const autoAdded = new Set<UnifiedProviderId>();
-        if (isOAuth || currentProfiles.some((p) => !p.isBuiltin && p.provider === 'openai-oauth')) {
+        if (isOAuth) {
           autoAdded.add('chatgpt');
         }
         if (
           hostedDistributionEnabled &&
           capabilities.hostedAccount &&
-          (user || currentProfiles.some((p) => !p.isBuiltin && (p.id === 'interpreter-smart' || p.id.startsWith('onboarding:hosted-'))))
+          (user || currentProfiles.some((p) => !p.isBuiltin && (p.id === 'interpreter-smart' || p.id.startsWith('onboarding:hosted-') || p.id.startsWith('onboarding:interpreter-'))))
         ) {
           autoAdded.add('hosted');
         }
         for (const meta of API_PROVIDER_METAS) {
           const envEntry = envResp?.[meta.envResultKey];
-          const hasSavedProfile = currentProfiles.some((p) => matchExistingProfileForMeta(p, meta));
-          if (envEntry?.found || hasSavedProfile) {
+          const hasConfiguredSaved = currentProfiles.some((p) => matchExistingProfileForMeta(p, meta) && Boolean(p.apiKey?.trim()));
+          if (envEntry?.found || hasConfiguredSaved) {
             autoAdded.add(meta.packId);
           }
         }
-        if (
-          ollamaResp?.running ||
-          currentProfiles.some((p) => !p.isBuiltin && p.provider === 'local' && p.id.includes('ollama'))
-        ) {
+        if (ollamaResp?.running && (ollamaResp.models?.length ?? 0) > 0) {
           autoAdded.add('local:ollama');
         }
-        if (
-          lmStudioResp?.running ||
-          currentProfiles.some((p) => !p.isBuiltin && p.provider === 'local' && p.id.includes('lmstudio'))
-        ) {
+        if (lmStudioResp?.running && (lmStudioResp.models?.length ?? 0) > 0) {
           autoAdded.add('local:lmstudio');
         }
 
@@ -760,11 +781,12 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           models = latestModelsByProvider.openai ?? [];
         }
         if (models.length > 0) {
-          const pack = buildOpenAIOAuthOnboardingPack(models);
+          const sortedModels = sortModelsNewestFirst(models);
+          const pack = buildOpenAIOAuthOnboardingPack(sortedModels);
           const built = toOnboardingProfiles(pack);
           desiredProfiles.push(...built);
           preferredDefaultId ||= pack.defaultProfileId;
-          const roles = chooseOpenAIModelRoles(models);
+          const roles = chooseOpenAIModelRoles(sortedModels);
           if (roles.fastModelId) {
             const fastSlug = `onboarding:openai-${toSlug(roles.fastModelId)}`;
             preferredFastId ||= built.find((p) => p.id === fastSlug)?.id;
@@ -786,8 +808,10 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         const envVarName = envDetected?.found ? meta.envVar : undefined;
         const alreadySavedProfile = existingProfiles.find((p) => matchExistingProfileForMeta(p, meta));
 
-        if (!manualKey && !envVarName && alreadySavedProfile) {
-          preferredDefaultId ||= alreadySavedProfile.id;
+        if (!manualKey && !envVarName) {
+          if (alreadySavedProfile) {
+            preferredDefaultId ||= alreadySavedProfile.id;
+          }
           continue;
         }
 
@@ -813,7 +837,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
             wireApi: meta.wireApi,
             codexProfileId: meta.codexProfileId,
             useResponsesApi: meta.wireApi === 'responses',
-            ...(manualKey ? { apiKey: manualKey } : { environmentKey: envVarName || meta.envVar }),
+            ...(manualKey ? { apiKey: manualKey } : { environmentKey: envVarName }),
             isBuiltin: false,
           });
           if (defaultModel?.id === model.id && !preferredDefaultId) {
@@ -825,13 +849,13 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         }
       }
 
-      if (enabledProviders.has('local:ollama')) {
+      if (enabledProviders.has('local:ollama') && ollamaStatus.running && (ollamaStatus.models?.length ?? 0) > 0) {
         const plan = buildLocalPackReviewPlan('ollama', ollamaStatus);
         const localProfiles = resolvePersistedLocalProfiles('ollama', plan.profiles.slice(0, 3), plan.profiles);
         desiredProfiles.push(...localProfiles);
         preferredDefaultId ||= plan.defaultProfileId;
       }
-      if (enabledProviders.has('local:lmstudio')) {
+      if (enabledProviders.has('local:lmstudio') && lmStudioStatus.running && (lmStudioStatus.models?.length ?? 0) > 0) {
         const plan = buildLocalPackReviewPlan('lmstudio', lmStudioStatus);
         const localProfiles = resolvePersistedLocalProfiles('lmstudio', plan.profiles.slice(0, 3), plan.profiles);
         desiredProfiles.push(...localProfiles);
@@ -847,7 +871,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           await deleteProfile(profile.id).catch(() => {});
           continue;
         }
-        if (profile.id.startsWith('onboarding:hosted-') && !enabledProviders.has('hosted')) {
+        if ((profile.id.startsWith('onboarding:hosted-') || profile.id.startsWith('onboarding:interpreter-')) && !enabledProviders.has('hosted')) {
           await deleteProfile(profile.id).catch(() => {});
           continue;
         }
@@ -948,7 +972,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
               <UnifiedProviderCard
                 key={model.id}
                 testId={`browser-model-card-${model.id}`}
-                icon={<InterpreterLogoMark className="h-5 w-5 text-foreground" />}
+                icon={<InterpreterLogoMark fitSquare size={20} segmentClassName="bg-current" className="text-foreground" />}
                 title={model.name || model.id}
                 subtitle={(browserSelectedModelId === model.id && browserDownloadProgress) || 'Runs locally in this browser.'}
                 badge={t('onboarding.modelSetup.runtimeLocalBadge', 'Browser')}
@@ -990,7 +1014,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                     : t('onboarding.modelSetup.chatgptConnected', 'Signed in with ChatGPT')
                   : oauthNotice || t('onboarding.modelSetup.chatgptDescription', 'Use your ChatGPT subscription (Plus / Pro / Team).')
               }
-              modelSummary={formatModelSummary(oauthModels.length > 0 ? oauthModels : latestModelsByProvider.openai)}
+              modelSummary={formatModelSummary(oauthModels.length > 0 ? sortModelsNewestFirst(oauthModels) : latestModelsByProvider.openai)}
               added={enabledProviders.has('chatgpt')}
               busy={oauthConnecting}
               actionButtonLabel={

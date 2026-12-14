@@ -34,7 +34,9 @@ export const API_PROVIDER_MODEL_DEFAULTS = {
  */
 export const OPENAI_MODEL_ROLE_CATALOG = {
   'gpt-6-luna': 'fast',
-  'gpt-6.1-sol': 'default',
+  'gpt-6.3-astra': 'default',
+  'gpt-6.2-sol': 'default-fallback-1',
+  'gpt-6.1-sol': 'default-fallback-2',
   'gpt-6-sol': 'default-fallback',
   'gpt-6-astra': 'capability',
 } as const;
@@ -46,6 +48,8 @@ export function chooseOpenAIModelRoles(models: Array<{ id: string; isDefault?: b
   const available = new Set(models.map((model) => model.id));
   const candidates = Object.entries(OPENAI_MODEL_ROLE_CATALOG);
   const defaultModelId = candidates.find(([id, role]) => role === 'default' && available.has(id))?.[0]
+    ?? candidates.find(([id, role]) => role === 'default-fallback-1' && available.has(id))?.[0]
+    ?? candidates.find(([id, role]) => role === 'default-fallback-2' && available.has(id))?.[0]
     ?? candidates.find(([id, role]) => role === 'default-fallback' && available.has(id))?.[0]
     ?? models.find((model) => model.isDefault)?.id ?? models[0]?.id ?? null;
   return {

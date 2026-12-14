@@ -806,7 +806,7 @@ export type UseChatReturn = {
     messageOverride?: string,
     overrides?: SendMessageOverrides,
   ) => void;
-  stopGeneration: () => void;
+  stopGeneration: () => void | Promise<void>;
   stopBackgroundProcess: (toolCallIds?: string[]) => Promise<void>;
   threadId: string | null;
   /** In-progress turn seen in the thread's saved history, including one this
@@ -831,6 +831,7 @@ export type UseChatOptions = {
     itemId: string;
     text: string;
   }) => boolean;
+  onSendWhileBusy?: (message: string, overrides?: SendMessageOverrides) => void;
 };
 
 type ThreadHistoryPageMetadata = {
@@ -1212,6 +1213,8 @@ export function useChat(
   // requests. Hold the turn-level lock in a ref so the second activation is
   // rejected immediately.
   const sendInFlightRef = useRef(false);
+  const onSendWhileBusyRef = useRef(options.onSendWhileBusy);
+  onSendWhileBusyRef.current = options.onSendWhileBusy;
   const draftRef = useRef<ChatMessage | null>(null);
   // Tracks every tool-call id we publish to liveItemsStore during the
   // current stream so we can clear all of them on stream end, regardless
@@ -1812,11 +1815,16 @@ export function useChat(
       const normalizedMarketingDemoMessage =
         stripWorkstationContext(cleanedMessage).trim();
       const pendingAttachments = overrides?.attachments ?? [];
-      if (
-        (!message && pendingAttachments.length === 0)
-        || isStreaming
-        || sendInFlightRef.current
-      ) return;
+      if (!message && pendingAttachments.length === 0) return;
+      if (isStreaming || sendInFlightRef.current) {
+        if (message) {
+          if (messageOverride === undefined) {
+            setInput("");
+          }
+          onSendWhileBusyRef.current?.(message, overrides);
+        }
+        return;
+      }
       sendInFlightRef.current = true;
 
       window.dispatchEvent(new Event("assistant-tts:stop"));
@@ -2433,7 +2441,7 @@ export function useChat(
     ],
   );
 
-  const stopGeneration = useCallback((threadIdOverride?: string | null) => {
+  const stopGeneration = useCallback(async (threadIdOverride?: string | null) => {
     window.dispatchEvent(new Event("assistant-tts:stop"));
     trackResponseStopped();
     sendInFlightRef.current = false;
@@ -2473,18 +2481,6 @@ export function useChat(
     abortRef.current?.abort();
 
     const targetThreadId = threadIdOverride ?? threadId;
-    if (targetThreadId && !options.browserSession) {
-      getApiUrl("/api/agent/chat/stop")
-        .then((stopUrl) =>
-          fetch(stopUrl, {
-            method: "POST",
-            credentials: "include",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ threadId: targetThreadId }),
-          }),
-        )
-        .catch(() => {});
-    }
 
     draftRef.current = null;
     // Clear the reducer draft so ensureDraft won't reuse the stale draft
@@ -2498,6 +2494,21 @@ export function useChat(
     setStreamingMessage(null);
     setMessages(nextMessages);
     setIsStreaming(false);
+
+    if (targetThreadId && !options.browserSession) {
+      try {
+        const stopUrl = await getApiUrl("/api/agent/chat/stop");
+        await fetch(stopUrl, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ threadId: targetThreadId }),
+          signal: AbortSignal.timeout(3000),
+        });
+      } catch {
+        // Ignore network/timeout failure during best-effort stop.
+      }
+    }
   }, [clearMarketingDemoTimers, marketingDemoMode, options.browserSession, threadId]);
 
   useEffect(() => {

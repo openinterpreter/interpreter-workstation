@@ -27,7 +27,6 @@ import { isAgentTab, STATEFUL_TAB_TYPES } from '../../../shared/types/layout';
 import { getAllPanes } from '../../utils/treeOperations';
 import { useLayout, useLayoutActions } from '../../hooks/useLayout';
 import { BrowserView } from '../BrowserView';
-import { TerminalView } from '../../../agent/components/TerminalView';
 import { AgentThread } from '../../../agent/components/AgentThread';
 import { RemoteThreadViewer } from '../../../agent/components/RemoteThreadViewer';
 import { ThreadAccessoryStack } from '../../../agent/components/ThreadAccessoryStack';
@@ -128,7 +127,7 @@ function getStatefulTabPlacements(
 const OVERLAY_INSET = 0;
 
 const RenderStatefulTab = React.memo(function RenderStatefulTab({ tab, isVisible, isSidebar }: { tab: Tab; paneId: string; isVisible: boolean; isSidebar: boolean }) {
-  const { closeTab, updateSidebarTabLabel, updateTab } = useLayoutActions();
+  const { closeTab, updateTab } = useLayoutActions();
   const readOnlyWorkstation = isWorkstationReadOnly();
 
   // Stable callbacks for agent event dispatching — must be declared before early returns
@@ -213,22 +212,25 @@ const RenderStatefulTab = React.memo(function RenderStatefulTab({ tab, isVisible
   }
 
   if (tab.type === 'terminal') {
-    const tc = tab.modelConfig?.provider === 'terminal' ? tab.modelConfig.providerConfig as import('../../../shared/types/model').TerminalConfig | undefined : undefined;
     return (
-      <TerminalView
-        tabId={tab.id}
-        isVisible={isVisible}
-        cwd={tab.cwd}
-        terminalAgent={tab.terminalAgent}
-        command={tc?.command}
-        profileId={tab.modelConfig?.profileId}
-        richInput={tc?.richInput}
-        hideInput={tc?.hideInput}
-        inputMarker={tc?.inputMarker}
-        titleMarker={tc?.titleMarker}
-        onClose={() => closeTab(tab.id)}
-        onTitleChange={(title) => updateSidebarTabLabel(tab.id, title)}
-      />
+      <div
+        className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-muted-foreground"
+        style={{ display: isVisible ? 'flex' : 'none' }}
+      >
+        <p className="text-ui-sm font-medium text-foreground">
+          Embedded terminal tabs are no longer available
+        </p>
+        <p className="max-w-sm text-ui-xs">
+          Use an agent chat directly or close this restored legacy tab.
+        </p>
+        <button
+          type="button"
+          onClick={() => closeTab(tab.id)}
+          className="rounded-md border border-border px-3 py-1.5 text-ui-xs text-foreground hover:bg-accent"
+        >
+          Close tab
+        </button>
+      </div>
     );
   }
 

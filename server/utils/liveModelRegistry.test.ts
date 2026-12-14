@@ -40,14 +40,63 @@ describe('selectLatestProviderModels', () => {
     );
 
     expect(picked.map((m) => m.id)).toEqual([
-      'gpt-6.2-sol',
       'gpt-6.3-astra',
+      'gpt-6.2-sol',
       'gpt-6-luna',
     ]);
   });
 });
 
 describe('createLiveModelRegistryService & getLatestModelsForProvider', () => {
+  test('merges fresh models.dev models with stale OIX models so newer models rank first', async () => {
+    const nowMs = 1_000_000;
+    const service = createLiveModelRegistryService({
+      now: () => nowMs,
+      readCache: async () => ({
+        fetchedAt: nowMs - 10_000,
+        providers: {
+          openai: [
+            { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', releaseDate: '2026-12-01' },
+            { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', releaseDate: '2026-11-15' },
+          ],
+          anthropic: [
+            { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', releaseDate: '2026-12-05' },
+          ],
+        },
+      }),
+      writeCache: async () => {},
+      fetchRemoteCatalog: async () => ({}),
+    });
+
+    const openaiModels = await getLatestModelsForProvider(
+      'openai',
+      [
+        { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', isDefault: true },
+        { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol' },
+        { id: 'gpt-6-astra', name: 'GPT-6-Astra' },
+      ],
+      { limit: 4, service },
+    );
+    expect(openaiModels.map((m) => m.id)).toEqual([
+      'gpt-6.3-astra',
+      'gpt-6.2-sol',
+      'gpt-6.1-terra',
+      'gpt-6.1-sol',
+    ]);
+
+    const anthropicModels = await getLatestModelsForProvider(
+      'anthropic',
+      [
+        { id: 'claude-fable-5-1', name: 'Claude Fable 5.1', isDefault: true },
+      ],
+      { limit: 3, service },
+    );
+    expect(anthropicModels.map((m) => m.id)).toEqual([
+      'claude-fable-5-2',
+      'claude-fable-5-1',
+    ]);
+  });
+
   test('uses fresh 24h cache without network call and falls back cleanly on empty OIX list', async () => {
     let nowMs = 1_000_000;
     let fetchCalls = 0;

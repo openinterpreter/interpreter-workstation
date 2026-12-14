@@ -610,6 +610,41 @@ function getLogFile(): string {
 let currentAgentLogFile: string | null = null;
 let currentAgentEventLogFile: string | null = null;
 let agentIndentLevel = 0;
+const pendingAgentLogChunks = new Map<string, string[]>();
+const agentLogFlushChains = new Map<string, Promise<void>>();
+let agentLogFlushScheduled = false;
+
+function flushPendingAgentLogChunks(): void {
+  agentLogFlushScheduled = false;
+  if (pendingAgentLogChunks.size === 0) return;
+  for (const [targetFile, chunks] of pendingAgentLogChunks.entries()) {
+    if (chunks.length === 0) continue;
+    const payload = chunks.join('');
+    pendingAgentLogChunks.set(targetFile, []);
+    const previous = agentLogFlushChains.get(targetFile) ?? Promise.resolve();
+    const next = previous
+      .then(() => fs.promises.appendFile(targetFile, payload))
+      .catch(() => {
+        // Silent fail
+      });
+    agentLogFlushChains.set(targetFile, next);
+  }
+  pendingAgentLogChunks.clear();
+}
+
+function enqueueAgentLogAppend(targetFile: string | null, chunk: string): void {
+  if (!targetFile || !chunk) return;
+  const existing = pendingAgentLogChunks.get(targetFile);
+  if (existing) {
+    existing.push(chunk);
+  } else {
+    pendingAgentLogChunks.set(targetFile, [chunk]);
+  }
+  if (!agentLogFlushScheduled) {
+    agentLogFlushScheduled = true;
+    queueMicrotask(flushPendingAgentLogChunks);
+  }
+}
 
 function getAgentIndent(): string {
   return '  '.repeat(agentIndentLevel);
@@ -623,23 +658,16 @@ function resolveAgentSiblingLogPath(logFilePath: string, suffix: string): string
 
 function agentLogLine(line: string): void {
   if (!currentAgentLogFile) return;
-  try {
-    fs.appendFileSync(currentAgentLogFile, getAgentIndent() + line + '\n');
-  } catch {
-    // Silent fail
-  }
+  enqueueAgentLogAppend(currentAgentLogFile, getAgentIndent() + line + '\n');
 }
 
 function agentLogRaw(text: string): void {
   if (!currentAgentLogFile) return;
-  try {
-    fs.appendFileSync(currentAgentLogFile, text);
-  } catch {
-    // Silent fail
-  }
+  enqueueAgentLogAppend(currentAgentLogFile, text);
 }
 
 function setAgentLogFile(logFilePath: string): void {
+  pendingAgentLogChunks.clear();
   currentAgentLogFile = resolveAgentSiblingLogPath(logFilePath, '.agent.log');
   currentAgentEventLogFile = resolveAgentSiblingLogPath(logFilePath, '.agent-events.jsonl');
   agentIndentLevel = 0;
@@ -656,6 +684,7 @@ function setAgentLogFile(logFilePath: string): void {
 }
 
 function resetAgentLogFile(): void {
+  pendingAgentLogChunks.clear();
   currentAgentLogFile = null;
   currentAgentEventLogFile = null;
   agentIndentLevel = 0;
@@ -790,11 +819,7 @@ function logAgentEvent(payload: unknown): void {
     ? { timestamp: new Date().toISOString(), ...(sanitizedPayload as Record<string, unknown>) }
     : { timestamp: new Date().toISOString(), event: sanitizedPayload };
 
-  try {
-    fs.appendFileSync(currentAgentEventLogFile, `${JSON.stringify(record)}\n`);
-  } catch {
-    // Silent fail
-  }
+  enqueueAgentLogAppend(currentAgentEventLogFile, `${JSON.stringify(record)}\n`);
 }
 
 function logAgentTranscriptEvent(type: string, payload: Record<string, unknown>): void {
@@ -2263,9 +2288,9 @@ async function createWindow(options?: CreateWindowOptions): Promise<CreateWindow
       : undefined,
     autoHideMenuBar: process.platform === 'win32',
     // Traffic lights positioned for visual alignment
-    // x = 19px, y = 13px (adjusted for proper visual centering)
+    // x = 16px, y = 14px (centered vertically inside 42px titlebar)
     trafficLightPosition: process.platform === 'darwin'
-      ? { x: 19, y: 13 }
+      ? { x: 16, y: 14 }
       : undefined,
     acceptFirstMouse: true, // Better UX - no double-click needed
     webPreferences: {

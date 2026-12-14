@@ -2359,6 +2359,10 @@ export class CodexAppServerClient {
     return result.thread.id;
   }
 
+  async unsubscribeThread(threadId: string) {
+    return this.rpcRequest(CLIENT_METHOD.threadUnsubscribe, { threadId });
+  }
+
   async forkThread(
     threadId: string,
     lastTurnId: string,

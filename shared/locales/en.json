@@ -1847,6 +1847,8 @@
   "onboarding.plugins.skillBadge": "Skill",
   "onboarding.plugins.pluginBadge": "Plugin",
   "onboarding.plugins.scanning": "Scanning Claude and Codex plugins...",
+  "onboarding.plugins.selectAll": "Select all",
+  "onboarding.plugins.deselectAll": "Deselect all",
   "onboarding.plugins.emptyTitle": "No plugins detected on this computer",
   "onboarding.plugins.emptyDescription": "You can install plugins anytime from the Plugins tab.",
   "onboarding.overlayPermissions.enableCardTitle": "Global Overlay",

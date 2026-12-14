@@ -66,4 +66,56 @@ describe('ChromeExtensionScreen', () => {
     });
     expect(screen.getByText('Work Chrome')).toBeVisible();
   });
+
+  test('renders only connected profiles with switches when connected, ignoring extra detected-only profiles', async () => {
+    ipcMocks.browserControl.getStatus.mockResolvedValue({
+      connectedBrowsers: 2,
+      activeSessions: 0,
+      connections: [],
+      profiles: [
+        {
+          profileId: 'install:1',
+          policyProfileId: 'install:1',
+          profileName: 'wildvine.com',
+          browserName: 'Chrome',
+          connectionState: 'connected',
+        },
+        {
+          profileId: 'install:2',
+          policyProfileId: 'install:2',
+          profileName: 'openinterpreter.com',
+          browserName: 'Chrome',
+          connectionState: 'connected',
+        },
+        {
+          profileId: 'local:actions',
+          policyProfileId: 'local:actions',
+          profileName: 'Actions',
+          browserName: 'Chrome',
+          connectionState: 'detected',
+        },
+        {
+          profileId: 'local:john',
+          policyProfileId: 'local:john',
+          profileName: 'John',
+          browserName: 'Chrome',
+          connectionState: 'detected',
+        },
+      ],
+    });
+
+    render(
+      <OnboardingProvider totalSteps={5}>
+        <ChromeExtensionScreen onNext={vi.fn()} />
+      </OnboardingProvider>,
+    );
+
+    expect(await screen.findByText('Connected to 2 Chrome profiles.')).toBeVisible();
+    expect(screen.getByText('wildvine.com')).toBeVisible();
+    expect(screen.getByText('openinterpreter.com')).toBeVisible();
+    expect(screen.queryByText('Actions')).toBeNull();
+    expect(screen.queryByText('John')).toBeNull();
+    expect(screen.getAllByRole('switch')).toHaveLength(2);
+    expect(screen.getByTestId('chrome-extension-detected-note')).toHaveTextContent('2 other local Chrome profiles');
+  });
 });

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, useReducedMotion } from 'motion/react';
 import { getTitlebarSafeInset } from '@/utils/floatingChromeInsets';
 
@@ -74,7 +75,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
     });
   }, [items, safeTop, x, y]);
 
-  return (
+  const menu = (
     <motion.div
       ref={menuRef}
       data-testid="context-menu"
@@ -83,7 +84,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
       transition={reducedMotion
         ? { duration: 0 }
         : { duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-      className="fixed z-50 min-w-48 max-w-[20rem] overflow-y-auto pointer-events-auto rounded-[14px] p-1.5 backdrop-blur-[10px]"
+      className="fixed z-[120] min-w-48 max-w-[20rem] overflow-y-auto pointer-events-auto rounded-[14px] p-1.5 backdrop-blur-[10px]"
       style={{
         left: position.left,
         top: position.top,
@@ -145,4 +146,6 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
       ))}
     </motion.div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(menu, document.body) : menu;
 }

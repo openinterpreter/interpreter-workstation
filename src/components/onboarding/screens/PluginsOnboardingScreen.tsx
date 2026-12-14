@@ -17,9 +17,12 @@ export function PluginsOnboardingScreen({ onNext }: PluginsOnboardingScreenProps
     importing,
     error,
     items,
+    selectableItems,
     selectedKeys,
     selectedItems,
     toggleItem,
+    selectAll,
+    deselectAll,
     importAndContinue,
   } = usePluginsOnboarding(onNext);
 
@@ -73,6 +76,24 @@ export function PluginsOnboardingScreen({ onNext }: PluginsOnboardingScreenProps
           </OnboardingSection>
         ) : (
           <OnboardingSection tone="muted" padding="sm">
+            {selectableItems.length > 0 ? (
+              <div className="flex items-center justify-between border-b border-[var(--oa-border)] px-2 pb-2 mb-1">
+                <span className="text-ui-xs text-[var(--oa-text-muted)]">
+                  {selectedItems.length} of {selectableItems.length} selected
+                </span>
+                <button
+                  type="button"
+                  disabled={importing}
+                  data-testid="plugins-bulk-toggle"
+                  onClick={() => (selectedItems.length > 0 ? deselectAll() : selectAll())}
+                  className="text-ui-xs font-medium text-[var(--oa-text-muted)] hover:text-[var(--oa-text-strong)] transition-colors disabled:opacity-50"
+                >
+                  {selectedItems.length > 0
+                    ? t('onboarding.plugins.deselectAll', { defaultValue: 'Deselect all' })
+                    : t('onboarding.plugins.selectAll', { defaultValue: 'Select all' })}
+                </button>
+              </div>
+            ) : null}
             <div className="divide-y divide-[var(--oa-border)] max-h-[340px] overflow-y-auto px-1">
               {items.map((item) => {
                 const checked = item.alreadyInstalled || selectedKeys.has(item.key);

@@ -2185,7 +2185,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
       // mode on its existing account default unless it opts in separately.
       config: getAgentServiceTierConfig(request.agentId),
       signal: abortController.signal,
-      inspectExistingThread: Boolean(targetThreadId),
+      inspectExistingThread: false,
       turnErrorContext,
       onEvent: (event) => {
         if (event.kind === 'thread') {

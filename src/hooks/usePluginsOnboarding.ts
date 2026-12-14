@@ -145,10 +145,26 @@ export function usePluginsOnboarding(onNext: () => void) {
     });
   }, []);
 
-  const selectedItems = useMemo(
-    () => items.filter((item) => selectedKeys.has(item.key) && !item.alreadyInstalled),
-    [items, selectedKeys],
+  const selectableItems = useMemo(
+    () => items.filter((item) => !item.alreadyInstalled),
+    [items],
   );
+
+  const selectedItems = useMemo(
+    () => selectableItems.filter((item) => selectedKeys.has(item.key)),
+    [selectableItems, selectedKeys],
+  );
+
+  const allSelected =
+    selectableItems.length > 0 && selectedItems.length === selectableItems.length;
+
+  const selectAll = useCallback(() => {
+    setSelectedKeys(new Set(selectableItems.map((item) => item.key)));
+  }, [selectableItems]);
+
+  const deselectAll = useCallback(() => {
+    setSelectedKeys(new Set());
+  }, []);
 
   const importAndContinue = useCallback(async () => {
     if (selectedItems.length === 0) {
@@ -169,5 +185,18 @@ export function usePluginsOnboarding(onNext: () => void) {
     }
   }, [onNext, selectedItems]);
 
-  return { loading, importing, error, items, selectedKeys, selectedItems, toggleItem, importAndContinue };
+  return {
+    loading,
+    importing,
+    error,
+    items,
+    selectableItems,
+    selectedKeys,
+    selectedItems,
+    allSelected,
+    toggleItem,
+    selectAll,
+    deselectAll,
+    importAndContinue,
+  };
 }

@@ -49,6 +49,11 @@ export function hasHostedApi(): boolean {
   return Boolean(distributionProductConfig.hostedApiBaseUrl.trim());
 }
 
+/** Temporarily disable Interpreter-hosted inference in app surfaces. */
+export function hasHostedInference(): boolean {
+  return false;
+}
+
 export function getNewsletterUrl(): string {
   const envUrl =
     typeof process !== 'undefined' && process.env

@@ -612,7 +612,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
                     exit="exit"
                     className="absolute inset-0 h-full w-full overflow-hidden"
                   >
-                    <div className="h-full w-full overflow-y-auto">
+                    <div className="h-full w-full overflow-x-hidden overflow-y-auto">
                       {renderScreen(currentStep)}
                     </div>
                   </motion.div>

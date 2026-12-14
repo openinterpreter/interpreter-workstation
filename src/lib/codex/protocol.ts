@@ -46,6 +46,7 @@ export const CLIENT_METHOD = {
   agentCallerPolicyRepair: "agent/callerPolicy/repair",
   threadArchive: "thread/archive",
   threadUnarchive: "thread/unarchive",
+  threadUnsubscribe: "thread/unsubscribe",
   threadBackgroundTerminalsClean: "thread/backgroundTerminals/clean",
   threadBackgroundTerminalsStatus: "thread/backgroundTerminals/status",
   threadBackgroundTerminalsList: "thread/backgroundTerminals/list",
@@ -249,6 +250,10 @@ export type RequestMap = {
   [CLIENT_METHOD.threadUnarchive]: {
     params: v2.ThreadUnarchiveParams;
     result: v2.ThreadUnarchiveResponse;
+  };
+  [CLIENT_METHOD.threadUnsubscribe]: {
+    params: v2.ThreadUnsubscribeParams;
+    result: v2.ThreadUnsubscribeResponse;
   };
   [CLIENT_METHOD.threadBackgroundTerminalsClean]: {
     params: {

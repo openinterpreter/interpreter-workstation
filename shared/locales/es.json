@@ -1858,5 +1858,7 @@
   "onboarding.overlayPermissions.verifiedLabel": "Permisos verificados",
   "onboarding.modelSetup.unifiedDescription": "Las cuentas y claves detectadas se añaden automáticamente con los últimos modelos. Desactiva las que no quieras.",
   "onboarding.modelSetup.chatgptConnected": "Sesión iniciada con ChatGPT",
+  "onboarding.plugins.selectAll": "Seleccionar todo",
+  "onboarding.plugins.deselectAll": "Deseleccionar todo",
   "onboarding.modelSetup.unifiedTitle": "Models"
 }

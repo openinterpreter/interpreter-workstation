@@ -88,7 +88,6 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
     closeTab,
     openBrowser,
     openInterface,
-    openAgentTab,
     setSidebarActiveTab,
     moveSidebarTab,
     setActiveTabRegion,
@@ -166,18 +165,6 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
     setUrlDraft('');
     openBrowser(resolvedUrl);
   }, [openBrowser, urlDraft]);
-
-  const handleLaunchTerminalFromNewTab = useCallback(() => {
-    openAgentTab(
-      `terminal-${Date.now()}`,
-      'Terminal',
-      {
-        terminalAgent: 'shell',
-        cwd: workspacePath ?? undefined,
-      },
-      'sidebar',
-    );
-  }, [openAgentTab, workspacePath]);
 
   const handleLaunchInterfaceFromNewTab = useCallback(() => {
     void simpleInterfaceClient
@@ -589,25 +576,6 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
                     <div className="mt-0.5 text-ui-xs text-muted-foreground/75">Browse tree</div>
                   </div>
                 </button>
-
-                {!readOnlyWorkstation ? (
-                  <button
-                    type="button"
-                    onClick={handleLaunchTerminalFromNewTab}
-                    data-testid="right-panel-launch-terminal"
-                    className="flex flex-col items-start gap-2 rounded-[12px] p-3 text-left transition-colors hover:bg-foreground/[0.06]"
-                    style={{
-                      border: 'var(--border-width) solid color-mix(in srgb, var(--border) 75%, transparent)',
-                      background: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)',
-                    }}
-                  >
-                    <Terminal className="size-4 text-muted-foreground" />
-                    <div>
-                      <div className="text-ui-sm font-medium text-foreground">Terminal</div>
-                      <div className="mt-0.5 text-ui-xs text-muted-foreground/75">Open shell</div>
-                    </div>
-                  </button>
-                ) : null}
               </div>
 
               {/* Recent workspace files for quick opening */}

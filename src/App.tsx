@@ -277,8 +277,8 @@ function AppContent() {
 
       const actions: ToastAction[] = [
         {
-          label: 'Settings > Profiles',
-          onClick: () => openSettings(undefined, 'profiles'),
+          label: 'Settings > Models',
+          onClick: () => openSettings(undefined, 'models'),
         },
       ];
 
