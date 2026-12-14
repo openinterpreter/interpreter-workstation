@@ -157,9 +157,11 @@ an absolute `INTERPRETER_OIX_PATH`, select the existing application data
 directory and home, and supply the worker profile and its SHA-256 pin.
 No task, config override or missing hot ledger is accepted. This is not a
 read-only dry run: the owner claims the ledger, migrates and saves the pair.
-On local Linux storage, compatible Bun workers publish a complete owner
-directory by rename and replace a proven stale record under a nonblocking
-kernel lock on the data directory. Interruption can leave an unreferenced
+On local Linux storage, compatible Bun workers hold the same nonblocking
+kernel lock on the data directory from the first slot check through every
+publication, including first claims and stale replacements. A live owner
+can only retire its own claim by moving the directory away after draining;
+no other starter can refill the slot during recovery. Interruption can leave an unreferenced
 staging or retired directory; neither name grants authority. An incomplete
 legacy owner or a legacy recovery sentinel requires separate operator
 resolution. Never remove an unknown claim or run mixed writers.

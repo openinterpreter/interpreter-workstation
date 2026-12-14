@@ -269,6 +269,55 @@ test.skipIf(process.platform !== 'linux')('pre-READY crash leaves a whole owner 
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 25_000);
 
+test.skipIf(process.platform !== 'linux')('retirement between owner read and PID check cannot admit a competing first claim', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'landing-retire-'));
+  const file = path.join(root, 'wake-sources.json');
+  const record = path.join(file + '.owner', 'owner.json');
+  await writeFile(file, JSON.stringify({ events: [], sources: [] }));
+  const refuse = async (): Promise<never> => { throw Error('unexpected dispatch'); };
+  const fresh = () => new WakeSources({ inspect: refuse, start: refuse, steer: refuse }, root);
+  const a = Bun.spawn([process.execPath, 'server/__tests__/landing_owner.fixture.ts', root, 'retire'], {
+    env: { HOME: root, INTERPRETER_USER_DATA_DIR: root, NODE_ENV: 'test' },
+    stdin: 'pipe', stdout: 'pipe', stderr: 'inherit',
+  });
+  const timeout = setTimeout(() => a.kill('SIGKILL'), 8000);
+  const b = fresh();
+  try {
+    const ready = await a.stdout.getReader().read();
+    expect(new TextDecoder().decode(ready.value)).toBe('READY\n');
+    const original = await readFile(record, 'utf8');
+    const barrier = b as unknown as { assertOwnerGone(bytes: string): Promise<void> };
+    const check = barrier.assertOwnerGone.bind(b);
+    let observed = false;
+    barrier.assertOwnerGone = async bytes => {
+      expect(bytes).toBe(original);
+      expect(JSON.parse(bytes).pid).toBe(a.pid);
+      a.stdin.write('retire\n');
+      await a.stdin.end();
+      expect(await a.exited).toBe(0);
+      expect(await Bun.file(record).exists()).toBe(false);
+      // C sees an empty pathname, but B still owns the publication lock.
+      await expect(fresh().initialize('isolated')).rejects.toThrow('Another Workstation');
+      expect(await Bun.file(record).exists()).toBe(false);
+      observed = true;
+      await check(bytes);
+    };
+    await b.initialize('isolated');
+    expect(observed).toBe(true);
+    const committed = await readFile(record, 'utf8');
+    expect(JSON.parse(committed).pid).toBe(process.pid);
+    expect(JSON.parse(committed).owner).not.toBe(JSON.parse(original).owner);
+    await expect(fresh().initialize('isolated')).rejects.toThrow('Another Workstation');
+    expect(await readFile(record, 'utf8')).toBe(committed);
+  } finally {
+    clearTimeout(timeout);
+    if (a.exitCode === null) a.kill('SIGKILL');
+    await a.exited;
+    await b.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test('interrupted isolated compaction keeps pending input and cold dedup for the next compatible owner', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'landing-'));
   const calls: string[] = [];

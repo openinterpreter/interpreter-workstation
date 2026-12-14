@@ -870,9 +870,9 @@ export class WakeSources {
   /** Settle waiters still open; observable in tests. */
   waiterCount(): number { return this.settleWaiters.size; }
 
-  private async assertOwnerGone(): Promise<void> {
+  private async assertOwnerGone(bytes: string): Promise<void> {
     const ownerFile = path.join(this.lock, 'owner.json');
-    const prior = JSON.parse(await readFile(ownerFile, 'utf8')) as {
+    const prior = JSON.parse(bytes) as {
       pid: number; owner: string; linuxIdentity?: Pick<LinuxProcessIdentity, 'bootId' | 'startTicks'>
     };
     if (!Number.isSafeInteger(prior.pid) || prior.pid < 1 || !prior.owner || typeof prior.owner !== 'string' ||
@@ -918,16 +918,8 @@ export class WakeSources {
         if (error.code === 'ENOENT') return undefined;
         throw error;
       });
-      if (await existing(`${this.lock}.recovery`)) throw Error('Unresolved legacy wake recovery');
-      const current = await existing(this.lock);
-      if (!current) {
-        // A competing publisher's directory is always nonempty.
-        await rename(stage, this.lock);
-        return;
-      }
-      if (!current.isDirectory()) throw Error('Invalid wake owner directory');
-      // Serialize stale-owner observation and replacement on a stable
-      // inode. The kernel releases this lock even on SIGKILL.
+      // All publishers, including first claims, must lock the same stable
+      // inode before observing the slot. SIGKILL releases the kernel lock.
       const parent = await open(path.dirname(this.lock), 'r');
       try {
         const ffiModule = 'bun:ffi';
@@ -938,10 +930,23 @@ export class WakeSources {
             throw Error('Another Workstation owns wake dispatch');
           }
         } finally { libc.close(); }
-        const file = await lstat(path.join(this.lock, 'owner.json'));
+        if (await existing(`${this.lock}.recovery`)) throw Error('Unresolved legacy wake recovery');
+        const current = await existing(this.lock);
+        if (!current) return await rename(stage, this.lock);
+        if (!current.isDirectory()) throw Error('Invalid wake owner directory');
+        const record = path.join(this.lock, 'owner.json');
+        const file = await lstat(record);
         if (!file.isFile() || file.nlink !== 1) throw Error('Invalid wake owner file');
-        await this.assertOwnerGone();
-        await rename(path.join(stage, 'owner.json'), path.join(this.lock, 'owner.json'));
+        await this.assertOwnerGone(await readFile(record, 'utf8'));
+        // A live owner may retire by moving its whole directory away while
+        // we check its PID. It cannot be replaced under us: only publishers
+        // create the slot, and we still hold the parent lock.
+        const remaining = await existing(this.lock);
+        if (!remaining) return await rename(stage, this.lock);
+        if (remaining.dev !== current.dev || remaining.ino !== current.ino) {
+          throw Error('Wake owner directory changed');
+        }
+        await rename(path.join(stage, 'owner.json'), record);
       } finally { await parent.close(); }
     } finally { await rm(stage, { recursive: true, force: true }); }
   }
@@ -960,7 +965,7 @@ export class WakeSources {
       const recovery = `${this.lock}.recovery`;
       await mkdir(recovery, { mode: 0o700 });
       try {
-        await this.assertOwnerGone();
+        await this.assertOwnerGone(await readFile(path.join(this.lock, 'owner.json'), 'utf8'));
         await rm(this.lock, { recursive: true });
         await mkdir(this.lock, { mode: 0o700 });
       } finally { await rm(recovery, { recursive: true, force: true }); }

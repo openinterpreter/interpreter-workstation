@@ -19,7 +19,13 @@ if (fault === 'stage') {
   } });
 } else if (fault === 'reclaim') {
   Object.assign(owner, { assertOwnerGone: interrupt });
-} else throw Error('Unknown cut point');
+} else if (fault !== 'retire') throw Error('Unknown cut point');
 
 await owner.initialize('isolated');
+if (fault === 'retire') {
+  process.stdout.write('READY\n');
+  if (await Bun.stdin.text() !== 'retire\n') throw Error('Missing retire signal');
+  await owner.stop();
+  process.exit(0);
+}
 throw Error('Missed fault');
