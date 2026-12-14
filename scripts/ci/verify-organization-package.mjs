@@ -62,17 +62,28 @@ export function verifyOrganizationPackage(root) {
   const binary = path.join(root, candidates[0]);
   const asar = path.join(root, 'resources/app.asar');
 
-  // Only the single-component sibling alias created by afterPack.cjs is valid.
-  // No arbitrary link resolution, normalization, or external path traversal.
+  // Exact aliases emitted by afterPack and the hoisted, frozen Simple runtime.
+  // Never resolve bytes supplied by a link. Look up only these constant targets
+  // in the completed no-follow walk, so a linked intermediate cannot qualify.
+  const simpleBin = path.join(root, 'resources/simple-interface-runtime/node_modules/.bin');
+  const aliases = new Map([
+    [path.join(root, 'resources/oix/bin/i'), 'interpreter'],
+    [path.join(simpleBin, 'baseline-browser-mapping'), '../baseline-browser-mapping/dist/cli.cjs'],
+    [path.join(simpleBin, 'nanoid'), '../nanoid/bin/nanoid.cjs'],
+    [path.join(simpleBin, 'next'), '../next/dist/bin/next'],
+    [path.join(simpleBin, 'semver'), '../semver/bin/semver.js'],
+  ]);
+  const targets = [];
   function walk(dir, files) {
     for (const entry of files) {
       const file = path.join(dir, entry);
       const stat = record(file);
       assert.equal(stat.uid, 0n, 'Package entry not owned by root');
       if (stat.isSymbolicLink()) {
-        assert(file === path.join(root, 'resources/oix/bin/i') &&
-          fs.readlinkSync(file, { encoding: 'buffer' }).equals(Buffer.from('interpreter')) &&
-          lstat(path.join(dir, 'interpreter')).isFile(), 'Unexpected package link');
+        const expected = aliases.get(file);
+        assert(expected && fs.readlinkSync(file, { encoding: 'buffer' }).equals(Buffer.from(expected)),
+          dir === simpleBin ? 'Unexpected package link in Simple bin' : 'Unexpected package link');
+        targets.push(path.resolve(dir, expected));
         continue;
       }
       assert(!(stat.mode & 0o6222n), 'Writable or set-id package entry');
@@ -81,6 +92,10 @@ export function verifyOrganizationPackage(root) {
     }
   }
   walk(root, entries);
+  for (const target of targets) {
+    const stat = observed.get(target);
+    assert(stat?.isFile() && stat.size > 0n && (stat.mode & 0o001n), 'Invalid package alias target');
+  }
   assert(observed.get(binary).mode & 0o001n, 'Invalid executable');
   assert(observed.get(asar)?.isFile(), 'Missing packaged renderer');
 

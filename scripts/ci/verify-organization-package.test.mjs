@@ -10,6 +10,15 @@ const root = '/var/lib/workstation-smoke.Abc123Def456';
 const binary = root + '/interpreter';
 const asar = root + '/resources/app.asar';
 const bin = root + '/resources/oix/bin';
+const simple = root + '/resources/simple-interface-runtime/node_modules';
+const nextAlias = simple + '/.bin/next';
+const nextTarget = simple + '/next/dist/bin/next';
+const aliases = {
+  [simple + '/.bin/baseline-browser-mapping']: '../baseline-browser-mapping/dist/cli.cjs',
+  [simple + '/.bin/nanoid']: '../nanoid/bin/nanoid.cjs',
+  [nextAlias]: '../next/dist/bin/next',
+  [simple + '/.bin/semver']: '../semver/bin/semver.js',
+};
 const dist = 'dist/linux-unpacked';
 const electron = createRequire(import.meta.url)('electron');
 const open = fs.openSync;
@@ -23,6 +32,23 @@ function fixture(t, change = {}) {
     dist: 'dir', [dist]: 'dir', [dist + '/resources']: 'dir',
     [dist + '/interpreter']: 'file', [dist + '/resources/app.asar']: 'file', ...change.nodes,
   };
+  if (change.simple) {
+    nodes[root + '/resources/simple-interface-runtime'] = 'dir';
+    nodes[simple] = 'dir';
+    nodes[simple + '/.bin'] = 'dir';
+    for (const [alias, target] of Object.entries(aliases)) {
+      nodes[alias] = 'link';
+      const parts = target.slice(3).split('/');
+      let parent = simple;
+      for (const dir of parts.slice(0, -1)) {
+        parent += '/' + dir;
+        nodes[parent] = 'dir';
+      }
+      nodes[parent + '/' + parts.at(-1)] = 'file';
+    }
+    Object.assign(nodes, change.nodes);
+    if (change.missing) delete nodes[change.missing];
+  }
   const stat = file => ({
     uid: 0n, mode: 0o555n, nlink: 1n, size: 42n, dev: 1n, ino: 3n, ctimeNs: 1n, mtimeNs: 1n,
     isFile: () => nodes[file] === 'file', isDirectory: () => nodes[file] === 'dir',
@@ -40,7 +66,8 @@ function fixture(t, change = {}) {
     if (change.badName && dir === root) entries.push(Buffer.from([0xff]));
     return entries;
   });
-  t.mock.method(fs, 'readlinkSync', () => Buffer.from(change.link ?? 'interpreter'));
+  t.mock.method(fs, 'readlinkSync', file =>
+    Buffer.from(change.links?.[file] ?? aliases[file] ?? change.link ?? 'interpreter'));
   let current;
   let checks = 0;
   t.mock.method(fs, 'openSync', (file, flags) => {
@@ -65,6 +92,33 @@ test('accepts pinned Linux executable, matching archive and direct OIX alias', t
   fixture(t);
   assert.equal(verifyOrganizationPackage(root), binary);
 });
+
+test('accepts exact frozen Simple runtime links with directly walked CLI files', t => {
+  fixture(t, { simple: true });
+  assert.equal(verifyOrganizationPackage(root), binary);
+});
+
+for (const [reason, change, error = /Unexpected package link/] of [
+  ['unknown tool', { nodes: { [simple + '/.bin/tool']: 'link' } }],
+  ['alias in another directory', { nodes: { [simple + '/next/next']: 'link' } }],
+  ['different approved CLI', { links: { [nextAlias]: '../semver/bin/semver.js' } }],
+  ['normalized detour', { links: { [nextAlias]: '../next/dist/../dist/bin/next' } }],
+  ['absolute target', { links: { [nextAlias]: nextTarget } }],
+  ['external target', { links: { [nextAlias]: '../../../../../../tmp/next' } }],
+  ['linked intermediate', { nodes: { [simple + '/next/dist']: 'link' } }],
+  ['alias chain', { nodes: { [nextTarget]: 'link' } }],
+  ['missing file', { missing: nextTarget }, /Invalid package alias target/],
+  ['directory target', { nodes: { [nextTarget]: 'dir' } }, /Invalid package alias target/],
+  ['non-executable file', { stats: { [nextTarget]: { mode: 0o444n } } }, /Invalid package alias target/],
+  ['empty file', { stats: { [nextTarget]: { size: 0n } } }, /Invalid package alias target/],
+  ['writable file', { stats: { [nextTarget]: { mode: 0o755n } } }, /Writable/],
+  ['replaced target', { rename: nextTarget }, /identity changed/],
+]) {
+  test('refuses Simple ' + reason, t => {
+    fixture(t, { simple: true, ...change });
+    assert.throws(() => verifyOrganizationPackage(root), error);
+  });
+}
 
 for (const [description, change, reason] of [
   ['writable ancestor', { stats: { '/var/lib': { mode: 0o777n } } }, /ancestor/],
