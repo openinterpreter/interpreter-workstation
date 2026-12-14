@@ -10,6 +10,33 @@ const overview = { organization: { id: 'org-a', name: 'Acme' }, users: { total: 
 const auditResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
 describe('admin dashboard shell', () => {
+  test.each([['.', '2e'], ['..', '2e2e']])('routes reserved target %s without browser normalization', async (subject, hex) => {
+    const paths: string[] = [];
+    const base = '/api/enterprise/organizations/org-a';
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://org.example').pathname;
+      if (init?.method === 'POST') { paths.push(path); return { status: 204 }; }
+      if (path.endsWith('/grants')) {
+        paths.push(path);
+        return { status: 200, json: async () => ({ organizationId: 'org-a', workspaceId: subject, grants: [] }) };
+      }
+      return { ok: true, status: 200, json: async () => path.endsWith('/workspaces')
+        ? { organizationId: 'org-a', workspaces: [{ id: subject, name: 'Existing', active: true }] }
+        : path.endsWith('/members') ? { organizationId: 'org-a', members: [
+          { subject: 'alice', displayName: 'Alice', role: 'admin', active: true },
+          { subject, displayName: 'Other', role: 'member', active: true },
+        ] } : { ...overview, users: { total: 2, active: 2, admins: 1 } } };
+    }));
+    const click = async (text: string) => act(async () => { fireEvent.click(screen.getByText(text)); });
+    await act(async () => { render(<EnterpriseAdminDashboard organizationId="org-a" workspaceAdministrationEnabled />); });
+    await click('Manage access');
+    expect(screen.getByText('No execution grants for this workspace.')).toBeInTheDocument();
+    await click('Close access');
+    await click('End sessions');
+    await click('Confirm end sessions');
+    expect(paths).toEqual([base + '/workspaces/opaque/' + hex + '/grants', base + '/members/opaque/' + hex + '/revoke-sessions']);
+  });
+
   test.each([204, 403, 503])('restoration confirms a specific suspension and refreshes or hides the directory (%i)', async (status) => {
     let restored = false;
     const id = 'a'.repeat(32);

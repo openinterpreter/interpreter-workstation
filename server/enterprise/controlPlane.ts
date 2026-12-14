@@ -68,5 +68,5 @@ export const ENTERPRISE_READINESS = Object.freeze({
   policyEnforcement: 'not available',
   auditExport: 'not available',
   provisioning: 'not available',
-  detail: 'This desktop build does not connect to a verified enterprise control plane. Local account sign-in is not organization SSO.',
+  detail: 'Local sign-in is separate from organization SSO. Connect to your team’s HTTPS host below.',
 });

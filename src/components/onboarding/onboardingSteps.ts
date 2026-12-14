@@ -9,6 +9,7 @@ export interface OnboardingStepDefinition {
 
 export const ONBOARDING_STEPS = [
   { id: 'name', telemetryName: 'name', enabled: true, includeWhenBucketDetected: true },
+  { id: 'organization', telemetryName: 'organization', enabled: true, includeWhenBucketDetected: true },
   { id: 'privacy', telemetryName: 'privacy', enabled: true, includeWhenBucketDetected: true },
   { id: 'overlay-permissions', telemetryName: 'overlay_permissions', enabled: true, includeWhenBucketDetected: true },
   { id: 'browser-extension', telemetryName: 'browser_extension', enabled: true, includeWhenBucketDetected: true },
@@ -65,6 +66,7 @@ export function resolveNextIncompleteOnboardingStepIndex(
   }
 
   const completed = new Set(completedStepIds);
+  if (completed.has('privacy')) completed.add('organization');
   for (const stepIndex of activeStepIndices) {
     const stepId = getOnboardingStepId(stepIndex);
     if (stepId && !completed.has(stepId)) {

@@ -26,8 +26,11 @@ export function EnterpriseDomainSetup({ organizationId, recoveryDomain }: { orga
     return () => clearTimeout(timer);
   }, [status, challenge, clock]);
 
+  // Switching to the DNS console unmounts this panel. The server retains the
+  // proof challenge; a fresh status read can resume it without recovering TXT.
+  const pendingUntil = challenge?.expiresAt ?? (status?.domain === domain ? status.challengeExpiresAt : null);
   async function act(action: 'challenge' | 'verify' | 'status') {
-    if (busy || !organizationId || !domain || (action === 'verify' && !challenge)) return;
+    if (busy || !organizationId || !domain || (action === 'verify' && (!pendingUntil || pendingUntil <= Date.now()))) return;
     const controller = new AbortController();
     request.current?.abort();
     request.current = controller;
@@ -46,7 +49,11 @@ export function EnterpriseDomainSetup({ organizationId, recoveryDomain }: { orga
         if (data?.domain !== domain || !validTime(data.challengeExpiresAt) || !validTime(data.verifiedUntil)) {
           throw new Error('Invalid status');
         }
-        if (!controller.signal.aborted) { setClock(Date.now()); setStatus(data); }
+        if (!controller.signal.aborted) {
+          setClock(Date.now());
+          setChallenge(current => current?.expiresAt === data.challengeExpiresAt ? current : null);
+          setStatus({ domain, challengeExpiresAt: data.challengeExpiresAt, verifiedUntil: data.verifiedUntil });
+        }
       };
       if (action === 'status') {
         await loadStatus();
@@ -73,7 +80,7 @@ export function EnterpriseDomainSetup({ organizationId, recoveryDomain }: { orga
         setChallenge(null); setStatus(null);
         setError(action === 'challenge' ? 'No domain challenge was issued. Check your access and try again.' :
           action === 'status' ? 'DNS status is unavailable. No confirmation is shown.' :
-            'DNS verification could not be confirmed. Check the record and try a new challenge.');
+            'DNS verification could not be confirmed. Check the record and refresh DNS status to retry.');
       }
     } finally { if (!controller.signal.aborted) setBusy(false); }
   }
@@ -87,6 +94,7 @@ export function EnterpriseDomainSetup({ organizationId, recoveryDomain }: { orga
       <span className="rounded-full border border-border px-2 py-1 text-xs text-muted-foreground">{recovery ? 'Identity recovery · DNS step' : 'Identity setup · DNS step'}</span>
     </div>
     <label htmlFor="enterprise-domain" className="mt-4 block text-xs font-medium text-foreground">Organization domain</label>
+    <p className="mt-1 text-xs text-muted-foreground">Already published a TXT record? Refresh DNS status for the same domain to verify it. Creating a challenge replaces the previous record.</p>
     <div className="mt-1 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto]">
       <input id="enterprise-domain" type="text" autoComplete="off" spellCheck={false} value={domain} readOnly={recovery}
         onChange={(event) => { if (!recovery) { setDomain(event.target.value.trim().toLowerCase()); setChallenge(null); setStatus(null); setError(null); } }}
@@ -101,10 +109,12 @@ export function EnterpriseDomainSetup({ organizationId, recoveryDomain }: { orga
         Refresh DNS status
       </button>
     </div>
-    {challenge && challenge.expiresAt > clock && <div className="mt-4 space-y-2 rounded-lg border border-border bg-background p-3 text-xs">
+    {pendingUntil !== null && pendingUntil > clock && <div className="mt-4 space-y-2 rounded-lg border border-border bg-background p-3 text-xs">
+      {challenge ? <>
       <p className="font-medium">Add one TXT record before {new Date(challenge.expiresAt).toLocaleString()}:</p>
       <p>Host <code className="select-all break-all font-mono">{challenge.name}</code></p>
       <p>Value <code className="select-all break-all font-mono">{challenge.value}</code></p>
+      </> : <p>Verify your published TXT record before {new Date(pendingUntil).toLocaleString()}.</p>}
       <button type="button" disabled={busy} onClick={() => void act('verify')}
         className="rounded-md border border-border px-3 py-2 font-medium hover:bg-muted disabled:opacity-50">Verify DNS record</button>
     </div>}
@@ -112,7 +122,7 @@ export function EnterpriseDomainSetup({ organizationId, recoveryDomain }: { orga
     {status && <p role="status" className="mt-3 text-sm text-foreground">{status.verifiedUntil && status.verifiedUntil > clock
       ? recovery ? `DNS proof renewed until ${new Date(status.verifiedUntil).toLocaleString()}. Sign in again; this limited session cannot administer the organization.`
         : `DNS proof observed; valid until ${new Date(status.verifiedUntil).toLocaleString()}. SSO remains off until the other identity and deployment checks pass.`
-      : status.verifiedUntil ? `DNS proof expired ${new Date(status.verifiedUntil).toLocaleString()}. Create a new challenge to renew it; ordinary administration remains unavailable until verification succeeds.`
+      : status.verifiedUntil ? `DNS proof expired ${new Date(status.verifiedUntil).toLocaleString()}; ordinary administration remains unavailable until verification succeeds.`
       : status.challengeExpiresAt && status.challengeExpiresAt > clock
         ? `A DNS challenge expires ${new Date(status.challengeExpiresAt).toLocaleString()}. Create a new challenge if you no longer have the TXT value.`
       : status.challengeExpiresAt ? 'The DNS challenge expired. Create a new challenge before retrying verification.'

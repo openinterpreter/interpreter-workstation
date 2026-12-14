@@ -1,5 +1,5 @@
 import { beforeAll, afterEach, expect, test, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { LowerLeftNoticeProvider } from '../../../src/contexts/LowerLeftNoticesContext';
@@ -74,8 +74,12 @@ test('fresh browser project mounts the real onboarding overlay before opening an
   const user = userEvent.setup();
   await user.type(screen.getByPlaceholderText('Enter your name'), 'Browser user');
   await user.click(screen.getByRole('button', { name: 'Start' }));
+  const personal = await screen.findByText('Personal');
+  expect(screen.getByText('Team or organization')).toBeInTheDocument();
+  expect(openSession).not.toHaveBeenCalled();
+  await user.click(personal);
   await screen.findByText('Privacy');
-  fireEvent.click(screen.getByText('Keep everything private'));
+  await user.click(screen.getByText('Keep everything private'));
   await screen.findByText('First model');
   await screen.findByText('Second model');
   expect(screen.queryByText('ChatGPT')).toBeNull();

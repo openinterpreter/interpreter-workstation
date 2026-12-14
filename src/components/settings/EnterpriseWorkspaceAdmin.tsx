@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { enterpriseTargetPath } from '../../../shared/enterpriseTarget';
 import { EnterpriseWorkspaceGrants } from './EnterpriseWorkspaceGrants';
 
 type Workspace = { id: string; name: string; active: boolean };
@@ -49,7 +50,7 @@ export function EnterpriseWorkspaceAdmin({ organizationId, members = [], onConfi
     setBusy(true); setError(null); setNotice(null); setConfirmId(null);
     if (action === 'deactivate') setSelectedAccess(null);
     try {
-      const response = await fetch(action === 'create' ? base : `${base}/${encodeURIComponent(workspaceId)}/deactivate`, {
+      const response = await fetch(action === 'create' ? base : `${base}/${enterpriseTargetPath(workspaceId)}/deactivate`, {
         method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
         headers: { 'Content-Type': 'application/json', 'X-Interpreter-CSRF': '1' },
         body: JSON.stringify(action === 'create' ? { id: workspaceId, name: name.trim() } : {}),
@@ -103,9 +104,10 @@ export function EnterpriseWorkspaceAdmin({ organizationId, members = [], onConfi
           onChange={(event) => setId(event.target.value)} className="min-w-0 rounded-md border border-border bg-background px-3 py-2 text-sm" />
         <input aria-label="Workspace name" placeholder="Workspace name" value={name} disabled={busy}
           onChange={(event) => setName(event.target.value)} className="min-w-0 rounded-md border border-border bg-background px-3 py-2 text-sm" />
-        <button type="button" disabled={busy || !/^[A-Za-z0-9._@:-]{1,160}$/.test(id) || !name.trim() || name.trim().length > 128}
+        <button type="button" disabled={busy || id === '.' || id === '..' || !/^[A-Za-z0-9._@:-]{1,160}$/.test(id) || !name.trim() || name.trim().length > 128}
           onClick={() => void mutate('create', id)} className="rounded-md border border-border px-3 py-2 text-xs font-medium hover:bg-muted disabled:opacity-50">Register workspace</button>
       </div>
+      {(id === '.' || id === '..') && <p role="alert" className="mt-2 text-xs text-destructive">Choose an identifier other than . or ..</p>}
     </>}
   </section>;
 }
