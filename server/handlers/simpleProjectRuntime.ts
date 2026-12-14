@@ -12,6 +12,8 @@ import {
 import { SIMPLE_INTERFACE_MOTION_MODULE } from '../simpleInterfaceMotionRuntime';
 import { seedSimpleApp, type SimpleAppStatus } from './simpleApp';
 import { trustedProjectRunner } from './projectRunner';
+import { loadConfig } from '../configStore';
+import { selectedPreviewLease } from '../utils/primaryPreviewLease';
 import { getSimpleAssetRevision } from './simpleAssetRevision';
 import { agentTabManager } from '../agentTabManager';
 import { getCurrentWindowSessionKey } from '../utils/windowSessions';
@@ -105,7 +107,7 @@ const nextConfig = {
 export default nextConfig;
 `;
 
-const DEFAULT_NEXT_CONFIG = `const workstationOrigin = process.env.INTERPRETER_WORKSTATION_ORIGIN;
+const PREVIOUS_DEFAULT_NEXT_CONFIG_V3 = `const workstationOrigin = process.env.INTERPRETER_WORKSTATION_ORIGIN;
 
 if (!workstationOrigin) throw new Error('INTERPRETER_WORKSTATION_ORIGIN is required.');
 
@@ -125,6 +127,20 @@ const nextConfig = {
 
 export default nextConfig;
 `;
+
+// Only the managed runner receives these per-launch values. A custom runner
+// without the matching proof can still serve local clients, never Primary.
+const DEFAULT_NEXT_CONFIG = PREVIOUS_DEFAULT_NEXT_CONFIG_V3.replace('  async rewrites()', `  async headers() {
+    const challenge = process.env.INTERPRETER_PREVIEW_CHALLENGE;
+    const proof = process.env.INTERPRETER_PREVIEW_PROOF;
+    if (!challenge || !proof) return [];
+    return ['/', '/_next/static/:path*', '/assets/:path*'].map(source => ({
+      source,
+      has: [{ type: 'header', key: 'x-interpreter-preview-challenge', value: challenge }],
+      headers: [{ key: 'x-interpreter-preview-proof', value: proof }],
+    }));
+  },
+  async rewrites()`);
 
 const INTERFACE_PACKAGE = `${JSON.stringify({
   name: '@interpreter/interface',
@@ -270,7 +286,7 @@ export async function ensureScaffold(projectPath: string): Promise<string> {
   await writeIfMissingOrKnown(
     path.join(projectPath, 'next.config.mjs'),
     DEFAULT_NEXT_CONFIG,
-    [LEGACY_NEXT_CONFIG, PREVIOUS_DEFAULT_NEXT_CONFIG, PREVIOUS_DEFAULT_NEXT_CONFIG_V2],
+    [LEGACY_NEXT_CONFIG, PREVIOUS_DEFAULT_NEXT_CONFIG, PREVIOUS_DEFAULT_NEXT_CONFIG_V2, PREVIOUS_DEFAULT_NEXT_CONFIG_V3],
   );
   await writeIfMissing(path.join(projectPath, '.gitignore'), '.next/\nnode_modules/\n.interpreter/runtime/\n');
   await writeManaged(path.join(interfacePath, 'package.json'), INTERFACE_PACKAGE);
@@ -503,7 +519,7 @@ export function simplePreviewCookieScope(projectPath: string): string {
  */
 // The phone follows the persisted Primary, not whichever window last reported
 // an Advanced preview. Never start a project on behalf of a remote caller.
-export async function getPrimaryPreviewTarget(): Promise<{ port: number; cookieScope: string } | null> {
+export async function getPrimaryPreviewTarget() {
   const selected = await peekSelectedSimpleProject(null);
   if (selected?.scope !== 'global') return null;
   const { port } = await resolveSimplePreviewTargetPort({ ...selected, sessionKey: null }, {
@@ -511,7 +527,11 @@ export async function getPrimaryPreviewTarget(): Promise<{ port: number; cookieS
     status: async path => (await trustedProjectRunner.status(path)).state,
     isCurrent: () => true, // immutable target; resolver rechecks selection after status
   });
-  return port === null ? null : { port, cookieScope: simplePreviewCookieScope(selected.path) };
+  if (port === null) return null;
+  const config = await loadConfig();
+  const runner = trustedProjectRunner.previewLease(selected.path, port);
+  const lease = runner && selectedPreviewLease(runner, config, selected.path);
+  return lease ? { port, cookieScope: simplePreviewCookieScope(selected.path), lease } : null;
 }
 
 export async function getSimplePreviewTarget(): Promise<{ port: number; cookieScope: string } | null> {
