@@ -595,7 +595,11 @@ export class WakeSources {
    * version or allow resume until a controlled process reload reads the file. */
   private pausedRetargetUncertain = new Set<string>();
   private ticking = false;
-  private stopping = false;
+  private draining = false;
+  private isolated = false;
+  // Landing and drain share the refusal boundary, including explicit ticks
+  // and native custody reads outside the ledger's exclusive section.
+  private get stopping() { return this.draining || this.isolated; }
   private tickFinished?: Promise<void>;
   private finishTick?: () => void;
   private queuedTick?: Promise<void>;
@@ -671,7 +675,9 @@ export class WakeSources {
     this.lock = `${this.file}.owner`;
   }
 
-  async initialize(): Promise<void> {
+  async initialize(mode?: 'isolated'): Promise<void> {
+    if (this.stopping || this.started) throw Error('Wake owner already initialized');
+    this.isolated = mode === 'isolated';
     await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
     await this.claimOwner();
     try {
@@ -707,7 +713,7 @@ export class WakeSources {
       }
       this.state = raw;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (this.isolated || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       // An existing index is evidence of prior admissions. Without the hot
       // commit record we cannot tell which prefix was durable.
       const indexFile = await lstat(this.file + '.receipts').catch(err => {
@@ -798,6 +804,19 @@ export class WakeSources {
     await this.compactAdmissions();
     await this.save();
     this.started = true;
+    if (!this.isolated) this.startDispatch();
+    } catch (error) { await this.stop(); throw error; }
+  }
+
+  /** A freshly loaded reader may prove its format while admission, native
+   * hand-overs and dispatch remain fenced. No automatic release on failure. */
+  releaseIsolation(): void {
+    if (!this.isolated || this.receiptFormat() !== 1) throw Error('Wake reader not isolated');
+    this.isolated = false;
+    this.startDispatch();
+  }
+
+  private startDispatch(): void {
     if (this.timing.intervalMs) {
       this.timer = setInterval(() => this.backgroundTick(), this.timing.intervalMs);
       this.timer.unref?.();
@@ -810,7 +829,6 @@ export class WakeSources {
       this.handOverTimer = setInterval(() => this.retryHandOvers(), retryMs);
       this.handOverTimer.unref?.();
     }
-    } catch (error) { await this.stop(); throw error; }
   }
 
   /** Hand over every admitted, sender-attributed input whose outcome watch is
@@ -897,7 +915,7 @@ export class WakeSources {
   }
 
   async stop(): Promise<void> {
-    this.stopping = true;
+    this.draining = true;
     if (this.timer) clearInterval(this.timer);
     if (this.handOverTimer) clearInterval(this.handOverTimer);
     if (this.followUp) clearTimeout(this.followUp);
@@ -1047,7 +1065,7 @@ export class WakeSources {
 
   /** Passive reader capability, not a snapshot or an assertion about another build. */
   receiptFormat(): 1 | null {
-    return this.started && !this.stopping && this.durable() ? 1 : null;
+    return this.started && !this.draining && this.durable() ? 1 : null;
   }
 
   /** A copy of an event for a caller, without a turn ID that is not yet on disk. */
@@ -1594,6 +1612,7 @@ export class WakeSources {
   }
 
   private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.isolated) throw Error('Wake admission isolated');
     const previous = this.chain;
     let release!: () => void;
     this.chain = new Promise<void>(resolve => { release = resolve; });

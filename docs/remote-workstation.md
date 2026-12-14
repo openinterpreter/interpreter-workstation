@@ -149,6 +149,37 @@ authorize a switch. This field does not verify the runtime generation, the
 rollback build or the files on disk. Verify both readers independently and
 follow the [wake ledger rollback procedure](goals.md) using the latest pair.
 
+### Isolated first startup (Linux, Bun with glibc)
+
+Only a dedicated supervisor can use `--landing-fd 3`. Before exec it must
+quiesce all writers, verify both compatible readers, pin the executable at
+an absolute `INTERPRETER_OIX_PATH`, select the existing application data
+directory and home, and supply the worker profile and its SHA-256 pin.
+No task, config override or missing hot ledger is accepted. This is not a
+read-only dry run: the owner claims the ledger, migrates and saves the pair.
+The single stdio runtime may initialize its home, database and plugins.
+Only initialize and the initialized notification are sent; the latter has
+no acknowledgement. Persisted remote control is disabled for that child.
+
+Inherit one connected unnamed nonblocking Unix stream socket on fd 3.
+The child sets close-on-exec before preparation. Before importing the
+server or starting dispatch, it sends a compact JSON READY line with
+`type`, a fresh 32-byte lowercase hex `nonce`, the instance, initialized
+generation, receipt format, three profile fields and `isolated:true`.
+The supervisor must independently verify the process, executable, ownership,
+ledger and rollback slot. Reply exactly once on that socket with compact JSON
+in field order `type` (RELEASE), `nonce`, `runtimeInstanceId`,
+`initializedOwnerGeneration`, followed by LF and write-half shutdown.
+Frames are under 4096 bytes including LF. The child rechecks the same tuple
+before release. ACK echoes those four fields with type ACK and means
+committed, not HTTP-ready. A lost ACK is ambiguous: never replay.
+
+Use a hard 30-second supervisor deadline including exec, setup and exchange
+and reap the whole process group on failure. The in-process deadline cannot
+interrupt a blocked filesystem or scheduler. On interruption keep the latest
+pair in place for compatible recovery, never a legacy reader or a stale
+backup. This protocol does not itself authorize a switch.
+
 When launching from source, the sidecar serves `dist/` if it contains the
 built renderer. Set `INTERPRETER_WORKSTATION_RENDERER_DIR` to an absolute build
 directory when the service starts from another working directory. A packaged
