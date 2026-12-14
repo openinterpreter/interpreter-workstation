@@ -1657,23 +1657,31 @@ describe('durable thread wake sources', () => {
   test('pause drains a running command, retains its event through restart and resumes exactly once', async () => {
     const f = await fixture();
     try {
-      const wake = await f.make();
+      const wake = await f.make(MANUAL);
       const marker = path.join(f.root, 'command-started');
+      const release = path.join(f.root, 'command-release');
       const script = `require('fs').writeFileSync(${JSON.stringify(marker)}, 'started');
-setTimeout(() => process.stdout.write(JSON.stringify({id:'receipt-1',message:'provider input'})), 200);`;
+const deadline = Date.now() + 10000;
+const timer = setInterval(() => {
+  if (Date.now() >= deadline) process.exit(1);
+  if (!require('fs').existsSync(${JSON.stringify(release)})) return;
+  clearInterval(timer);
+  process.stdout.write(JSON.stringify({id:'receipt-1',message:'provider input'}));
+}, 20);`;
       await wake.put({ id: 'provider', threadId: 'thread-1', kind: 'command', argv: [process.execPath, '-e', script] });
       await wake.tick();
-      for (let i = 0; i < 100; i++) {
-        try { await readFile(marker); break; } catch { await new Promise(resolve => setTimeout(resolve, 10)); }
-      }
+      await settle(() => existsSync(marker));
+      expect(existsSync(marker)).toBe(true);
       expect(wake.list('thread-1').sources[0]?.status).toBe('running');
       const before = wake.list('thread-1').sources[0]!;
       let pauseSettled = false;
       const pausing = wake.pause('thread-1', 'provider').then(result => {
         pauseSettled = true; return result;
       });
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await settle(() => !!wake.list('thread-1').sources[0]?.paused);
+      expect(wake.list('thread-1').sources[0]?.paused).toBe(true);
       expect(pauseSettled).toBe(false);
+      await writeFile(release, 'release');
       const pausedReceipt = await pausing;
       expect(pausedReceipt.source.paused).toBe(true);
       expect(pausedReceipt.drain).toEqual({
@@ -1695,7 +1703,7 @@ setTimeout(() => process.stdout.write(JSON.stringify({id:'receipt-1',message:'pr
       expect(paused.events.map(e => [e.eventId, e.status])).toEqual([['receipt-1', 'pending']]);
       expect(f.counts().starts).toBe(0);
       await wake.stop();
-      const recovered = await f.make();
+      const recovered = await f.make(MANUAL);
       await recovered.tick(Date.now() + 60_000);
       expect(recovered.list('thread-1').events[0]?.status).toBe('pending');
       expect(f.counts().starts).toBe(0);
@@ -1707,7 +1715,7 @@ setTimeout(() => process.stdout.write(JSON.stringify({id:'receipt-1',message:'pr
       expect(recovered.list('thread-1').events[0]?.status).toBe('admitted');
       expect(recovered.list('thread-1').sources[0]?.nextAt).toBeDefined();
     } finally { await f.cleanup(); }
-  });
+  }, 20_000);
 
   test('pause before a waiting poll preserves nextAt and does not launch or acknowledge input', async () => {
     const f = await fixture();

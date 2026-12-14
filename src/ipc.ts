@@ -933,6 +933,8 @@ export const agentThreads: AgentThreadsIpc = isMarketingDemoMode()
   : isElectron
     ? window.electron.agentThreads
     : disabledAgentThreadsIpc;
+export const primaryDesktop = isElectron ? window.electron.primaryDesktop : undefined;
+
 export const simplePrimaryThread: {
   get: () => Promise<{ threadId: string | null }>;
   bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }>;

@@ -1640,6 +1640,19 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
     },
   );
 
+  // File-renderer-only. Never mirror invitation management to the remote IPC router.
+  registerHandle(IPC_CHANNELS.PRIMARY_INTERFACE_OWNER, async (_event, path: string) => {
+    const { interfaceOwner } = await import('../../server/handlers/simplePrimaryThread');
+    return interfaceOwner(path);
+  });
+  registerHandle(IPC_CHANNELS.PRIMARY_PHONE, async (_event, command: import('../../shared/types/primaryPhone').PhoneCommand) => {
+    const { managePhone } = await import('../../server/deviceConnections/primaryDesktop');
+    return managePhone(command);
+  });
+  registerHandle(IPC_CHANNELS.PRIMARY_CONVERSATION, async (_event, command: import('../../shared/types/primaryPhone').ConversationAction) => {
+    const { resolveConversation } = await import('../../server/handlers/simplePrimaryThread');
+    return resolveConversation(command);
+  });
   registerHandle(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_GET, async () => {
     const { getSimplePrimaryThread } = await import('../../server/handlers/simplePrimaryThread');
     return getSimplePrimaryThread();
