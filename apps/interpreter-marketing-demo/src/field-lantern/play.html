@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Field Lantern · Valley of lights</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1944;color:#fbefca;font:14px system-ui,sans-serif}
+main{height:100dvh;min-height:330px;display:flex;flex-direction:column}
+header,footer{display:flex;align-items:center;gap:14px;padding:12px 4%;flex-wrap:wrap}
+strong{font:normal clamp(21px,4vw,36px) Georgia,serif;letter-spacing:-.04em;margin-right:auto}
+output{font:bold 15px monospace;color:#ffdb71}time{font:16px monospace}section{flex:1;position:relative;min-height:0}
+svg{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}
+button{background:#ffd473;color:#151c40;border:0;padding:9px 20px;font:bold 14px system-ui;border-radius:25px;cursor:pointer}
+button:hover{background:#ffeeb6}button:focus-visible,svg:focus-visible{outline:3px solid white;outline-offset:-3px}
+#hint{flex:1;min-width:185px}#message{position:absolute;top:7%;width:100%;text-align:center;font:bold 18px Georgia,serif;pointer-events:none;text-shadow:0 2px 4px #0b1944}
+</style>
+<main>
+<header><strong>Valley of lights</strong><output aria-live="polite">0 / 6</output><time>00:45</time></header>
+<section>
+<svg viewBox="0 0 800 450" preserveAspectRatio="none" tabindex="0" aria-label="Move the lantern with arrows or pointer. Space to start or pause.">
+<defs>
+  <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#0b1944"/><stop offset=".55" stop-color="#3656bd"/><stop offset="1" stop-color="#ac94e9"/></linearGradient>
+  <radialGradient id="aura"><stop stop-color="#ffffa5"/><stop offset=".22" stop-color="#f7fc61" stop-opacity=".58"/><stop offset="1" stop-color="#ffd316" stop-opacity="0"/></radialGradient>
+  <path id="pine" d="M0 0l-9 21 5-2-12 21 7-3-13 23 20-6v17h5V54l19 6-13-23 7 3L4 19l6 2Z"/>
+  <g id="bug"><circle r="25" fill="url(#aura)"/><ellipse cx="-5" cy="-4" rx="5" ry="2.6" fill="#fff7bb" transform="rotate(25)"/><ellipse cx="5" cy="-4" rx="5" ry="2.6" fill="#fff7bb" transform="rotate(-25)"/><circle r="4" fill="#ffffa1"/></g>
+</defs>
+<path fill="url(#sky)" d="M0 0h800v450H0z"/>
+<g id="stars" fill="#d8eaff"></g>
+<ellipse id="moon" cx="617" cy="80" rx="38" ry="38" fill="#fff1b8"/>
+<path fill="#314d9b" d="M0 158L132 89l138 125 85-52 79 56 123-77 47 26 105-83 91 56v310H0Z"/>
+<path fill="#24387a" d="M0 145l98 86 82-30 74 65 159 62 143-96 71-8 173-99v325H0Z"/>
+<g id="ridge" fill="#1a2c68"></g>
+<path fill="#16285c" d="M0 237q276 121 403 104t397-126v235H0Z"/>
+<path fill="#496dcc" d="M404 318q-150 11-22 27t-28 42l-190 63h377q121-26-27-53t-57-49q56-5-53-30"/>
+<path fill="#0b1944" d="M0 288l129 48 197 32 57-19 59 26-99 38-84 37H0ZM800 275L525 384l99 66h176Z"/>
+<g id="forest" fill="#0b1944"></g>
+<g transform="translate(400 363)">
+  <circle r="65" fill="url(#aura)" opacity=".55"/>
+  <path d="M-40 15L-10-27 21-21 45 15Z" fill="#ef7d2b"/>
+  <path d="M-40 15L-10-27 13 15Z" fill="#ffcb62"/><path d="M-23 15L-10-13 0 15Z" fill="#462958"/>
+  <text y="37" text-anchor="middle" fill="#fff5c5" font-family="monospace" letter-spacing="2">CAMP</text>
+</g>
+<g id="lights"></g>
+<g id="player">
+  <circle r="52" fill="url(#aura)" opacity=".75"/>
+  <rect x="-9" y="-19" width="18" height="21" rx="9" fill="none" stroke="#ffaf48" stroke-width="3"/>
+  <rect x="-11" y="-10" width="22" height="26" rx="4" fill="#ea5c21"/>
+  <rect x="-10" y="-6" width="20" height="15" fill="#fff4a9"/>
+</g>
+</svg>
+<div id="message" role="status"></div>
+</section>
+<footer><span id="hint">Use arrows or drag the lantern to gather six lights. Return to camp.</span><button id="action">Start</button></footer>
+</main>
+<script>
+const find=s=>document.querySelector(s), field=find('svg'), action=find('#action');
+new ResizeObserver(([{contentRect:{width,height}}])=>{
+  if(width && height)find('#moon').setAttribute('ry',38*width*450/(height*800));
+}).observe(field);
+function add(group,tag,attrs){
+  const node=document.createElementNS(field.namespaceURI,tag);
+  for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);
+  find('#'+group).append(node);return node;
+}
+for(let i=1;i<=99;i++)add('stars','circle',{cx:i*173%797,cy:i*93%196,r:.5+i%3*.42,opacity:.3+i%7*.1});
+for(let i=0;i<54;i++){
+  const x=i*15;
+  add('ridge','use',{href:'#pine',transform:'translate('+x+' '+(294-Math.abs(x-400)*.28-i*17%30)+') scale(1.25)'});
+  if(x<190||x>600)add('forest','use',{href:'#pine',transform:'translate('+x+' '+(338-Math.abs(x-400)*.35+i*37%90)+') scale(2.4)'});
+}
+const insects=[[100,132],[224,274],[336,82],[480,192],[686,116],[660,300]].map(([x,y])=>({
+  x,y,node:add('lights','use',{href:'#bug',transform:'translate('+x+' '+y+')'})
+}));
+let x,y,remaining,state,previous,frame;
+const held=new Set();
+function paint(){
+  find('#player').setAttribute('transform','translate('+x+' '+y+')');
+  let count=0;
+  for(const b of insects){
+    if(state==='running' && Math.hypot(x-b.x,y-b.y)<=32)b.caught=true;
+    if(b.caught){
+      count++;
+      b.node.setAttribute('transform','translate('+(x+32*Math.sin(count*1.047))+' '+(y+32*Math.cos(count*1.047))+') scale(.55)');
+    }else b.node.setAttribute('transform','translate('+b.x+' '+b.y+')');
+  }
+  const score=count+' / 6';
+  if(find('output').textContent!==score)find('output').textContent=score;
+  find('time').textContent='00:'+String(Math.ceil(remaining/1000)).padStart(2,'0');
+  if(state==='running' && count===6){
+    find('#message').textContent='Bring the lights back to camp';
+    if(Math.hypot(x-400,y-363)<45)stop('won','All six lights are home!');
+  }
+}
+function stop(next,text){
+  state=next;held.clear();cancelAnimationFrame(frame);
+  action.textContent=next==='paused'?'Resume':'Replay';find('#message').textContent=text;
+}
+function tick(now){
+  const elapsed=Math.max(0,now-previous);previous=now;remaining=Math.max(0,remaining-elapsed);
+  if(!remaining)stop('lost','Night fell. Try again!');
+  const speed=Math.min(elapsed,60)*.29;
+  x=Math.max(14,Math.min(786,x+speed*(held.has('ArrowRight')-held.has('ArrowLeft'))));
+  y=Math.max(20,Math.min(430,y+speed*(held.has('ArrowDown')-held.has('ArrowUp'))));
+  paint();
+  if(state==='running')frame=requestAnimationFrame(tick);
+}
+function reset(){
+  state='ready';remaining=45000;x=400;y=320;
+  insects.forEach(b=>b.caught=false);paint();
+}
+function toggle(){
+  if(state==='running'){stop('paused','Paused');return}
+  if(state!=='paused')reset();
+  field.focus();previous=performance.now();state='running';action.textContent='Pause';
+  find('#message').textContent='';frame=requestAnimationFrame(tick);
+}
+function point(e){
+  if(state!=='running')return;
+  const box=field.getBoundingClientRect();
+  x=Math.max(14,Math.min(786,(e.clientX-box.left)*800/box.width));
+  y=Math.max(20,Math.min(430,(e.clientY-box.top)*450/box.height));
+  paint();
+}
+field.onpointerdown=e=>{field.focus();field.setPointerCapture(e.pointerId);point(e)};
+field.onpointermove=e=>{if(field.hasPointerCapture(e.pointerId))point(e)};
+field.onkeydown=e=>{
+  if(e.key===' '){e.preventDefault();if(!e.repeat)toggle()}
+  if(e.key.startsWith('Arrow')){e.preventDefault();if(state==='running')held.add(e.key)}
+};
+field.onkeyup=e=>held.delete(e.key);
+field.onblur=()=>held.clear();
+function hide(){if(state==='running')stop('paused','Paused')}
+window.addEventListener('blur',hide);
+document.onvisibilitychange=()=>{if(document.hidden)hide()};
+new IntersectionObserver(entries=>{if(!entries[0].isIntersecting)hide()}).observe(field);
+action.onclick=toggle;
+reset();
+</script>
+</html>

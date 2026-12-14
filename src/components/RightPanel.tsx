@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { ExternalLink, FileText, FolderOpen, Globe, LayoutGrid, Mail, Maximize2, Monitor, Plus, Terminal, X } from 'lucide-react';
 import { Explorer } from './Explorer';
+import { isMarketingDemoMode } from '../demo/marketingDemo';
 import { simpleInterfaceClient } from './simple/simpleInterfaceClient';
 import { useLayout } from '../hooks/useLayout';
 import { getRuntimeSystemInfo, openExternal, showContextMenu, showItemInFolder, type ContextMenuItem } from '@/ipc';
@@ -108,7 +109,8 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
   const [quickFiles, setQuickFiles] = useState<Array<{ name: string; fullPath: string }>>([]);
   const [dragDropIndicator, setDragDropIndicator] = useState<{ tabId: string; side: 'left' | 'right' } | null>(null);
 
-  const readOnlyWorkstation = isWorkstationReadOnly();
+  const marketingDemoMode = isMarketingDemoMode();
+  const readOnlyWorkstation = isWorkstationReadOnly() || marketingDemoMode;
   const canUseNativeFileManager = canUseHostNativeFileManager();
   const runtimePlatform = getRuntimeSystemInfo().platform;
   const { isCommandHeld } = useCommandOverlay();
@@ -323,7 +325,7 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
                 draggable={!readOnlyWorkstation}
                 onClick={() => handleSelectViewerTab(tabId)}
                 onMouseDown={(e) => {
-                  if (e.button === 1) {
+                  if (!readOnlyWorkstation && e.button === 1) {
                     e.preventDefault();
                     e.stopPropagation();
                     closeTab(tabId);
@@ -355,7 +357,11 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
                     ? 'bg-[var(--oa-surface-center)] font-medium text-foreground shadow-2xs'
                     : 'text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground'
                 }`}
-                style={isTabActive ? activePillStyle : undefined}
+                style={{
+                  ...(isTabActive ? activePillStyle : undefined),
+                  // The sample sidebar ignores clicks except for navigation.
+                  pointerEvents: marketingDemoMode && tab.type === 'agent' ? 'auto' : undefined,
+                }}
               >
                 {showDropLeft ? (
                   <div className="pointer-events-none absolute bottom-1 left-0 top-1 w-0.5 rounded-full bg-primary" />
@@ -645,7 +651,7 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
           id="explorer-sidebar"
           data-testid={EXPLORER_SIDEBAR_ID}
           className="h-full min-h-0 px-2 pt-2"
-          style={{ display: showFiles ? 'block' : 'none' }}
+          style={{ display: showFiles ? 'block' : 'none', pointerEvents: marketingDemoMode ? 'auto' : undefined }}
         >
           <Explorer onFileOpen={onFileOpen} />
         </div>

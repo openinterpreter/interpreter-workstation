@@ -13,6 +13,11 @@ async function start(): Promise<void> {
     return;
   }
 
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("demo") === "marketing" && params.get("useCase") === "field-lantern"
+      && !surface && !params.has("endpoint")) {
+    await import("./field-lantern");
+  }
   await import("../../../src/main");
 }
 

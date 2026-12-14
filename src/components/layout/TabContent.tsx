@@ -9,6 +9,9 @@ import { ArrowLeft, FileX } from 'lucide-react';
 import { useEscapeCloseTab } from '../../hooks/useEscapeCloseTab';
 import { isAgentTab, type Tab } from '../../../shared/types/layout';
 import { EditorArea } from '../EditorArea';
+import { isLanternPath, lanternDocument, lanternFiles } from '../../demo/fieldLantern';
+import { isMarketingDemoMode } from '../../demo/marketingDemo';
+import { isRemoteWorkstationHost } from '../../remote/workstationConnection';
 import { BrowserView } from '../BrowserView';
 import { EmailView } from '../EmailView';
 import { ChatView } from '../ChatView';
@@ -40,7 +43,7 @@ interface TabContentProps {
 }
 
 export const TabContent = React.memo(function TabContent({ activeTab }: TabContentProps) {
-  const { closeTab, openSeededAgentTab, getState } = useLayoutActions();
+  const { closeTab, openSeededAgentTab, getState, setActiveTab } = useLayoutActions();
   const [workspacePath, setWorkspacePath] = useState<string | null>(null);
   const [dismissedPaths, setDismissedPaths] = useState<Set<string>>(new Set());
   const [activePathIsDirectory, setActivePathIsDirectory] = useState<boolean | null>(null);
@@ -116,6 +119,37 @@ export const TabContent = React.memo(function TabContent({ activeTab }: TabConte
 
   // File tab type
   if (activeTab.type === 'file' && activeTab.path) {
+    if (isLanternPath(activeTab.path) && isMarketingDemoMode() && !isRemoteWorkstationHost()) {
+      // PersistentLayer keeps one mounted instance per tab. Only the immutable
+      // marketing bundle supplies HTML, never a workspace file or query value.
+      const name = lanternFiles.find(file => activeTab.path === '/field-lantern/' + file)!;
+      return (
+        <div className="editor-area flex h-full flex-col" data-file-path={activeTab.path}>
+          <nav aria-label="Field Lantern files" className="flex shrink-0 items-center justify-center gap-1 border-b bg-background py-1.5">
+            {lanternFiles.map(file => (
+              <button
+                key={file}
+                type="button"
+                title={file}
+                aria-pressed={file === name}
+                className="rounded-md px-4 py-1 text-sm font-medium hover:bg-muted aria-pressed:bg-foreground aria-pressed:text-background"
+                onClick={() => setActiveTab('field-' + file.split('.')[0])}
+              >
+                {file[0].toUpperCase() + file.slice(1, -5)}
+              </button>
+            ))}
+          </nav>
+          <iframe
+            key={name}
+            title={name}
+            className="min-h-0 w-full flex-1 border-0"
+            sandbox={'allow-scripts' + (name === 'study.html' ? ' allow-popups' : name === 'model.html' ? ' allow-downloads' : '')}
+            referrerPolicy="no-referrer"
+            srcDoc={lanternDocument(name)}
+          />
+        </div>
+      );
+    }
     // Check if file is outside workspace (simple runtime check)
     const isOutsideWorkspace = workspacePath &&
       !pathStartsWith(activeTab.path, workspacePath) &&
