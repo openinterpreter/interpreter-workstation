@@ -111,6 +111,199 @@ describe('wake ledger replacement', () => {
 });
 
 describe('durable thread wake sources', () => {
+  test('bounded wake start stays fenced across reopen until its exact terminal receipt', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-exact-start-'));
+    const exactId = wakeClientId({ threadId: 'thread-1', sourceId: 'timer', eventId: 'first' });
+    const starts: Array<string | undefined> = [];
+    const reads: Array<[string, string]> = [];
+    let marker: string | undefined;
+    let exactReceipt: string | null = null;
+    const native: WakeNative = {
+      inspect: async () => ({
+        messages: marker ? [marker] : [],
+        messageTurnIds: marker ? ['unrelated-turn'] : [],
+      }),
+      custody: async () => ({ turnStatus: 'completed', lastTurnId: 'unrelated-turn',
+        threadStatus: 'idle', queuedSubmissionCount: 0 }),
+      steer: async () => { throw Error('unexpected steer'); },
+      start: async (_thread, message, clientId) => {
+        starts.push(clientId);
+        if (clientId !== exactId) return 'second-turn';
+        marker = message;
+        const saved = JSON.parse(await readFile(path.join(root, 'wake-sources.json'), 'utf8'));
+        expect(saved.events[0]).toMatchObject({ status: 'offered', exactStartReceiptPending: true });
+        throw Error('fixture: accepted start, missing reply');
+      },
+      readBoundedStartReceipt: async (threadId, clientId) => {
+        reads.push([threadId, clientId]);
+        return clientId === exactId ? exactReceipt : null;
+      },
+    };
+    let wake = new WakeSources(native, root, 30_000, MANUAL);
+    try {
+      await wake.initialize();
+      await wake.ingest('thread-1', 'timer', 'first', 'first input');
+      await wake.ingest('thread-1', 'timer', 'second', 'second input');
+      const now = Date.now();
+      await wake.tick(now);
+      expect(starts).toEqual([exactId]);
+      await wake.stop();
+      wake = new WakeSources(native, root, 30_000, MANUAL);
+      await wake.initialize();
+      await wake.tick(now + 240_000); // Matching text on another turn is not a receipt.
+      marker = undefined;
+      await wake.tick(now + 360_000);
+      await wake.tick(now + 480_000); // Repeated idle/empty observations are not proof of refusal.
+      expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'offered' });
+      expect(wake.find('thread-1', 'timer', 'second')).toMatchObject({ status: 'pending' });
+      expect(starts).toEqual([exactId]);
+      expect(reads).toEqual(Array.from({ length: 3 }, () => ['thread-1', exactId]));
+      exactReceipt = 'exact-turn';
+      await wake.tick(now + 600_000);
+      expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({
+        status: 'admitted', turnId: 'exact-turn',
+      });
+      expect(starts).toEqual([exactId, wakeClientId({ threadId: 'thread-1', sourceId: 'timer', eventId: 'second' })]);
+      const saved = JSON.parse(await readFile(path.join(root, 'wake-sources.json'), 'utf8'));
+      expect(saved.events[0].exactStartReceiptPending).toBeUndefined();
+    } finally { await wake.stop(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  test('a recovered exact wake admission stays offered until saved and hands over without replay', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-exact-unsaved-'));
+    const file = path.join(root, 'wake-sources.json');
+    const sender = { computer: 'peer-host', thread: 'origin_thread-1' };
+    const starts: string[] = [];
+    const handovers: string[] = [];
+    const watches: WakeAdmission[] = [];
+    let receipt: string | null = null;
+    let writeFails = false;
+    let entered!: () => void;
+    let release!: () => void;
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const wake = new WakeSources({
+      inspect: async () => ({ messages: [] }),
+      steer: async () => { throw Error('unexpected steer'); },
+      start: async (_thread, _message, clientId) => {
+        starts.push(clientId);
+        throw Error('fixture: accepted start, missing reply');
+      },
+      readBoundedStartReceipt: async () => receipt,
+      onAdmitted: async admission => {
+        watches.push(admission);
+        return true;
+      },
+      onGoalInput: async admission => {
+        handovers.push(admission.turnId);
+        return true;
+      },
+    }, root, 30_000, { ...MANUAL, retryMs: 0 });
+    try {
+      await wake.initialize();
+      await wake.ingest('thread-1', 'timer', 'first', 'first input', sender);
+      await wake.tick();
+      const write = (wake as any).writeState.bind(wake);
+      (wake as any).writeState = async () => {
+        if (!writeFails) return write();
+        entered();
+        await held;
+        throw Error('fixture: write failed');
+      };
+      receipt = 'exact-turn';
+      writeFails = true;
+      const tick = wake.tick();
+      await Promise.race([writing, tick.then(() => { throw Error('fixture: save not attempted'); })]);
+      (wake as any).retryHandOvers();
+      expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'offered' });
+      expect(handovers).toEqual([]);
+      expect(watches).toEqual([]);
+      release();
+      await tick;
+      (wake as any).retryHandOvers();
+      expect(handovers).toEqual([]);
+      expect(watches).toEqual([]);
+      expect(JSON.parse(await readFile(file, 'utf8')).events[0]).toMatchObject({
+        status: 'offered', exactStartReceiptPending: true,
+      });
+      for (const observed of [
+        wake.find('thread-1', 'timer', 'first'),
+        wake.list('thread-1').events[0],
+        await wake.whenAccepted('thread-1', 'timer', 'first', 0, AbortSignal.abort()),
+      ]) {
+        expect(observed).toMatchObject({ status: 'offered', exactStartReceiptPending: true });
+        expect(observed?.turnId).toBeUndefined();
+      }
+      writeFails = false;
+      await wake.tick();
+      expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'admitted', turnId: 'exact-turn' });
+      await wake.stop();
+      expect(handovers).toEqual(['exact-turn']);
+      expect(watches).toEqual([{ threadId: 'thread-1', sourceId: 'timer', eventId: 'first',
+        turnId: 'exact-turn', sender }]);
+      expect(starts).toEqual([wakeClientId({ threadId: 'thread-1', sourceId: 'timer', eventId: 'first' })]);
+      const saved = JSON.parse(await readFile(file, 'utf8'));
+      expect(saved.events[0]).toMatchObject({
+        status: 'admitted', turnId: 'exact-turn', goalInputPending: false, outcomeWatched: true,
+      });
+    } finally { writeFails = false; release(); await wake.stop(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  test('a silent exact wake receipt does not pin unrelated threads or permit replay', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wake-exact-timeout-'));
+    const exactId = wakeClientId({ threadId: 'thread-1', sourceId: 'timer', eventId: 'first' });
+    const nextId = wakeClientId({ threadId: 'thread-1', sourceId: 'timer', eventId: 'next' });
+    const otherId = wakeClientId({ threadId: 'thread-2', sourceId: 'timer', eventId: 'other' });
+    const starts: (string | undefined)[] = [];
+    const reads: string[] = [];
+    let release!: (result: string) => void;
+    const silent = new Promise<string>(resolve => { release = resolve; });
+    const native: WakeNative = {
+      inspect: async () => ({ messages: [] }),
+      steer: async () => { throw Error('unexpected steer'); },
+      start: async (_threadId, _message, clientId) => {
+        starts.push(clientId);
+        if (clientId === exactId) throw Error('fixture: accepted start, missing reply');
+        return 'new-turn';
+      },
+      readBoundedStartReceipt: async (_threadId, clientId) => {
+        reads.push(clientId);
+        return reads.length === 1 ? silent : 'fresh-exact-turn';
+      },
+    };
+    const wake = new WakeSources(native, root, 30, MANUAL);
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await wake.initialize();
+      await wake.ingest('thread-1', 'timer', 'first', 'first input');
+      await wake.tick();
+      await wake.ingest('thread-1', 'timer', 'next', 'next input');
+      await wake.ingest('thread-2', 'timer', 'other', 'other thread input');
+      await Promise.race([wake.tick(), new Promise<never>((_, reject) => {
+        guard = setTimeout(() => reject(Error('silent exact receipt pinned the scheduler')), 1_000);
+      })]);
+      await wake.tick();
+      expect(reads).toEqual([exactId]);
+      expect(starts).toEqual([exactId, otherId]);
+      expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'offered' });
+      expect(wake.find('thread-1', 'timer', 'next')).toMatchObject({ status: 'pending' });
+      release('late-turn');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'offered' });
+      await wake.tick();
+      expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({
+        status: 'admitted', turnId: 'fresh-exact-turn',
+      });
+      expect(starts).toEqual([exactId, otherId, nextId]);
+      expect(reads).toEqual([exactId, exactId]);
+    } finally {
+      if (guard) clearTimeout(guard);
+      release('cleanup-turn');
+      await wake.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('a live admitted input reserves at most three Goal resumes per rolling hour across restart', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'wake-goal-input-'));
     const receipts: string[] = [];
@@ -2898,7 +3091,7 @@ if(${padding})process.stdout.write('x'.repeat(${padding})+'\\n');`;
       },
       steer: async () => { throw Error('unexpected steer'); },
     };
-    const first = new WakeSources(native, root, 5);
+    const first = new WakeSources(native, root);
     try {
       await first.initialize();
       await first.put({ id: 'daily', threadId: 'thread-1', kind: 'schedule',
@@ -2912,7 +3105,7 @@ if(${padding})process.stdout.write('x'.repeat(${padding})+'\\n');`;
       expect(event.nextAttemptAt).toBeUndefined();
       expect(originalClientId).toBe(wakeClientId(event));
       await first.stop();
-      const resumed = new WakeSources(native, root, 5);
+      const resumed = new WakeSources(native, root, 250);
       try {
         await resumed.initialize();
         const retry = Date.now() + 70_000;
@@ -2926,8 +3119,11 @@ if(${padding})process.stdout.write('x'.repeat(${padding})+'\\n');`;
         expect(starts).toBe(1);
         nativeReceipt = true;
         resolveInspection({ messages: [], clientIds: [originalClientId] });
-        await Promise.resolve();
+        // Let the original timed-out adapter settle and release its slot.
+        // Its expired response is not evidence; the next tick needs a new read.
+        await new Promise<void>(resolve => setImmediate(resolve));
         await resumed.tick(retry + 2);
+        expect(inspections).toBeGreaterThanOrEqual(3);
         expect(resumed.list('thread-1').events[0]?.status).toBe('admitted');
         expect(resumed.list('thread-1').events[0]?.failure).toBeUndefined();
         expect(resumed.list('thread-1').sources[0]?.status).toBe('waiting');

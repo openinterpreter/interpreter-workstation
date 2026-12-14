@@ -33,7 +33,7 @@ import { BUILTIN_PROVIDERS, isBuiltinProvider } from '../../../../shared/types/p
 import { approvalManager } from '../../../approvalManager';
 import { BOOLEAN_UI_SETTING_IDS, type BooleanUISettingId } from '../../../../shared/booleanSettings';
 import { INTERPRETER_CLI_COMMAND } from '../../../utils/interpreterCliRuntime';
-import { requestInterpreterRuntimeRestart } from '../../../utils/interpreterRuntimeRestart';
+import { requestInterpreterRuntimeRestart, type InterpreterRuntimeRestartOutcome } from '../../../utils/interpreterRuntimeRestart';
 
 const { get, set, cloneDeep, isEqual } = lodash;
 const BOOLEAN_UI_SETTING_ID_SET = new Set<string>(BOOLEAN_UI_SETTING_IDS);
@@ -215,11 +215,7 @@ function buildSuccessResponse(
   path: string,
   value: unknown,
   effect?: SettingEffect | null,
-  options?: {
-    restartRequested?: boolean;
-    restartPerformed?: boolean;
-    restartDeclined?: boolean;
-  },
+  options?: Partial<InterpreterRuntimeRestartOutcome>,
 ) {
   const payload: Record<string, unknown> = { success: true, path, value };
   if (effect) {
@@ -228,6 +224,7 @@ function buildSuccessResponse(
       restartRequested: options?.restartRequested ?? false,
       restartPerformed: options?.restartPerformed ?? false,
       restartDeclined: options?.restartDeclined ?? false,
+      ...(options?.restartBlockReason && { restartBlockReason: options.restartBlockReason }),
     };
   }
 
@@ -244,7 +241,7 @@ async function maybeRestartCodexRuntimeForSetting(params: {
   requested: boolean;
   toolCallId?: string;
   agentId?: string;
-}): Promise<{ restartRequested: boolean; restartPerformed: boolean; restartDeclined: boolean }> {
+}): Promise<InterpreterRuntimeRestartOutcome> {
   if (!params.requested || !params.effect?.canRestartRuntimeNow) {
     return { restartRequested: params.requested, restartPerformed: false, restartDeclined: false };
   }
@@ -252,7 +249,7 @@ async function maybeRestartCodexRuntimeForSetting(params: {
   return requestInterpreterRuntimeRestart({
     approvalToolName: 'interpreter_settings_set',
     approvalServerId: 'builtin-interpreter',
-    message: `The setting "${params.path}" was updated. Restart Interpreter's agent runtime now? Restarting will stop running conversations for every agent.`,
+    message: `The setting "${params.path}" was updated. Restart Interpreter's agent runtime if safe? Active work will not be stopped.`,
     context: {
       setting: params.path,
       newValue: params.value,
