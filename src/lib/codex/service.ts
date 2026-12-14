@@ -2729,8 +2729,11 @@ export class CodexService {
           }, waitMs);
         }),
       ]);
-      failure = undefined;
-      if (performance.now() >= expiresAt) throw new GoalRevisionUnavailableError();
+      // A reply can win the promise race after the cutoff but before the timer runs.
+      if (performance.now() >= expiresAt) {
+        failure = 'revision_deadline';
+        throw new GoalRevisionUnavailableError();
+      }
       failure = report && omittedGoalRevision(result, threadId) ? 'revision_missing' : 'revision_invalid';
       const revision = verifyThreadGoalRevision(result.goal, (result as { revision?: unknown }).revision,
         threadId);

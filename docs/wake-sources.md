@@ -220,6 +220,27 @@ If the variable is unset or not a non-empty JSON string array, nothing is spawne
 
 ### Goal notices
 
+If all 500 slots owe delivery, a settled `complete` or `blocked` notice
+with an exact Goal, both revisions and a bound recipient can leave a refusal
+record in the same outcome file (one per thread, up to 500). This records
+non-admission, not delivery. It contains no mission or reply text. A pending
+automatic resume follows its own schedule instead.
+
+Startup reconciliation and durable increases in available slots check these
+records without a polling timer. Before admission the server checks the last
+notice, native Goal identity, status, both revisions, original assigner and
+any terminal capacity episode. A clear or superseding change cancels the old
+record. A same-status refresh at the same creation time without a Goal ID
+does not establish replacement. A newly due status observed on recovery
+requires a fresh native snapshot and an exact existing assigner for that
+Goal; a replacement never inherits the old recipient.
+An unavailable read or a lost race for space does not authorize a
+send; recovery needs another signal or restart. Admission replaces the
+refusal with the pending entry in one file update. An uncertain directory
+sync must be confirmed before that entry can be delivered. Recovery never
+reassigns a recipient, resubmits work or retries the delivery command. Normal
+pending delivery still uses the at-least-once, stable-ID policy above.
+
 A turn outcome does not tell the sender when the worker thread's [Goal](goals.md) later stops: the runtime can block it on a failed turn, a usage or budget limit can stop it, or the worker or an operator can pause or block it, long after the last attributed turn was returned. Workstation therefore also tells the Goal's **assigner** when its Goal settles in a new status:
 
 - `paused`, `blocked`, `usageLimited` or `budgetLimited`: reported when the status differs from the last notice for that Goal.
