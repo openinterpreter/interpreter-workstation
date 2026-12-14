@@ -150,6 +150,11 @@ export type WakeEvent = {
   goalInputPending?: boolean;
   /** Bounded retry of that check while native custody of its turn is unknown. */
   goalInputCustodyRetry?: GoalInputCustodyRetry;
+  goalInputRevisionRetry?: RevisionRetry;
+};
+type RevisionRetry = {
+  attemptCount: number; deadlineAt: number; nextAttemptAt: number;
+  notice?: { reason: 'resume_revision_unavailable'; at: number };
 };
 /** An accepted offer: the runtime returned a turn for the steer or start and
  * that turn is saved, but the input's receipt is not yet in thread history. */
@@ -159,6 +164,7 @@ const isSettledEvent = (event?: WakeEvent) =>
 /** The content-free custody view of one thread input: never its message. */
 export function threadInputCustody(event: WakeEvent) {
   return { status: event.status, ...(event.turnId && { turnId: event.turnId }),
+    ...(event.goalInputRevisionRetry?.notice && { goalInputNotice: event.goalInputRevisionRetry.notice.reason }),
     ...(isAcceptedOffer(event) && { accepted: true as const }),
     ...(event.outcomeReturn && { outcomeReturn: event.outcomeReturn }),
     ...(event.refusal && { code: event.refusal.code, parentThreadId: event.refusal.parentThreadId }) };
@@ -201,6 +207,9 @@ export type GoalInputCustodyRetry = {
   noticedAt?: string;
 };
 export type GoalInputLedger = {
+  waitingForRevision(waiting: boolean): void;
+  revisionDue(): Promise<boolean>;
+  revisionFailed(): Promise<void>;
   lookup(): Promise<GoalInputIntent | undefined>;
   reserve(intent: Omit<GoalInputIntent, 'phase' | 'resultUpdatedAt'>):
     Promise<'reserved' | 'bounded' | 'duplicate'>;
@@ -311,7 +320,10 @@ export function goalInputCustodyDue(retry: GoalInputCustodyRetry | undefined, no
     Date.parse(retry.deadlineAt) <= now;
 }
 type GoalResumeAttempt = { threadId: string; goalId: string; inputKey: string; at: number } & GoalInputIntent;
-type State = { sources: WakeSource[]; events: WakeEvent[]; goalResumeAttempts?: GoalResumeAttempt[] };
+type State = { sources: WakeSource[]; events: WakeEvent[]; goalResumeAttempts?: GoalResumeAttempt[];
+  receipts?: { bytes: number; sha256: string } };
+const RETAIN_ADMISSIONS_MS = 7 * 86_400_000;
+type Receipt = Pick<WakeEvent, 'createdAt' | 'turnId' | 'contentSha256' | 'admittedAt' | 'outcomeReturn'>;
 const EMPTY: State = { sources: [], events: [] };
 type NativeView = Awaited<ReturnType<WakeNative['inspect']>>;
 /** What one delivery step means for the later inputs of its thread in this pass:
@@ -606,6 +618,8 @@ export class WakeSources {
   /** The running pass made a delivery transition of its own. */
   private passChanged = false;
   private readonly file: string;
+  private readonly receipts = new Map<string, Receipt>();
+  private compactAt = 0;
   private readonly lock: string;
   private readonly owner = randomUUID();
   /** At most one outstanding native history read per thread, with its window. */
@@ -636,6 +650,7 @@ export class WakeSources {
   /** Running onAdmitted hand-overs, by thread, source and event. */
   private readonly admissionHandOvers = new Map<string, Promise<void>>();
   private readonly goalInputHandOvers = new Set<string>();
+  private readonly revisionWaiters = new Set<WakeEvent>();
 
   constructor(private readonly native: WakeNative, root = getInterpreterAppDataDir(),
     private readonly inspectTimeoutMs = 30_000,
@@ -682,9 +697,34 @@ export class WakeSources {
           (event.exactStartReceiptPending !== true || event.status !== 'offered' || event.turnId))) {
         throw new Error('Invalid bounded wake start custody');
       }
+      for (const event of raw.events) {
+        const retry = event.goalInputRevisionRetry;
+        if (retry === undefined) continue;
+        if (!retry || !Number.isSafeInteger(retry.attemptCount) || retry.attemptCount < 1 ||
+            !Number.isSafeInteger(retry.deadlineAt) || !Number.isSafeInteger(retry.nextAttemptAt) ||
+            (retry.notice !== undefined && (retry.notice?.reason !== 'resume_revision_unavailable' ||
+              !Number.isSafeInteger(retry.notice.at)))) throw new Error('Invalid wake Goal revision retry');
+      }
       this.state = raw;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    // The state file commits a prefix. A crash between replacing the index
+    // and saving state leaves a longer, uncommitted suffix, never a gap.
+    const index = this.state.receipts;
+    if (index !== undefined) {
+      if (!index || !Number.isSafeInteger(index.bytes) || index.bytes <= 0) throw Error('Invalid receipt index');
+      const bytes = (await readFile(this.file + '.receipts')).subarray(0, index.bytes);
+      if (bytes.length !== index.bytes || createHash('sha256').update(bytes).digest('hex') !== index.sha256) {
+        throw Error('Wake receipt index mismatch');
+      }
+      for (const line of bytes.toString('utf8').trimEnd().split('\n')) {
+        const [key, value] = JSON.parse(line) as [string, Receipt];
+        if (!key?.startsWith('event:') || !isoTime(value?.admittedAt) || this.receipts.has(key)) {
+          throw Error('Invalid wake receipt');
+        }
+        this.receipts.set(key, value);
+      }
     }
     // A native receipt is permanent for deduplication, but the original
     // message body is not needed once admitted. Migrate older state as well.
@@ -732,6 +772,8 @@ export class WakeSources {
       }
     }
     this.retireEarlierHandOvers();
+    this.expireRevisionRetries();
+    await this.compactAdmissions();
     await this.save();
     this.started = true;
     if (this.timing.intervalMs) {
@@ -900,10 +942,48 @@ export class WakeSources {
       .map(source => ({ ...source, ...scheduleDefinitionMetadata(source) }));
   }
 
+  /** Run under the single owner before startup or in an exclusive tick.
+   * Never rewrite the cold index during ordinary ingestion. */
+  private async compactAdmissions(): Promise<boolean> {
+    const now = Date.now();
+    this.compactAt = now + 3_600_000;
+    if (!this.durable()) return false;
+    const next = new Map(this.receipts);
+    const keep = this.state.events.filter(event => {
+      if (event.status !== 'admitted' || event.goalInputPending !== false && event.goalInputPending !== undefined ||
+          event.goalInputCustodyRetry || event.goalInputRevisionRetry || event.exactStartReceiptPending ||
+          !event.admittedAt || !(Date.parse(event.admittedAt) < now - RETAIN_ADMISSIONS_MS) ||
+          (event.sender && event.turnId && !event.outcomeWatched)) return true;
+      const { threadId, sourceId, eventId, createdAt, admittedAt, contentSha256, outcomeReturn, turnId } = event;
+      const key = eventKey(threadId, sourceId, eventId);
+      if (this.inFlight.has(key) || this.goalInputHandOvers.has(key) || this.exactAdmissionsUnsaved.has(event) ||
+          this.admissionHandOvers.has(`${threadId}:${sourceId}:${eventId}`)) return true;
+      if (next.has(key)) throw Error('Duplicate wake receipt');
+      next.set(key, { createdAt, admittedAt, contentSha256, outcomeReturn, turnId });
+      return false;
+    });
+    if (keep.length === this.state.events.length) return false;
+    const bytes = Buffer.from(Array.from(next, entry => JSON.stringify(entry) + '\n').join(''));
+    const old = this.state.receipts;
+    if (old && createHash('sha256').update(bytes.subarray(0, old.bytes)).digest('hex') !== old.sha256) {
+      throw Error('Wake receipt prefix changed');
+    }
+    await replaceWakeState(this.file + '.receipts', bytes);
+    this.state.receipts = { bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+    for (const [key, entry] of next) this.receipts.set(key, entry);
+    this.state.events = keep;
+    return true;
+  }
+
+  private eventOrReceipt(threadId: string, sourceId: string, eventId: string): WakeEvent | undefined {
+    const receipt = this.receipts.get(eventKey(threadId, sourceId, eventId));
+    if (receipt) return { ...receipt, threadId, sourceId, eventId, status: 'admitted', message: '' };
+    return this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
+  }
+
   /** A copy of one event, or undefined. */
   find(threadId: string, sourceId: string, eventId: string): WakeEvent | undefined {
-    const event = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId &&
-      e.eventId === eventId);
+    const event = this.eventOrReceipt(threadId, sourceId, eventId);
     return event && this.copy(event);
   }
 
@@ -969,8 +1049,7 @@ export class WakeSources {
   private waitFor(threadId: string, sourceId: string, eventId: string, timeoutMs: number,
     signal: AbortSignal | undefined, isSettled: (event?: WakeEvent) => boolean): Promise<WakeEvent | undefined> {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 0) throw new Error('Invalid wait');
-    const find = () => this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId &&
-      e.eventId === eventId);
+    const find = () => this.eventOrReceipt(threadId, sourceId, eventId);
     return new Promise(resolve => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let done = false;
@@ -1065,9 +1144,59 @@ export class WakeSources {
     });
   }
 
-  private goalInputLedger(admission: GoalInputAdmission): GoalInputLedger {
+  /** A large expired cohort needs one save, not one full rewrite per event. */
+  private expireRevisionRetries(): void {
+    const now = Date.now();
+    for (const event of this.state.events) {
+      const retry = event.goalInputRevisionRetry;
+      if (retry && !retry.notice && (now >= retry.deadlineAt || retry.attemptCount >= GOAL_INPUT_CUSTODY_MAX_ATTEMPTS)) {
+        retry.notice = { reason: 'resume_revision_unavailable', at: now };
+      }
+    }
+  }
+
+  private goalInputLedger(admission: GoalInputAdmission, input: WakeEvent): GoalInputLedger {
     const key = eventKey(admission.threadId, admission.sourceId, admission.eventId);
     return {
+      waitingForRevision: waiting => {
+        if (waiting) this.revisionWaiters.add(input);
+        else this.revisionWaiters.delete(input);
+      },
+      revisionDue: async () => {
+        if (!input.goalInputPending) return false;
+        const prior = input.goalInputRevisionRetry;
+        if (!prior) return true;
+        if (prior.notice) return false;
+        if (Date.now() < prior.deadlineAt && prior.attemptCount < GOAL_INPUT_CUSTODY_MAX_ATTEMPTS) {
+          return Date.now() >= prior.nextAttemptAt;
+        }
+        await this.exclusive(async () => {
+          if (prior.notice || input.goalInputRevisionRetry !== prior) return;
+          this.expireRevisionRetries();
+          await this.save();
+        });
+        return false;
+      },
+      revisionFailed: () => this.exclusive(async () => {
+        // One failed thread observation covers the waiting cohort, not
+        // admissions already in custody, CAS, or notice recovery. Never
+        // manufacture a Goal identity or route this notice to the sender.
+        const now = Date.now();
+        let changed = false;
+        for (const event of this.revisionWaiters) {
+          if (event.threadId !== admission.threadId || !event.goalInputPending) continue;
+          const prior = event.goalInputRevisionRetry;
+          if (prior && (prior.notice || prior.nextAttemptAt > now)) continue;
+          const attemptCount = (prior?.attemptCount ?? 0) + 1;
+          const deadlineAt = prior?.deadlineAt ?? now + GOAL_INPUT_CUSTODY_DEADLINE_MS;
+          const exhausted = now >= deadlineAt || attemptCount >= GOAL_INPUT_CUSTODY_MAX_ATTEMPTS;
+          event.goalInputRevisionRetry = { attemptCount, deadlineAt,
+            nextAttemptAt: Math.min(deadlineAt, now + outcomeRetryDelayMs(attemptCount)),
+            ...(exhausted && { notice: { reason: 'resume_revision_unavailable' as const, at: now } }) };
+          changed = true;
+        }
+        if (changed) await this.save();
+      }),
       lookup: async () => {
         const attempt = this.state.goalResumeAttempts?.find(item => item.inputKey === key);
         return attempt ? { goalId: attempt.goalId, goalCreatedAt: attempt.goalCreatedAt,
@@ -1092,9 +1221,9 @@ export class WakeSources {
         await this.save();
       }),
       custodyRetry: () => this.exclusive(async () => {
-        const event = this.goalInputEvent(admission);
-        const prior = event?.goalInputCustodyRetry;
-        if (!event || !prior) return undefined;
+        const event = input;
+        const prior = event.goalInputCustodyRetry;
+        if (!prior) return undefined;
         // Exhaustion is decided before any read, and persisted before the notice.
         const retry = expireGoalInputCustodyRetry(prior, Date.now());
         if (retry !== prior) {
@@ -1110,6 +1239,7 @@ export class WakeSources {
         const retry = nextGoalInputCustodyRetry(prior, failure, goal, Date.now());
         if (retry !== prior) {
           event.goalInputCustodyRetry = retry;
+          delete event.goalInputRevisionRetry;
           await this.save();
         }
         return { ...retry, goal: { ...retry.goal } };
@@ -1143,6 +1273,8 @@ export class WakeSources {
     // A custody retry waits for its backoff; after its terminal notice the
     // admission stays as it is and its Goal is never checked again.
     if (!goalInputCustodyDue(event.goalInputCustodyRetry, Date.now())) return;
+    const retry = event.goalInputRevisionRetry;
+    if (retry && (retry.notice || (Date.now() < retry.nextAttemptAt && Date.now() < retry.deadlineAt))) return;
     const key = eventKey(event.threadId, event.sourceId, event.eventId);
     if (this.goalInputHandOvers.has(key)) return;
     const admission: GoalInputAdmission = { threadId: event.threadId, sourceId: event.sourceId,
@@ -1152,10 +1284,11 @@ export class WakeSources {
       // Goal custody is independent of the input's outcome-return store.
       // Notices use only an already-bound Goal assigner, never this retry's
       // sender, so a full outcome-return store cannot suppress the resume.
-      if (!await hook.call(this.native, admission, this.goalInputLedger(admission))) return;
+      if (!await hook.call(this.native, admission, this.goalInputLedger(admission, event))) return;
       await this.exclusive(async () => {
         if (!this.state.events.includes(event) || this.released) return;
         event.goalInputPending = false;
+        delete event.goalInputRevisionRetry;
         delete event.goalInputCustodyRetry;
         await this.save();
       });
@@ -1597,8 +1730,7 @@ export class WakeSources {
    */
   storedInput(threadId: string, sourceId: string, eventId: string, message: string,
     sender?: SubmissionSender): WakeEvent | undefined {
-    const event = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId &&
-      e.eventId === eventId);
+    const event = this.eventOrReceipt(threadId, sourceId, eventId);
     if (!event) return undefined;
     const parsed = sender === undefined ? undefined : parseSubmissionSender(sender);
     if (sender !== undefined && !parsed) throw new Error('Invalid wake event');
@@ -1638,8 +1770,7 @@ export class WakeSources {
 
   /** Caller holds the exclusive section and saves. Throws before any change. */
   private addEvents(threadId: string, sourceId: string, batch: WakeBatchItem[]): { events: WakeEvent[]; fresh: WakeEvent[] } {
-    const existing = batch.map(item => this.state.events.find(e => e.threadId === threadId &&
-      e.sourceId === sourceId && e.eventId === item.id));
+    const existing = batch.map(item => this.eventOrReceipt(threadId, sourceId, item.id));
     const humans = batch.map(item => item.human === undefined ? undefined : parseWakeHumanMessage(item.human)!);
     const digests = batch.map((item, index) => contentDigest(item.message,
       item.sender === undefined ? undefined : parseSubmissionSender(item.sender)!, humans[index]));
@@ -1832,6 +1963,9 @@ export class WakeSources {
       catch { return; }
       if (recoveringExactAdmission) this.retryHandOvers();
     }
+    if (Date.now() >= this.compactAt) {
+      await this.exclusive(async () => { if (await this.compactAdmissions()) await this.save(); });
+    }
     for (const source of this.state.sources) {
       if (this.stopping) break;
       if (source.paused || !(source.status === 'waiting' || (source.kind === 'command' && source.status === 'error')) ||
@@ -1853,8 +1987,7 @@ export class WakeSources {
             source.status = 'error'; source.error = 'Schedule ID is too long';
             await this.save(); return;
           }
-          const existing = this.state.events.find(e => e.threadId === source.threadId &&
-            e.sourceId === source.id && e.eventId === eventId);
+          const existing = this.eventOrReceipt(source.threadId, source.id, eventId);
           if (!existing) {
             if (this.state.events.filter(e => e.threadId === source.threadId &&
               (e.status === 'pending' || e.status === 'offered')).length >= 10_000) {
