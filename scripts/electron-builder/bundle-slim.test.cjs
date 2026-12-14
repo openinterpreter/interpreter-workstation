@@ -31,7 +31,7 @@ test('rejects duplicate extraResource payloads and source maps inside app.asar',
         '/dist/index.html',
         '/dist-electron/electron/main.cjs',
         '/resources/icons/app.png',
-        '/node_modules/@sentry/node/package.json',
+        '/resources/oo-editors-shims/node_modules/@sentry/node/package.json',
       ]),
     );
     for (const forbidden of [
@@ -128,4 +128,35 @@ test('electron-builder configuration excludes duplicate extraResources, sourcema
   ]) {
     assert.ok(config.includes(requiredPattern), `electron-builder.yml missing ${requiredPattern}`);
   }
+
+  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
+  for (const removedPkg of [
+    '@openai/agents',
+    '@sentry/electron',
+    '@sentry/node',
+    '@sentry/vite-plugin',
+    '@sentry/cli',
+    'exceljs',
+    'electron-context-menu',
+    'ajv-formats',
+    'react-resizable-panels',
+    'tailwindcss-animate',
+  ]) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(allDeps, removedPkg),
+      false,
+      `package.json should not include removed dependency ${removedPkg}`,
+    );
+  }
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(pkg.dependencies ?? {}, '@tailwindcss/vite'),
+    false,
+    '@tailwindcss/vite belongs in devDependencies so build-only native CSS compilers are not unpacked into app.asar.unpacked',
+  );
+  assert.equal(
+    existsSync(path.join(root, 'public', 'video-thumbnail.png')),
+    false,
+    'unreferenced 7.5 MB public/video-thumbnail.png should stay removed',
+  );
 });

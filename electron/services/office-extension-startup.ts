@@ -1,7 +1,6 @@
 import path from 'node:path';
 import pathPosix from 'node:path/posix';
 import pathWin32 from 'node:path/win32';
-import { WORKSTATION_SENTRY_DSN } from '../../shared/constants/sentry';
 
 type OfficeExtensionStartupLogger = Pick<Console, 'error' | 'log'>;
 
@@ -39,7 +38,7 @@ export type OoEditorsNodeRuntime = {
  */
 export function getOoEditorsAppNodeModulesPath(appPath: string): string {
   const runtimePath = appPath.includes('\\') ? pathWin32 : pathPosix;
-  return runtimePath.join(appPath, 'node_modules');
+  return runtimePath.join(appPath, 'resources', 'oo-editors-shims', 'node_modules');
 }
 
 export function isWindowsOoEditorsSpawnPermissionError(
@@ -99,7 +98,6 @@ export function buildOoEditorsServerEnv(
     NODE_ENV: options.isPackaged ? 'production' : 'development',
     PORT: String(options.port),
     FONT_DATA_DIR: options.fontDataDir,
-    OO_EDITOR_SENTRY_DSN: WORKSTATION_SENTRY_DSN,
   };
 }
 

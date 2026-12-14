@@ -209,7 +209,7 @@
   "crashReport.sendButton": "Отправить отчёт",
   "crashReport.consentTitle": "Произошёл сбой Interpreter",
   "crashReport.consentMessage": "В прошлый раз при работе Interpreter произошёл сбой.",
-  "crashReport.consentDetail": "Можно ли отправить отчёт о сбое, чтобы помочь исправить проблему? Технические диагностические данные будут отправлены в Open Interpreter через Sentry.",
+  "crashReport.consentDetail": "Можно ли отправить отчёт о сбое, чтобы помочь исправить проблему? Технические диагностические данные будут отправлены в Open Interpreter.",
   "crashReport.disabledTitle": "Отчёт о сбое не отправлен",
   "crashReport.disabledMessage": "В прошлый раз при работе Interpreter произошёл сбой.",
   "crashReport.disabledDetail": "Передача аналитики использования отключена, поэтому отчёт о сбое не был отправлен. Вы можете включить её в настройках, если хотите отправлять отчёты о сбоях в будущем.",
