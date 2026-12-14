@@ -272,7 +272,12 @@ test('Simple React interface is default, preserves live state, exposes its setti
   await expect(canvas.getByRole('textbox', { name: 'Persistent note' })).toHaveValue('survives hot reload', { timeout: 30_000 });
 
   await page.getByRole('button', { name: 'Open Settings', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'GPT Live' })).toBeVisible();
+  const voice = page.getByRole('group', { name: 'Voice', exact: true });
+  await expect(voice).toBeVisible();
+  await expect(voice.getByRole('radio')).toHaveCount(3);
+  for (const name of [/^Conversational/, /^Push to Talk/, /^Ambient/]) {
+    await expect(voice.getByRole('radio', { name })).toBeEnabled();
+  }
   await expect(page.getByRole('heading', { name: 'WhatsApp' })).toBeVisible();
   await expect(page.getByRole('radiogroup', { name: 'Appearance' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Add or manage models' })).toBeVisible();

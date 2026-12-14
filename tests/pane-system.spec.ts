@@ -62,3 +62,59 @@ test('layout smoke: can split a pane and move a tab into the new pane', async ({
   expect(paneWithMovedTab).toBeTruthy();
   expect(paneWithMovedTab?.tabIds.map((tabId: string) => layout.tabs[tabId])).toContain('smoke-b.txt');
 });
+
+test('desktop sidebar search opens the second matching conversation with its own draft', async ({ page }) => {
+  await waitForAppReady(page);
+  const labels = ['Orchard apples', 'Orchard pears', 'Unrelated notes'];
+  for (const label of labels) {
+    const id = await page.evaluate(title => {
+      const layout = (window as typeof window & {
+        __layoutContext?: import('../src/contexts/LayoutContext').LayoutActions;
+      }).__layoutContext;
+      if (!layout) throw new Error('Missing desktop layout');
+      layout.setLeftSidebarOpen(true);
+      layout.setLeftSidebarTab('explorer');
+      const id = layout.openNewTab();
+      const state = layout.getState();
+      layout.setLayoutState({
+        ...state, tabs: { ...state.tabs, [id]: { ...state.tabs[id], label: title } },
+      });
+      return id;
+    }, label);
+    const editor = page.locator(`[data-persistent-tab="${id}"] ${sel('mainComposerInput')}`);
+    await editor.click();
+    await page.keyboard.type('Draft for ' + label);
+    await expect(editor).toContainText('Draft for ' + label);
+  }
+
+  const search = page.getByRole('button', { name: 'Search conversations', exact: true });
+  const toggle = page.locator(sel('explorerButton'));
+  await expect(search).toBeVisible();
+  await expect(toggle).toBeVisible();
+  const iconBox = (await search.boundingBox())!;
+  const toggleBox = (await toggle.boundingBox())!;
+  expect(toggleBox.x - iconBox.x - iconBox.width).toBeGreaterThanOrEqual(0);
+  expect(toggleBox.x - iconBox.x - iconBox.width).toBeLessThan(8);
+  expect(Math.abs(toggleBox.y - iconBox.y)).toBeLessThan(3);
+  await search.click();
+  const field = page.getByRole('textbox', { name: 'Search conversations' });
+  await expect(field).toBeFocused();
+  await expect(field).toHaveValue('');
+  await field.fill('NoOrchardsHere');
+  await expect(page.getByText('No matches found', { exact: true })).toBeVisible();
+  await field.press('Escape');
+  await expect(search).toBeFocused();
+  await expect(field).toBeHidden();
+  await search.click();
+  await field.fill('Orchard');
+  const rows = page.locator(sel('conversationHistoryList')).locator(':scope > div');
+  await expect(rows).toHaveCount(2);
+  const title = (await rows.nth(1).locator(':scope > div.min-w-0 > div').innerText()).trim();
+  expect(labels.slice(0, 2)).toContain(title);
+  await field.press('ArrowDown');
+  await field.press('ArrowDown');
+  await field.press('Enter');
+  await expect(field).toBeHidden();
+  const active = page.locator(`[data-persistent-visible="true"] ${sel('mainComposerInput')}`);
+  await expect(active).toContainText('Draft for ' + title);
+});
