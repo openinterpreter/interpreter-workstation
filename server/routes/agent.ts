@@ -10,7 +10,7 @@ import { SubagentDirectInputError, type SubagentInputRefusal }
 import { HistoricalHoldConflict, isAcceptedOffer, isWakeId, PausedCommandConflictError, THREAD_INPUT_SOURCE, threadInputCustody, WAKE_MESSAGE_LIMIT,
   WakeContentConflictError, WakeSourceCancelledError, wakeTokenValid, WakeUnsavedError, type WakeEvent }
   from '../utils/wakeSources';
-import { readyWakeSources, wakeSources } from '../utils/wakeSourcesRuntime';
+import { readyWakeSources, wakeReceiptFormat, wakeSources } from '../utils/wakeSourcesRuntime';
 import { isRelayedRequest } from '../deviceConnections/gatewayTrust';
 import { outcomeReturns, readyOutcomeReturns, readyCreatedTurnReturns, recordCreatedTurnReturn,
   recordCreatedTurnWithoutId }
@@ -182,7 +182,10 @@ router.get('/runtime/version', (req: Request, res: Response) => {
       !wakeTokenValid(process.env.WORKSTATION_WAKE_TOKEN, bearer)) {
     return res.status(401).json({ error: 'Authentication required.' });
   }
-  return res.json({ version: APP_VERSION, ...runtimeOwnerMetadata(), ...workerProfileMetadata() });
+  return res.json({
+    version: APP_VERSION, wakeReceiptFormat: wakeReceiptFormat(),
+    ...runtimeOwnerMetadata(), ...workerProfileMetadata(),
+  });
 });
 
 // This is intentionally separate from renderer-scoped lists: an empty result

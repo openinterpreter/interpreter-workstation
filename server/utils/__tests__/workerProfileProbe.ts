@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import request from 'supertest';
 import agentRouter from '../../routes/agent';
 import { getCodexClient, shutdownCodexRuntime } from '../../../src/lib/codex/service';
 import { installWorkerProfile, workerProfileMetadata } from '../workerProfile';
+import { WakeSources } from '../wakeSources';
+import { stopWakeSources, useWakeSourcesForTest } from '../wakeSourcesRuntime';
 
 const file = process.argv[2]!;
 const app = express();
@@ -13,6 +16,7 @@ const endpoint = '/api/agent/runtime/version';
 const read = (url = endpoint) => request(app).get(url).set('Authorization', 'Bearer test-only');
 const empty = await read().expect(200);
 assert.equal(empty.body.initializedOwnerGeneration, null);
+assert.equal(empty.body.wakeReceiptFormat, null);
 assert(!('profileId' in empty.body));
 assert.throws(() => installWorkerProfile(file, '0'.repeat(64)), /^Error: Invalid worker profile$/);
 assert.deepEqual(workerProfileMetadata(), {});
@@ -58,4 +62,20 @@ shutdownCodexRuntime();
 const retired = await read().expect(200);
 assert.notEqual(retired.body.runtimeInstanceId, initial.body.runtimeInstanceId);
 assert.equal(retired.body.initializedOwnerGeneration, null);
+const unexpected = async (): Promise<never> => { throw Error('Unexpected wake operation'); };
+const ledger = new WakeSources({ inspect: unexpected, start: unexpected, steer: unexpected },
+  path.join(path.dirname(file), 'ledger'), 30_000, { intervalMs: 0, followUpMs: 0 });
+await ledger.initialize();
+useWakeSourcesForTest(ledger);
+try {
+  const ready = await read().expect(200);
+  assert.equal(ready.body.wakeReceiptFormat, 1);
+  assert.equal(ready.body.initializedOwnerGeneration, null);
+  const draining = stopWakeSources();
+  assert.equal((await read().expect(200)).body.wakeReceiptFormat, null);
+  await draining;
+} finally {
+  await ledger.stop();
+  useWakeSourcesForTest();
+}
 console.log('profile checks passed');

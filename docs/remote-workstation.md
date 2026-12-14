@@ -143,6 +143,12 @@ account authentication. Profiled runtime and custody responses include
 manifest path. Compare all three to the expected deployment before relying on
 the configuration. Missing metadata does not prove a match.
 
+`wakeReceiptFormat` is the integer `1` only when the paired wake ledger is
+initialized, durable and not draining. A missing or null value cannot
+authorize a switch. This field does not verify the runtime generation, the
+rollback build or the files on disk. Verify both readers independently and
+follow the [wake ledger rollback procedure](goals.md) using the latest pair.
+
 When launching from source, the sidecar serves `dist/` if it contains the
 built renderer. Set `INTERPRETER_WORKSTATION_RENDERER_DIR` to an absolute build
 directory when the service starts from another working directory. A packaged
