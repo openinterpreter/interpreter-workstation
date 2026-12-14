@@ -1701,6 +1701,11 @@ async function startExpressServer() {
   console.log(`${'='.repeat(60)}\n`);
   interpreterCliFileBridge = await startInterpreterCliFileBridge(serverPort);
   interpreterCliSocketServer = await startInterpreterCliSocketServer(expressApp, serverPort);
+  if (process.env.INTERPRETER_PRIMARY_PORT) {
+    try {
+      await (await import('../server/deviceConnections/primaryDesktop')).startPrimaryDesktop();
+    } catch { console.warn('Primary phone connection unavailable'); }
+  }
 }
 
 type CreateWindowResult =
@@ -2578,6 +2583,9 @@ async function cleanup() {
   }
 
   try {
+    if (process.env.INTERPRETER_PRIMARY_PORT) {
+      await import('../server/deviceConnections/primaryDesktop').then(m => m.stopPrimaryDesktop()).catch(() => {});
+    }
     shutdownCodexRuntime();
     console.log('OIX app-server shutdown complete');
     cleanupResults['codexRuntime'] = { success: true, timedOut: false };
