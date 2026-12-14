@@ -63,15 +63,19 @@ test('Settings > Models hides hosted inference and persists API model selection'
     const modelSelect = page.locator('[data-testid="profile-model-select"]');
     await expect(modelSelect).toBeVisible({ timeout: 5000 });
 
-    const targetModelId = 'claude-fable-5-2';
-    if (await modelSelect.locator(`option[value="${targetModelId}"]`).count() > 0) {
-      await modelSelect.selectOption(targetModelId);
-    } else {
-      await modelSelect.selectOption('__custom_model__');
-      const customInput = page.locator('[data-testid="profile-custom-model-input"]');
-      await expect(customInput).toBeVisible({ timeout: 5000 });
-      await customInput.fill(targetModelId);
-    }
+    let targetModelId = '';
+    await expect.poll(async () => {
+      const values = await modelSelect.locator('option').evaluateAll((nodes) =>
+        nodes.map((node) => (node as HTMLOptionElement).value).filter(Boolean),
+      );
+      const alternate = values.find((value) => value !== 'claude-sonnet-5-5');
+      if (alternate) {
+        targetModelId = alternate;
+      }
+      return Boolean(alternate);
+    }, { timeout: 10000 }).toBe(true);
+
+    await modelSelect.selectOption(targetModelId);
 
     await page.getByRole('button', { name: 'Save Changes' }).click();
     await expect.poll(async () => {
@@ -83,13 +87,7 @@ test('Settings > Models hides hosted inference and persists API model selection'
     await expect(settingsView.locator(sel.profileCard(apiProfileId))).toBeVisible({ timeout: 10000 });
     await settingsView.locator(sel.profileCard(apiProfileId)).click();
     await expect(page.locator(sel.profileProviderTab('api'))).toBeVisible({ timeout: 5000 });
-    await expect.poll(async () => {
-      const selected = await modelSelect.inputValue();
-      if (selected === '__custom_model__') {
-        return await page.locator('[data-testid="profile-custom-model-input"]').inputValue();
-      }
-      return selected;
-    }, { timeout: 5000 }).toBe(targetModelId);
+    await expect(modelSelect).toHaveValue(targetModelId, { timeout: 5000 });
   } finally {
     if (apiCreated) {
       await deleteProfile(page, apiProfileId);
