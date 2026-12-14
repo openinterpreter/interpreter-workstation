@@ -8,8 +8,8 @@ test.skip(process.platform === 'darwin' && Boolean(process.env.CI), 'Fake audio 
 
 test('@voice Dictate inserts editable text but never sends a command', async ({ page }) => {
   test.setTimeout(120000);
-  const { composer, sent } = await prepareVoiceComposer(page, 'conversational');
-  const group = page.getByTestId('composer-voice-controls').first();
+  const { tab, composer, sent } = await prepareVoiceComposer(page, 'conversational');
+  const group = tab.getByTestId('composer-voice-controls');
   const controlsFit = () => group.evaluate(el => {
     const box = el.getBoundingClientRect();
     const slot = el.parentElement!.getBoundingClientRect();

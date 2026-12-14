@@ -262,7 +262,7 @@ export async function prepareVoiceComposer(page: Page, mode: 'ambient' | 'conver
   await page.evaluate(() => { Object.assign(window, { __VOICE_BACKEND__: 'qwen' }); });
   if (mode === 'ambient') await configureAmbientVoice(page);
   else await configureConversationalVoice(page);
-  await page.evaluate(async selected => {
+  const id = await page.evaluate(async selected => {
     if (selected === 'push-to-talk') {
       const result = await window.electron.stt.setSettings({ settings: { voiceMode: selected } });
       if (!result.success) throw new Error(result.error);
@@ -273,16 +273,24 @@ export async function prepareVoiceComposer(page: Page, mode: 'ambient' | 'conver
       event.stopImmediatePropagation();
       sent.push((event as CustomEvent).detail.text);
     }, true);
+    // The fake agent never starts a server turn. Keep cancellation local too:
+    // there is no corresponding agent turn for the server to interrupt.
+    window.addEventListener('agent-runtime:cancel', event => event.stopImmediatePropagation(), true);
+    const layout = (window as typeof window & {
+      __layoutContext?: import('../src/contexts/LayoutContext').LayoutActions;
+    }).__layoutContext;
+    if (!layout) throw new Error('Missing desktop layout');
+    return layout.openNewTab();
   }, mode);
-  const composer = page.locator(sel('mainComposerInput')).first();
+  const tab = page.locator(`[data-persistent-tab="${id}"][data-persistent-visible="true"]`);
+  const composer = tab.locator(sel('mainComposerInput'));
   await composer.click();
-  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
-  await page.keyboard.press('Backspace');
   return {
+    tab,
     composer,
     sent: () => page.evaluate(() => (window as Window & { composerVoiceSends?: string[] }).composerVoiceSends),
-    voice: page.locator(sel('mainComposerVoiceButton')).first(),
-    exit: page.getByRole('button', { name: 'Exit voice mode' }).first(),
+    voice: tab.locator(sel('mainComposerVoiceButton')),
+    exit: tab.getByRole('button', { name: 'Exit voice mode' }),
   };
 }
 

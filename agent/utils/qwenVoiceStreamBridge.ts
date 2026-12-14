@@ -18,6 +18,7 @@ export class QwenVoiceStreamBridge {
   private sessionId: string | null = null;
   private startPromise: Promise<string> | null = null;
   private chunkQueue: Promise<void> = Promise.resolve();
+  private closed = false;
   private latestTranscript = '';
   private committedTranscript = '';
   private consecutiveErrors = 0;
@@ -32,11 +33,11 @@ export class QwenVoiceStreamBridge {
   reset(): void {
     this.latestTranscript = '';
     this.committedTranscript = '';
-    this.chunkQueue = Promise.resolve();
     this.consecutiveErrors = 0;
   }
 
   async ensureSession(): Promise<string> {
+    if (this.closed) throw new Error('Voice stream session is closing');
     if (this.sessionId) return this.sessionId;
     if (this.startPromise) return this.startPromise;
 
@@ -64,15 +65,17 @@ export class QwenVoiceStreamBridge {
 
   enqueueChunk(pcmChunk: Uint8Array, onUpdate: (update: QwenVoiceChunkUpdate) => void): Promise<void> {
     this.chunkQueue = this.chunkQueue.then(async () => {
-      if (pcmChunk.length === 0) return;
+      if (this.closed || pcmChunk.length === 0) return;
 
       this._chunksSent++;
       const chunkNum = this._chunksSent;
 
       try {
         const sessionId = await this.ensureSession();
+        if (this.closed) return;
         const t0 = Date.now();
         const result = await appendVoiceStreamChunk(sessionId, pcmChunk);
+        if (this.closed) return;
         const elapsed = Date.now() - t0;
         this._chunksCompleted++;
         const transcript = normalizeVoiceText(result.text);
@@ -112,6 +115,7 @@ export class QwenVoiceStreamBridge {
           isSpeech,
         });
       } catch (error) {
+        if (this.closed) return;
         // Timeouts (AbortError) are expected under backpressure — skip the
         // chunk silently so the queue doesn't stall.
         const isTimeout = error instanceof DOMException && error.name === 'AbortError';
@@ -179,10 +183,14 @@ export class QwenVoiceStreamBridge {
   }
 
   abort(): void {
-    const sessionId = this.sessionId;
-    this.reset();
-    if (!sessionId) return;
-
-    void abortVoiceStreamSession(sessionId).catch(() => {});
+    if (this.closed) return;
+    this.closed = true;
+    // Stop accepting audio immediately, but let an in-flight upload finish
+    // before deleting its session. Also reclaim sessions still starting up.
+    void Promise.allSettled([this.chunkQueue, this.startPromise]).then(async () => {
+      const sessionId = this.sessionId;
+      this.invalidateSession();
+      if (sessionId) await abortVoiceStreamSession(sessionId);
+    }).catch(() => {});
   }
 }

@@ -1713,7 +1713,8 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   const interruptAssistantForBargeIn = useCallback(() => {
     if (!isAssistantTtsPlayingRef.current) return;
     window.dispatchEvent(new CustomEvent(ASSISTANT_TTS_STOP_EVENT));
-    if (!shouldCancelCurrentTurnForVoiceBargeIn(sttSettingsRef.current.voiceMode)) {
+    // TTS can outlive the turn. Stop playback, not an idle agent.
+    if (!isStreamingRef.current || !shouldCancelCurrentTurnForVoiceBargeIn(sttSettingsRef.current.voiceMode)) {
       return;
     }
     if (!isTerminal && agentId) {

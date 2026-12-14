@@ -157,6 +157,26 @@ describe('desktop composer voice', () => {
     expect(send).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: 'Exit voice mode' })).toBeNull();
   });
+  test.each([false, true])('barge-in only cancels a running turn (streaming=%s)', async streaming => {
+    const { speak } = renderComposer(streaming);
+    const cancel = vi.fn();
+    const silence = vi.fn();
+    window.addEventListener('agent-runtime:cancel', cancel);
+    window.addEventListener('assistant-tts:stop', silence);
+    try {
+      fireEvent.click(await screen.findByRole('button', { name: 'Voice' }));
+      const exit = await screen.findByRole('button', { name: 'Exit voice mode' });
+      silence.mockClear();
+      window.dispatchEvent(new CustomEvent('assistant-tts:playback-state', { detail: { isSpeaking: true } }));
+      speak('hello');
+      expect(silence).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledTimes(streaming ? 1 : 0);
+      fireEvent.click(exit);
+    } finally {
+      window.removeEventListener('agent-runtime:cancel', cancel);
+      window.removeEventListener('assistant-tts:stop', silence);
+    }
+  });
   test.each(['conversational', 'push-to-talk', 'ambient'])('Voice starts and stops %s directly', async selected => {
     mode = selected;
     const { stop, speak, send, container } = renderComposer(false, true, 'keep this draft');
