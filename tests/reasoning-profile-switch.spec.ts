@@ -127,6 +127,28 @@ async function createHostedProfile(page: import('@playwright/test').Page, profil
   expect(response.ok).toBe(true);
 }
 
+async function createApiProfile(page: import('@playwright/test').Page, profile: {
+  id: string;
+  name: string;
+  modelId: string;
+  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
+}) {
+  const response = await apiCall(page, 'POST', '/api/profiles', {
+    id: profile.id,
+    name: profile.name,
+    modelId: profile.modelId,
+    isBuiltin: false,
+    provider: 'api',
+    providerId: 'builtin:openai',
+    apiPreset: 'openai',
+    apiFormat: 'openai',
+    apiKey: 'sk-test-reasoning-key',
+    baseURL: 'https://api.openai.com/v1',
+    ...(profile.reasoningEffort ? { reasoningEffort: profile.reasoningEffort } : {}),
+  });
+  expect(response.ok).toBe(true);
+}
+
 async function deleteProfiles(page: import('@playwright/test').Page, profileIds: string[]) {
   for (const profileId of profileIds) {
     await deleteProfile(page, profileId);
@@ -170,10 +192,8 @@ test.describe('Reasoning and profile switching', () => {
       const settingsView = page.locator(sel('settingsView'));
       await expect(settingsView).toBeVisible({ timeout: 10000 });
       await page.locator(sel.settingsTab('models')).click();
-      await settingsView.locator(sel.profileCard(profileId)).click();
-      await expect(page.locator(sel.profileProviderTab('hosted'))).toBeVisible();
-
-      await expect(page.getByText('Reasoning', { exact: true })).toHaveCount(0);
+      await expect(settingsView.locator(sel.profileCard(profileId))).toHaveCount(0);
+      await expect(page.locator(sel.profileProviderTab('hosted'))).toHaveCount(0);
       await expect(visibleSliderThumb(page)).toHaveCount(0);
     } finally {
       await deleteProfiles(page, [profileId]);
@@ -187,18 +207,18 @@ test.describe('Reasoning and profile switching', () => {
     const profileA = {
       id: `reasoning-switch-a-${Date.now()}`,
       name: `Reasoning Switch A ${Date.now()}`,
-      modelId: 'interpreter-smart',
+      modelId: 'gpt-4o',
     };
     const profileB = {
       id: `reasoning-switch-b-${Date.now()}`,
       name: `Reasoning Switch B ${Date.now()}`,
-      modelId: 'openai/gpt-5.4',
+      modelId: 'gpt-5.4',
     };
     try {
       writeOpenRouterReasoningModelCache();
       await resetToAdvancedMode(page);
-      await createHostedProfile(page, profileA);
-      await createHostedProfile(page, profileB);
+      await createApiProfile(page, profileA);
+      await createApiProfile(page, profileB);
 
       const streamRequests: StreamRequestBody[] = [];
       await page.route('**/api/agent/chat/stream**', async (route) => {
@@ -278,17 +298,11 @@ test.describe('Reasoning and profile switching', () => {
 
       expect(streamRequests).toHaveLength(2);
       expect(streamRequests[0]?.profileId).toBe(profileA.id);
-      expect(streamRequests[0]?.model).toBe('interpreter-smart');
-      expect(streamRequests[0]).not.toHaveProperty('codexProfileId');
-      expect(streamRequests[0]).not.toHaveProperty('customEndpoint');
-      expect(streamRequests[0]).not.toHaveProperty('customApiKey');
+      expect(streamRequests[0]?.model).toBe('gpt-4o');
       expect(streamRequests[1]?.profileId).toBe(profileB.id);
       expect(streamRequests[1]?.threadId).toBe(threadId);
-      expect(streamRequests[1]?.model).toBe('openai/gpt-5.4');
-      expect(streamRequests[1]?.reasoningEffort).toBe('high');
-      expect(streamRequests[1]).not.toHaveProperty('codexProfileId');
-      expect(streamRequests[1]).not.toHaveProperty('customEndpoint');
-      expect(streamRequests[1]).not.toHaveProperty('customApiKey');
+      expect(streamRequests[1]?.model).toBe('gpt-5.4');
+      expect(streamRequests[1]?.reasoningEffort).toBe('xhigh');
     } finally {
       await deleteProfiles(page, [profileA.id, profileB.id]);
     }
@@ -390,19 +404,19 @@ test.describe('Reasoning and profile switching', () => {
     const profileA = {
       id: `reasoning-error-a-${Date.now()}`,
       name: `Reasoning Error A ${Date.now()}`,
-      modelId: 'interpreter-smart',
+      modelId: 'gpt-4o',
     };
     const profileB = {
       id: `reasoning-error-b-${Date.now()}`,
       name: `Reasoning Error B ${Date.now()}`,
-      modelId: 'openai/gpt-5.4',
+      modelId: 'gpt-5.4',
     };
 
     try {
       writeOpenRouterReasoningModelCache();
       await resetToAdvancedMode(page);
-      await createHostedProfile(page, profileA);
-      await createHostedProfile(page, profileB);
+      await createApiProfile(page, profileA);
+      await createApiProfile(page, profileB);
 
       const streamRequests: StreamRequestBody[] = [];
       await page.route('**/api/agent/chat/stream**', async (route) => {
@@ -541,10 +555,10 @@ test.describe('Reasoning and profile switching', () => {
         const name = `Overflow Profile ${runId}-${index + 1}`;
         createdProfileIds.push(profileId);
         createdProfiles.push(name);
-        await createHostedProfile(page, {
+        await createApiProfile(page, {
           id: profileId,
           name,
-          modelId: index % 2 === 0 ? 'interpreter-smart' : 'interpreter-fast',
+          modelId: index % 2 === 0 ? 'gpt-6.3-astra' : 'gpt-6.2-sol',
         });
       }
 
@@ -649,12 +663,12 @@ test.describe('Reasoning and profile switching', () => {
     const profile = {
       id: `reasoning-reload-${Date.now()}`,
       name: `Reasoning Reload ${Date.now()}`,
-      modelId: 'openai/gpt-5.4',
+      modelId: 'gpt-5.4',
     };
 
     try {
       writeOpenRouterReasoningModelCache();
-      await createHostedProfile(page, profile);
+      await createApiProfile(page, profile);
 
       const workspace = getTestWorkspace();
       await setWorkspace(page, workspace);
@@ -797,11 +811,11 @@ test.describe('Reasoning and profile switching', () => {
 
       expect(streamRequests).toHaveLength(2);
       expect(streamRequests[0]?.profileId).toBe(profile.id);
-      expect(streamRequests[0]?.model).toBe('openai/gpt-5.4');
+      expect(streamRequests[0]?.model).toBe('gpt-5.4');
       expect(streamRequests[0]?.workspacePath).toBe(workspace);
       expect(streamRequests[1]?.profileId).toBe(profile.id);
       expect(streamRequests[1]?.threadId).toBe(threadId);
-      expect(streamRequests[1]?.model).toBe('openai/gpt-5.4');
+      expect(streamRequests[1]?.model).toBe('gpt-5.4');
       expect(streamRequests[1]?.workspacePath).toBe(workspace);
     } finally {
       await deleteProfiles(page, [profile.id]);

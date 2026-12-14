@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 
 import { clearConfigCache, loadConfig, setConfigOverride } from '../configStore';
+import { DESKTOP_CHANGELOG, compareSemver } from '../../shared/changelog';
 import { getWhatsNewState, markWhatsNewSeen, resolveCurrentAppVersion } from './whatsNew';
 
 describe('whatsNew handler', () => {
@@ -32,7 +33,12 @@ describe('whatsNew handler', () => {
     } as never);
 
     const state = await getWhatsNewState();
-    expect(state.unseenReleases.map((r) => r.version)).toEqual(['0.2.280', '0.2.279']);
+    const expectedUnseen = DESKTOP_CHANGELOG.releases
+      .filter((release) => compareSemver(release.version, '0.2.278') > 0)
+      .map((release) => release.version);
+    expect(expectedUnseen.length).toBeGreaterThanOrEqual(2);
+    expect(expectedUnseen).toContain(state.currentVersion);
+    expect(state.unseenReleases.map((r) => r.version)).toEqual(expectedUnseen);
 
     await markWhatsNewSeen(state.currentVersion);
     const afterSeen = await getWhatsNewState();
