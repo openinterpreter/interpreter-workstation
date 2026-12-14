@@ -16,6 +16,7 @@ describe('onboarding step registry', () => {
   test('filters onboarding steps per host capability and platform, preserving desktop order', () => {
     const ordinary = [
       'name',
+      'organization',
       'privacy',
       'browser-extension',
       'windows-sandbox',
@@ -30,12 +31,12 @@ describe('onboarding step registry', () => {
       hostOnboardingStepIndices(ordinary, DESKTOP_HOST_CAPABILITIES, { platform: 'win32', windowsSandboxNeeded: true }).map(getOnboardingStepId),
     ).toEqual([
       'name',
+      'organization',
       'privacy',
       'browser-extension',
       'windows-sandbox',
       'plugins',
       'model-setup',
-      'model-credits',
       'overlay-permissions',
       'simple-whatsapp',
     ]);
@@ -44,31 +45,32 @@ describe('onboarding step registry', () => {
       hostOnboardingStepIndices(ordinary, DESKTOP_HOST_CAPABILITIES, { platform: 'darwin' }).map(getOnboardingStepId),
     ).toEqual([
       'name',
+      'organization',
       'privacy',
       'browser-extension',
       'plugins',
       'model-setup',
-      'model-credits',
       'overlay-permissions',
       'simple-whatsapp',
     ]);
 
     expect(
       hostOnboardingStepIndices(ordinary, BROWSER_PROJECT_CAPABILITIES).map(getOnboardingStepId),
-    ).toEqual(['name', 'privacy', 'model-setup']);
+    ).toEqual(['name', 'organization', 'privacy', 'model-setup']);
   });
 
   test('keeps one ordered source of truth with overlay later in setup', () => {
-    expect(TOTAL_ONBOARDING_STEPS).toBe(12);
+    expect(TOTAL_ONBOARDING_STEPS).toBe(13);
     expect(ONBOARDING_STEP_INDEX.name).toBe(0);
-    expect(ONBOARDING_STEP_INDEX.privacy).toBe(1);
-    expect(ONBOARDING_STEP_INDEX['browser-extension']).toBe(2);
-    expect(ONBOARDING_STEP_INDEX['windows-sandbox']).toBe(3);
-    expect(ONBOARDING_STEP_INDEX.plugins).toBe(4);
-    expect(ONBOARDING_STEP_INDEX['simple-mcp']).toBe(5);
-    expect(ONBOARDING_STEP_INDEX['model-setup']).toBe(6);
-    expect(ONBOARDING_STEP_INDEX['overlay-permissions']).toBe(8);
-    expect(ONBOARDING_STEP_INDEX.feedback).toBe(10);
+    expect(ONBOARDING_STEP_INDEX.organization).toBe(1);
+    expect(ONBOARDING_STEP_INDEX.privacy).toBe(2);
+    expect(ONBOARDING_STEP_INDEX['browser-extension']).toBe(3);
+    expect(ONBOARDING_STEP_INDEX['windows-sandbox']).toBe(4);
+    expect(ONBOARDING_STEP_INDEX.plugins).toBe(5);
+    expect(ONBOARDING_STEP_INDEX['simple-mcp']).toBe(6);
+    expect(ONBOARDING_STEP_INDEX['model-setup']).toBe(7);
+    expect(ONBOARDING_STEP_INDEX['overlay-permissions']).toBe(9);
+    expect(ONBOARDING_STEP_INDEX.feedback).toBe(11);
   });
 
   test('derives the active desktop flow cleanly with overlay near the end', () => {
@@ -76,6 +78,7 @@ describe('onboarding step registry', () => {
 
     expect(activeStepIds).toEqual([
       'name',
+      'organization',
       'privacy',
       'browser-extension',
       'windows-sandbox',

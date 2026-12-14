@@ -14,6 +14,7 @@ import { mountEnterpriseAdminRoutes } from './adminMount';
 import { OidcIntegration, providerMetadataUri, type OidcConfiguration } from './oidc';
 import { createOidcHttpRouter } from './oidcHttp';
 import { createEnterpriseRuntimeGate } from './runtimeGate';
+import { mountOrganization } from './organizationApp';
 import ipcRouter from '../routes/ipc';
 
 // Intentionally skipped by ordinary unit tests: the isolated OS-package fixture
@@ -899,11 +900,8 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           redirectUri: `${origin}/enterprise/callback`, accountDomain: 'network.test' };
         expectedRedirectUri = config.redirectUri;
         // Test-only admitted transport; this fixture does not prove a deployed shared rate limiter.
-        app.use(createOidcHttpRouter({ config, integration: new OidcIntegration(config, directory, pinnedFetch),
-          applicationOrigin: origin, successPath: '/settings', ingress: { admit: async () => true } }));
-        expect(mountEnterpriseAdminRoutes(app, { enabled: true, applicationOrigin: origin, organizationId: 'network-org', issuer,
-          accountDomain: 'network.test', oidc: config,
-          directory: verifier, verifySession: (token) => verifier.verifySession(token) })).toBe(true);
+        mountOrganization(app, { config, directory: verifier, request: pinnedFetch, assets: 'dist-organization',
+          ingress: { admit: async () => true } });
         const call = (path: string, cookie?: string) => new Promise<{ status: number; cookies: string[]; location?: string }>((resolve, reject) => {
           const req = httpsRequest({ hostname: '127.0.0.1', port: callbackAddress.port, path,
             headers: cookie ? { Cookie: cookie } : {}, ca, rejectUnauthorized: true }, (res) => {
@@ -942,7 +940,49 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
         const session = finished.cookies.find((value) => value.startsWith('__Host-interpreter-enterprise-session='))!.split(';')[0];
         expect((await call('/api/enterprise/organizations/network-org/overview', session)).status).toBe(200);
         expect((await call('/api/enterprise/organizations/foreign-org/overview', session)).status).toBe(403);
+        expect(finished.location).toBe('/organization');
+        const inspect = (credential: string, body?: object, source = origin, path = '/api/enterprise/session') =>
+          new Promise<{ status?: number; text: string }>((resolve, reject) => {
+            const req = httpsRequest({ hostname: '127.0.0.1', port: callbackAddress.port,
+              method: body ? 'POST' : 'GET', path, ca, rejectUnauthorized: true,
+              headers: { Cookie: credential, Origin: source, 'X-Interpreter-CSRF': '1', 'Content-Type': 'application/json' },
+            }, res => {
+              let text = '';
+              res.on('data', chunk => { text += chunk; });
+              res.on('end', () => resolve({ status: res.statusCode, text }));
+            });
+            req.on('error', reject);
+            req.end(body ? JSON.stringify(body) : undefined);
+          });
+        expect((await call('/api/enterprise/session', session)).status).toBe(403);
+        expect(JSON.parse((await inspect(session)).text).access.role).toBe('admin');
+        expect(JSON.parse((await inspect(session + '; ' + session)).text).access).toBeNull();
+        expect((await inspect(session, undefined, 'https://unrelated.invalid')).status).toBe(403);
+        const enroll = '/api/enterprise/organizations/network-org/enroll';
+        const member = { subject: 'newbie', displayName: 'New member' };
+        expect((await inspect(session, member, 'https://unrelated.invalid', enroll)).status).toBe(403);
+        expect((await inspect(session, { ...member, role: 'admin' }, origin, enroll)).status).toBe(403);
+        expect((await inspect(session, member, origin, enroll.replace('network-org', 'other'))).status).toBe(403);
+        expect((await inspect(session, member, origin, enroll)).status).toBe(204);
+        expect((await inspect(session, member, origin, enroll)).status).toBe(403);
+        const joined = await directory.createSession(issuer, 'network-org', 'newbie', Date.now() + 60_000, 1, 'network.test');
+        const memberCookie = '__Host-interpreter-enterprise-session=' + joined.token;
+        await directory.createWorkspace(setup.identity, 'design', 'Design');
+        await directory.createWorkspace(setup.identity, 'private', 'Executive');
+        await directory.setRuntimeGrant(setup.identity, 'design', 'newbie', 'simple.execute', true);
+        const summary = await inspect(memberCookie);
+        expect(JSON.parse(summary.text).access.role).toBe('member');
+        expect(JSON.parse(summary.text).access.workspaces).toEqual([{ name: 'Design', actions: ['simple.execute'] }]);
+        expect(summary.text).not.toContain('Executive');
+        expect(summary.text).not.toContain('alice');
+        expect((await inspect(memberCookie, { ...member, subject: 'intruder' }, origin, enroll)).status).toBe(403);
+        expect((await call('/api/enterprise/organizations/network-org/overview', memberCookie)).status).toBe(403);
+        await directory.setRuntimeGrant(setup.identity, 'design', 'newbie', 'simple.execute', false);
+        expect(JSON.parse((await inspect(memberCookie)).text).access.workspaces).toEqual([]);
+        await directory.revokeSession(joined.identity);
+        expect(JSON.parse((await inspect(memberCookie)).text).access).toBeNull();
         await directory.deactivateMember(setup.identity, opaqueSubject);
+        expect(JSON.parse((await inspect(session)).text).access).toBeNull();
         expect((await call('/api/enterprise/organizations/network-org/overview', session)).status).toBe(403);
         const persisted = await second.query(`SELECT content FROM public.interpreter_enterprise_rls_directory
           WHERE organization_id = 'network-org'`);
@@ -1230,7 +1270,8 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
     // Only the disposable test cluster is stopped. The expected committed
     // state must survive PostgreSQL's crash-recovery path, not a local cache.
     const restarted = spawnSync('/usr/lib/postgresql/14/bin/pg_ctl',
-      ['-D', `${process.env.ENTERPRISE_TEST_DB_FIXTURE}/data`, '-m', 'immediate', '-w', 'restart'], { encoding: 'utf8' });
+      ['-D', `${process.env.ENTERPRISE_TEST_DB_FIXTURE}/data`, '-l', `${process.env.ENTERPRISE_TEST_DB_FIXTURE}/server.log`,
+        '-m', 'immediate', '-w', 'restart'], { stdio: 'ignore' });
     expect(restarted.status).toBe(0);
     const after = createEnterprisePostgresPool(config);
     try {

@@ -27,6 +27,8 @@ import {
 
 // Screens
 import { NameScreen } from './screens/NameScreen';
+import { OrganizationScreen } from './screens/OrganizationScreen';
+import { isRemoteWorkstationHost, isWorkstationReadOnly } from '../../remote/workstationConnection';
 import { PrivacyScreen } from './screens/PrivacyScreen';
 import { OverlayPermissionsScreen } from './screens/OverlayPermissionsScreen';
 import { WindowsSandboxSetupScreen } from './screens/WindowsSandboxSetupScreen';
@@ -65,6 +67,7 @@ import { distributionProductConfig, hasNewsletter } from '../../../shared/produc
 const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 
 const STEP_NAME = ONBOARDING_STEP_INDEX.name;
+const STEP_ORGANIZATION = ONBOARDING_STEP_INDEX.organization;
 const STEP_PRIVACY = ONBOARDING_STEP_INDEX.privacy;
 const STEP_OVERLAY_PERMISSIONS = ONBOARDING_STEP_INDEX['overlay-permissions'];
 const STEP_BROWSER_EXTENSION = ONBOARDING_STEP_INDEX['browser-extension'];
@@ -80,6 +83,7 @@ const STEP_SIMPLE_WHATSAPP = ONBOARDING_STEP_INDEX['simple-whatsapp'];
 const ENABLED_STEPS = ENABLED_ONBOARDING_STEP_INDICES;
 const SIMPLE_ENABLED_STEPS = [
   STEP_NAME,
+  STEP_ORGANIZATION,
   STEP_PRIVACY,
   STEP_OVERLAY_PERMISSIONS,
   STEP_BROWSER_EXTENSION,
@@ -242,14 +246,15 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
   const activeStepIndices = useMemo(() => {
     const steps = simpleMode
       ? shouldShowSimpleMcpStep(simpleMcpSummary)
-        ? [...SIMPLE_ENABLED_STEPS.slice(0, 4), STEP_SIMPLE_MCP, ...SIMPLE_ENABLED_STEPS.slice(4)]
+        ? SIMPLE_ENABLED_STEPS.flatMap(step => step === STEP_MODEL_SETUP ? [STEP_SIMPLE_MCP, step] : [step])
         : SIMPLE_ENABLED_STEPS
       : ENABLED_STEPS;
+    const local = !isRemoteWorkstationHost() && !isWorkstationReadOnly();
     return hostOnboardingStepIndices(
       withInterpreterCreditsStep(steps, showInterpreterCreditsStep),
       hostCapabilities,
       { platform: runtimePlatform, windowsSandboxNeeded },
-    );
+    ).filter((index) => local || index !== STEP_ORGANIZATION);
   }, [hostCapabilities, runtimePlatform, showInterpreterCreditsStep, simpleMode, simpleMcpSummary, windowsSandboxNeeded]);
 
   useEffect(() => {
@@ -541,6 +546,8 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     switch (stepToRender) {
       case STEP_NAME:
         return <NameScreen onNext={handleNameSubmit} initialName={initialName} />;
+      case STEP_ORGANIZATION:
+        return <OrganizationScreen onNext={goForward} />;
       case STEP_PRIVACY:
         return <PrivacyScreen onNext={handlePrivacySelect} />;
       case STEP_OVERLAY_PERMISSIONS:

@@ -1,6 +1,14 @@
 import { useEffect, useRef } from 'react';
 import { useOnboarding } from '../components/onboarding/OnboardingContext';
 
+/** For steps whose choices advance directly, without a separate footer CTA. */
+export function useHiddenOnboardingContinue(): void {
+  const { currentStep, setFooterConfig } = useOnboarding();
+  useEffect(() => {
+    setFooterConfig({ step: currentStep, hideContinue: true });
+  }, [currentStep, setFooterConfig]);
+}
+
 interface UseOnboardingFooterOptions {
   continueLabel: string;
   continueDisabled?: boolean;
