@@ -1,9 +1,9 @@
 import { useState, useEffect, useCallback, useDeferredValue, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, X } from 'lucide-react';
-import { useConversationSearch } from '../hooks/useConversationSearch';
 import { useLayout } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
+import { useConversationSearch } from '../hooks/useConversationSearch';
 import { usePendingApprovalsByAgent } from '../hooks/usePendingApprovalsByAgent';
 import { findPaneByTabId } from '../utils/treeOperations';
 import { resolveLocalLinkTarget } from '../utils/localLinkDetection';
