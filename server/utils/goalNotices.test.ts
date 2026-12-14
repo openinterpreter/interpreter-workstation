@@ -923,7 +923,7 @@ async function saturatedStore(root: string, recent = false) {
 }
 
 describe('goal notices with the outcome-return store', () => {
-  for (const mode of ['available', 'full', 'idless', 'unknown', 'different'] as const) {
+  for (const mode of ['available', 'full', 'idless', 'unknown', 'cleared', 'different'] as const) {
     test(`refusal supersession: offline completion or ambiguous refresh: ${mode}`, async () => {
       const root = await mkdtemp(path.join(os.tmpdir(), 'refused-successor-'));
       const command = JSON.stringify([process.execPath, '-e', "require('node:fs').readFileSync(0)"]);
@@ -939,7 +939,7 @@ describe('goal notices with the outcome-return store', () => {
         await saturatedStore(root, true);
         await before.initialize();
         expect(await before.noticeGoal(thread, { sender }, notice, { retainOnFull: true })).toBe(false);
-        if (mode === 'available' || mode === 'unknown' || mode === 'different') {
+        if (mode !== 'full' && mode !== 'idless') {
           await before.turnEnded('other', 'turn_0', 'failed', '', []);
           await before.deliverDue();
         }
@@ -950,14 +950,23 @@ describe('goal notices with the outcome-return store', () => {
         ]);
         await cold.initialize();
         expect(cold.recentSenderThreads(50)).toContain(thread);
-        h = harness({ store: cold });
-        h.goals.set(thread, { ...next, createdAt: CREATED, updatedAt: CREATED + 10 });
-        h.setRevision(mode === 'unknown' ? null : mode === 'idless' ? revision : next);
+        h = harness({ store: cold, revisionRead: async value => {
+          if (mode === 'unknown') throw Error('unavailable');
+          return value;
+        } });
+        if (mode !== 'cleared') h.goals.set(thread, { ...next, createdAt: CREATED, updatedAt: CREATED + 10 });
+        h.setRevision(mode === 'cleared' ? null : mode === 'idless' ? revision : next);
         await h.notices.reconcile();
-        if (mode === 'unknown') {
-          expect((await cold.refusedGoals()).rows).toMatchObject([{ notice }]);
+        if (mode === 'unknown' || mode === 'cleared') {
+          const rows = (await cold.refusedGoals()).rows;
+          if (mode === 'unknown') expect(rows).toMatchObject([{ notice }]);
+          else expect(rows).toEqual([]);
           expect(goalEntries(cold)).toHaveLength(0);
           expect(h.binds).toHaveLength(0);
+          h.notices.stop();
+          await cold.stop();
+          const disk = JSON.parse(await readFile(path.join(root, 'outcome-returns-2.json'), 'utf8'));
+          expect(disk.refusedGoals ?? []).toEqual(rows);
           return;
         }
         if (mode === 'full' || mode === 'idless') {

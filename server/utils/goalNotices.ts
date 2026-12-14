@@ -59,7 +59,7 @@ export type GoalNoticesDeps = {
    * False when the store is full of undelivered entries and refused it. */
   record(threadId: string, route: { sender: SubmissionSender } | { unrouted: GoalUnroutedReason },
     notice: GoalNotice, options?: GoalRecordOptions): Promise<boolean | void>;
-  /** The thread's current native Goal identity and revisions; may throw. */
+  /** Null only for verified absence. Unavailable or invalid reads throw. */
   readRevision(threadId: string): Promise<{ createdAt: number; updatedAt: number; revision: ThreadGoalRevision } | null>;
   /** The automatic capacity resume's view of the thread. */
   autoResumeState(threadId: string): GoalAutoResumeState | null;
@@ -515,7 +515,9 @@ export class GoalNotices {
     const last = await this.deps.lastNotice(threadId);
     if (!current()) return false;
     const read = await this.deps.readRevision(threadId);
-    if (!current() || !read) return false;
+    if (!current()) return false;
+    // A clear while offline has no live notification to retire this token.
+    if (read === null) return stale();
     const { revision } = read;
     // The startup scan excludes held threads even if no slots are available
     // yet. Reconcile a later change here, from the same exact read, before
