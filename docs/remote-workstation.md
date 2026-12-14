@@ -103,6 +103,46 @@ and use the OAuth profile already authenticated in their persistent home. In
 both cases OIX remains Workstation's bundled execution runtime, not a parallel
 host service.
 
+### Versioned worker instructions
+
+Pass `--worker-profile /absolute/path/worker-profile.json` to the standalone
+sidecar. This is a trusted operator input, not a model profile, credential,
+task option or remote setting. Omit it for a normal unprofiled session.
+Use a regular UTF-8 file (no BOM, maximum 65,536 bytes) with exactly these fields:
+
+```json
+{
+  "schemaVersion": 1,
+  "profileId": "build-worker",
+  "profileVersion": "1.0.0",
+  "instructions": "Use isolated builds. Verify the result before reporting completion."
+}
+```
+
+IDs are lowercase hyphen-separated alphanumeric slugs starting with a letter.
+Versions are three numeric components without leading zeros. Both are limited
+to 64 characters. Bump the version when changing instructions. Set
+`AGENT_HOST_WORKER_PROFILE_SHA256` to pin the lowercase SHA-256 of the **file
+bytes**, including whitespace. A missing, malformed or mismatched pinned
+manifest prevents startup. Keep secrets out of instructions.
+
+The process reads one snapshot before serving requests. It appends that
+contract to developer instructions on native start, resume, fork and tool
+threads. Native children use the runtime's inherited developer instructions;
+do not configure a child instruction replacement. There is no hot reload.
+For rollout or rollback, replace the manifest and pin as a pair, drain existing
+work and restart through the normal service lifecycle.
+
+With the wake bearer on unforwarded loopback, `GET /api/agent/runtime/version`
+returns the application version, `runtimeInstanceId`, and
+`initializedOwnerGeneration` (null without an initialized connection; zero
+is valid). Compare the instance and generation together. This observation does
+not start the runtime or establish binary provenance, thread ownership, or
+account authentication. Profiled runtime and custody responses include
+`profileId`, `profileVersion` and `profileSha256`, never the instructions or
+manifest path. Compare all three to the expected deployment before relying on
+the configuration. Missing metadata does not prove a match.
+
 When launching from source, the sidecar serves `dist/` if it contains the
 built renderer. Set `INTERPRETER_WORKSTATION_RENDERER_DIR` to an absolute build
 directory when the service starts from another working directory. A packaged

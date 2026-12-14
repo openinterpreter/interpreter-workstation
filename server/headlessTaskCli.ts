@@ -37,6 +37,7 @@ Task options:
   --timeout-ms <ms>                Task timeout in milliseconds
   --workspace <path>               Required workspace root for headless task runs
   --home <path>                    Isolated Interpreter home/config root for this run
+  --worker-profile <absolute path> Load an immutable worker instruction manifest at startup
   --result-file <path>             Write the final task result JSON to a file
   --skill <name|path>              Attach a skill by installed name or SKILL.md path
   --shutdown-after-task            Exit after the task completes

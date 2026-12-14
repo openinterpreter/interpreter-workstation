@@ -1,6 +1,8 @@
 import { Router, Request, Response, raw } from 'express';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { workerProfileMetadata } from '../utils/workerProfile';
+import { APP_VERSION } from '../../shared/version';
 import { nativeSubmissionJournal, parseSubmissionSender, senderHeader,
   type SubmissionSender } from '../utils/nativeSubmissionJournal';
 import { SubagentDirectInputError, type SubagentInputRefusal }
@@ -91,6 +93,7 @@ import {
   NATIVE_CUSTODY_GLOBAL_OPERATOR_DEADLINE_MS,
   THREAD_LIST_OPERATOR_DEADLINE_MS,
   getCodexService,
+  runtimeOwnerMetadata,
   getSteerErrorCode,
   NativeStartAdmissionUnconfirmed,
   THREAD_LIST_DEFAULTS,
@@ -168,6 +171,16 @@ const PASSIVE_REFRESH_ROLLOUT_BYTE_BUDGET = 1024 * 1024;
 
 const router = Router();
 
+router.get('/runtime/version', (req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
+  const bearer = /^Bearer (\S+)$/i.exec(req.header('authorization') ?? '')?.[1];
+  if (!savedThreadIdentityReadAllowed(req) ||
+      !wakeTokenValid(process.env.WORKSTATION_WAKE_TOKEN, bearer)) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  return res.json({ version: APP_VERSION, ...runtimeOwnerMetadata(), ...workerProfileMetadata() });
+});
+
 // This is intentionally separate from renderer-scoped lists: an empty result
 // here means every in-process queue was checked, not merely the current tab.
 router.get('/custody/global', (req: Request, res: Response) => {
@@ -181,6 +194,7 @@ router.get('/custody/global', (req: Request, res: Response) => {
     const approvalIds = approvalManager.getGlobalPendingRequestIds();
     return res.json({
       scope: 'all-in-process',
+      ...workerProfileMetadata(),
       appQueues,
       pendingTabRequests: { count: tabs.pendingRequestIds.length, requestIds: tabs.pendingRequestIds },
       pendingTabStartups: { count: tabs.pendingStartupIds.length, requestIds: tabs.pendingStartupIds },
@@ -210,7 +224,7 @@ router.get('/custody/native-global', async (req: Request, res: Response) => {
     nativeReadComplete = true;
     const cua = readCuaProcessLockCustody();
     recordPhase('inspection', 'completed');
-    return res.json({ native, cua, inspectionId });
+    return res.json({ native, cua, inspectionId, ...workerProfileMetadata() });
   } catch (error) {
     const phase = error instanceof NativeCustodyPhaseError ? error.phase
       : error instanceof NativeGlobalInventoryError ? 'inventory'
@@ -384,7 +398,7 @@ router.get('/threads/:threadId/native-custody', async (req: Request, res: Respon
     const custody = await getCodexService().readNativeCustody(req.params.threadId,
       NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS, recordPhase);
     recordPhase('inspection', 'completed');
-    res.json({ ...custody, inspectionId });
+    res.json({ ...custody, inspectionId, ...workerProfileMetadata() });
   } catch (error) {
     // Failure remains unknown custody; expose only the fixed phase/category.
     recordPhase(error instanceof NativeCustodyPhaseError ? error.phase : 'unknown',
@@ -1248,7 +1262,7 @@ router.get('/threads/:threadId/submissions/:clientUserMessageId/custody', async 
   catch { return res.status(503).json({ error: 'Thread input custody unavailable.' }); }
   const event = wakeSources.find(threadId, THREAD_INPUT_SOURCE, clientUserMessageId);
   if (!event) return res.status(404).json({ error: 'Submission not found.', threadId, clientUserMessageId });
-  return res.json({ threadId, clientUserMessageId, ...threadInputCustody(event) });
+  return res.json({ threadId, clientUserMessageId, ...threadInputCustody(event), ...workerProfileMetadata() });
 });
 
 /** Fixed, content-free fields of a sub-agent input refusal. The parent thread

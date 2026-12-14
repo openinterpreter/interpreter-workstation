@@ -1,5 +1,5 @@
 import { match } from "ts-pattern";
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { nativeTerminalOwnerObserved } from '../../../server/utils/nativeTurnOwnership';
 import { HOST_ONLY_SHELL_EXCLUDES } from '../../../server/utils/hostOnlyEnvironment';
 import { nativeCommandSessionSnapshot, nativeTurnReceipt } from './native-turn-receipt';
@@ -3187,6 +3187,13 @@ export class CodexService {
 }
 
 let sharedClient: CodexAppServerClient | null = null;
+let runtimeInstanceId = randomUUID();
+
+/** Passive observation only. A replacement client can reuse sequence zero;
+ * compare the instance ID and initialized generation as one tuple. */
+export function runtimeOwnerMetadata() {
+  return { runtimeInstanceId, initializedOwnerGeneration: sharedClient?.connectedRuntimeGeneration() ?? null };
+}
 let sharedMcpClient: CodexAppServerClient | null = null;
 const persistentNotificationSubscribers = new Set<(notification: AppServerNotification) => void>();
 let sharedNotificationUnsubscribe: (() => void) | null = null;
@@ -3268,6 +3275,7 @@ export function shutdownCodexRuntime(): void {
   if (sharedClient) {
     sharedClient.shutdown();
     sharedClient = null;
+    runtimeInstanceId = randomUUID();
   }
   if (sharedMcpClient) {
     sharedMcpClient.shutdown();
