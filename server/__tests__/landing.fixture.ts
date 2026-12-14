@@ -20,9 +20,10 @@ Object.assign(StdioJsonRpcTransport.prototype, {
   onMessage(fn: typeof reply) { reply = fn; },
   onClose() {},
   async stop() {},
-  send(line: string) {
+  send(line: string, written?: () => void) {
     const { method, id } = JSON.parse(line);
     calls.push(method);
+    written?.();
     if (method !== 'initialize') return;
     queueMicrotask(() => reply(JSON.stringify({ id, result: {
       userAgent: 'test', codexHome: '/fixture', platformOs: 'linux', platformFamily: 'unix',

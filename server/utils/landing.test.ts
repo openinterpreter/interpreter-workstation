@@ -1,9 +1,11 @@
 import { expect, test } from 'bun:test';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { CodexAppServerClient, type JsonRpcTransport } from '../../src/lib/codex/app-server-client';
+import { CodexAppServerClient, StdioJsonRpcTransport, type JsonRpcTransport } from '../../src/lib/codex/app-server-client';
 import { parseCliOptions } from '../standaloneOptions';
 import { THREAD_INPUT_SOURCE, WakeSources, type WakeNative } from './wakeSources';
 import { runLanding } from './landing';
@@ -115,9 +117,10 @@ test('initialize-only owner validates response, retires late RPC and never logs 
       onMessage(fn) { deliver = fn; },
       onClose(fn) { close = fn; },
       stop() { stops++; },
-      send(line) {
+      send(line, written) {
         const { id, method } = JSON.parse(line);
         calls.push(method);
+        written?.();
         if (method !== 'initialize') return;
         const result = { userAgent: 'test', codexHome: '/fixture', platformOs: 'linux', platformFamily: 'unix' };
         if (mode === 'late') controller.abort();
@@ -146,6 +149,76 @@ test('initialize-only owner validates response, retires late RPC and never logs 
     }
   }
 });
+
+test('stdio loss before release refuses activation even when child close is withheld', async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'landing-pipe-'));
+  try {
+    for (const failure of ['write', 'stdin', 'stdout', 'exit', 'ok']) {
+      const calls: string[] = [];
+      const stdout = new PassThrough();
+      const broken = Object.assign(Error('fixture pipe'), { code: 'EPIPE' });
+      let written = false;
+      let stops = 0;
+      let activated = false;
+      const stdin = new Writable({
+        write(chunk, _encoding, done) {
+          const { id, method } = JSON.parse(chunk.toString());
+          calls.push(method);
+          if (method === 'initialize') {
+            const result = { userAgent: 'test', codexHome: '/fixture', platformOs: 'linux', platformFamily: 'unix' };
+            stdout.write(JSON.stringify({ id, result }) + '\n');
+            done();
+          } else setImmediate(() => {
+            written = true;
+            done(failure === 'write' ? broken : undefined);
+          });
+        },
+      });
+      const child = Object.assign(new EventEmitter(), {
+        stdin, stdout, stderr: new PassThrough(), kill() { stops++; return true; },
+      });
+      const transport = new StdioJsonRpcTransport((_cmd, _args, env) => {
+        expect(env.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED).toBe('1');
+        queueMicrotask(() => child.emit('spawn'));
+        return child as unknown as ChildProcessWithoutNullStreams;
+      }, home);
+      Object.assign(transport, {
+        resolveCodexHome: async () => home,
+        resolveInterpreterCliBinary: async () => path.join(home, 'inert'),
+        installBundledSkills: async () => {},
+      });
+      const owner = new CodexAppServerClient(transport);
+      const s = supervisor(line => {
+        expect(written).toBe(true);
+        if (failure === 'stdin') stdin.emit('error', broken);
+        if (failure === 'stdout') stdout.emit('end');
+        if (failure === 'exit') child.emit('exit', 1);
+        return line;
+      });
+      s.io.prepare = async signal => {
+        const activate = await owner.initializeForLanding(signal);
+        return () => { activate(); activated = true; };
+      };
+      s.io.observe = () => ({ ...tuple, initializedOwnerGeneration: owner.connectedRuntimeGeneration() ?? null });
+      try {
+        const outcome = runLanding(s.io, performance.now() + 3000);
+        if (failure === 'ok') {
+          await outcome;
+          expect(s.frames).toEqual(['READY', 'ACK']);
+          expect(activated).toBe(true);
+          owner.shutdown();
+        } else {
+          await expect(outcome).rejects.toThrow();
+          expect(s.frames).toEqual(failure === 'write' ? [] : ['READY']);
+          expect(activated).toBe(false);
+          expect(owner.connectedRuntimeGeneration()).toBeUndefined();
+        }
+        expect(stops).toBe(1);
+        expect(calls).toEqual(['initialize', 'initialized']);
+      } finally { child.emit('close', 0); }
+    }
+  } finally { await rm(home, { recursive: true, force: true }); }
+}, 20_000);
 
 test('interrupted isolated compaction keeps pending input and cold dedup for the next compatible owner', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'landing-'));
