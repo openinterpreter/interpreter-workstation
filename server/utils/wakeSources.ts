@@ -732,6 +732,13 @@ export class WakeSources {
         }
         this.receipts.set(key, value);
       }
+      // Never dispatch a hot event whose ID is already admitted in the
+      // committed prefix. A mixed restore is not a new delivery opportunity.
+      for (const event of this.state.events) {
+        if (this.receipts.has(eventKey(event.threadId, event.sourceId, event.eventId))) {
+          throw Error('Conflicting wake receipt');
+        }
+      }
     }
     // A native receipt is permanent for deduplication, but the original
     // message body is not needed once admitted. Migrate older state as well.
@@ -1037,6 +1044,11 @@ export class WakeSources {
 
   /** Nothing in memory differs from disk: no write is outstanding and the last one succeeded. */
   private durable(): boolean { return !this.unsaved && this.writesInFlight === 0; }
+
+  /** Passive reader capability, not a snapshot or an assertion about another build. */
+  receiptFormat(): 1 | null {
+    return this.started && !this.stopping && this.durable() ? 1 : null;
+  }
 
   /** A copy of an event for a caller, without a turn ID that is not yet on disk. */
   private copy(event: WakeEvent): WakeEvent {

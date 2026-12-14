@@ -54,6 +54,79 @@ async function settle(done: () => boolean, attempts = 300): Promise<void> {
 }
 
 describe('wake ledger replacement', () => {
+  test('a rollback reader uses the latest pair, including admissions after startup compaction', async () => {
+    const f = await fixture(async () => true);
+    const source = THREAD_INPUT_SOURCE;
+    const file = path.join(f.root, 'wake-sources.json');
+    const admit = async (wake: WakeSources, id: string) => {
+      await wake.ingest('t', source, id, id);
+      await wake.tick();
+      await wake.tick();
+      await settle(() => wake.storedInput('t', source, id, id)?.goalInputPending === false);
+      expect(wake.storedInput('t', source, id, id)).toMatchObject({ status: 'admitted', goalInputPending: false });
+    };
+    try {
+      const prior = await f.make(MANUAL);
+      expect(prior.receiptFormat()).toBe(1);
+      await admit(prior, 'before');
+      const closing = prior.stop();
+      expect(prior.receiptFormat()).toBeNull();
+      await closing;
+      setSystemTime(Date.now() + 8 * 86_400_000);
+      const target = await f.make(MANUAL);
+      expect(target.list('t').events).toEqual([]);
+      const index = await readFile(file + '.receipts');
+      await admit(target, 'after');
+      await target.ingest('t', source, 'queued', 'queued');
+      await target.stop();
+      // Switch readers, never the files. Restoring the prior snapshot here
+      // would forget both the later admission and the undelivered input.
+      const rollback = await f.make(MANUAL);
+      expect(rollback.receiptFormat()).toBe(1);
+      expect(rollback.find('t', source, 'queued')?.status).toBe('pending');
+      for (const id of ['before', 'after']) {
+        expect((await rollback.ingest('t', source, id, id)).status).toBe('admitted');
+        await expect(rollback.ingest('t', source, id, 'other')).rejects.toThrow(WakeContentConflictError);
+      }
+      await admit(rollback, 'queued');
+      await admit(rollback, 'rollback');
+      await rollback.stop();
+      const forward = await f.make(MANUAL);
+      for (const id of ['before', 'after', 'queued', 'rollback']) {
+        expect((await forward.ingest('t', source, id, id)).status).toBe('admitted');
+      }
+      await forward.tick();
+      expect(f.counts()).toEqual({ starts: 4, steers: 0 });
+      expect(await readFile(file + '.receipts')).toEqual(index);
+    } finally { setSystemTime(); await f.cleanup(); }
+  }, 20_000);
+
+  test('a hot delivery conflicting with a committed receipt cannot be replayed on rollback', async () => {
+    const f = await fixture(async () => true);
+    const file = path.join(f.root, 'wake-sources.json');
+    try {
+      const prior = await f.make(MANUAL);
+      await prior.ingest('t', THREAD_INPUT_SOURCE, 'id', 'once');
+      const pending = JSON.parse(await readFile(file, 'utf8')).events[0];
+      await prior.tick();
+      await prior.tick();
+      await settle(() => prior.storedInput('t', THREAD_INPUT_SOURCE, 'id', 'once')?.goalInputPending === false);
+      await prior.stop();
+      setSystemTime(Date.now() + 8 * 86_400_000);
+      const target = await f.make(MANUAL);
+      await target.stop();
+      const hot = JSON.parse(await readFile(file, 'utf8'));
+      const index = await readFile(file + '.receipts');
+      hot.events.push(pending);
+      const mixed = JSON.stringify(hot);
+      await writeFile(file, mixed);
+      await expect(f.make(MANUAL)).rejects.toThrow('Conflicting wake receipt');
+      expect(await readFile(file, 'utf8')).toBe(mixed);
+      expect(await readFile(file + '.receipts')).toEqual(index);
+      expect(f.counts().starts).toBe(1);
+    } finally { setSystemTime(); await f.cleanup(); }
+  }, 20_000);
+
   test('seven-day compaction preserves permanent receipts, in-flight work and restart fencing', async () => {
     const f = await fixture(async () => true);
     const file = path.join(f.root, 'wake-sources.json');
