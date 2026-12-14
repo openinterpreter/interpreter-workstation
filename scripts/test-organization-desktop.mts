@@ -119,11 +119,15 @@ try {
   const rules = await provision();
   stage = 'launch';
   const executablePath = packaged
-    ? ['Interpreter', 'interpreter'].map(name => resolve('dist/linux-unpacked', name)).find(p => existsSync(p))
+    ? process.env.ENTERPRISE_TEST_PACKAGED_BIN
     : createRequire(import.meta.url)('electron');
   assert(executablePath);
   if (packaged) {
+    assert.match(executablePath, /^\/var\/lib\/workstation-smoke\.[a-zA-Z0-9]{12}\/[Ii]nterpreter$/);
+    assert(process.getuid?.() !== 0 && process.getgid?.() !== 0);
+    assert.match(readFileSync('/proc/self/status', 'utf8'), /^NoNewPrivs:\s+1$/m);
     assert(existsSync(resolve('dist/linux-unpacked/resources/app.asar')));
+    assert(existsSync(resolve(executablePath, '../resources/app.asar')));
     assert(Object.values(networkInterfaces()).flat().every(address => address?.internal));
   }
   // Connect only to this process after its real renderer loads. No injected
@@ -176,7 +180,10 @@ try {
   const name = main.locator('input[name=name]');
   await name.fill('Rin');
   await name.press('Enter');
-  if (packaged) assert(main.url().includes('/app.asar/dist/index.html'));
+  if (packaged) {
+    const expected = resolve(executablePath, '../resources/app.asar/dist/index.html');
+    assert.equal(new URL(main.url()).pathname, expected);
+  }
   await main.getByRole('button', { name: /Team or organization/ }).click();
   const section = main.getByRole('region', { name: 'Organization' });
   const open = async (setup: boolean) => {

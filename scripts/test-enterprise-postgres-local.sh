@@ -170,6 +170,7 @@ if [[ "${1:-}" == --desktop || "${1:-}" == --packaged ]]; then
   mkdir -m 700 "$fixture/home" "$fixture/home/Documents"
   printf '%s' "$network_password" >"$fixture/network-password"
   env -i HOME="$fixture/home" PATH="$PATH" LANG=C.UTF-8 NODE_ENV=test NODE_EXTRA_CA_CERTS="$fixture/ca.pem" \
+    ENTERPRISE_TEST_PACKAGED_BIN="${ENTERPRISE_TEST_PACKAGED_BIN:-}" \
     ENTERPRISE_TEST_DB_PORT="$port" ENTERPRISE_TEST_DB_FIXTURE="$fixture" \
     xvfb-run -a node --import tsx scripts/test-organization-desktop.mts "$1"
   exit 0

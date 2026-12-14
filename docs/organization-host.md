@@ -85,10 +85,17 @@ admin denial, and checks sign-out across reload. The operator bootstrap, DNS
 answer and identity provider are synthetic. The production routes, cookie
 exchange, directory, login admission and Electron bridge are not mocked.
 
-The Linux package smoke job reuses its unpacked binary with `--packaged`
-inside a loopback-only network namespace. This mode requires the packaged
-preload and renderer from the ASAR and does not fall back to development
-Electron. Neither compiled nor unpacked tests
+The hosted Linux smoke job runs `--packaged` in a loopback-only network
+namespace as a non-root user with no new privileges. It takes a read-only
+snapshot of the unpacked build, checks Electron against the pinned executable
+digest and compares the ASAR with the build (not a signature check). Because
+the unpacked build has no deb install hook, the job adds the package's
+AppArmor user namespace rule for just that staged executable. A collision
+fails the job. Teardown removes only the rule it added and the temporary
+snapshot. The test requires the packaged preload and that snapshot's ASAR
+renderer; it cannot fall back to development Electron.
+
+Neither compiled nor unpacked tests
 establish acceptance for a real issuer, managed job execution, automatic
 provisioning, or installed desktop binaries. Before rollout verify the actual
 provider's redirect and embedded-window policies, domain, RLS, revocation,

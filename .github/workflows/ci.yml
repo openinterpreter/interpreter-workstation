@@ -360,14 +360,9 @@ jobs:
         timeout-minutes: 8
         env:
           GITHUB_TOKEN: ''
+          ORGANIZATION_RUNNER: ${{ runner.environment }}
         run: |
           test -f dist/linux-unpacked/resources/app.asar
           pnpm run organization:build
-          # Only configure loopback as root. Drop privileges and the runner
-          # environment before starting any fixture, database or application.
-          sudo -n /usr/bin/unshare --net /bin/sh -ec '
-            /usr/sbin/ip link set lo up
-            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
-              /usr/bin/env -i HOME="$3" PATH="$4" LANG=C.UTF-8 \
-              /bin/bash scripts/test-enterprise-postgres-local.sh --packaged
-          ' fixture "$(id -u)" "$(id -g)" "$HOME" "$PATH"
+          node --test scripts/ci/run-organization-package.test.mjs
+          node scripts/ci/run-organization-package.mjs
