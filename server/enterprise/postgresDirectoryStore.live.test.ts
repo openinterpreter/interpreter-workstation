@@ -1270,7 +1270,8 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
     // Only the disposable test cluster is stopped. The expected committed
     // state must survive PostgreSQL's crash-recovery path, not a local cache.
     const restarted = spawnSync('/usr/lib/postgresql/14/bin/pg_ctl',
-      ['-D', `${process.env.ENTERPRISE_TEST_DB_FIXTURE}/data`, '-m', 'immediate', '-w', 'restart'], { encoding: 'utf8' });
+      ['-D', `${process.env.ENTERPRISE_TEST_DB_FIXTURE}/data`, '-l', `${process.env.ENTERPRISE_TEST_DB_FIXTURE}/server.log`,
+        '-m', 'immediate', '-w', 'restart'], { stdio: 'ignore' });
     expect(restarted.status).toBe(0);
     const after = createEnterprisePostgresPool(config);
     try {

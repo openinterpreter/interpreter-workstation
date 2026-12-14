@@ -678,7 +678,9 @@ export class ServerDirectory implements EnterpriseDirectory {
   }
 
   async createWorkspace(actor: VerifiedIdentity, id: string, name: string): Promise<void> {
-    if (!key(id) || typeof name !== 'string' || name !== name.trim() || !name || name.length > 128) throw new EnterpriseAccessDenied();
+    if (id === '.' || id === '..' || !key(id) || typeof name !== 'string' || name !== name.trim() || !name || name.length > 128) {
+      throw new EnterpriseAccessDenied();
+    }
     const allowed = await this.changeForIdentity(actor, (data) => {
       const org = data.organizations[actor.organizationId];
       const member = org?.members[actor.subject];

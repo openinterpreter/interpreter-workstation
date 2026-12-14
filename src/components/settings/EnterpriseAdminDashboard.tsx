@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { enterpriseTargetPath } from '../../../shared/enterpriseTarget';
 import { EnterpriseDomainSetup } from './EnterpriseDomainSetup';
 import { EnterpriseWorkspaceAdmin } from './EnterpriseWorkspaceAdmin';
 
@@ -264,7 +265,7 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
     setError(null);
     setNotice(null);
     try {
-      const response = await fetch(`/api/enterprise/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(subject)}/${kind}`, {
+      const response = await fetch(`/api/enterprise/organizations/${encodeURIComponent(organizationId)}/members/${enterpriseTargetPath(subject)}/${kind}`, {
         method: 'POST', credentials: 'same-origin', cache: 'no-store',
         headers: { 'Content-Type': 'application/json', 'X-Interpreter-CSRF': '1',
           ...(kind === 'restore' ? { 'If-Match': `"${target.deactivationId}"` } : {}) }, body: '{}',

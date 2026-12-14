@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { OrganizationPortal } from './OrganizationPortal';
 import { OrganizationConnection } from './OrganizationConnection';
@@ -63,21 +63,84 @@ test('member sees only own grants, not admin endpoints, and loses access on fail
   expect(screen.queryByText('Design')).toBeNull();
 });
 
-test('admin sees workspace, domain, enrollment and audit controls only after verified directory reads', async () => {
-  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
-    if (path.endsWith('/session')) return session({ ...access, role: 'admin' });
+function adminRoutes(extra?: (path: string, init?: RequestInit) => Response, revoked = () => false) {
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/session')) return session(revoked() ? null : { ...access, role: 'admin' });
     if (path.endsWith('/overview')) return reply({ organization: { id: 'studio', name: access.name },
       users: { total: 1, active: 1, admins: 1 }, audit: { eventCount: 1 }, identity: { subject: 'rin', issuer: 'https://id.test' },
       controls: { policy: 'active' } });
     if (path.endsWith('/members')) return reply({ organizationId: 'studio', members: [] });
     if (path.endsWith('/workspaces')) return reply({ organizationId: 'studio', workspaces: [] });
+    if (extra) return extra(path, init);
     throw new Error('Unexpected request');
   }));
+}
+
+test('admin sees workspace, domain, enrollment and audit controls only after verified directory reads', async () => {
+  adminRoutes();
   render(<OrganizationPortal />);
   expect(await screen.findByText('Directory')).toBeVisible();
   expect(screen.getByText('Domain setup')).toBeVisible();
   expect(screen.getByText('Add a member')).toBeVisible();
   expect(screen.getByText('Audit events')).toBeVisible();
+});
+
+test.each(['pending', 'expired', 'revoked'])('DNS return after tab switch: %s', async state => {
+  const domain = 'northstar.test';
+  const value = 'interpreter-workstation-verification=' + 'a'.repeat(43);
+  const expiresAt = Date.now() + 120_000;
+  const requests: string[] = [];
+  let returned = false;
+  let verified = false;
+  adminRoutes((path, init) => {
+    requests.push(path.split('/domains/')[1]!);
+    if (path.endsWith('/challenge')) return reply({ name: '_interpreter-workstation.' + domain, value, expiresAt });
+    if (path.endsWith('/status?domain=' + domain)) return reply({ domain,
+      challengeExpiresAt: verified ? null : state === 'expired' ? Date.now() - 1 : expiresAt,
+      verifiedUntil: verified ? Date.now() + 60_000 : null });
+    if (path.endsWith('/verify') && init?.body === JSON.stringify({ domain })) {
+      verified = true;
+      return new Response(null, { status: 204 });
+    }
+    throw new Error('Unexpected domain request');
+  }, () => returned && state === 'revoked');
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+  const enter = () => fireEvent.change(screen.getByLabelText('Organization domain'), { target: { value: domain } });
+  const click = async (text: string) => act(async () => { fireEvent.click(screen.getByText(text)); });
+  try {
+    await act(async () => { render(<OrganizationPortal />); });
+    enter();
+    await click('Create DNS challenge');
+    expect(screen.getByText(value)).toBeInTheDocument();
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event('visibilitychange'));
+    expect(screen.queryByText('Directory')).toBeNull();
+    expect(screen.queryByText(value)).toBeNull();
+    returned = true;
+    hidden.mockReturnValue(false);
+    await act(async () => { fireEvent(document, new Event('visibilitychange')); });
+    expect(screen.queryByText(value)).toBeNull();
+    expect(screen.queryByText('Verify DNS record')).toBeNull();
+    if (state === 'revoked') {
+      expect(screen.getByText('Continue with SSO')).toBeInTheDocument();
+      expect(screen.queryByText('Domain setup')).toBeNull();
+      expect(requests).toEqual(['challenge']);
+      return;
+    }
+    enter();
+    await click('Refresh DNS status');
+    expect(screen.queryByText(value)).toBeNull();
+    const status = 'status?domain=' + domain;
+    if (state === 'expired') {
+      expect(screen.getByText(/DNS challenge expired/)).toBeInTheDocument();
+      expect(screen.queryByText('Verify DNS record')).toBeNull();
+      expect(requests).toEqual(['challenge', status]);
+      return;
+    }
+    await click('Verify DNS record');
+    expect(screen.getByText(/DNS proof observed/)).toBeInTheDocument();
+    expect(requests).toEqual(['challenge', status, 'verify', status]);
+  } finally { hidden.mockRestore(); }
 });
 
 test.each(['owner', 'expired'])('invalid session %s fails closed', async value => {
