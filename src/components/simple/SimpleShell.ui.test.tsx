@@ -120,6 +120,7 @@ vi.mock("../../api", () => ({
   setDefaultProfile: async () => ({ success: true }),
 }));
 vi.mock("../../remote/workstationConnection", () => ({
+  isRemoteWorkstationHost: () => false,
   isWorkstationReadOnly: () => false,
 }));
 vi.mock("@/ipc", () => ({

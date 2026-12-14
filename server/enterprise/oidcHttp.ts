@@ -1,4 +1,5 @@
 import { Router, json, type Request, type Response } from 'express';
+import { enterpriseTargetId } from '../../shared/enterpriseTarget';
 import { isIPv4, isIPv6 } from 'node:net';
 import type { TLSSocket } from 'node:tls';
 import type { OidcConfiguration, OidcIntegration } from './oidc';
@@ -21,7 +22,7 @@ type HttpOptions = Readonly<{
     operation: 'login' | 'domain-recovery' | 'callback'): Promise<boolean> }>;
 }>;
 
-function exactOrigin(req: Request, origin: URL, loopback: boolean): boolean {
+export function exactOrigin(req: Request, origin: URL, loopback: boolean): boolean {
   // Do not trust X-Forwarded-* or a request body for the identity origin.
   // Absolute-form HTTP targets can carry an authority distinct from Host;
   // reject them before any binding, directory read or mutation. Inspect the
@@ -65,7 +66,7 @@ export function loginClientNetwork(address: string | undefined): string | null {
   return `${numbers.slice(0, 4).map((group) => group.toString(16)).join(':')}::/64`;
 }
 
-function cookie(req: Request, name: string): string | null {
+export function cookie(req: Request, name: string): string | null {
   const matches = (req.headers.cookie ?? '').split(';').map((part) => part.trim()).filter((part) => part.startsWith(`${name}=`));
   if (matches.length !== 1) return null;
   const value = matches[0]!.slice(name.length + 1);
@@ -340,29 +341,34 @@ export function createEnterpriseAdminMutationRouter(options: Readonly<{
         await options.directory.recordTenantDenial(identity, req.params.organizationId, action);
         return void res.status(403).end();
       }
-      if (action === 'deactivate') await options.directory.deactivateMember(identity, req.params.subject);
+      if (action === 'revoke-all-sessions') {
+        await options.directory.revokeOrganizationSessions(identity);
+        res.clearCookie(sessionName, { httpOnly: true, secure: !loopback, sameSite: 'lax', path: '/' });
+        return void res.status(204).end();
+      }
+      const subject = enterpriseTargetId(req.params.subject, req.params.opaque);
+      if (!subject) return void res.status(403).end();
+      if (action === 'deactivate') await options.directory.deactivateMember(identity, subject);
       else if (action === 'restore') {
         const match = /^"([0-9a-f]{32})"$/.exec(req.get('if-match') ?? '');
         if (!match) return void res.status(403).end();
-        await options.directory.restoreMember(identity, req.params.subject, match[1]);
-      } else if (action === 'demote') await options.directory.demoteAdministrator(identity, req.params.subject);
-      else if (action === 'revoke-sessions') await options.directory.revokeMemberSessions(identity, req.params.subject);
-      else {
-        await options.directory.revokeOrganizationSessions(identity);
-        res.clearCookie(sessionName, { httpOnly: true, secure: !loopback, sameSite: 'lax', path: '/' });
-      }
+        await options.directory.restoreMember(identity, subject, match[1]);
+      } else if (action === 'demote') await options.directory.demoteAdministrator(identity, subject);
+      else await options.directory.revokeMemberSessions(identity, subject);
       return void res.status(204).end();
     } catch (error) {
       return void res.status(error instanceof EnterpriseAccessDenied ? 403 : 503).end();
     }
   }
-  router.post('/organizations/:organizationId/members/:subject/deactivate', json({ limit: '2kb', strict: true }),
+  const memberPaths = (action: string) => [`/organizations/:organizationId/members/:subject/${action}`,
+    `/organizations/:organizationId/members/opaque/:opaque/${action}`];
+  router.post(memberPaths('deactivate'), json({ limit: '2kb', strict: true }),
     (req, res) => void mutate(req, res, 'deactivate'));
-  router.post('/organizations/:organizationId/members/:subject/restore', json({ limit: '2kb', strict: true }),
+  router.post(memberPaths('restore'), json({ limit: '2kb', strict: true }),
     (req, res) => void mutate(req, res, 'restore'));
-  router.post('/organizations/:organizationId/members/:subject/demote', json({ limit: '2kb', strict: true }),
+  router.post(memberPaths('demote'), json({ limit: '2kb', strict: true }),
     (req, res) => void mutate(req, res, 'demote'));
-  router.post('/organizations/:organizationId/members/:subject/revoke-sessions', json({ limit: '2kb', strict: true }),
+  router.post(memberPaths('revoke-sessions'), json({ limit: '2kb', strict: true }),
     (req, res) => void mutate(req, res, 'revoke-sessions'));
   router.post('/organizations/:organizationId/sessions/revoke-all', json({ limit: '2kb', strict: true }),
     (req, res) => void mutate(req, res, 'revoke-all-sessions'));
@@ -491,11 +497,15 @@ export function createEnterpriseWorkspaceRouter(options: Readonly<{
       }
       if (action === 'read') return void res.json({ organizationId: identity.organizationId,
         workspaces: await options.directory.listWorkspaces(identity) });
-      if (action === 'read-grants') return void res.json({ organizationId: identity.organizationId,
-        workspaceId: req.params.workspaceId, grants: await options.directory.listWorkspaceGrants(identity, req.params.workspaceId) });
       if (action === 'create') await options.directory.createWorkspace(identity, req.body.id, req.body.name);
-      else if (action === 'deactivate') await options.directory.deactivateWorkspace(identity, req.params.workspaceId);
-      else await options.directory.setRuntimeGrant(identity, req.params.workspaceId, req.body.subject, req.body.action, req.body.granted);
+      else {
+        const workspaceId = enterpriseTargetId(req.params.workspaceId, req.params.opaque);
+        if (!workspaceId) return void res.status(403).end();
+        if (action === 'read-grants') return void res.json({ organizationId: identity.organizationId,
+          workspaceId, grants: await options.directory.listWorkspaceGrants(identity, workspaceId) });
+        if (action === 'deactivate') await options.directory.deactivateWorkspace(identity, workspaceId);
+        else await options.directory.setRuntimeGrant(identity, workspaceId, req.body.subject, req.body.action, req.body.granted);
+      }
       return void res.status(204).end();
     } catch (error) {
       return void res.status(error instanceof EnterpriseAccessDenied ? 403 : 503).end();
@@ -503,10 +513,12 @@ export function createEnterpriseWorkspaceRouter(options: Readonly<{
   }
   router.get('/organizations/:organizationId/workspaces', (req, res) => void act(req, res, 'read'));
   router.post('/organizations/:organizationId/workspaces', json({ limit: '1kb', strict: true }), (req, res) => void act(req, res, 'create'));
-  router.post('/organizations/:organizationId/workspaces/:workspaceId/deactivate', json({ limit: '1kb', strict: true }),
+  const workspacePaths = (action: string) => [`/organizations/:organizationId/workspaces/:workspaceId/${action}`,
+    `/organizations/:organizationId/workspaces/opaque/:opaque/${action}`];
+  router.post(workspacePaths('deactivate'), json({ limit: '1kb', strict: true }),
     (req, res) => void act(req, res, 'deactivate'));
-  router.get('/organizations/:organizationId/workspaces/:workspaceId/grants', (req, res) => void act(req, res, 'read-grants'));
-  router.post('/organizations/:organizationId/workspaces/:workspaceId/grants', json({ limit: '1kb', strict: true }),
+  router.get(workspacePaths('grants'), (req, res) => void act(req, res, 'read-grants'));
+  router.post(workspacePaths('grants'), json({ limit: '1kb', strict: true }),
     (req, res) => void act(req, res, 'change-grant'));
   return router;
 }

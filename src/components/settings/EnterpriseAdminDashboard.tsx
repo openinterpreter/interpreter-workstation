@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { enterpriseTargetPath } from '../../../shared/enterpriseTarget';
 import { EnterpriseDomainSetup } from './EnterpriseDomainSetup';
 import { EnterpriseWorkspaceAdmin } from './EnterpriseWorkspaceAdmin';
 
@@ -37,7 +38,7 @@ function validAuditPage(value: unknown, organizationId: string, after: number, l
 
 /** A missing or dishonest Content-Length must not let an audit response
  * allocate an unbounded renderer body before tenant validation. */
-async function boundedAuditText(response: Response, maxBytes: number): Promise<string> {
+export async function boundedAuditText(response: Response, maxBytes: number): Promise<string> {
   if (!response.ok || Number(response.headers.get('content-length') ?? 0) > maxBytes) {
     // Cancel promptly, but a hostile stream must not keep denial pending forever.
     void response.body?.cancel().catch(() => {});
@@ -71,7 +72,7 @@ export function EnterpriseAdminDashboard({ organizationId, domainSetupEnabled = 
     domainSetupEnabled={domainSetupEnabled} workspaceAdministrationEnabled={workspaceAdministrationEnabled} pagedAuditEnabled={pagedAuditEnabled} />;
 }
 
-/** Same-origin browser admin UI; the HttpOnly session is never a prop. Unmounted. */
+/** Same-origin browser admin UI; the HttpOnly session is never a prop. */
 function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, workspaceAdministrationEnabled, pagedAuditEnabled }:
   { organizationId: string; domainSetupEnabled: boolean; workspaceAdministrationEnabled: boolean; pagedAuditEnabled: boolean }) {
   const [view, setView] = useState<{ overview: Overview; members: Member[] } | null>(null);
@@ -264,7 +265,7 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
     setError(null);
     setNotice(null);
     try {
-      const response = await fetch(`/api/enterprise/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(subject)}/${kind}`, {
+      const response = await fetch(`/api/enterprise/organizations/${encodeURIComponent(organizationId)}/members/${enterpriseTargetPath(subject)}/${kind}`, {
         method: 'POST', credentials: 'same-origin', cache: 'no-store',
         headers: { 'Content-Type': 'application/json', 'X-Interpreter-CSRF': '1',
           ...(kind === 'restore' ? { 'If-Match': `"${target.deactivationId}"` } : {}) }, body: '{}',
@@ -336,7 +337,7 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Organization</p>
           <h2 className="mt-1 text-xl font-semibold text-foreground">{view?.overview.organization.name ?? 'Administration'}</h2>
-          <p className="mt-1 text-sm text-muted-foreground">Identity, access, governed plugins and audit at a glance</p>
+          <p className="mt-1 text-sm text-muted-foreground">{view ? 'Administrator · ' + view.overview.identity.issuer : 'Identity, access and audit'}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-full border border-border bg-muted/30 px-3 py-1 text-xs text-muted-foreground">{view ? 'Session verified' : 'Verified organization session required'}</span>
@@ -364,6 +365,34 @@ function EnterpriseAdminDashboardTenant({ organizationId, domainSetupEnabled, wo
               <p className="mt-2 text-sm font-medium text-foreground">{value}</p>
             </div>)}
           </div>
+          {workspaceAdministrationEnabled && <details className="rounded-xl border border-border p-4">
+            <summary className="text-sm font-semibold">Add a member</summary>
+            <p className="mt-2 text-xs text-muted-foreground">Use the exact subject identifier from your identity provider, not an email alias. New members have no workspace grants. Pending sign-ins must restart.</p>
+            <form className="mt-4 flex flex-wrap items-end gap-3 text-sm" onSubmit={async event => {
+              event.preventDefault();
+              if (busy || exporting) return;
+              const fields = new FormData(event.currentTarget);
+              setBusy(true);
+              setNotice(null);
+              try {
+                const response = await fetch('/api/enterprise/organizations/' + encodeURIComponent(organizationId) + '/enroll', {
+                  method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+                  headers: { 'Content-Type': 'application/json', 'X-Interpreter-CSRF': '1' },
+                  body: JSON.stringify({ subject: fields.get('subject'), displayName: fields.get('displayName') }),
+                });
+                if (response.status !== 204) throw new Error();
+                setNotice('Member added. Assign access in Workspaces.');
+                setRevision(value => value + 1);
+              } catch {
+                setView(null); setActivity(null);
+                setError('Enrollment not confirmed. Check membership and sign in again.');
+              } finally { setBusy(false); }
+            }}>
+              <label>Display name<input name="displayName" required maxLength={128} className="mt-1 block rounded-lg border border-border bg-background p-2" /></label>
+              <label>OIDC subject<input name="subject" required autoComplete="off" className="mt-1 block rounded-lg border border-border bg-background p-2" /></label>
+              <button disabled={busy || exporting} className="rounded-lg bg-foreground px-4 py-2 text-background">Add member</button>
+            </form>
+          </details>}
           {domainSetupEnabled && <EnterpriseDomainSetup organizationId={organizationId} />}
           {workspaceAdministrationEnabled && <EnterpriseWorkspaceAdmin organizationId={organizationId} members={view.members}
             onConfirmed={(message) => { setNotice(message ?? 'Workspace registry updated. Organization activity refreshed.'); setRevision((value) => value + 1); }}
