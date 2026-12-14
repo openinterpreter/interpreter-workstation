@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import http from 'node:http';
 import net from 'node:net';
+import { createPrimaryPreviewLease, observePrimarySelection, selectedPreviewLease } from './primaryPreviewLease';
+import type { AppConfig } from '../configStore';
 import {
-  createSimplePreviewTicket,
+  createPrimaryPreviewTicket,
   withSimplePreviewTicket,
   parseSimplePreviewProxyPort,
   parseSimplePreviewPublicOrigin,
@@ -68,8 +70,12 @@ describe('Simple preview proxy', () => {
   test('restricted preview rechecks project and subject before forwarding static reads only', async () => {
     const primaryScope = 'a'.repeat(24);
     let scope = primaryScope, active = true, reads = 0;
+    const lease = createPrimaryPreviewLease();
     const port = await listen(http.createServer((_req, res) => {
       reads++;
+      if (_req.headers['x-interpreter-preview-challenge'] === lease.challenge) {
+        res.setHeader('x-interpreter-preview-proof', lease.proof);
+      }
       res.setHeader('Content-Type', 'text/html');
       res.setHeader('X-Interpreter-Primary-Preview-Exchange', 'untrusted');
       res.end('canvas');
@@ -78,14 +84,16 @@ describe('Simple preview proxy', () => {
     const signingKey = 'synthetic-test-key';
     const proxy = await startSimplePreviewProxy({
       port: 0, publicOrigin, frameAncestorOrigin: 'https://phone.example.invalid',
-      upstream: () => ({ port, cookieScope: scope }),
+      upstream: () => ({ port, cookieScope: scope, lease }),
       access: {
+        onRevoke: () => () => {},
         signingKey, isSubjectActive: subject => active && subject === 'phone',
         allowProject: async (subject, project) => subject === 'phone' && project === primaryScope,
       },
     });
     closers.push(() => proxy.close());
-    const path = new URL(withSimplePreviewTicket(publicOrigin, createSimplePreviewTicket('phone', signingKey))).search;
+    const ticket = () => createPrimaryPreviewTicket('phone', signingKey, { port, cookieScope: primaryScope, lease });
+    const path = new URL(withSimplePreviewTicket(publicOrigin, ticket())).search;
     const exchange = await send(proxy.port, { path: '/' + path });
     expect(exchange.status).toBe(302);
     expect(exchange.headers.location).toBe('/');
@@ -104,6 +112,7 @@ describe('Simple preview proxy', () => {
     expect(bridge.body).not.toContain('fetch(');
     const ok = await send(proxy.port, { headers });
     expect(ok.body).toBe('canvas');
+    expect(ok.headers['x-interpreter-preview-proof']).toBeUndefined();
     expect(ok.headers['cache-control']).toBe('no-store');
     expect(ok.headers['x-interpreter-primary-preview-exchange']).toBe(path.split('.')[3]);
     expect((await send(proxy.port, { headers })).status).toBe(401);
@@ -120,7 +129,7 @@ describe('Simple preview proxy', () => {
     expect((await send(proxy.port, { headers, method: 'POST' })).status).not.toBe(200);
     expect((await send(proxy.port, { headers: { cookie, 'sec-fetch-dest': 'document' } })).status).not.toBe(200);
     scope = 'b'.repeat(24);
-    const fresh = () => '/' + new URL(withSimplePreviewTicket(publicOrigin, createSimplePreviewTicket('phone', signingKey))).search;
+    const fresh = () => '/' + new URL(withSimplePreviewTicket(publicOrigin, ticket())).search;
     expect((await send(proxy.port, { path: fresh(), headers })).status).toBe(401);
     expect((await send(proxy.port, { path: '/__interpreter/bridge.js', headers })).status).toBe(401);
     expect((await send(proxy.port, { headers })).status).not.toBe(200);
@@ -135,8 +144,10 @@ describe('Simple preview proxy', () => {
   test('restricted clean navigation cannot outlive its exchange, revocation or project', async () => {
     let now = Date.now(), active = true, scope = 'a'.repeat(24);
     let duringRead = () => {};
+    const lease = createPrimaryPreviewLease();
     const port = await listen(http.createServer((_req, res) => {
       duringRead();
+      res.setHeader('x-interpreter-preview-proof', lease.proof);
       res.setHeader('Content-Type', 'text/html');
       res.end('canvas');
     }));
@@ -144,8 +155,9 @@ describe('Simple preview proxy', () => {
     const signingKey = 'synthetic-exchange';
     const proxy = await startSimplePreviewProxy({
       port: 0, publicOrigin, frameAncestorOrigin: 'https://phone.example.invalid',
-      upstream: () => ({ port, cookieScope: scope }),
+      upstream: () => ({ port, cookieScope: scope, lease }),
       access: {
+        onRevoke: () => () => {},
         signingKey, now: () => now, isSubjectActive: () => active,
         allowProject: async (_subject, project) => project === 'a'.repeat(24),
       },
@@ -153,7 +165,7 @@ describe('Simple preview proxy', () => {
     closers.push(() => proxy.close());
     for (const invalidate of [() => { now += 30_000; }, () => { active = false; }, () => { scope = 'b'.repeat(24); }]) {
       active = true;
-      const ticket = createSimplePreviewTicket('phone', signingKey, now);
+      const ticket = createPrimaryPreviewTicket('phone', signingKey, { port, cookieScope: scope, lease }, now);
       const path = '/' + new URL(withSimplePreviewTicket(publicOrigin, ticket)).search;
       const exchange = await send(proxy.port, { path });
       expect(exchange.status).toBe(302);
@@ -163,6 +175,93 @@ describe('Simple preview proxy', () => {
       expect(response.status).toBe(401);
       expect(response.headers['x-interpreter-primary-preview-exchange']).toBeUndefined();
       expect(response.body).toBe('');
+    }
+  });
+
+  test('selection retirement is synchronous, including away and back on a warm runner', () => {
+    const config = { simpleWorkspacePath: '/a', simplePrimaryThreads: { '/a': 't' },
+      primaryProjects: { '["/a","t"]': '/p' } } as unknown as AppConfig;
+    const runner = createPrimaryPreviewLease();
+    const first = selectedPreviewLease(runner, config, '/p')!;
+    expect(selectedPreviewLease(runner, { ...config }, '/p')).toBe(first);
+    observePrimarySelection({ ...config, simpleWorkspacePath: '/b' });
+    expect(first.signal.aborted).toBe(true);
+    const second = selectedPreviewLease(runner, config, '/p')!;
+    expect(second).not.toBe(first);
+    runner.retire();
+    expect(second.signal.aborted).toBe(true);
+    expect(selectedPreviewLease(runner, config, '/p')).toBeNull();
+  });
+
+  test('tickets, assets and bridge cannot move across launches; challenge echo is not proof', async () => {
+    const lease = createPrimaryPreviewLease();
+    const port = await listen(http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('x-interpreter-preview-proof', req.headers['x-interpreter-preview-challenge']!);
+      res.end('unconfirmed');
+    }));
+    const target = { port, cookieScope: 'project1', lease };
+    const publicOrigin = 'https://preview.example.invalid';
+    const signingKey = 'synthetic';
+    const proxy = await startSimplePreviewProxy({
+      port: 0, publicOrigin, frameAncestorOrigin: 'https://phone.example.invalid', upstream: () => target,
+      access: { signingKey, onRevoke: () => () => {}, isSubjectActive: () => true, allowProject: async () => true },
+    });
+    closers.push(() => proxy.close());
+    const issue = () => '/' + new URL(withSimplePreviewTicket(publicOrigin,
+      createPrimaryPreviewTicket('phone', signingKey, target))).search;
+    const pending = issue();
+    const exchange = await send(proxy.port, { path: issue() });
+    const headers = { cookie: exchange.headers['set-cookie']![0].split(';')[0] };
+    const refused = await send(proxy.port, { headers });
+    expect(refused.status).toBe(401);
+    expect(refused.body).toBe('');
+    expect(refused.headers['x-interpreter-primary-preview-exchange']).toBeUndefined();
+    target.lease = createPrimaryPreviewLease();
+    expect((await send(proxy.port, { path: pending })).status).toBe(401);
+    for (const path of ['/assets/a', '/__interpreter/bridge.js']) {
+      expect((await send(proxy.port, { path, headers })).status).toBe(401);
+    }
+  });
+
+  test('final subject and project waits cannot outlive the selected target', async () => {
+    const lease = createPrimaryPreviewLease();
+    let returning = false;
+    const port = await listen(http.createServer((_, res) => {
+      returning = true;
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('x-interpreter-preview-proof', lease.proof);
+      res.end('withhold');
+    }));
+    const target = { port, cookieScope: 'project1', lease };
+    let drift = '';
+    const publicOrigin = 'https://preview.example.invalid';
+    const signingKey = 'synthetic';
+    const proxy = await startSimplePreviewProxy({
+      port: 0, publicOrigin, upstream: () => target,
+      access: { signingKey, onRevoke: () => () => {},
+        isSubjectActive: async () => {
+          if (returning && drift === 'subject') target.port++;
+          return true;
+        },
+        allowProject: async () => {
+          if (returning && drift === 'project') target.cookieScope = 'project2';
+          return true;
+        },
+      },
+    });
+    closers.push(() => proxy.close());
+    for (drift of ['subject', 'project']) {
+      returning = false;
+      target.port = port;
+      const ticket = createPrimaryPreviewTicket('phone', signingKey, target);
+      const exchange = await send(proxy.port, { path: '/' + new URL(withSimplePreviewTicket(publicOrigin, ticket)).search });
+      const headers = { cookie: exchange.headers['set-cookie']![0].split(';')[0] };
+      const result = await send(proxy.port, { headers });
+      expect(returning).toBe(true);
+      expect(result.status).toBe(401);
+      expect(result.headers['x-interpreter-primary-preview-exchange']).toBeUndefined();
+      expect(result.body).toBe('');
     }
   });
 

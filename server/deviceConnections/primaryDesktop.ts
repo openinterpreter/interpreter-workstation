@@ -8,7 +8,7 @@ import { getWorkstationHostPolicy } from '../workstationConnection';
 import { sanitizePublicThreadText } from '../utils/publicThreadSnapshot';
 import { getPrimaryPreviewTarget, simplePreviewCookieScope } from '../handlers/simpleProjectRuntime';
 import { readSimpleAppState, writeSimpleAppState, updateSimpleAppState } from '../handlers/simpleApp';
-import { createSimplePreviewTicket, startSimplePreviewProxy, withSimplePreviewTicket } from '../utils/simplePreviewProxy';
+import { createPrimaryPreviewTicket, startSimplePreviewProxy, withSimplePreviewTicket } from '../utils/simplePreviewProxy';
 import { extractNotificationThreadId, getCodexService, subscribeCodexNotifications } from '../../src/lib/codex/service';
 import type { PhoneCommand, PhoneStatus } from '../../shared/types/primaryPhone';
 import { DeviceRegistry, type DevicePersistence } from './deviceRegistry';
@@ -125,6 +125,7 @@ export async function startPrimaryDesktop(env = process.env) {
     port: previewPort, upstream: getPrimaryPreviewTarget, publicOrigin: preview, frameAncestorOrigin: origin,
     access: {
       signingKey,
+      onRevoke: listener => registry.onRevoke(listener),
       isSubjectActive: async id => !!await authorized(id),
       allowProject: async (id, scope) => {
         const target = await authorized(id);
@@ -146,7 +147,7 @@ export async function startPrimaryDesktop(env = process.env) {
     source.preview = { origin: preview, async ticket(target, id) {
       const upstream = await getPrimaryPreviewTarget();
       if (upstream?.cookieScope !== simplePreviewCookieScope(target.project)) return null;
-      return withSimplePreviewTicket(preview + '/', createSimplePreviewTicket(id, signingKey));
+      return withSimplePreviewTicket(preview + '/', createPrimaryPreviewTicket(id, signingKey, upstream));
     } };
   }
   try {

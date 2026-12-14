@@ -1,4 +1,5 @@
 import { unwatchFile, watchFile } from "node:fs";
+import { observePrimarySelection } from './utils/primaryPreviewLease';
 import { access, copyFile, mkdir, readFile, rename, unlink } from "node:fs/promises";
 import { basename, dirname, extname, join as pathJoin, resolve } from "node:path";
 import Conf from 'conf';
@@ -331,6 +332,8 @@ function startConfigFileWatcher(): void {
   watchedConfigFilePath = getConfigFilePath();
   watchFile(watchedConfigFilePath, { persistent: false, interval: 1000 }, () => {
     migrationDone = false;
+    try { observePrimarySelection(overrideConfig ?? store?.store ?? null); }
+    catch { observePrimarySelection(null); }
   });
 }
 
@@ -356,6 +359,7 @@ function getStore(): Conf<AppConfig> {
 }
 
 function resetConfigStore(): void {
+  observePrimarySelection(null);
   stopConfigFileWatcher();
   store = null;
   migrationDone = false;
@@ -1067,6 +1071,7 @@ export async function loadConfigWithModelState(): Promise<AppConfig> {
 
 export async function saveConfig(config: AppConfig): Promise<void> {
   const cleanedConfig = stripLegacyRootFilePermissionFields(config);
+  observePrimarySelection(cleanedConfig);
 
   if (overrideConfig) {
     overrideConfig = cleanedConfig;
@@ -1168,6 +1173,7 @@ export function getWatchedConfigFilePathForTests(): string | null {
 }
 
 export function setConfigOverride(config: AppConfig | null): void {
+  observePrimarySelection(config);
   overrideConfig = config;
   migrationDone = false;
   migrationPromise = null;

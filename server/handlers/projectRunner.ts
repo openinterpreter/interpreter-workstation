@@ -9,6 +9,7 @@ import { resolvePathWithWorkspace } from '../utils/permissions';
 import { detectRunnableProject } from '../utils/runnableProjects';
 import { getCurrentWorkspace } from '../utils/workspace';
 import { getBundledPnpmCommand } from '../utils/bundledPackageManager';
+import { createPrimaryPreviewLease, type PrimaryPreviewLease } from '../utils/primaryPreviewLease';
 import type {
   ProjectRunnerState,
   RunnableProjectRunScript,
@@ -21,6 +22,7 @@ const PROJECT_KILL_TIMEOUT_MS = 2000;
 const PROJECT_PORT_CANDIDATES = Array.from({ length: 200 }, (_value, index) => 43800 + index);
 
 interface ProjectRuntime {
+  preview?: PrimaryPreviewLease;
   child: ChildProcess;
   projectPath: string;
   runScript: RunnableProjectRunScript;
@@ -120,6 +122,7 @@ function finalizeRuntime(runtime: ProjectRuntime, state: ProjectRunnerState): vo
   }
 
   runtime.finalized = true;
+  runtime.preview?.retire();
   if (runtimes.get(runtime.projectPath) === runtime) {
     runtimes.delete(runtime.projectPath);
   }
@@ -227,6 +230,7 @@ async function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise
 }
 
 async function terminateRuntime(runtime: ProjectRuntime): Promise<boolean> {
+  runtime.preview?.retire();
   if (runtime.finalized || runtime.child.exitCode !== null || runtime.child.signalCode !== null) {
     return true;
   }
@@ -393,6 +397,7 @@ async function startProjectAtResolvedPath(
   const url = `http://127.0.0.1:${port}`;
   const pnpmSpawn = getPnpmSpawnOptions(runnableProject.runScript);
   const broadcastScope = getBroadcastScope();
+  const preview = envOverrides.INTERPRETER_WORKSTATION_ORIGIN ? createPrimaryPreviewLease() : undefined;
 
   const child = spawn(pnpmSpawn.command, pnpmSpawn.args, {
     cwd: runnableProject.projectPath,
@@ -402,6 +407,10 @@ async function startProjectAtResolvedPath(
       HOST: '127.0.0.1',
       BROWSER: 'none',
       ...envOverrides,
+      ...(preview && {
+        INTERPRETER_PREVIEW_CHALLENGE: preview.challenge,
+        INTERPRETER_PREVIEW_PROOF: preview.proof,
+      }),
     },
     stdio: 'pipe',
     detached: process.platform !== 'win32',
@@ -410,6 +419,7 @@ async function startProjectAtResolvedPath(
   console.log(`[projectRunner] start new port=${port}`);
 
   const runtime: ProjectRuntime = {
+    preview,
     child,
     projectPath: runnableProject.projectPath,
     runScript: runnableProject.runScript,
@@ -430,6 +440,7 @@ async function startProjectAtResolvedPath(
   child.on('error', (error: NodeJS.ErrnoException) => {
     const message = formatSpawnError(error);
     runtime.spawnError = message;
+    runtime.preview?.retire();
     pushRuntimeLog(runtime, message);
   });
   child.on('exit', () => {
@@ -446,6 +457,7 @@ async function startProjectAtResolvedPath(
     finalizeRuntime(runtime, nextState);
   });
 
+  runtimes.get(runtime.projectPath)?.preview?.retire();
   runtimes.set(runtime.projectPath, runtime);
   emitProjectRunnerChanged(toProjectRunnerState(runtime), broadcastScope);
 
@@ -542,6 +554,13 @@ async function stopProjectAtResolvedPath(
  * simpleProjects.ts. Public IPC callers still pass through workspace checks.
  */
 export const trustedProjectRunner = {
+  previewLease(projectPath: string, port: number) {
+    const runtime = runtimes.get(normalizeProjectKey(projectPath));
+    if (!runtime || runtime.port !== port || runtime.status !== 'running' ||
+        runtime.child.exitCode !== null || runtime.child.signalCode !== null ||
+        !runtime.preview || runtime.preview.signal.aborted) return null;
+    return runtime.preview;
+  },
   status: (projectPath: string) => getProjectStatusAtResolvedPath(normalizeProjectKey(projectPath)),
   start: (projectPath: string, env?: NodeJS.ProcessEnv, startupTimeoutMs?: number) =>
     startProjectAtResolvedPath(normalizeProjectKey(projectPath), env, startupTimeoutMs),

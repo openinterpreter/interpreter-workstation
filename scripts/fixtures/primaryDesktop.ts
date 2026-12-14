@@ -14,7 +14,8 @@ import { getSimplePrimaryThread, openConversation } from '../../server/handlers/
 import { seedSimpleApp, readSimpleAppState, writeSimpleAppState, updateSimpleAppState } from '../../server/handlers/simpleApp';
 import { simplePreviewCookieScope } from '../../server/handlers/simpleProjectRuntime';
 import { SIMPLE_INTERFACE_RUNTIME_MODULE } from '../../server/simpleInterfaceRuntime';
-import { createSimplePreviewTicket, startSimplePreviewProxy, withSimplePreviewTicket } from '../../server/utils/simplePreviewProxy';
+import { createPrimaryPreviewTicket, startSimplePreviewProxy, withSimplePreviewTicket } from '../../server/utils/simplePreviewProxy';
+import { createPrimaryPreviewLease, type PrimaryPreviewLease } from '../../server/utils/primaryPreviewLease';
 import { readQr } from './primaryQr';
 import { PrimarySequence } from './primarySession';
 
@@ -66,7 +67,7 @@ async function ingress(origin: URL, tls: TLS, upstream: number, cleanup: Cleanup
 
 // The UI never receives a session token or invitation. It calls only the
 // same state-only bridge as a generated interface. Synced is read, never set.
-async function runner(pair: Pair, cleanup: Cleanup) {
+async function runner(pair: Pair, cleanup: Cleanup, lease: PrimaryPreviewLease) {
   const result = await build({
     stdin: { resolveDir: process.cwd(), loader: 'jsx', contents: SIMPLE_INTERFACE_RUNTIME_MODULE + `
       import { createRoot } from 'react-dom/client';
@@ -107,6 +108,9 @@ async function runner(pair: Pair, cleanup: Cleanup) {
     define: { 'process.env.NODE_ENV': '"production"' },
   });
   return listen(http.createServer((req, res) => {
+    if (req.headers['x-interpreter-preview-challenge'] === lease.challenge) {
+      res.setHeader('x-interpreter-preview-proof', lease.proof);
+    }
     if (req.url === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(
         '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">' +
@@ -166,18 +170,20 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
   const gateway = new PrimaryGateway(shell.origin, registry, source);
   const signingKey = randomBytes(32).toString('hex');
   const authorize = async (id: string) => gateway.authorize(await registry.get(id)).catch(() => null);
-  const target = { port: await runner(pair, cleanup), cookieScope: simplePreviewCookieScope(project) };
+  const lease = createPrimaryPreviewLease();
+  const target = { port: await runner(pair, cleanup, lease), cookieScope: simplePreviewCookieScope(project), lease };
   const proxy = await startSimplePreviewProxy({
     port: 0, upstream: () => target, publicOrigin: preview.origin, frameAncestorOrigin: shell.origin,
     access: {
       signingKey, isSubjectActive: async id => !!await authorize(id),
+      onRevoke: listener => registry.onRevoke(listener),
       allowProject: async (id, scope) => scope === target.cookieScope && (await authorize(id))?.project === project,
     },
   });
   cleanup.push(proxy.close);
   source.preview = { origin: preview.origin, async ticket(binding, id) {
     requireFixture(binding.project === project && binding.threadId === threadId);
-    return withSimplePreviewTicket(preview.href, createSimplePreviewTicket(id, signingKey));
+    return withSimplePreviewTicket(preview.href, createPrimaryPreviewTicket(id, signingKey, target));
   } };
   let editing: (() => void) | undefined;
   let observed = false;
