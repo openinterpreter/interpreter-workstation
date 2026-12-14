@@ -238,7 +238,6 @@ jobs:
         run: pnpm run package:official -- --win nsis zip --x64 --publish never
       - name: Build Linux package
         if: matrix.os == 'linux'
-        env:
         run: pnpm run package:official -- --linux AppImage deb --x64 --publish never
       - name: Verify official profile and package resources
         if: matrix.id == 'macos-arm64'
