@@ -126,12 +126,18 @@ A prior custody retry keeps its original deadline and frozen notice target.
 
 At startup and hourly, admissions older than seven days with no outstanding
 handover move to a deduplication index. Pending, ambiguous, held, undated and
-unwatched inputs stay live. Back up and restore `wake-sources.json` and
-`wake-sources.json.receipts` together: the former commits the exact length
-and SHA-256 of the latter's valid prefix. Missing or damaged committed data
-stops startup. Do not roll a compacted ledger back to a reader that ignores
-the index: restore a coherent pre-migration backup and reconcile later
-admissions before enabling delivery.
+unwatched inputs stay live. The owner writes `wake-sources.json` even on
+first initialization. Its optional `receipts` record commits the byte count
+and SHA-256 of the valid prefix of `wake-sources.json.receipts`. Ignore an
+uncommitted suffix. Missing or damaged committed data or a hot event that
+duplicates a committed receipt stops startup.
+
+For a managed switch, verify that both builds support the same paired format
+and use the same data directory. Quiesce the owner and back up both files
+together before starting the new reader. To roll back, drain the new owner
+and open the **latest** pair in place with the verified rollback reader.
+Do not restore the pre-switch snapshot: it lacks later admissions. If either
+reader is unverified or the current pair is incomplete, stop the switch.
 
 ### Notices to the agent that assigned the work
 

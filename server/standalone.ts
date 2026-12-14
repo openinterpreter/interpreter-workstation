@@ -14,6 +14,7 @@
  */
 
 import "./logger";
+import { installWorkerProfile } from "./utils/workerProfile";
 
 import dotenv from "dotenv";
 dotenv.config();
@@ -143,6 +144,7 @@ export async function runStandaloneCli(argv: string[] = process.argv.slice(2)) {
     printHeadlessTaskHelp("bun server/standalone.ts");
     return;
   }
+  installWorkerProfile(cliOptions.workerProfile);
   const hasTaskRequest = hasHeadlessTaskRequest(cliOptions);
   if (hasTaskRequest) {
     const workspaceError = getHeadlessTaskCliWorkspaceError(cliOptions);

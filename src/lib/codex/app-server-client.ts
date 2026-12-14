@@ -21,6 +21,7 @@ import {
 } from "../validators/index";
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
 import { boundedSupervisorThread } from "../../../server/utils/boundedSupervisorThread";
+import { workerInstructions } from "../../../server/utils/workerProfile";
 import type { JsonValue } from "../../../server/handlers/codex-generated-types/serde_json/JsonValue";
 import type {
   StreamImageAttachment,
@@ -2238,7 +2239,7 @@ export class CodexAppServerClient {
       modelProvider: modelProvider ?? null,
       ...(cwd ? { cwd } : {}),
       ...(baseInstructions ? { baseInstructions } : {}),
-      ...(developerInstructions ? { developerInstructions } : {}),
+      ...workerInstructions(developerInstructions),
       ...(dynamicTools?.length ? { dynamicTools } : {}),
       config: nextConfig,
       approvalPolicy: threadApprovalPolicy as v2.ThreadStartParams["approvalPolicy"],
@@ -2288,6 +2289,7 @@ export class CodexAppServerClient {
       ...(params.model ? { model: params.model } : {}),
       modelProvider: params.modelProvider ?? null,
       ...(params.cwd ? { cwd: params.cwd } : {}),
+      ...workerInstructions(),
       config,
       approvalPolicy: threadApprovalPolicy as v2.ThreadStartParams["approvalPolicy"],
       ...(workspacePermission
@@ -2350,7 +2352,7 @@ export class CodexAppServerClient {
       ...(cwd ? { cwd } : {}),
       ...(baseInstructions ? { baseInstructions } : {}),
       config: nextConfig,
-      ...(developerInstructions ? { developerInstructions } : {}),
+      ...workerInstructions(developerInstructions),
       ...(workspacePermission
         ? {
             permissions: workspacePermission.permissionProfileId,
@@ -2412,6 +2414,7 @@ export class CodexAppServerClient {
     const request: v2.ThreadForkParams & ExperimentalThreadAccessFields = {
       threadId,
       lastTurnId,
+      ...workerInstructions(),
       modelProvider: modelProvider ?? null,
       ...(model ? { model } : {}),
       ...(cwd ? { cwd } : {}),
