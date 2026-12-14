@@ -1,4 +1,6 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { existsSync } from 'node:fs';
+import * as fs from 'node:fs/promises';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
@@ -14,6 +16,171 @@ describe('forward native submission journal', () => {
     expect(submissionTerminalPhase(false, true)).toBe('terminal_failure');
     expect(submissionTerminalPhase(true, true)).toBe('terminal_success');
   });
+  test('distinguishes the same open error before exclusive claim and during directory durability', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'native-receipt-open-'));
+    const directory = path.join(root, 'native-submission-receipts');
+    const actualOpen = fs.open;
+    let fail: 'receipt' | 'directory' | null = 'receipt';
+    const open = spyOn(fs, 'open').mockImplementation(async (filename, flags, mode) => {
+      if ((fail === 'receipt' && typeof filename === 'string' && filename.endsWith('.jsonl')) ||
+          (fail === 'directory' && filename === directory)) {
+        throw Object.assign(new Error('PRIVATE filesystem message'),
+          { code: 'ENOENT', syscall: 'open', path: filename });
+      }
+      return actualOpen(filename, flags, mode);
+    });
+    try {
+      const begin = (id: string) => new NativeSubmissionJournal(root).begin(thread, id);
+      const check = async (id: string, stage: string) => {
+        const error = await begin(id).catch(error => error);
+        expect(error).toMatchObject({ stage, code: 'ENOENT', syscall: 'open',
+          message: 'Native submission claim unavailable' });
+        expect(error).not.toHaveProperty('path');
+        expect(error).not.toHaveProperty('cause');
+      };
+      await check('failed_receipt_open', 'receipt_open');
+      expect(await readdir(directory)).toEqual([]);
+      fail = 'directory';
+      await check('uncertain_directory_open', 'directory_open');
+      expect(await readdir(directory)).toHaveLength(1);
+      fail = null;
+      expect(await begin('uncertain_directory_open')).toBeNull();
+      expect((await begin('independent_input'))?.phase).toBe('received');
+    } finally {
+      open.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  test('Windows exclusive receipt survives a directory flush refusal only with exact readback', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'native-win-claim-'));
+    const directory = path.join(root, 'native-submission-receipts');
+    const make = () => Object.defineProperty(new NativeSubmissionJournal(root), 'windows', { value: true });
+    let fault = 'unsupported', creates = 0;
+    const actualOpen = fs.open;
+    const open = spyOn(fs, 'open').mockImplementation(async (filename, flags, mode) => {
+      if (filename === directory) {
+        return {
+          sync: async () => {
+            throw Object.assign(new Error('directory flush'), {
+              code: fault === 'io' ? 'EIO' : 'EPERM', syscall: 'fsync',
+            });
+          },
+          close: async () => {},
+        } as unknown as fs.FileHandle;
+      }
+      if (typeof flags !== 'string') throw Object.assign(new Error('numeric flags'), { code: 'ENOENT' });
+      if (flags === 'wx') creates++;
+      const handle = await actualOpen(filename, flags, mode);
+      if (flags === 'r' && fault === 'mismatch') {
+        Object.defineProperty(handle, 'readFile', { value: async () => Buffer.from('other') });
+      }
+      if (flags === 'wx' && fault === 'file') {
+        Object.defineProperty(handle, 'sync', { value: async () => {
+          throw Object.assign(new Error('file flush'), { code: 'EPERM', syscall: 'fsync' });
+        } });
+      }
+      return handle;
+    });
+    try {
+      const results = await Promise.all([make().begin(thread, 'race'), make().begin(thread, 'race')]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const winner = results[0] ?? results[1]!;
+      expect(await make().lookup(thread, 'race')).toEqual(winner);
+      await make().advance(winner, 'turn_started', 'turn1');
+      expect((await make().lookup(thread, 'race'))?.turnId).toBe('turn1');
+      const [winnerName] = await readdir(directory);
+      for (const [failure, stage] of [
+        ['io', 'directory_sync'], ['file', 'receipt_sync'], ['mismatch', 'receipt_verify'],
+      ]) {
+        fault = failure;
+        await expect(make().begin(thread, fault)).rejects.toMatchObject({ stage });
+        expect(await make().begin(thread, fault)).toBeNull();
+      }
+      expect(creates).toBe(8);
+      fault = 'unsupported';
+      await fs.link(path.join(directory, winnerName), path.join(root, 'other-link'));
+      await expect(make().lookup(thread, 'race')).rejects.toThrow('Invalid submission receipt');
+      await expect(make().advance(winner, 'terminal_failure', 'turn1')).rejects.toThrow('Invalid submission receipt');
+    } finally {
+      open.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  test.each(['unterminated', 'empty row', 'whitespace row'])('%s receipt cannot be read or extended', async defect => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'native-receipt-tail-'));
+    try {
+      const journal = new NativeSubmissionJournal(root);
+      const entry = (await journal.begin(thread, 'truncated_tail'))!;
+      const directory = path.join(root, 'native-submission-receipts');
+      const file = path.join(directory, (await readdir(directory))[0]);
+      const raw = await readFile(file, 'utf8');
+      expect(raw.endsWith('\n')).toBe(true);
+      const damaged = defect === 'unterminated' ? raw.slice(0, -1) : raw + (defect === 'empty row' ? '\n' : ' \t\n');
+      await writeFile(file, damaged);
+      await expect(journal.advance(entry, 'turn_started', 'turn_1')).rejects.toThrow('Incomplete submission receipt');
+      await expect(journal.lookup(thread, 'truncated_tail')).rejects.toThrow('Incomplete submission receipt');
+      expect(await readFile(file, 'utf8')).toBe(damaged);
+      expect(await journal.begin(thread, 'truncated_tail')).toBeNull();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  test('Windows overlapping transitions cannot overwrite a terminal receipt', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'native-overlap-'));
+    const make = () => Object.defineProperty(new NativeSubmissionJournal(root), 'windows', { value: true });
+    try {
+      const entry = (await make().begin(thread, 'overlap_id'))!;
+      const results = await Promise.allSettled([
+        make().advance(entry, 'terminal_refused', null, { reason: 'subagent_direct_input_unsupported' }),
+        make().advance(entry, 'turn_started', 'turn_1'),
+      ]);
+      expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected']);
+      expect((await make().lookup(thread, 'overlap_id'))?.phase).toBe('terminal_refused');
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  for (const change of ['swap', 'refusal', 'rewrite', 'disappear'] as const) {
+    test('Windows advance refuses a receipt change without writing: ' + change, async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'native-advance-'));
+      const journal = Object.defineProperty(new NativeSubmissionJournal(root), 'windows', { value: true });
+      const directory = path.join(root, 'native-submission-receipts');
+      try {
+        const entry = (await journal.begin(thread, 'advance_id'))!;
+        const file = path.join(directory, (await readdir(directory))[0]);
+        const initial = await readFile(file, 'utf8');
+        const replacement = initial.replace(entry.requestId, 'z'.repeat(entry.requestId.length));
+        const refused = initial + JSON.stringify({ ...entry, phase: 'terminal_refused',
+          reason: 'subagent_direct_input_unsupported' }) + '\n';
+        const actualOpen = fs.open;
+        let changed = false;
+        const open = spyOn(fs, 'open').mockImplementation(async (filename, flags, mode) => {
+          if (filename === file && change === 'disappear' && (flags === 'a' || flags === 'r+')) {
+            await fs.unlink(file);
+            changed = true;
+          }
+          const handle = await actualOpen(filename, flags, mode);
+          if (filename === file && !changed && change !== 'disappear') {
+            const read = handle.readFile.bind(handle);
+            Object.defineProperty(handle, 'readFile', { value: async (encoding?: BufferEncoding) => {
+              const bytes = encoding ? await read(encoding) : await read();
+              if (!changed) {
+                changed = true;
+                if (change === 'swap') await fs.rename(file, path.join(root, 'original'));
+                await writeFile(file, change === 'refusal' ? refused : replacement);
+              }
+              return bytes;
+            } });
+          }
+          return handle;
+        });
+        try {
+          await expect(journal.advance(entry, 'turn_started', 'turn_1')).rejects.toThrow();
+        } finally { open.mockRestore(); }
+        expect(changed).toBe(true);
+        if (change === 'disappear') expect(existsSync(file)).toBe(false);
+        else expect(await readFile(file, 'utf8')).toBe(change === 'refusal' ? refused : replacement);
+        if (change === 'swap') expect(await readFile(path.join(root, 'original'), 'utf8')).toBe(initial);
+      } finally { await rm(root, { recursive: true, force: true }); }
+    });
+  }
   test('records before acknowledgement, survives restart, rejects concurrent and restarted duplicates', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'native-receipt-'));
     try {

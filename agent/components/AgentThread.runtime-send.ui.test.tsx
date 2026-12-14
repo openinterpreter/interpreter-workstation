@@ -7,7 +7,11 @@ import {
   INSUFFICIENT_INTERPRETER_TOKENS_KEY,
   INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
 } from '../../src/lib/codex/errors';
-import { clearAgentPendingInputs } from '../../src/stores/agentPendingInputStore';
+import {
+  clearAgentPendingInputs,
+  findAgentPendingInputBySubmittedText,
+  getAgentPendingInputs,
+} from '../../src/stores/agentPendingInputStore';
 import type { AgentModelConfig } from '../../shared/types/model';
 import { AgentThread } from './AgentThread';
 
@@ -153,6 +157,80 @@ describe('AgentThread runtime sends', () => {
   afterEach(() => {
     clearAgentPendingInputs('agent-1');
     vi.unstubAllGlobals();
+  });
+
+  test.each([
+    ['lost', () => Promise.reject(new Error('reply unavailable'))],
+    ['duplicate', () => Promise.resolve(Response.json({ code: 'submission_already_recorded' }, { status: 409 }))],
+    ['journal unavailable', () => Promise.resolve(Response.json({ code: 'submission_receipt_unavailable' }, { status: 503 }))],
+    ['malformed success', () => Promise.resolve(new Response('{'))],
+    ['wrong-turn success', () => Promise.resolve(Response.json({ ok: true, turnId: 'turn_other' }))],
+  ] as const)('holds the original steer ID after a %s reply', async (_kind, reply) => {
+    const steer = vi.fn((_request: RequestInit) => reply());
+    vi.stubGlobal('fetch', (url: string, request: RequestInit) => (
+      url === '/api/agent/chat/steer'
+        ? steer(request)
+        : Promise.resolve(Response.json({}))
+    ));
+    const thread = <AgentThread
+      agentId="agent-1"
+      callerToken="caller-token"
+      workspacePath="/workspace"
+      isVisible
+      modelConfig={modelConfig}
+      onModelConfigUpdate={vi.fn()}
+    />;
+    const { rerender } = render(thread);
+    const message = 'same text is not a receipt';
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('agent-runtime:send', {
+        detail: { tabId: 'agent-1', text: message, workspacePath: '/workspace' },
+      }));
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    const [request] = steer.mock.calls[0];
+    const { clientUserMessageId: id } = JSON.parse(String(request.body));
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(getAgentPendingInputs('agent-1')).toMatchObject([
+      { id, afterNextToolState: 'unconfirmed', submittedText: null, stage: 'afterNextTool' },
+    ]);
+    expect(findAgentPendingInputBySubmittedText('agent-1', message)).toBeNull();
+
+    useChatState.current = { ...useChatState.current, isStreaming: false, streamingMessage: null };
+    await act(async () => {
+      rerender({ ...thread });
+    });
+    expect(getAgentPendingInputs('agent-1')).toMatchObject([{ id, afterNextToolState: 'unconfirmed' }]);
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(rawSendMessage).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['confirmed', 200, { ok: true, turnId: 'turn_active' }, 'afterNextTool', 'submitted'],
+    ['refused', 409, { code: 'active_turn_not_steerable' }, 'endOfTurn', null],
+  ] as const)('preserves the distinct %s steer disposition', async (
+    _kind, status, payload, stage, afterNextToolState,
+  ) => {
+    const steer = vi.fn(async () => Response.json(payload, { status }));
+    vi.stubGlobal('fetch', (url: string) => (
+      url === '/api/agent/chat/steer' ? steer() : Promise.resolve(Response.json({}))
+    ));
+    render(<AgentThread
+      agentId="agent-1"
+      callerToken="caller-token"
+      workspacePath="/workspace"
+      isVisible
+      modelConfig={modelConfig}
+      onModelConfigUpdate={vi.fn()}
+    />);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('agent-runtime:send', {
+        detail: { tabId: 'agent-1', text: 'follow up', workspacePath: '/workspace' },
+      }));
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(getAgentPendingInputs('agent-1')).toMatchObject([{ stage, afterNextToolState }]);
+    expect(rawSendMessage).not.toHaveBeenCalled();
   });
 
   test('routes follow-up runtime sends through steer while a turn is active', async () => {

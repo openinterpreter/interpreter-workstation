@@ -76,6 +76,7 @@ export const CLIENT_METHOD = {
   threadTurnsList: "thread/turns/list",
   threadQueueList: "thread/queue/list",
   threadLoadedList: "thread/loaded/list",
+  threadUnsubscribe: "thread/unsubscribe",
   modelList: "model/list",
   interpreterProviderList: "interpreter/provider/list",
   interpreterProviderSet: "interpreter/provider/set",
@@ -385,6 +386,10 @@ export type RequestMap = {
   [CLIENT_METHOD.threadLoadedList]: {
     params: v2.ThreadLoadedListParams;
     result: v2.ThreadLoadedListResponse;
+  };
+  [CLIENT_METHOD.threadUnsubscribe]: {
+    params: v2.ThreadUnsubscribeParams;
+    result: v2.ThreadUnsubscribeResponse;
   };
   [CLIENT_METHOD.modelList]: {
     params: v2.ModelListParams;

@@ -1,7 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { sentryVitePlugin } from "@sentry/vite-plugin";
 import { fileViewerRenderers } from '@file-viewer/vite-plugin';
 import path from "node:path";
 
@@ -33,16 +32,6 @@ export default defineConfig(() => {
         formats: ['docx', 'xlsx', 'pptx'],
         copyAssets: true,
       }),
-      sentryVitePlugin({
-        org: 'open-interpreter',
-        project: 'electron',
-        authToken: process.env.SENTRY_AUTH_TOKEN,
-        sourcemaps: {
-          filesToDeleteAfterUpload: ['./dist/**/*.map'],
-        },
-        telemetry: false,
-        disable: debugRendererBuild || !process.env.SENTRY_AUTH_TOKEN,
-      }),
     ],
     root: ".",
     publicDir: "public",
@@ -51,7 +40,7 @@ export default defineConfig(() => {
       outDir: "dist",
       emptyOutDir: true,
       minify: debugRendererBuild ? false : undefined,
-      sourcemap: debugRendererBuild ? true : 'hidden',
+      sourcemap: debugRendererBuild ? true : false,
       rollupOptions: {
         input: [
           path.resolve(__dirname, 'index.html'),
