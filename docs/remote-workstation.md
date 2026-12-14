@@ -157,6 +157,12 @@ an absolute `INTERPRETER_OIX_PATH`, select the existing application data
 directory and home, and supply the worker profile and its SHA-256 pin.
 No task, config override or missing hot ledger is accepted. This is not a
 read-only dry run: the owner claims the ledger, migrates and saves the pair.
+On local Linux storage, compatible Bun workers publish a complete owner
+directory by rename and replace a proven stale record under a nonblocking
+kernel lock on the data directory. Interruption can leave an unreferenced
+staging or retired directory; neither name grants authority. An incomplete
+legacy owner or a legacy recovery sentinel requires separate operator
+resolution. Never remove an unknown claim or run mixed writers.
 The single stdio runtime may initialize its home, database and plugins.
 Only initialize and the initialized notification are sent; the latter has
 no acknowledgement. Persisted remote control is disabled for that child.

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { CodexAppServerClient, StdioJsonRpcTransport, type JsonRpcTransport } from '../../src/lib/codex/app-server-client';
@@ -219,6 +219,55 @@ test('stdio loss before release refuses activation even when child close is with
     }
   } finally { await rm(home, { recursive: true, force: true }); }
 }, 20_000);
+
+test.skipIf(process.platform !== 'linux')('pre-READY crash leaves a whole owner or none; competing starters cannot both win', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'landing-owner-'));
+  const file = path.join(root, 'wake-sources.json');
+  const lock = file + '.owner';
+  const record = path.join(lock, 'owner.json');
+  const pending = { threadId: 't', eventId: 'queued', sourceId: 'thread-input', status: 'pending',
+    message: 'queued', createdAt: '2026-01-01T00:00:00.000Z' };
+  const initial = JSON.stringify({ events: [pending], sources: [] });
+  const refused = async (): Promise<never> => { throw Error('unexpected dispatch'); };
+  const fresh = () => new WakeSources({ inspect: refused, start: refused, steer: refused }, root);
+  try {
+    await writeFile(file, initial);
+    for (const fault of ['stage', 'reclaim']) {
+      const stale = JSON.stringify({ pid: 99999999, owner: 'prior' });
+      if (fault === 'reclaim') {
+        await mkdir(lock);
+        await writeFile(record, stale);
+      }
+      const child = spawnSync(process.execPath, ['server/__tests__/landing_owner.fixture.ts', root, fault],
+        { timeout: 8000, encoding: 'utf8', env: { HOME: root, INTERPRETER_USER_DATA_DIR: root, NODE_ENV: 'test' } });
+      expect(child.signal, child.stderr).toBe('SIGKILL');
+      if (fault === 'stage') expect(await Bun.file(record).exists()).toBe(false);
+      else expect(await readFile(record, 'utf8')).toEqual(stale);
+      expect(await readFile(file, 'utf8')).toBe(initial);
+      const contenders = [fresh(), fresh(), fresh()];
+      const results = await Promise.allSettled(contenders.map(w => w.initialize('isolated')));
+      const owners = contenders.filter((_w, i) => results[i].status === 'fulfilled');
+      expect(owners).toHaveLength(1);
+      const winner = owners[0];
+      const committed = await readFile(record, 'utf8');
+      await expect(fresh().initialize('isolated')).rejects.toThrow('Another Workstation');
+      expect(await readFile(record, 'utf8')).toEqual(committed);
+      expect(winner.list('t').events).toMatchObject([pending]);
+      await winner.stop();
+      await writeFile(file, initial);
+    }
+    // An unknown legacy lock is an operator problem, not permission to evict.
+    await mkdir(lock);
+    await expect(fresh().initialize('isolated')).rejects.toThrow();
+    await writeFile(record, '{');
+    await expect(fresh().initialize('isolated')).rejects.toThrow();
+    expect(await readFile(record, 'utf8')).toEqual('{');
+    await writeFile(record, JSON.stringify({ pid: 99999999, owner: 'prior' }));
+    await mkdir(lock + '.recovery');
+    await expect(fresh().initialize('isolated')).rejects.toThrow('Unresolved legacy');
+    expect(await readFile(file, 'utf8')).toBe(initial);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 25_000);
 
 test('interrupted isolated compaction keeps pending input and cold dedup for the next compatible owner', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'landing-'));
