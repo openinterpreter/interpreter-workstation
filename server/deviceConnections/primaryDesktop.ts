@@ -120,7 +120,7 @@ export async function startPrimaryDesktop(env = process.env) {
   const source = nativeSource();
   const gateway = new PrimaryGateway(origin, registry, source);
   const signingKey = randomBytes(32).toString('hex');
-  const authorized = async (id: string) => gateway.authorize(await registry.get(id)).catch(() => null);
+  const authorized = async (id: string) => gateway.authorizeSession(await registry.get(id)).catch(() => null);
   const proxy = preview && previewPort ? await startSimplePreviewProxy({
     port: previewPort, upstream: getPrimaryPreviewTarget, publicOrigin: preview, frameAncestorOrigin: origin,
     access: {
@@ -129,7 +129,7 @@ export async function startPrimaryDesktop(env = process.env) {
       isSubjectActive: async id => !!await authorized(id),
       allowProject: async (id, scope) => {
         const target = await authorized(id);
-        return !!target && scope === simplePreviewCookieScope(target.project);
+        return target && scope === simplePreviewCookieScope(target.binding.project) ? target.expiresAt : null;
       },
     },
   }) : null;

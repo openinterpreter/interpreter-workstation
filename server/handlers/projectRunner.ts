@@ -54,6 +54,9 @@ function trimLogLine(line: string): string {
 }
 
 function pushRuntimeLog(runtime: ProjectRuntime, chunk: string): void {
+  // Child diagnostics can contain proof material split across arbitrary chunks.
+  // Keep only the structured process status for these launches.
+  if (runtime.preview) return;
   const line = trimLogLine(chunk);
   if (!line) {
     return;

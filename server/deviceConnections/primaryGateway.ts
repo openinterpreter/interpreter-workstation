@@ -99,11 +99,17 @@ export class PrimaryGateway {
   }
 
   async authorize(device: DeviceSummary | null) {
-    if (!device || !(Date.parse(device.createdAt) + DEVICE_SESSION_SECONDS * 1000 > Date.now())) throw new Refusal(401);
+    return (await this.authorizeSession(device)).binding;
+  }
+
+  async authorizeSession(device: DeviceSummary | null) {
+    if (!device) throw new Refusal(401);
+    const expiresAt = Date.parse(device.createdAt) + DEVICE_SESSION_SECONDS * 1000;
+    if (!(expiresAt > Date.now())) throw new Refusal(401);
     const binding = await this.source.binding();
     if (!binding || this.label(binding) !== device.label) throw new Refusal(409);
-    if (!(await this.registry.get(device.id))) throw new Refusal(401);
-    return binding;
+    if (!(await this.registry.get(device.id)) || !(expiresAt > Date.now())) throw new Refusal(401);
+    return { binding, expiresAt };
   }
 
   private async route(req: IncomingMessage, res: ServerResponse) {

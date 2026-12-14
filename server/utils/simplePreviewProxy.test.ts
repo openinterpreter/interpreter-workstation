@@ -88,7 +88,7 @@ describe('Simple preview proxy', () => {
       access: {
         onRevoke: () => () => {},
         signingKey, isSubjectActive: subject => active && subject === 'phone',
-        allowProject: async (subject, project) => subject === 'phone' && project === primaryScope,
+        allowProject: async (subject, project) => subject === 'phone' && project === primaryScope ? Date.now() + 60_000 : null,
       },
     });
     closers.push(() => proxy.close());
@@ -159,7 +159,7 @@ describe('Simple preview proxy', () => {
       access: {
         onRevoke: () => () => {},
         signingKey, now: () => now, isSubjectActive: () => active,
-        allowProject: async (_subject, project) => project === 'a'.repeat(24),
+        allowProject: async (_subject, project) => project === 'a'.repeat(24) ? Date.now() + 60_000 : null,
       },
     });
     closers.push(() => proxy.close());
@@ -205,7 +205,7 @@ describe('Simple preview proxy', () => {
     const signingKey = 'synthetic';
     const proxy = await startSimplePreviewProxy({
       port: 0, publicOrigin, frameAncestorOrigin: 'https://phone.example.invalid', upstream: () => target,
-      access: { signingKey, onRevoke: () => () => {}, isSubjectActive: () => true, allowProject: async () => true },
+      access: { signingKey, onRevoke: () => () => {}, isSubjectActive: () => true, allowProject: async () => Date.now() + 60_000 },
     });
     closers.push(() => proxy.close());
     const issue = () => '/' + new URL(withSimplePreviewTicket(publicOrigin,
@@ -246,7 +246,7 @@ describe('Simple preview proxy', () => {
         },
         allowProject: async () => {
           if (returning && drift === 'project') target.cookieScope = 'project2';
-          return true;
+          return Date.now() + 60_000;
         },
       },
     });
@@ -263,6 +263,78 @@ describe('Simple preview proxy', () => {
       expect(result.headers['x-interpreter-primary-preview-exchange']).toBeUndefined();
       expect(result.body).toBe('');
     }
+  });
+
+  test('subject expiry across the final target read withholds exchange and body', async () => {
+    const lease = createPrimaryPreviewLease();
+    let returning = false;
+    const port = await listen(http.createServer((_req, res) => {
+      returning = true;
+      res.writeHead(200, { 'content-type': 'text/html', 'x-interpreter-preview-proof': lease.proof });
+      res.end('withhold');
+    }));
+    let now = Date.now();
+    const deadline = now + 1000;
+    const target = { port, cookieScope: 'project1', lease };
+    const signingKey = 'synthetic';
+    const publicOrigin = 'https://preview.example.invalid';
+    const proxy = await startSimplePreviewProxy({
+      port: 0, publicOrigin, upstream: async () => {
+        if (returning) now = deadline;
+        return target;
+      },
+      access: { signingKey, now: () => now, onRevoke: () => () => {},
+        isSubjectActive: () => now < deadline, allowProject: async () => deadline },
+    });
+    closers.push(() => proxy.close());
+    const ticket = createPrimaryPreviewTicket('phone', signingKey, target, now);
+    const exchange = await send(proxy.port, { path: '/' + new URL(withSimplePreviewTicket(publicOrigin, ticket)).search });
+    const headers = { cookie: exchange.headers['set-cookie']![0].split(';')[0] };
+    const result = await send(proxy.port, { headers });
+    expect(returning).toBe(true);
+    expect(result.status).toBe(401);
+    expect(result.headers['x-interpreter-primary-preview-exchange']).toBeUndefined();
+    expect(result.body).toBe('');
+  });
+
+  test('natural session expiry tears down an open response without a revoke event', async () => {
+    const lease = createPrimaryPreviewLease();
+    let signalClosed!: (event: string) => void;
+    const closed = new Promise<string>(resolve => { signalClosed = resolve; });
+    // Observe the actual TCP peer, not an HTTP implementation's finish event.
+    const port = await listen(net.createServer(socket => {
+      socket.once('end', () => signalClosed('end'));
+      socket.once('close', () => signalClosed('close'));
+      socket.once('data', () => {
+        socket.write('HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n' +
+          'X-Interpreter-Preview-Proof: ' + lease.proof + '\r\n\r\n6\r\nprefix\r\n');
+        const fallback = setTimeout(() => { signalClosed('timeout'); socket.end('4\r\ntail\r\n0\r\n\r\n'); }, 1800);
+        socket.once('close', () => clearTimeout(fallback));
+      });
+    }));
+    const target = { port, cookieScope: 'project1', lease };
+    const signingKey = 'synthetic';
+    const publicOrigin = 'https://preview.example.invalid';
+    const deadline = Date.now() + 550;
+    const proxy = await startSimplePreviewProxy({
+      port: 0, publicOrigin, upstream: () => target,
+      access: { signingKey, onRevoke: () => () => {},
+        isSubjectActive: () => Date.now() < deadline, allowProject: async () => deadline },
+    });
+    closers.push(() => proxy.close());
+    const ticket = createPrimaryPreviewTicket('phone', signingKey, target);
+    const exchange = await send(proxy.port, { path: '/' + new URL(withSimplePreviewTicket(publicOrigin, ticket)).search });
+    const headers = { cookie: exchange.headers['set-cookie']![0].split(';')[0] };
+    let body = '';
+    await new Promise<void>((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port: proxy.port, headers }, res => {
+        res.on('data', chunk => { body += chunk; });
+        res.once('close', resolve);
+      }).once('error', reject);
+    });
+    expect(body).toBe('prefix');
+    // The client and upstream sockets may close in either order.
+    expect(await closed).not.toBe('timeout');
   });
 
   test('binds loopback and forwards a request with the upstream Host and Origin', async () => {

@@ -169,7 +169,7 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
   const registry = new DeviceRegistry(phonePersistence(workspace));
   const gateway = new PrimaryGateway(shell.origin, registry, source);
   const signingKey = randomBytes(32).toString('hex');
-  const authorize = async (id: string) => gateway.authorize(await registry.get(id)).catch(() => null);
+  const authorize = async (id: string) => gateway.authorizeSession(await registry.get(id)).catch(() => null);
   const lease = createPrimaryPreviewLease();
   const target = { port: await runner(pair, cleanup, lease), cookieScope: simplePreviewCookieScope(project), lease };
   const proxy = await startSimplePreviewProxy({
@@ -177,7 +177,10 @@ async function desktop(pair: Pair, root: string, tls: TLS, cleanup: Cleanup,
     access: {
       signingKey, isSubjectActive: async id => !!await authorize(id),
       onRevoke: listener => registry.onRevoke(listener),
-      allowProject: async (id, scope) => scope === target.cookieScope && (await authorize(id))?.project === project,
+      allowProject: async (id, scope) => {
+        const session = await authorize(id);
+        return scope === target.cookieScope && session?.binding.project === project ? session.expiresAt : null;
+      },
     },
   });
   cleanup.push(proxy.close);

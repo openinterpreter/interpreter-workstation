@@ -53,8 +53,8 @@ const MAX_UPGRADE_RESPONSE_HEAD_BYTES = 64 * 1024;
  */
 export type SimplePreviewAccess = {
   signingKey: string;
-  /** Restricted viewers must prove the exact resolved project on every request. */
-  allowProject?: (subject: string, cookieScope: string) => Promise<boolean>;
+  /** Absolute session expiry (Unix ms) for this exact project, null for refusal. */
+  allowProject?: (subject: string, cookieScope: string) => Promise<number | null>;
   onRevoke?: (listener: (subject: string) => void) => () => void;
   isSubjectActive?: (subject: string) => boolean | Promise<boolean>;
   now?: () => number;
@@ -403,7 +403,14 @@ function primaryRequest(
     },
     live,
     async valid(subject: string) {
-      if (!live() || !await access.allowProject!(subject, cookieScope)) return false;
+      if (!live()) return false;
+      const deadline = await access.allowProject!(subject, cookieScope);
+      if (!live() || deadline === null || !Number.isSafeInteger(deadline) || deadline <= now()) return false;
+      if (deadline < expires) {
+        expires = deadline;
+        clearTimeout(timer);
+        timer = setTimeout(cancel, Math.max(0, expires - now()));
+      }
       const current = await resolveUpstream(upstream);
       return current?.lease === lease && current.port === port && current.cookieScope === cookieScope && live();
     },
