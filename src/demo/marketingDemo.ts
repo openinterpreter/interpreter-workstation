@@ -1,4 +1,5 @@
 import type { LayoutState } from '../../shared/types/layout';
+import { lanternFiles, lanternDocument, isLanternPath } from './fieldLantern';
 import type { FileThumbnailData } from '../../shared/types/fileThumbnail';
 import type { RunnableProjectMetadata } from '../../shared/types/projectRunner';
 import type { WindowFullscreenChangedEvent } from '../../electron/ipc/registry';
@@ -44,6 +45,7 @@ export type MarketingDemoSurface =
   | 'onboarding-plugins';
 
 export type MarketingDemoUseCaseId =
+  | 'field-lantern'
   | 'research-synthesis'
   | 'w4-form-filler'
   | 'expense-report-automation'
@@ -93,6 +95,7 @@ const DEMO_AUTOPLAY_PROMPT_PARAM = 'autoplayPrompt';
 const DEMO_WINDOW_CHROME_PARAM = 'windowChrome';
 const MARKETING_DEMO_DEFAULT_USE_CASE_ID: MarketingDemoUseCaseId = 'research-synthesis';
 const MARKETING_DEMO_WORKSPACE_ROOTS: Record<MarketingDemoUseCaseId, string> = {
+  'field-lantern': '/field-lantern',
   'research-synthesis': '/generalist-robotics-wiki',
   'w4-form-filler': '/employee-onboarding-packet',
   'expense-report-automation': '/january-expense-close',
@@ -101,6 +104,7 @@ const MARKETING_DEMO_WORKSPACE_ROOTS: Record<MarketingDemoUseCaseId, string> = {
 
 function isMarketingDemoUseCaseId(value: string | null | undefined): value is MarketingDemoUseCaseId {
   return value === 'research-synthesis'
+    || (value === 'field-lantern' && Boolean(lanternDocument('study.html')))
     || value === 'w4-form-filler'
     || value === 'expense-report-automation'
     || value === 'nda-redlining';
@@ -2109,8 +2113,42 @@ This Agreement remains in effect for five (5) years.
   };
 }
 
+function buildFieldLantern(): MarketingDemoUseCaseOverride {
+  const sample = createMarketingDemoUseCaseContext('field-lantern');
+  const tabs = lanternFiles.map(relativePath => ({
+    id: 'field-' + relativePath.split('.')[0], label: relativePath, relativePath,
+  }));
+  const actions = [
+    ['Compare the parks', 'Open the pilot study', 'Move the sales slider to test the break-even point.'],
+    ['Inspect the lantern', 'Open the 3D model', 'Drag to turn the lantern or fold the handle.'],
+    ['Guide the fireflies', 'Open the firefly game', 'Collect all six lights and return to camp.'],
+  ];
+  const options = tabs.map(({ id }, i) => ({
+    id, label: actions[i][0], scenarioId: id, prompt: actions[i][1], composeFrames: [actions[i][1]],
+  }));
+  const guide = 'Field Lantern sample: ' + tabs.map(tab => sample.fileMention(tab.relativePath)).join(' · ');
+  return {
+    seedFiles: lanternFiles.map(name => ({ filePath: sample.filePath(name), content: lanternDocument(name)! })),
+    promptOptions: options,
+    scenarios: Object.fromEntries(options.map(({ id, label, prompt }, i) => [id, {
+      id, label, prompt, introText: '', planningLabel: prompt, completionLabel: label,
+      replyText: sample.fileMention(tabs[i].relativePath) + ' — ' + actions[i][2],
+      toolCalls: [{ id: 'open-' + id, type: 'reasoning', label: prompt }],
+    }])),
+    scenarioOpenedRelativePaths: new Map(tabs.map(tab => [tab.id, tab.relativePath])),
+    seededThreads: new Map(),
+    bundledFileUrls: new Map(),
+    projectSkills: [],
+    projectSkillTree: [],
+    layoutPreset: { tabs, activeTabId: tabs[0].id },
+    assistantReplies: { workspace: guide, action: guide, default: guide },
+  };
+}
+
 function getMarketingDemoUseCaseOverride(useCaseId: MarketingDemoUseCaseId): MarketingDemoUseCaseOverride | null {
   switch (useCaseId) {
+    case 'field-lantern':
+      return buildFieldLantern();
     case 'w4-form-filler':
       return buildW4FormFillerUseCaseOverride();
     case 'expense-report-automation':
@@ -2425,6 +2463,7 @@ function getMarketingDemoThumbnailAssetName(filePath: string): string {
 }
 
 export function getMarketingDemoThumbnailAssetUrl(filePath: string): string {
+  if (isLanternPath(filePath)) return getMarketingDemoFileIconAssetUrl(filePath);
   return marketingDemoAssetUrl(`thumbnails/${encodeURIComponent(getMarketingDemoThumbnailAssetName(filePath))}.png`);
 }
 
@@ -2498,6 +2537,7 @@ export function getMarketingDemoThumbnails(
 }
 
 export function writeMarketingDemoFile(filePath: string, content: string): { success: boolean } {
+  if (isLanternPath(filePath)) return { success: false };
   if (!marketingDemoFiles.has(filePath)) {
     throw new Error(`Demo file not found: ${filePath}`);
   }
@@ -2558,6 +2598,7 @@ export function getMarketingDemoFileStats(filePath: string): {
 }
 
 export function getMarketingDemoLayoutState(): LayoutState {
+  const lantern = ACTIVE_MARKETING_DEMO_USE_CASE_ID === 'field-lantern';
   const sidebarAgentModelConfig = profileToModelConfig(marketingDemoProfiles[0]);
   if (isRemoteWorkstationMode()) {
     return getRemoteWorkstationLayoutState(sidebarAgentModelConfig);
@@ -2611,16 +2652,16 @@ export function getMarketingDemoLayoutState(): LayoutState {
       tabIds: [MARKETING_DEMO_SIDEBAR_AGENT_TAB_ID],
       activeTabId: MARKETING_DEMO_SIDEBAR_AGENT_TAB_ID,
     },
-    sidebarWidth: 360,
+    sidebarWidth: lantern ? 300 : 360,
     sidebarOpen: true,
     leftSidebar: {
       isOpen: true,
-      width: 360,
+      width: lantern ? 210 : 360,
       activeTab: 'explorer',
     },
     rightSidebar: {
       isOpen: true,
-      width: 360,
+      width: lantern ? 300 : 360,
     },
   };
 }

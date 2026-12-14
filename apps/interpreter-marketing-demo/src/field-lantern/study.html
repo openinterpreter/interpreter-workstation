@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Field Lantern · Market study</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#fbf8f0;color:#173d34;font:clamp(14px,1.85vw,18px)/1.48 system-ui,sans-serif}
+main{max-width:1020px;margin:auto;padding:3% 5% 7%}
+header,.line,.label{display:flex;justify-content:space-between;align-items:center;gap:10px}
+header,.label,small{font:bold clamp(10px,1.42vw,13px)/1.45 monospace;letter-spacing:.11em;text-transform:uppercase}
+header{border-bottom:2px solid;padding-bottom:12px}header strong{display:flex;align-items:center;gap:8px}
+i{display:inline-block;background:#ed6229;width:12px;height:14px;border-radius:3px;border-block:3px solid #203e34}
+section{position:relative;isolation:isolate;padding:5% 0 6%;margin-bottom:4%;overflow:hidden}
+svg{position:absolute;inset:0;z-index:-1;width:100%;height:100%}
+h1,h2,p{margin:0}h1,h2{font:normal clamp(32px,6.6vw,74px)/.99 Georgia,serif;letter-spacing:-.052em}
+h2{font-size:clamp(25px,3.9vw,40px);margin:12px 0 16px}
+section p{width:49%;margin:1em 0 1.2em}small{color:#a43d13}
+.label{border-top:1px solid #9aa89c;padding-top:14px;margin-top:1.5em}
+.line{margin:14px 0;font-variant-numeric:tabular-nums}.bar{flex:1;background:#e4e3d7;height:12px}.bar div{background:#25705b;height:100%}
+.line strong{width:8em}article{background:#f1ead8;margin:24px 0;padding:4%;border-radius:3px}
+input{accent-color:#c24a16;width:100%;cursor:ew-resize;margin:12px 0}output{font:bold 1.3em monospace}
+p+p,details{margin-top:15px}a{color:inherit;text-underline-offset:3px}summary{cursor:pointer;font-weight:600}
+@media(max-width:480px){section p{font-size:13px}svg{width:108%}header{letter-spacing:.02em}}
+</style>
+<main>
+<header><strong><i></i> Field Lantern</strong><span>Market study &nbsp; / &nbsp; 01</span></header>
+<section>
+<svg viewBox="0 0 800 320" preserveAspectRatio="none" aria-hidden="true">
+<defs>
+  <clipPath id="arch"><path d="M418 320V186a191 184 0 0 1 382 0v134Z"/></clipPath>
+  <path id="fir" d="M0 0l-7 18h4l-10 16h7l-12 19h15v12h6V53h15L6 34h7L3 18h4Z"/>
+</defs>
+<g clip-path="url(#arch)">
+<path fill="#f4d69c" d="M400 0H800V320H400Z"/>
+<circle cx="651" cy="101" r="54" fill="#f77539"/>
+<path fill="#fff3d1" d="M485 85h192l-37 3H500zm108 33h180l-22 4H575z"/>
+<path fill="#cb8150" d="M398 94l112 56 46-15 41 24 32-20 55 6 70-43 46 3v220H398Z"/>
+<path fill="#6d8c78" d="M405 145l95 31 47-4 45 20 60-18 51-34 43-6 54-44v240H405Z"/>
+<path fill="#316257" d="M400 70l65 24 36 10 13 14 8 37 23 28 61 46 40 10 66-54 25-44 63-22v212H400Z"/>
+<path fill="#173e36" d="M405 117l57 8 13 51 29 34 102 41 97-30 97-69v170H405Z"/>
+<path fill="#f8c276" d="M603 246q62 0 31 10t-5 19l103 45H505l103-41q-35-12 9-20t-14-13"/>
+<g fill="#102f2b" id="trees"></g>
+</g></svg>
+<h1>First stop:<br>Yosemite.</h1>
+<p>Test the $45 pocket lantern at one gateway shop before committing to a wider run.</p>
+<small>40 units &nbsp; / &nbsp; 4 weeks</small>
+</section>
+<div class="label"><span>Annual recreation visits</span><span>2024 · NPS</span></div>
+<div class="line"><strong>Yosemite</strong><div class="bar"><div></div></div>4,121,807</div>
+<div class="line"><strong>Joshua Tree</strong><div class="bar"><div style="width:72.59%;background:#d66a34"></div></div>2,991,874</div>
+<p>Yosemite recorded 38% more visits, giving a gateway retailer a larger potential audience. Visits count repeat trips, not distinct shoppers. Neither park traffic nor local spending measures demand for a lantern.</p>
+<details><summary>Check the source and spending figures</summary>
+<p>The National Park Service reports local visitor spending of $628.956 million at Yosemite and $179.292 million at Joshua Tree. The totals include lodging and food, not just retail.</p>
+<p><a href="https://irma.nps.gov/DataStore/FileSource/Get/2315417?filename=NPS-2024_Visitor_Spending_Effects.pdf" target="_blank" rel="noopener noreferrer">NPS · 2024 Visitor Spending Effects, Table 4 ↗</a><br>
+<a href="https://irma.nps.gov/DataStore/downloadfile/722329#page=56" target="_blank" rel="noopener noreferrer">Cross-check visits · Statistical Abstract, Table 6 ↗</a></p></details>
+<article>
+<small>Pilot assumptions · USD</small><h2>Can one shop break even?</h2>
+<p>Assume $27 received per $45 sale after the retailer’s share, $15 per unit stocked and $210 setup. All 40 units cost money up front. Unsold units get no salvage credit.</p>
+<label for="sales" class="line">Units sold out of 40 <output id="units"></output></label>
+<input id="sales" type="range" min="0" max="40" value="32">
+<div class="line">Net before other costs <output id="net" aria-live="polite"></output></div>
+<p id="math"></p>
+</article>
+<h2>When to change course</h2>
+<p>Count shop entrances, demonstrations, sales and returns daily. Compare the same four weeks of foot traffic and shelf terms with a Joshua Tree retailer before ordering. Reverse the choice if Joshua Tree projects more sales at equal terms and clears 30 units while Yosemite falls short. If neither clears 30, hold the order.</p>
+<p>Seasonality, access closures and weak shelf placement can erase the traffic advantage. At 32 sales, just $54 remains for freight, returns and staffing. Reorder only if actual costs leave a positive margin.</p>
+</main>
+<script>
+const trees = document.querySelector('#trees');
+for (let n=0;n<36;n++) {
+  const tree=document.createElementNS(trees.namespaceURI,'use');
+  const x=n%2?420+n*4.3:800-n*3.7;
+  const scale=0.6+Math.abs(Math.sin(n*137))*1.6;
+  tree.setAttribute('href','#fir');
+  tree.setAttribute('transform','translate('+x+' '+(315-51*scale)+') scale('+scale+')');
+  trees.append(tree);
+}
+const sales=document.querySelector('#sales');
+function recalculate(){
+  const sold=Number(sales.value), result=sold*27-40*15-210;
+  document.querySelector('#units').textContent=sold;
+  document.querySelector('#net').textContent=(result<0?'−':'')+'$'+Math.abs(result);
+  document.querySelector('#math').textContent=sold+' × $27 − $810. Break-even: 30 sales (75%).';
+}
+sales.addEventListener('input',recalculate);
+recalculate();
+</script>
+</html>
