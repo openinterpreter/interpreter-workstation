@@ -82,8 +82,9 @@ vi.mock('../../../agent/hooks/useTtsPlayback', () => ({
   useTtsPlayback: () => undefined,
 }));
 
+const demo = vi.hoisted(() => ({ active: false }));
 vi.mock('../../demo/marketingDemo', () => ({
-  isMarketingDemoMode: () => false,
+  isMarketingDemoMode: () => demo.active,
 }));
 
 vi.mock('./useSettledReveal', () => ({
@@ -403,6 +404,20 @@ describe('PersistentLayer editor empty state layout', () => {
       expect(screen.getByTestId('mock-plan-checklist')).toBeVisible();
     });
     expect(screen.getByTestId('mock-composer')).toHaveAttribute('data-show-suggestion-chips', 'false');
+  });
+
+  test('keeps seeded demonstration threads off the live goal and wake endpoints', () => {
+    const tab = createAgentTab();
+    if (!tab.agent) throw new Error('Expected an agent tab');
+    tab.agent.session.codexThreadId = 'marketing-demo-field-lantern-sidebar-thread';
+    demo.active = true;
+    try {
+      renderPersistentLayer(tab);
+      expect(screen.queryByText('Goal card')).toBeNull();
+      expect(screen.queryByTestId('thread-wake-sources')).toBeNull();
+    } finally {
+      demo.active = false;
+    }
   });
 
   test('renders goal, wake sources, and plan as sibling cards in one accessory stack', async () => {

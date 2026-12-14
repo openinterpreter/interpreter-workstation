@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { tr } from '../../src/i18n';
 import { AgentModelConfig } from '../../shared/types/model';
 import { ThreadWakeIndicator } from './ThreadWakeSources';
+import { isMarketingDemoMode } from '../../src/demo/marketingDemo';
 import { BUILTIN_PROVIDER_IDS, findSupportedResponsesApiBaseUrlOption } from '../../shared/types/provider';
 import { useAuth } from '@/contexts/AuthContext';
 import { useInterpreterTokenUsage } from '@/hooks/useInterpreterTokenUsage';
@@ -1379,7 +1380,7 @@ function AgentThreadWithRuntime({
       data-agent-id={agentId}
       data-read-only={readOnly ? 'true' : undefined}
     >
-      {threadId && !browserProject ? <ThreadWakeIndicator threadId={threadId} /> : null}
+      {threadId && !browserProject && !isMarketingDemoMode() ? <ThreadWakeIndicator threadId={threadId} /> : null}
       <ThreadMessages
         agentId={agentId}
         messages={messages}
