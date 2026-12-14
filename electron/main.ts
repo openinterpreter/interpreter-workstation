@@ -1,4 +1,4 @@
-import { app, BrowserWindow, protocol, nativeTheme, net, nativeImage, dialog, session, Tray, Menu, screen } from 'electron';
+import { app, BrowserWindow, ipcMain, protocol, nativeTheme, net, nativeImage, dialog, session, Tray, Menu, screen } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import http from 'node:http';
@@ -7,7 +7,17 @@ import { randomBytes } from 'node:crypto';
 import fs from 'fs';
 import util from 'node:util';
 import fixPath from 'fix-path';
-import * as Sentry from '@sentry/electron/main';
+import type { ErrorSeverityLevel } from '../shared/errorReportingTypes';
+import {
+  addErrorBreadcrumb,
+  captureErrorException,
+  closeErrorReporter,
+  flushErrorReporter,
+  initErrorReporter,
+  installMainProcessGlobalErrorHandlers,
+  parseStackFrames,
+  resolveRendererIpcErrorPath,
+} from './utils/errorReporter';
 import { handlePendingNativeCrashReports, startLocalCrashReporter } from './crashReports';
 import { getCurrentProcessPortCleanupExclusions, killPortProcessSync } from './utils/ports';
 import {
@@ -16,10 +26,6 @@ import {
 import { destroyTraySafely, shouldKeepAppResident } from './utils/windowCloseBehavior';
 import {
   buildMainProcessFatalErrorHandler,
-  configureMainProcessSentryIntegrations,
-  getMainProcessBeforeSendTelemetry,
-  sanitizeCodexSentryEvent,
-  shouldSendSentryEvent,
 } from './utils/codexSentry';
 import {
   MAIN_PROCESS_SENTRY_IGNORE_ERRORS,
@@ -60,7 +66,7 @@ import { clampZoomFactor } from './utils/zoom';
 import { isInternal, isUpdating } from './autoUpdater';
 import { t, initI18nMain } from './i18n';
 import { attachConsoleSinkGuards, invokeConsoleSafely } from './utils/safeConsoleWrite';
-import { WORKSTATION_SENTRY_DSN } from '../shared/constants/sentry';
+import { RENDERER_ERROR_IPC_CHANNEL, WORKSTATION_ERROR_REPORTING_URL } from '../shared/constants/errorReporting';
 import { ACTIVE_BRAND } from '../shared/branding';
 import { registerElectronAppLifecycle } from './electron-lifecycle';
 import { WINDOWS_APP_USER_MODEL_ID } from './utils/windowsAppConfig';
@@ -118,72 +124,85 @@ function logBootstrapError(...args: unknown[]): void {
   invokeConsoleSafely(originalConsole.error, args, 'stderr');
 }
 
-const sentryEnvironment = !app.isPackaged ? 'development' : isInternal ? 'internal' : 'production';
+const errorEnvironment = !app.isPackaged ? 'development' : isInternal ? 'internal' : 'production';
 
-Sentry.init({
-  dsn: WORKSTATION_SENTRY_DSN,
-  environment: sentryEnvironment,
-  enabled: app.isPackaged && Boolean(WORKSTATION_SENTRY_DSN),
-  // Renderers run in a custom partition, so Sentry must register sentry-ipc:// there too.
-  getSessions: () => [session.defaultSession, session.fromPartition(WORKSTATION_PARTITION)],
+initErrorReporter({
+  enabled: app.isPackaged && Boolean(WORKSTATION_ERROR_REPORTING_URL),
+  endpointUrl: WORKSTATION_ERROR_REPORTING_URL,
+  environment: errorEnvironment,
   release: `interpreter-workstation@${app.getVersion()}`,
+  processKind: 'main',
   ignoreErrors: MAIN_PROCESS_SENTRY_IGNORE_ERRORS,
-  beforeSend: async (event, hint) => {
-    try {
-      const { getTelemetryEnabled } = await import('../server/configStore');
-      if (!shouldSendSentryEvent(await getTelemetryEnabled())) {
-        return null;
-      }
-    } catch {
-      // Error reporting must fail closed when consent state cannot be read.
-      return null;
-    }
-
-    const sanitized = sanitizeCodexSentryEvent(event, hint);
-    if (!sanitized) {
-      return null;
-    }
-    const telemetry = getMainProcessBeforeSendTelemetry(sanitized);
-
-    if (telemetry) {
-      logBootstrapError('[Main] Unhandled rejection:', telemetry.error);
-      import('../server/telemetry').then(({ trackError }) => {
-        trackError(telemetry.errorType, telemetry.error, telemetry.context);
-      }).catch(() => {});
-    }
-
-    return sanitized;
+  getTelemetryEnabled: async () => {
+    const { getTelemetryEnabled } = await import('../server/configStore');
+    return getTelemetryEnabled();
   },
-  onFatalError: buildMainProcessFatalErrorHandler({
-    exitProcess: (code) => {
-      process.exit(code);
-    },
-    logBootstrapError,
-  }),
-  // NOTE(victor): Keep Sentry as the sole owner of main-process global error
-  // capture. Electron main enables `OnUncaughtException` and Node
-  // `OnUnhandledRejection` by default, so replace the default rejection
-  // integration instead of mirroring `process.on(...)` handlers locally.
-  //
-  // `GpuContext` still must be removed because it lazily calls
-  // `app.getGPUInfo()`, creating a C++ Promise (gin_helper::PromiseBase) that
-  // can outlive the V8 isolate during shutdown and cause EXC_BAD_ACCESS in
-  // GlobalHandles::Destroy.
-  integrations: (defaults) => configureMainProcessSentryIntegrations(
-    defaults,
-    Sentry.onUnhandledRejectionIntegration,
-    MAIN_PROCESS_UNHANDLED_REJECTION_IGNORE_MATCHERS,
-    Sentry.rendererEventLoopBlockIntegration,
-  ),
+  onBeforeSendTelemetry: (telemetry) => {
+    logBootstrapError('[Main] Unhandled rejection:', telemetry.error);
+    import('../server/telemetry').then(({ trackError }) => {
+      trackError(telemetry.errorType, telemetry.error, telemetry.context);
+    }).catch(() => {});
+  },
+});
+
+if (app.isPackaged && Boolean(WORKSTATION_ERROR_REPORTING_URL)) {
+  installMainProcessGlobalErrorHandlers({
+    ignoreUnhandledRejections: MAIN_PROCESS_UNHANDLED_REJECTION_IGNORE_MATCHERS,
+    onFatalError: buildMainProcessFatalErrorHandler({
+      exitProcess: (code) => {
+        process.exit(code);
+      },
+      logBootstrapError,
+    }),
+  });
+}
+
+ipcMain.on(RENDERER_ERROR_IPC_CHANNEL, (_event, payload: unknown) => {
+  if (!payload || typeof payload !== 'object') return;
+  const record = payload as {
+    name?: unknown;
+    message?: unknown;
+    stack?: unknown;
+    filename?: unknown;
+    lineno?: unknown;
+    colno?: unknown;
+    mechanism?: unknown;
+  };
+  const message = typeof record.message === 'string' && record.message.trim()
+    ? record.message.trim().slice(0, 512)
+    : 'Unhandled renderer error';
+  const type = typeof record.name === 'string' && record.name.trim()
+    ? record.name.trim().slice(0, 96)
+    : 'Error';
+  let frames = typeof record.stack === 'string' ? parseStackFrames(record.stack) : [];
+  if (frames.length === 0 && typeof record.filename === 'string') {
+    frames = [{
+      filename: resolveRendererIpcErrorPath(record.filename),
+      function: '<renderer>',
+      in_app: true,
+      ...(typeof record.lineno === 'number' ? { lineno: record.lineno } : {}),
+      ...(typeof record.colno === 'number' ? { colno: record.colno } : {}),
+    }];
+  }
+  const err = new Error(message);
+  err.name = type;
+  if (typeof record.stack === 'string') {
+    err.stack = record.stack;
+  }
+  void captureErrorException(err, {
+    level: 'error',
+    mechanismType: typeof record.mechanism === 'string' ? record.mechanism : 'auto.browser.onerror',
+    processKind: 'renderer',
+  });
 });
 
 startLocalCrashReporter();
 
-// Set environment for server-side Sentry (read before server module loads)
-process.env.SENTRY_ENVIRONMENT = sentryEnvironment;
+// Set environment for server-side error reporting (read before server module loads)
+process.env.WORKSTATION_ERROR_ENVIRONMENT = errorEnvironment;
 
 function addPortCleanupBreadcrumb(context: string, ports: number[]): void {
-  Sentry.addBreadcrumb({
+  addErrorBreadcrumb({
     category: 'app.lifecycle',
     message: context,
     level: 'info',
@@ -192,7 +211,7 @@ function addPortCleanupBreadcrumb(context: string, ports: number[]): void {
 }
 
 function addBrowserExtensionRelayBreadcrumb(event: BrowserExtensionRelayLifecycleEvent): void {
-  Sentry.addBreadcrumb({
+  addErrorBreadcrumb({
     category: 'browser-extension-relay',
     message: event.message,
     level: event.level,
@@ -234,9 +253,9 @@ let mainWindowLaunchState: MainWindowLaunchState | null = null;
 function addMainWindowLaunchBreadcrumb(
   event: MainWindowLaunchEvent,
   data: Record<string, unknown>,
-  level: Sentry.SeverityLevel = 'info',
+  level: ErrorSeverityLevel = 'info',
 ): void {
-  Sentry.addBreadcrumb({
+  addErrorBreadcrumb({
     category: 'app.main-window',
     data,
     level,
@@ -247,7 +266,7 @@ function addMainWindowLaunchBreadcrumb(
 function updateMainWindowLaunchState(
   event: MainWindowLaunchEvent,
   data: Partial<Omit<MainWindowLaunchState, 'lastEvent' | 'updatedAt'>>,
-  level: Sentry.SeverityLevel = 'info',
+  level: ErrorSeverityLevel = 'info',
 ): void {
   const nextState: MainWindowLaunchState = {
     background: data.background === undefined ? (mainWindowLaunchState?.background ?? false) : data.background,
@@ -1531,7 +1550,7 @@ async function handleExternalOpenPath(targetPath: string): Promise<void> {
 registerElectronAppLifecycle({
   app,
   addBreadcrumb: (breadcrumb) => {
-    Sentry.addBreadcrumb(breadcrumb);
+    addErrorBreadcrumb(breadcrumb);
   },
   canHandleActivate: () => appReady,
   cleanup,
@@ -2037,7 +2056,7 @@ function bindWindowEvents(window: BrowserWindow, options: { primary: boolean; se
       `exitCode=${exitCode}`,
       `windowId=${options.windowId}`,
     );
-    Sentry.addBreadcrumb({
+    addErrorBreadcrumb({
       category: 'app.lifecycle',
       message: 'renderer-crash-recovery',
       level: 'warning',
@@ -2096,7 +2115,7 @@ function bindWindowEvents(window: BrowserWindow, options: { primary: boolean; se
 
     if (shouldHideToTray) {
       event.preventDefault();
-      Sentry.addBreadcrumb({
+      addErrorBreadcrumb({
         category: 'app.lifecycle',
         message: 'hide main window to tray',
         level: 'info',
@@ -2517,7 +2536,7 @@ async function cleanup() {
 
   // Shutdown OfficeExtension
   try {
-    Sentry.addBreadcrumb({
+    addErrorBreadcrumb({
       category: 'oo-editors',
       message: 'App quitting, shutting down oo-editors',
       level: 'info',
@@ -2643,7 +2662,7 @@ async function cleanup() {
   // NOTE(victor): Must close Sentry AFTER all cleanup (so breadcrumbs are captured)
   // but BEFORE we resume Electron's quit sequence. Pending Sentry integrations
   // that hold native C++ Promise handles can crash during isolate teardown.
-  await Sentry.close(1000);
+  await closeErrorReporter(1000);
 }
 
 // NOTE(victor): CRITICAL!! Disable AutomationControlled to prevent navigator.webdriver = true
@@ -2849,8 +2868,8 @@ app.whenReady().then(async () => {
     console.error('Failed to start application:', error);
     appReady = false;
     // NOTE(victor): Replaced manual fetch to /v0/crash-report -- Sentry handles all crash reporting now
-    Sentry.captureException(error);
-    await Sentry.flush(2000);
+    await captureErrorException(error, { level: 'fatal', processKind: 'main' });
+    await flushErrorReporter(2000);
     dialog.showErrorBox(
       'Interpreter',
       'The application failed to start.\n\nOur team has been notified. If this persists, please contact help@openinterpreter.com'

@@ -31,6 +31,25 @@ describe('QueuedMessagesDisplay', () => {
     vi.clearAllMocks();
   });
 
+  test('labels unconfirmed steer custody and offers no replacement action', () => {
+    render(
+      <QueuedMessagesDisplay
+        pendingInputs={[makePendingInput({
+          stage: 'afterNextTool',
+          afterNextToolState: 'unconfirmed',
+        })]}
+        isStreaming={false}
+        onEdit={vi.fn()}
+        onRemove={vi.fn()}
+        onInterruptNow={vi.fn()}
+        onQueueForEndOfTurn={vi.fn()}
+        onSendAfterNextTool={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Admission unconfirmed')).toBeInTheDocument();
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
+  });
+
   test('shows submitted after-next-tool messages as steered without queue actions', () => {
     render(
       <QueuedMessagesDisplay

@@ -260,8 +260,8 @@ test('partial publication requires verified current-run Windows and Linux jobs, 
 });
 
 test('review CI exercises macOS outcome and release mode regressions', () => {
-  assert.match(ciWorkflow, /node --test scripts\/ci\/release-platform-mode\.test\.mjs/);
-  assert.match(ciWorkflow, /node --test scripts\/ci\/write-macos-outcome\.test\.mjs/);
+  assert.match(ciWorkflow, /node --test[\s\S]*?scripts\/ci\/release-platform-mode\.test\.mjs/);
+  assert.match(ciWorkflow, /node --test[\s\S]*?scripts\/ci\/write-macos-outcome\.test\.mjs/);
 });
 
 test('a new dispatch refuses a published tag; an exact-run publish can resume only matching assets', () => {
@@ -312,5 +312,5 @@ test('macOS release and signed test builds prepend the transient codesign timest
   const build = section('  build:', '  publish:');
   assert.match(build, /PATH="\$PWD\/scripts\/ci\/codesign-bin:\$PATH" pnpm run package:official -- --mac dmg zip --\$\{\{ matrix\.arch \}\} --publish never/);
   assert.match(signedTestWorkflow, /PATH="\$PWD\/scripts\/ci\/codesign-bin:\$PATH" pnpm run package:official -- --mac dmg zip --\$\{\{ matrix\.arch \}\} --publish never/);
-  assert.match(ciWorkflow, /node --test scripts\/ci\/codesign-retry\.test\.mjs/);
+  assert.match(ciWorkflow, /node --test[\s\S]*?scripts\/ci\/codesign-retry\.test\.mjs/);
 });

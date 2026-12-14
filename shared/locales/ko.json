@@ -300,7 +300,7 @@
   "crashReport.sendButton": "보고서 보내기",
   "crashReport.consentTitle": "Interpreter가 비정상 종료되었습니다",
   "crashReport.consentMessage": "지난 실행에서 Interpreter가 충돌했습니다.",
-  "crashReport.consentDetail": "문제 해결을 위해 충돌 보고서를 보내도 될까요? 기술 진단 데이터가 Sentry를 통해 Open Interpreter로 전송됩니다.",
+  "crashReport.consentDetail": "문제 해결을 위해 충돌 보고서를 보내도 될까요? 기술 진단 데이터가 Open Interpreter로 전송됩니다.",
   "crashReport.disabledTitle": "충돌 보고서가 전송되지 않았습니다",
   "crashReport.disabledMessage": "지난 실행에서 Interpreter가 충돌했습니다.",
   "crashReport.disabledDetail": "사용 분석 공유가 꺼져 있어서 충돌 보고서를 보내지 않았습니다. 앞으로 공유하려면 설정에서 켤 수 있습니다.",

@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          fetch-depth: 2
           token: ${{ github.token }}
       - uses: pnpm/action-setup@v6
         with:
@@ -38,30 +39,32 @@ jobs:
       - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.2.20
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache OIX & Electron binaries for typecheck and unit tests
+        uses: actions/cache@v6
+        with:
+          path: |
+            resources/oix
+            ~/.cache/electron
+          key: verify-binaries-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/download-oix.mjs', 'package.json', 'pnpm-lock.yaml') }}
+          restore-keys: verify-binaries-${{ runner.os }}-${{ runner.arch }}-
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: node --test scripts/ci/e2e-diagnostics.test.mjs
-      - run: node --test scripts/ci/release-workflow.test.mjs
-      - run: node --test scripts/ci/codesign-retry.test.mjs
-      - run: node --test scripts/electron-builder/bundle-slim.test.cjs
-      - run: node --test scripts/ci/release-platform-mode.test.mjs
-      - run: node --test scripts/ci/write-macos-outcome.test.mjs
-      - run: node --test scripts/ci/wait-for-published-manifest.test.mjs
-      - run: node --test scripts/electron-builder/startup-url-dependencies.test.cjs
-      - run: node --test scripts/ci/select-ubuntu-apt-mirror.test.mjs
-      - run: node --test scripts/ci/windows-install-path.test.mjs
-      - run: node --test scripts/ci/retry-transient-download.test.mjs
-      - run: node --test scripts/ci/publish-stable-aliases.test.mjs
-      - run: node --test scripts/ci/verify-alias-digest.test.mjs
-      - run: node --test scripts/ci/release-recovery.test.mjs
+      - name: Run CI & packaging contract tests concurrently
+        run: |
+          node --test             scripts/ci/e2e-diagnostics.test.mjs             scripts/ci/release-workflow.test.mjs             scripts/ci/codesign-retry.test.mjs             scripts/ci/release-platform-mode.test.mjs             scripts/ci/write-macos-outcome.test.mjs             scripts/ci/wait-for-published-manifest.test.mjs             scripts/electron-builder/startup-url-dependencies.test.cjs             scripts/electron-builder/bundle-slim.test.cjs             scripts/ci/select-ubuntu-apt-mirror.test.mjs             scripts/ci/windows-install-path.test.mjs             scripts/ci/retry-transient-download.test.mjs             scripts/ci/publish-stable-aliases.test.mjs             scripts/ci/verify-alias-digest.test.mjs             scripts/ci/release-recovery.test.mjs
       - run: node scripts/ci/retry-transient-download.mjs node_modules/electron/install.js
       - run: pnpm run test:unit
       - run: pnpm run test:vitest
       - run: pnpm run test:qwen-download-contract
       - run: pnpm audit --audit-level=high
-      - name: Verify the standalone shadcn preset
+      - name: Verify the standalone shadcn preset when changed or on main
         run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]] && git rev-parse HEAD^ >/dev/null 2>&1; then
+            if ! git diff --name-only HEAD^ HEAD | grep -Eq '^(shadcn-preset/|\.github/workflows/ci\.yml$)'; then
+              echo "Skipping standalone shadcn-preset build (no preset files changed in this PR)."
+              exit 0
+            fi
+          fi
           pnpm --dir shadcn-preset/preset-app install --frozen-lockfile
           pnpm --dir shadcn-preset/preset-app audit --audit-level=high
           pnpm --dir shadcn-preset/preset-app test:glob-compat
@@ -106,32 +109,50 @@ jobs:
         with:
           bun-version: 1.2.20
       - uses: dtolnay/rust-toolchain@stable
+      - name: Restore runtime & Electron binary cache
+        id: runtime_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            resources/oix
+            resources/simple-interface-runtime/node_modules
+            resources/simple-interface-runtime/runtime-manifest.json
+            ~/Library/Caches/electron
+          key: e2e-runtimes-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/download-oix.mjs', 'resources/simple-interface-runtime/package.json', 'resources/simple-interface-runtime/pnpm-lock.yaml', 'package.json') }}
+          restore-keys: e2e-runtimes-${{ runner.os }}-${{ runner.arch }}-
       - run: pnpm install --frozen-lockfile
       - run: pnpm run download:oix -- --current-platform
       - run: node scripts/ci/retry-transient-download.mjs node_modules/electron/install.js
-      # The Electron build compiles the native macOS helpers from source, which
-      # takes about nine minutes when nothing is cached. The build already
-      # keys each helper by a hash of its inputs, so restoring its cache
-      # directory is safe: a changed input simply misses and is rebuilt.
       - name: Restore native build cache
+        id: native_cache
         uses: actions/cache/restore@v6
         with:
           path: |
             .cache/trycua-cua-driver
             .cache/native-builds
-          key: native-builds-${{ runner.os }}-${{ runner.arch }}-restore
+          key: native-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-electron.mjs', 'apps/interpreter-overlay/runtime/infra/**/*.swift', 'apps/interpreter-overlay/native/**', 'submodules/interpreter-cua/Cargo.lock', 'submodules/interpreter-cua/crates/**') }}
           restore-keys: native-builds-${{ runner.os }}-${{ runner.arch }}-
       - run: pnpm run test:e2e:ci
         env:
           E2E_SHARD: ${{ matrix.shard }}/3
-      - name: Save native build cache
-        if: success()
+      - name: Save runtime & Electron binary cache (shard 1)
+        if: success() && matrix.shard == 1 && steps.runtime_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            resources/oix
+            resources/simple-interface-runtime/node_modules
+            resources/simple-interface-runtime/runtime-manifest.json
+            ~/Library/Caches/electron
+          key: ${{ steps.runtime_cache.outputs.cache-primary-key }}
+      - name: Save native build cache (shard 1)
+        if: success() && matrix.shard == 1 && steps.native_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
             .cache/trycua-cua-driver
             .cache/native-builds
-          key: native-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cache/trycua-cua-driver/*/build-info.json', '.cache/native-builds/**') }}
+          key: ${{ steps.native_cache.outputs.cache-primary-key }}
       - name: Upload Electron E2E failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v7
@@ -178,6 +199,17 @@ jobs:
         run: |
           npm install --global node-gyp@12.3.0
           "npm_config_node_gyp=$(npm root --global)\node-gyp\bin\node-gyp.js" >> $env:GITHUB_ENV
+      - name: Cache Windows native & runtime assets
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cache/trycua-cua-driver
+            .cache/native-builds
+            resources/oix
+            resources/simple-interface-runtime/node_modules
+            resources/simple-interface-runtime/runtime-manifest.json
+          key: win-voice-assets-${{ runner.arch }}-${{ hashFiles('build-electron.mjs', 'scripts/download-oix.mjs', 'resources/simple-interface-runtime/pnpm-lock.yaml', 'submodules/interpreter-cua/Cargo.lock', 'submodules/interpreter-cua/crates/**') }}
+          restore-keys: win-voice-assets-${{ runner.arch }}-
       - run: ./scripts/ci/install-windows-deps.ps1
         shell: pwsh
       - run: pnpm run download:oix -- --current-platform
@@ -226,9 +258,20 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev \
-            libopenblas-dev
+          sudo apt-get install -y --no-install-recommends             libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev             libopenblas-dev
+      - name: Cache cross-platform native builds & downloaded runtimes
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cache/trycua-cua-driver
+            .cache/native-builds
+            resources/oix
+            resources/pdfcpu
+            resources/qwen-asr
+            resources/simple-interface-runtime/node_modules
+            resources/simple-interface-runtime/runtime-manifest.json
+          key: pkg-smoke-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-electron.mjs', 'scripts/download-oix.mjs', 'scripts/download-pdfcpu.mjs', 'scripts/download-qwen-asr.mjs', 'resources/simple-interface-runtime/pnpm-lock.yaml', 'apps/interpreter-overlay/runtime/infra/**/*.swift', 'submodules/interpreter-cua/Cargo.lock', 'submodules/interpreter-cua/crates/**') }}
+          restore-keys: pkg-smoke-assets-${{ runner.os }}-${{ runner.arch }}-
       - run: ./scripts/ci/install-windows-deps.ps1
         if: runner.os == 'Windows'
         shell: pwsh
@@ -238,16 +281,7 @@ jobs:
       - run: node scripts/ci/retry-transient-download.mjs scripts/download-pdfcpu.mjs --current-platform
       - run: pnpm run download:qwen-asr -- --current-platform
       - run: pnpm run build:js-repl-runtime
-      - name: Restore native build cache
-        if: runner.os == 'macOS'
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            .cache/trycua-cua-driver
-            .cache/native-builds
-          key: native-builds-${{ runner.os }}-${{ runner.arch }}-restore
-          restore-keys: native-builds-${{ runner.os }}-${{ runner.arch }}-
-      - run: pnpm run build
+      - run: pnpm run build:official
       - run: node scripts/ci/retry-transient-download.mjs node_modules/electron/install.js
       - name: Verify Windows PowerShell CLI launcher
         if: runner.os == 'Windows'
@@ -261,7 +295,53 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec bun test --test-name-pattern 'caller policy refuses a late version or repair receipt after disconnect without replay$' src/lib/codex/app-server-client.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'resumeThread rejects a wrong thread receipt without updating either workspace profile$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec bun test --test-name-pattern 'cold caller bind is operator-only and requires exact thread/workspace$' server/routes/agent.global-custody.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'loaded-idle cold caller unsubscribe: ok$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'loaded-idle cold caller unsubscribe: lost$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'loaded-idle cold caller unsubscribe: pre-send$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'unloaded existing-thread input rolls back its fresh carrier on known pre-send failure$' src/lib/codex/service.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'an ordinary unloaded thread retains the carrier fence after an ambiguous resume reply$' src/lib/codex/service.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'a confirmed Goal CAS retains the carrier fence after an ambiguous resume reply$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'cold caller silent mutation receipts time out and ignore late replies$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'same-thread input holds admission before native custody read settles$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'disconnected custody refuses a silent initial read without resume or another Goal CAS$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'caller transition blocks same-thread input and preserves the confirmed Goal revision$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'loaded-idle cold caller unsubscribe: replaced$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'same-thread admission blocks transition before the first async custody check$' src/lib/codex/thread-admission-fence.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'same-thread transition blocks new admission while unrelated work can arrive$' src/lib/codex/thread-admission-fence.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'cold resume never sends to a replacement connection after access preparation starts$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'existing-thread turn start never sends to a replacement connection after access preparation starts$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'bounded pinned turn start retires a silent receipt without replay$' src/lib/codex/app-server-client.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'bounded (stream|wake) settles only the exact same-generation native sub-agent start refusal$' src/lib/codex/service.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'exact saved submission readback releases only the original terminal start fence$' src/lib/codex/service.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'existing chat streams take one durable claim for concurrent exact inputs without conflating threads$' server/routes/agent.native-custody.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'ordinary loaded and callerless resume refuse replacement before dispatch$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'ordinary existing-thread start keeps the resume generation$' src/lib/codex/goal-continuation.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec bun test --test-name-pattern 'cold bind rechecks exact input custody at both dispatches: 2$' src/lib/codex/goal-continuation.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec bun test --test-name-pattern 'cold uncertainty survives turn starts, thread-only clear, duplicate capacity and shutdown$' src/lib/codex/goal-auto-resume.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

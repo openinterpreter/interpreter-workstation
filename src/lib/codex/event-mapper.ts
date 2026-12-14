@@ -64,6 +64,7 @@ export type UiStreamEvent =
       payload: {
         errorInfo: TurnErrorDescriptor;
         additionalDetails?: string | null;
+        admission?: { status: 'unconfirmed'; threadId: string; clientUserMessageId: string };
       };
     };
 

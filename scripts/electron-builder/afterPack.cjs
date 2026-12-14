@@ -74,6 +74,16 @@ function sha256File(filePath) {
   return hash.digest('hex');
 }
 
+function pruneSimpleRuntimeDocs(resourcesRoot) {
+  const docsDir = path.join(resourcesRoot, 'simple-interface-runtime', 'node_modules', 'next', 'dist', 'docs');
+  if (fs.existsSync(docsDir)) {
+    fs.rmSync(docsDir, { recursive: true, force: true });
+    console.log('[afterPack] Pruned simple-interface-runtime next/dist/docs');
+    return true;
+  }
+  return false;
+}
+
 function deduplicateBundledOixAliasBinary(resourcesRoot, isWin = false) {
   if (isWin) return false;
   const binDir = path.join(resourcesRoot, 'oix', 'bin');
@@ -435,6 +445,7 @@ async function afterPack(context) {
     throw new Error(`[afterPack] Resources directory not found: ${resourcesRoot}`);
   }
 
+  pruneSimpleRuntimeDocs(resourcesRoot);
   deduplicateBundledOixAliasBinary(resourcesRoot, isWin);
   assertRequiredBundledResources(resourcesRoot, platform, arch);
   assertStartupUrlDependencies(resourcesRoot);
@@ -633,5 +644,6 @@ module.exports.assertWindowsDelayLoadDlls = assertWindowsDelayLoadDlls;
 module.exports.assertStartupUrlDependencies = assertStartupUrlDependencies;
 module.exports.getMacExtraResourceBinariesForSigning = getMacExtraResourceBinariesForSigning;
 module.exports.assertNoDuplicateResourcesInAsar = assertNoDuplicateResourcesInAsar;
+module.exports.pruneSimpleRuntimeDocs = pruneSimpleRuntimeDocs;
 module.exports.deduplicateBundledOixAliasBinary = deduplicateBundledOixAliasBinary;
 module.exports.pruneUnpackedForeignOnnxBinaries = pruneUnpackedForeignOnnxBinaries;
