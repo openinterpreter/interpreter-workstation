@@ -595,7 +595,11 @@ export class WakeSources {
    * version or allow resume until a controlled process reload reads the file. */
   private pausedRetargetUncertain = new Set<string>();
   private ticking = false;
-  private stopping = false;
+  private draining = false;
+  private isolated = false;
+  // Landing and drain share the refusal boundary, including explicit ticks
+  // and native custody reads outside the ledger's exclusive section.
+  private get stopping() { return this.draining || this.isolated; }
   private tickFinished?: Promise<void>;
   private finishTick?: () => void;
   private queuedTick?: Promise<void>;
@@ -671,7 +675,9 @@ export class WakeSources {
     this.lock = `${this.file}.owner`;
   }
 
-  async initialize(): Promise<void> {
+  async initialize(mode?: 'isolated'): Promise<void> {
+    if (this.stopping || this.started) throw Error('Wake owner already initialized');
+    this.isolated = mode === 'isolated';
     await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
     await this.claimOwner();
     try {
@@ -707,7 +713,7 @@ export class WakeSources {
       }
       this.state = raw;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (this.isolated || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       // An existing index is evidence of prior admissions. Without the hot
       // commit record we cannot tell which prefix was durable.
       const indexFile = await lstat(this.file + '.receipts').catch(err => {
@@ -798,6 +804,19 @@ export class WakeSources {
     await this.compactAdmissions();
     await this.save();
     this.started = true;
+    if (!this.isolated) this.startDispatch();
+    } catch (error) { await this.stop(); throw error; }
+  }
+
+  /** A freshly loaded reader may prove its format while admission, native
+   * hand-overs and dispatch remain fenced. No automatic release on failure. */
+  releaseIsolation(): void {
+    if (!this.isolated || this.receiptFormat() !== 1) throw Error('Wake reader not isolated');
+    this.isolated = false;
+    this.startDispatch();
+  }
+
+  private startDispatch(): void {
     if (this.timing.intervalMs) {
       this.timer = setInterval(() => this.backgroundTick(), this.timing.intervalMs);
       this.timer.unref?.();
@@ -810,7 +829,6 @@ export class WakeSources {
       this.handOverTimer = setInterval(() => this.retryHandOvers(), retryMs);
       this.handOverTimer.unref?.();
     }
-    } catch (error) { await this.stop(); throw error; }
   }
 
   /** Hand over every admitted, sender-attributed input whose outcome watch is
@@ -852,10 +870,92 @@ export class WakeSources {
   /** Settle waiters still open; observable in tests. */
   waiterCount(): number { return this.settleWaiters.size; }
 
+  private async assertOwnerGone(bytes: string): Promise<void> {
+    const ownerFile = path.join(this.lock, 'owner.json');
+    const prior = JSON.parse(bytes) as {
+      pid: number; owner: string; linuxIdentity?: Pick<LinuxProcessIdentity, 'bootId' | 'startTicks'>
+    };
+    if (!Number.isSafeInteger(prior.pid) || prior.pid < 1 || !prior.owner || typeof prior.owner !== 'string' ||
+        (prior.linuxIdentity !== undefined && (!prior.linuxIdentity ||
+          typeof prior.linuxIdentity.bootId !== 'string' || !prior.linuxIdentity.bootId ||
+          typeof prior.linuxIdentity.startTicks !== 'string' || !/^\d+$/.test(prior.linuxIdentity.startTicks)))) {
+      throw new Error('Invalid wake owner');
+    }
+    let alive = true;
+    try { process.kill(prior.pid, 0); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') alive = false; else throw e; }
+    if (alive) {
+      // A PID can be recycled across host restarts. Never evict a live
+      // matching process; fail closed when the identity cannot be proved.
+      const current = await linuxProcessIdentity(prior.pid);
+      if (!current || (prior.linuxIdentity
+        ? current.bootId === prior.linuxIdentity.bootId && current.startTicks === prior.linuxIdentity.startTicks
+        : current.startedAtMs === undefined || current.startedAtMs <= (await stat(ownerFile)).mtimeMs + 60_000)) {
+        throw new Error('Another Workstation owns wake dispatch');
+      }
+    }
+  }
+
+  private async writeOwner(dir: string, ownIdentity: LinuxProcessIdentity | undefined): Promise<void> {
+    const handle = await open(path.join(dir, 'owner.json'), 'wx', 0o600);
+    try {
+      await handle.writeFile(JSON.stringify({ pid: process.pid, owner: this.owner,
+        ...(ownIdentity && { linuxIdentity: { bootId: ownIdentity.bootId, startTicks: ownIdentity.startTicks } }) }));
+      await handle.sync();
+    }
+    finally { await handle.close(); }
+  }
+
+  /** Compatible Linux workers publish a complete directory or replace
+   * the stale record in one rename. A crashed staging directory never
+   * confers ownership. Never reuse another starter's private stage. */
+  private async publishOwner(identity: LinuxProcessIdentity): Promise<void> {
+    const stage = `${this.lock}.${this.owner}.new`;
+    await mkdir(stage, { mode: 0o700 });
+    try {
+      await this.writeOwner(stage, identity);
+      const existing = async (name: string) => lstat(name).catch(error => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      // All publishers, including first claims, must lock the same stable
+      // inode before observing the slot. SIGKILL releases the kernel lock.
+      const parent = await open(path.dirname(this.lock), 'r');
+      try {
+        const ffiModule = 'bun:ffi';
+        const { dlopen } = await import(ffiModule);
+        const libc = dlopen('libc.so.6', { flock: { args: ['i32', 'i32'], returns: 'i32' } });
+        try {
+          if (libc.symbols.flock(parent.fd, 6 /* LOCK_EX | LOCK_NB */) !== 0) {
+            throw Error('Another Workstation owns wake dispatch');
+          }
+        } finally { libc.close(); }
+        if (await existing(`${this.lock}.recovery`)) throw Error('Unresolved legacy wake recovery');
+        const current = await existing(this.lock);
+        if (!current) return await rename(stage, this.lock);
+        if (!current.isDirectory()) throw Error('Invalid wake owner directory');
+        const record = path.join(this.lock, 'owner.json');
+        const file = await lstat(record);
+        if (!file.isFile() || file.nlink !== 1) throw Error('Invalid wake owner file');
+        await this.assertOwnerGone(await readFile(record, 'utf8'));
+        // A live owner may retire by moving its whole directory away while
+        // we check its PID. It cannot be replaced under us: only publishers
+        // create the slot, and we still hold the parent lock.
+        const remaining = await existing(this.lock);
+        if (!remaining) return await rename(stage, this.lock);
+        if (remaining.dev !== current.dev || remaining.ino !== current.ino) {
+          throw Error('Wake owner directory changed');
+        }
+        await rename(path.join(stage, 'owner.json'), record);
+      } finally { await parent.close(); }
+    } finally { await rm(stage, { recursive: true, force: true }); }
+  }
+
   private async claimOwner(): Promise<void> {
     // Resolve our identity before creating a lock, so an unavailable /proc or
     // getconf never strands a newly created, ownerless lock directory.
     const ownIdentity = await linuxProcessIdentity(process.pid);
+    if (ownIdentity && process.versions.bun) return this.publishOwner(ownIdentity);
     try {
       await mkdir(this.lock, { mode: 0o700 });
     } catch (error) {
@@ -865,39 +965,16 @@ export class WakeSources {
       const recovery = `${this.lock}.recovery`;
       await mkdir(recovery, { mode: 0o700 });
       try {
-        const ownerFile = path.join(this.lock, 'owner.json');
-        const prior = JSON.parse(await readFile(ownerFile, 'utf8')) as {
-          pid: number; owner: string; linuxIdentity?: Pick<LinuxProcessIdentity, 'bootId' | 'startTicks'>
-        };
-        if (!Number.isInteger(prior.pid) || typeof prior.owner !== 'string') throw new Error('Invalid wake owner');
-        let alive = true;
-        try { process.kill(prior.pid, 0); }
-        catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') alive = false; else throw e; }
-        if (alive) {
-          // A PID can be recycled across host restarts. Never evict a live
-          // matching process; fail closed when the identity cannot be proved.
-          const current = await linuxProcessIdentity(prior.pid);
-          if (!current || (prior.linuxIdentity
-            ? current.bootId === prior.linuxIdentity.bootId && current.startTicks === prior.linuxIdentity.startTicks
-            : current.startedAtMs === undefined || current.startedAtMs <= (await stat(ownerFile)).mtimeMs + 60_000)) {
-            throw new Error('Another Workstation owns wake dispatch');
-          }
-        }
+        await this.assertOwnerGone(await readFile(path.join(this.lock, 'owner.json'), 'utf8'));
         await rm(this.lock, { recursive: true });
         await mkdir(this.lock, { mode: 0o700 });
       } finally { await rm(recovery, { recursive: true, force: true }); }
     }
-    const handle = await open(path.join(this.lock, 'owner.json'), 'wx', 0o600);
-    try {
-      await handle.writeFile(JSON.stringify({ pid: process.pid, owner: this.owner,
-        ...(ownIdentity && { linuxIdentity: { bootId: ownIdentity.bootId, startTicks: ownIdentity.startTicks } }) }));
-      await handle.sync();
-    }
-    finally { await handle.close(); }
+    await this.writeOwner(this.lock, ownIdentity);
   }
 
   async stop(): Promise<void> {
-    this.stopping = true;
+    this.draining = true;
     if (this.timer) clearInterval(this.timer);
     if (this.handOverTimer) clearInterval(this.handOverTimer);
     if (this.followUp) clearTimeout(this.followUp);
@@ -914,10 +991,17 @@ export class WakeSources {
     await this.chain;
     // Waiting callers get the state each input has at shutdown.
     for (const waiter of [...this.settleWaiters]) waiter.finish();
+    if (this.released) return;
     this.released = true;
     try {
       const current = JSON.parse(await readFile(path.join(this.lock, 'owner.json'), 'utf8')) as { owner: string };
-      if (current.owner === this.owner) await rm(this.lock, { recursive: true });
+      if (current.owner === this.owner) {
+        if (process.platform === 'linux' && process.versions.bun) {
+          const retired = `${this.lock}.${this.owner}.retired`;
+          await rename(this.lock, retired);
+          await rm(retired, { recursive: true });
+        } else await rm(this.lock, { recursive: true });
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
@@ -1047,7 +1131,7 @@ export class WakeSources {
 
   /** Passive reader capability, not a snapshot or an assertion about another build. */
   receiptFormat(): 1 | null {
-    return this.started && !this.stopping && this.durable() ? 1 : null;
+    return this.started && !this.draining && this.durable() ? 1 : null;
   }
 
   /** A copy of an event for a caller, without a turn ID that is not yet on disk. */
@@ -1594,6 +1678,7 @@ export class WakeSources {
   }
 
   private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.isolated) throw Error('Wake admission isolated');
     const previous = this.chain;
     let release!: () => void;
     this.chain = new Promise<void>(resolve => { release = resolve; });

@@ -3224,7 +3224,30 @@ export function subscribeCodexNotifications(
   return () => persistentNotificationSubscribers.delete(handler);
 }
 
+let landing = false;
+
+/** Publish only to passive metadata until the supervisor commits. Nothing
+ * may create a second owner, attach request handlers or start a mirror. */
+export async function prepareLandingOwner(signal: AbortSignal): Promise<() => void> {
+  if (landing || sharedClient || sharedMcpClient || service) throw Error('Expected fresh owner');
+  landing = true;
+  const owner = new CodexAppServerClient();
+  const activate = await owner.initializeForLanding(signal);
+  signal.throwIfAborted();
+  sharedClient = owner;
+  return () => {
+    if (!landing || sharedClient !== owner || owner.connectedRuntimeGeneration() === undefined) {
+      throw Error('Landing owner unavailable');
+    }
+    activate();
+    attachCodexServerRequestApprovals(owner);
+    attachPersistentNotificationSubscribers(owner);
+    landing = false;
+  };
+}
+
 export function getCodexClient(): CodexClient {
+  if (landing) throw Error('Runtime isolated');
   if (!sharedClient) {
     // Keep the shared app-server runtime profile-driven:
     // - OpenAI OAuth uses persisted ChatGPT auth in CODEX_HOME
@@ -3243,6 +3266,7 @@ export function getCodexClient(): CodexClient {
 }
 
 export function getMcpCodexClient(): CodexClient {
+  if (landing) throw Error('Runtime isolated');
   if (!sharedMcpClient) {
     // App MCP servers need an app-server runtime connection for status reads
     // and approved `mcpServer/tool/call` RPCs. Keep this helper synced from

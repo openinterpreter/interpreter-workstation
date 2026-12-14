@@ -635,8 +635,9 @@ export function mergeStartupStatusIntoToolServers(
 }
 
 export interface JsonRpcTransport {
-  start(): Promise<void>;
-  send(message: string): void;
+  start(landing?: AbortSignal): Promise<void>;
+  send(message: string, written?: (error?: Error | null) => void): void;
+  landingPipeIntact?(): boolean;
   onMessage(handler: (message: string) => void): void;
   onClose(handler: (error?: Error) => void): void;
   stop(): void | Promise<void>;
@@ -1537,6 +1538,11 @@ export function assessCloseStderr(
 
 export class StdioJsonRpcTransport implements JsonRpcTransport {
   private process: ChildProcessWithoutNullStreams | null = null;
+  private landingPipeLost = false;
+
+  landingPipeIntact(): boolean {
+    return !this.landingPipeLost;
+  }
   private readonly events = new EventEmitter<TransportEvents>();
   private stderrBuffer = "";
   // Wall-clock time (ms) of the most recent stderr write. Used at process-exit
@@ -1564,13 +1570,14 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     private readonly oixRuntimeResolver: () => Promise<OixRuntimeResolution> = resolveOrInstallOixRuntime,
   ) {}
 
-  async start() {
+  async start(landing?: AbortSignal) {
+    if (landing && (this.process || this.startPromise)) throw Error('Landing requires fresh stdio');
     if (this.process) {
       return;
     }
 
     if (!this.startPromise) {
-      this.startPromise = this.startInternal().finally(() => {
+      this.startPromise = this.startInternal(landing).finally(() => {
         this.startPromise = null;
       });
     }
@@ -1582,7 +1589,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     return this.stderrBuffer;
   }
 
-  private async startInternal() {
+  private async startInternal(landing?: AbortSignal) {
     const codeHome = await this.resolveCodexHome();
     const codexHomeSkillsDir = path.join(codeHome, "skills");
     const isolatedHome = path.join(codeHome, "home");
@@ -1668,9 +1675,14 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       codexBinary: appServerBinary,
     });
 
+    if (landing) {
+      landing.throwIfAborted();
+      spawnEnv.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED = '1';
+    }
     const child = this.spawnProcess(appServerBinary, args, spawnEnv);
 
     this.process = child;
+    this.landingPipeLost = false;
     this.stderrBuffer = "";
     this.lastStderrAt = null;
     this.recentStdoutDiagnostics = [];
@@ -1696,6 +1708,17 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     });
 
     const reader = readline.createInterface({ input: child.stdout });
+    if (landing) {
+      // exit may precede close indefinitely if another process holds a pipe.
+      // Latch against this child, retaining the handle for bounded shutdown.
+      const lost = () => {
+        if (this.process === child) this.landingPipeLost = true;
+      };
+      for (const event of ['error', 'exit', 'close']) child.on(event, lost);
+      for (const event of ['error', 'finish', 'close']) child.stdin.on(event, lost);
+      for (const event of ['error', 'end', 'close']) child.stdout.on(event, lost);
+      reader.on('error', lost);
+    }
     reader.on("line", (line) => {
       this.captureStdoutDiagnostic(line);
       // Forward stdout events to the JSON-RPC transport only.
@@ -1765,7 +1788,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     return runtime.binaryPath;
   }
 
-  send(message: string) {
+  send(message: string, written?: (error?: Error | null) => void) {
     if (!this.process?.stdin.writable) {
       // NOTE(victor): A non-writable stdin means the stdio transport itself is
       // gone, not that Codex returned a semantic turn error. Upstream app-server
@@ -1776,7 +1799,8 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       throw new CodexRuntimeDisconnectedError("codex app-server stdio is not writable");
     }
 
-    this.process.stdin.write(`${message}\n`);
+    if (written) this.process.stdin.write(`${message}\n`, written);
+    else this.process.stdin.write(`${message}\n`);
   }
 
   onMessage(handler: (message: string) => void) {
@@ -2311,7 +2335,8 @@ export class CodexAppServerClient {
   }
 
   connectedRuntimeGeneration(): number | undefined {
-    return this.initialized ? this.disconnectSequence : undefined;
+    return this.initialized && this.transport.landingPipeIntact?.() !== false
+      ? this.disconnectSequence : undefined;
   }
 
   async resumeThread(
@@ -3070,16 +3095,43 @@ export class CodexAppServerClient {
     await this.rpcRequest(CLIENT_METHOD.accountLogout, undefined);
   }
 
-  private async connectAndInitialize() {
+  /** Only the new, unpublished stdio owner may enter this path. On abort
+   * retire that attempt even if transport startup or the RPC settles late. */
+  async initializeForLanding(signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    if (this.initialized || this.connectPromise || this.listenersAttached ||
+        this.apiKey || this.options.syncMcpServersFromConfigStore) throw Error('Invalid landing owner');
+    const abort = () => this.shutdown();
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      await this.connectAndInitialize(signal);
+      const generation = this.connectedRuntimeGeneration();
+      if (generation === undefined) throw Error('Landing owner unavailable');
+      return () => {
+        signal.throwIfAborted();
+        if (this.connectedRuntimeGeneration() !== generation) throw Error('Landing owner disconnected');
+        signal.removeEventListener('abort', abort);
+        this.subscribeMcpServerNotifications();
+      };
+    } catch (error) {
+      signal.removeEventListener('abort', abort);
+      if (!signal.aborted) this.shutdown();
+      throw error;
+    }
+  }
+
+  private async connectAndInitialize(landing?: AbortSignal) {
+    const generation = this.disconnectSequence;
     const requestId = ++codexConnectAndInitializeRequestId;
     const startedAt = Date.now();
     console.log(`[interpreter-server] connectAndInitialize start requestId=${requestId}`);
-    await this.transport.start();
+    await this.transport.start(landing);
+    landing?.throwIfAborted();
     console.log(`[interpreter-server] connectAndInitialize transportStarted requestId=${requestId}`);
     this.attachTransportListenersOnce();
     console.log(`[interpreter-server] connectAndInitialize listenersAttached requestId=${requestId}`);
 
-    await this.rpcRequest(CLIENT_METHOD.initialize, {
+    const response = await this.rpcRequest(CLIENT_METHOD.initialize, {
       clientInfo: {
         name: "codex_ui",
         title: "Interpreter",
@@ -3090,9 +3142,23 @@ export class CodexAppServerClient {
         requestAttestation: false,
       },
     }, { skipEnsureConnected: true });
+    if (landing) {
+      landing.throwIfAborted();
+      if (generation !== this.disconnectSequence || typeof response?.userAgent !== 'string' ||
+          !response.userAgent.trim() || typeof response.codexHome !== 'string' ||
+          !path.posix.isAbsolute(response.codexHome) || response.platformFamily !== 'unix' ||
+          response.platformOs !== 'linux') throw Error('Invalid landing initialization');
+    }
     console.log(`[interpreter-server] connectAndInitialize initializeDone requestId=${requestId}`);
 
-    this.notify(CLIENT_NOTIFICATION_METHOD.initialized);
+    if (landing) {
+      // Local completion only. OIX has no reply to this notification.
+      if (this.transport.landingPipeIntact?.() === false) throw Error('Landing pipe closed');
+      await new Promise<void>((resolve, reject) => {
+        this.transport.send(JSON.stringify({ method: CLIENT_NOTIFICATION_METHOD.initialized }),
+          error => error ? reject(error) : resolve());
+      });
+    } else this.notify(CLIENT_NOTIFICATION_METHOD.initialized);
     console.log(`[interpreter-server] connectAndInitialize initializedSent requestId=${requestId}`);
 
     // Startup API-key login is opt-in. The shared Interpreter runtime must not
@@ -3106,7 +3172,12 @@ export class CodexAppServerClient {
       console.log(`[interpreter-server] connectAndInitialize apiKeyLoginDone requestId=${requestId}`);
     }
 
-    this.subscribeMcpServerNotifications();
+    if (landing) {
+      landing.throwIfAborted();
+      if (generation !== this.disconnectSequence || this.transport.landingPipeIntact?.() === false) {
+        throw Error('Landing owner disconnected');
+      }
+    } else this.subscribeMcpServerNotifications();
     this.initialized = true;
     console.log(
       `[interpreter-server] connectAndInitialize initialized requestId=${requestId} durationMs=${Date.now() - startedAt}`,
