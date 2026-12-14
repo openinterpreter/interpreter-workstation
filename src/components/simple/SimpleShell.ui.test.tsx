@@ -16,6 +16,8 @@ const ipcMocks = vi.hoisted(() => ({
   })),
   setComposerState: vi.fn(async () => ({ success: true })),
   browserHost: false,
+  remote: false,
+  readOnly: false,
   channelSettingsMounted: vi.fn(),
   apiRequest: vi.fn(async (_request: { method: string; path: string }) => (
     { ok: true, status: 200, data: {} })),
@@ -117,8 +119,8 @@ vi.mock("../../api", () => ({
   setDefaultProfile: async () => ({ success: true }),
 }));
 vi.mock("../../remote/workstationConnection", () => ({
-  isRemoteWorkstationHost: () => false,
-  isWorkstationReadOnly: () => false,
+  isRemoteWorkstationHost: () => ipcMocks.remote,
+  isWorkstationReadOnly: () => ipcMocks.readOnly,
 }));
 vi.mock("@/ipc", () => ({
   getHostCapabilities: () => ({ onboardingSteps: { whatsapp: !ipcMocks.browserHost } }),
@@ -201,6 +203,16 @@ const props = {
 };
 
 describe("Simple shell", () => {
+  test.each(['remote', 'readOnly'] as const)('hides organization setup in %s settings', restriction => {
+    ipcMocks[restriction] = true;
+    try {
+      render(<SimpleShell {...props} settingsOpen />);
+      expect(screen.getByRole('heading', { name: 'Model' })).toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: 'Organization' })).toBeNull();
+    } finally {
+      ipcMocks[restriction] = false;
+    }
+  });
   test('embedded shell without desktop voice adapter has no voice control', () => {
     render(<SimpleShell {...props} />);
     expect(screen.queryByRole('button', { name: 'Start GPT Live' })).toBeNull();
@@ -211,6 +223,7 @@ describe("Simple shell", () => {
     ipcMocks.apiRequest.mockClear();
     try {
       render(<SimpleShell {...props} settingsOpen />);
+      expect(screen.getByRole('region', { name: 'Organization' })).toBeInTheDocument();
       expect(screen.queryByRole('region', { name: 'Native channel settings' })).not.toBeInTheDocument();
       expect(ipcMocks.channelSettingsMounted).not.toHaveBeenCalled();
       expect(ipcMocks.apiRequest).not.toHaveBeenCalledWith(expect.objectContaining({
@@ -226,6 +239,7 @@ describe("Simple shell", () => {
     ipcMocks.channelSettingsMounted.mockClear();
     ipcMocks.apiRequest.mockClear();
     render(<SimpleShell {...props} settingsOpen />);
+    expect(screen.getByRole('region', { name: 'Organization' })).toBeInTheDocument();
     expect(await screen.findByRole('region', { name: 'Native channel settings' })).toBeInTheDocument();
     expect(ipcMocks.channelSettingsMounted).toHaveBeenCalled();
     await waitFor(() => expect(ipcMocks.apiRequest).toHaveBeenCalledWith({
