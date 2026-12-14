@@ -174,7 +174,11 @@ const router = Router();
 router.get('/runtime/version', (req: Request, res: Response) => {
   res.set('Cache-Control', 'no-store');
   const bearer = /^Bearer (\S+)$/i.exec(req.header('authorization') ?? '')?.[1];
-  if (!savedThreadIdentityReadAllowed(req) ||
+  // A proxy may preserve the loopback Host and omit Origin. Even an empty
+  // forwarding header is incompatible with direct operator inspection.
+  const forwarded = Object.keys(req.headers).some(name =>
+    /^(?:forwarded$|via$|x-real-ip$|x-forwarded(?:-|$))/i.test(name));
+  if (forwarded || !savedThreadIdentityReadAllowed(req) ||
       !wakeTokenValid(process.env.WORKSTATION_WAKE_TOKEN, bearer)) {
     return res.status(401).json({ error: 'Authentication required.' });
   }

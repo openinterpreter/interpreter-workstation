@@ -22,7 +22,14 @@ assert.throws(() => installWorkerProfile(file));
 await request(app).get(endpoint).expect(401);
 await request(app).get(endpoint).set('Authorization', 'test-only').expect(401);
 await read().set('Host', 'remote.invalid').expect(401);
-await read().set('X-Forwarded-Host', 'localhost').expect(401);
+for (const [header, value] of [
+  ['Forwarded', 'for=127.0.0.1'], ['X-Forwarded-For', '127.0.0.1'],
+  ['X-Forwarded-Host', 'localhost'], ['X-Forwarded-Proto', 'https'],
+  ['X-Forwarded-Port', '443'], ['Via', '1.1 localhost'], ['X-Real-IP', '127.0.0.1'],
+  ['Forwarded', ''], ['X-Forwarded-For', ''],
+] as const) {
+  await read().set(header, value).expect(401).expect('Cache-Control', 'no-store');
+}
 const metadata = { profileId: 'worker-1', profileVersion: '1.0.0', profileSha256: process.env.AGENT_HOST_WORKER_PROFILE_SHA256 };
 const expected = { ...empty.body, ...metadata };
 const initial = await read().expect(200).expect('Cache-Control', 'no-store');
