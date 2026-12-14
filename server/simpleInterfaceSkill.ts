@@ -128,10 +128,10 @@ Choose the component from the object, not from habit:
 
 ## Durable state and live editing
 
-Use \`usePersistentState\` for meaningful application state. Give every input,
-textarea, and select a stable \`name\` or \`data-interpreter-state-key\` so the
-host can preserve in-progress control values, focus, and scroll across live
-code updates. Never clear user input merely because the agent edited the
+Use \`usePersistentState\` for meaningful application state, including in-progress
+control values. Give every input, textarea, and select a stable \`name\` or
+\`data-interpreter-state-key\` so the host can preserve focus, selection, and
+scroll across live code updates. Never clear user input merely because the agent edited the
 interface. Update the existing composition in place; do not replace useful
 state or structure with a generic starter.
 

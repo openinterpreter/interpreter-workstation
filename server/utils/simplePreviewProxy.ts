@@ -30,6 +30,8 @@ import {
   simplePreviewUpgradeResponseHead,
 } from './simplePreviewHeaders';
 
+import { primaryBridge } from '../deviceConnections/primaryBridge';
+
 export const SIMPLE_PREVIEW_PROXY_PORT_ENV = 'INTERPRETER_SIMPLE_PREVIEW_PROXY_PORT';
 export const SIMPLE_PREVIEW_PUBLIC_ORIGIN_ENV = 'INTERPRETER_SIMPLE_PREVIEW_PUBLIC_ORIGIN';
 export const SIMPLE_PREVIEW_COOKIE = 'interpreter_preview_session';
@@ -50,6 +52,8 @@ const MAX_UPGRADE_RESPONSE_HEAD_BYTES = 64 * 1024;
  */
 export type SimplePreviewAccess = {
   signingKey: string;
+  /** Restricted viewers must prove the exact resolved project on every request. */
+  allowProject?: (subject: string, cookieScope: string) => Promise<boolean>;
   isSubjectActive?: (subject: string) => boolean | Promise<boolean>;
   now?: () => number;
 };
@@ -60,26 +64,26 @@ function tokenSignature(payload: string, signingKey: string): string {
   return createHmac('sha256', signingKey).update(payload).digest('base64url');
 }
 
-function createToken(kind: TokenKind, subject: string, seconds: number, signingKey: string, now: number): string {
+function createToken(kind: TokenKind, subject: string, seconds: number, signingKey: string, now: number,
+  nonce = randomBytes(12).toString('base64url')): string {
   const expiresAt = Math.floor(now / 1000) + seconds;
-  const nonce = randomBytes(12).toString('base64url');
   const payload = `${kind}.${Buffer.from(subject, 'utf8').toString('base64url')}.${expiresAt}.${nonce}`;
   return `${payload}.${tokenSignature(payload, signingKey)}`;
 }
 
 /** Nonces of tickets already exchanged, with their expiry (seconds). */
-const usedTickets = new Map<string, number>();
+const usedTickets = new Map<string, { expiresAt: number; pendingCookieDigest?: string }>();
 
 /** Marks a ticket used; false when it was used before or no more can be remembered. */
 function consumeTicket(nonce: string, expiresAt: number, nowSeconds: number): boolean {
   if (usedTickets.has(nonce)) return false;
   if (usedTickets.size >= MAX_REMEMBERED_PREVIEW_TICKETS) {
-    for (const [used, expiry] of usedTickets) {
-      if (expiry <= nowSeconds) usedTickets.delete(used);
+    for (const [used, entry] of usedTickets) {
+      if (entry.expiresAt <= nowSeconds) usedTickets.delete(used);
     }
     if (usedTickets.size >= MAX_REMEMBERED_PREVIEW_TICKETS) return false;
   }
-  usedTickets.set(nonce, expiresAt);
+  usedTickets.set(nonce, { expiresAt });
   return true;
 }
 
@@ -139,7 +143,7 @@ function cookieValue(request: http.IncomingMessage, name: string): string | null
 
 type PreviewAuthorization =
   | { allowed: false }
-  | { allowed: true; strippedUrl: string | null; cookie: string | null };
+  | { allowed: true; subject: string; strippedUrl: string | null; cookie: string | null; nonce?: string };
 
 /**
  * Accepts a valid ticket (issuing a cookie) or a valid cookie. `strippedUrl`
@@ -153,6 +157,8 @@ async function authorizePreviewRequest(
   const ticket = url.searchParams.get(SIMPLE_PREVIEW_TICKET_PARAM);
   let strippedUrl: string | null = null;
   if (ticket !== null) {
+    if (access.allowProject && (request.method !== 'GET' ||
+        request.url !== '/?' + SIMPLE_PREVIEW_TICKET_PARAM + '=' + ticket)) return { allowed: false };
     url.searchParams.delete(SIMPLE_PREVIEW_TICKET_PARAM);
     // Collapse leading slashes so the redirect can never be scheme-relative.
     strippedUrl = `/${url.pathname.replace(/^[/\\]+/, '')}${url.search}`;
@@ -160,14 +166,17 @@ async function authorizePreviewRequest(
     if (verified && consumeTicket(verified.nonce, verified.expiresAt, verified.nowSeconds)) {
       const now = access.now?.() ?? Date.now();
       return {
-        allowed: true,
+        allowed: true, subject: verified.subject,
         strippedUrl,
-        cookie: createToken('p1', verified.subject, SIMPLE_PREVIEW_COOKIE_SECONDS, access.signingKey, now),
+        nonce: verified.nonce,
+        cookie: createToken('p1', verified.subject, SIMPLE_PREVIEW_COOKIE_SECONDS, access.signingKey, now,
+          access.allowProject ? verified.nonce : undefined),
       };
     }
   }
+  if (access.allowProject && ticket !== null) return { allowed: false };
   const verified = await verifyToken('p1', cookieValue(request, SIMPLE_PREVIEW_COOKIE), access);
-  return verified ? { allowed: true, strippedUrl, cookie: null } : { allowed: false };
+  return verified ? { allowed: true, subject: verified.subject, strippedUrl, cookie: null, nonce: verified.nonce } : { allowed: false };
 }
 
 function previewCookieHeader(value: string): string {
@@ -336,7 +345,25 @@ async function forwardRequest(
   frameAncestor: string | null,
   publicOrigin: string | null,
 ): Promise<void> {
+  let subject: string | undefined;
+  let exchange: { nonce: string; expiresAt: number } | undefined;
   if (access) {
+    // The restricted frame only needs the root and static production assets.
+    // Never pass arbitrary app routes or Next control endpoints to the runner.
+    const rawPath = request.url?.split('?')[0] ?? '';
+    // Next chunk names may contain literal or encoded brackets. Do not
+    // decode arbitrary escapes (notably encoded separators/dot segments).
+    const asset = /^\/(?:_next\/static|assets)\/(?:[a-zA-Z0-9_.@/\[\]-]|%5[BbDd])+$/.test(rawPath) &&
+      !rawPath.split('/').some(segment => segment === '..' || segment === '.');
+    if (access.allowProject && (request.method !== 'GET' && request.method !== 'HEAD' ||
+        (rawPath !== '/' && !asset && request.url !== '/__interpreter/bridge.js') ||
+        (rawPath === '/' && request.url !== '/' && !request.url?.startsWith('/?' + SIMPLE_PREVIEW_TICKET_PARAM + '=')) ||
+        request.headers['sec-fetch-dest'] === 'document' ||
+        request.headers['sec-fetch-dest'] === 'serviceworker')) {
+      request.resume();
+      respondUnauthorized(response);
+      return;
+    }
     if (publicOrigin && exactOriginRequired(request, publicOrigin)) {
       request.resume();
       response.writeHead(403, { 'Cache-Control': 'no-store', 'Content-Length': '0' });
@@ -349,8 +376,19 @@ async function forwardRequest(
       respondUnauthorized(response);
       return;
     }
+    subject = authorization.subject;
     if (authorization.strippedUrl !== null) {
       request.resume();
+      if (access.allowProject) {
+        const target = await resolveUpstream(upstream);
+        const entry = usedTickets.get(authorization.nonce ?? '');
+        if (!target || !entry || !authorization.cookie || !await access.allowProject(subject, target.cookieScope) ||
+            entry.expiresAt * 1000 <= (access.now?.() ?? Date.now())) {
+          respondUnauthorized(response);
+          return;
+        }
+        entry.pendingCookieDigest = createHash('sha256').update(authorization.cookie).digest('hex');
+      }
       response.writeHead(302, {
         Location: authorization.strippedUrl,
         'Cache-Control': 'no-store',
@@ -361,6 +399,21 @@ async function forwardRequest(
       response.end();
       return;
     }
+    if (access.allowProject && request.url === '/') {
+      // Only one clean document may follow this exact exchange. Consume before
+      // awaiting the runner; a failed navigation needs a new presentation.
+      const nonce = authorization.nonce ?? '';
+      const entry = usedTickets.get(nonce);
+      const cookie = cookieValue(request, SIMPLE_PREVIEW_COOKIE);
+      if (request.method !== 'GET' || !entry || !cookie ||
+          entry.expiresAt * 1000 <= (access.now?.() ?? Date.now()) ||
+          entry.pendingCookieDigest !== createHash('sha256').update(cookie).digest('hex')) {
+        request.resume();
+        return respondUnauthorized(response);
+      }
+      delete entry.pendingCookieDigest;
+      exchange = { nonce, expiresAt: entry.expiresAt };
+    }
   }
   const target = await resolveUpstream(upstream);
   if (target === null) {
@@ -369,6 +422,21 @@ async function forwardRequest(
     return;
   }
   const { port, cookieScope } = target;
+  if (access?.allowProject && (!subject || !await access.allowProject(subject, cookieScope))) {
+    request.resume();
+    respondUnauthorized(response);
+    return;
+  }
+  if (access?.allowProject && request.url === '/__interpreter/bridge.js') {
+    request.resume();
+    if (!frameAncestor) return respondUnauthorized(response);
+    response.writeHead(200, {
+      'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin',
+    });
+    response.end(primaryBridge(frameAncestor));
+    return;
+  }
   const upstreamHost = `${LOOPBACK_HOST}:${port}`;
   const proxied = http.request({
     host: LOOPBACK_HOST,
@@ -377,14 +445,46 @@ async function forwardRequest(
     path: request.url,
     headers: requestHeaders(request.rawHeaders, upstreamHost, cookieScope),
   }, (upstreamResponse) => {
-    const headers = { ...upstreamResponse.headers };
-    // Project cookies are stored under that project's own namespace (see simplePreviewHeaders).
-    const setCookies = namespacedSimplePreviewSetCookies(headers['set-cookie'], cookieScope);
-    if (setCookies.length > 0) headers['set-cookie'] = setCookies;
-    else delete headers['set-cookie'];
-    for (const name of HOP_BY_HOP_HEADERS) delete headers[name];
-    response.writeHead(upstreamResponse.statusCode ?? 502, withFrameAncestors(headers, frameAncestor));
-    upstreamResponse.pipe(response);
+    const forward = async () => {
+      const headers = { ...upstreamResponse.headers };
+      if (access?.allowProject) {
+        delete headers['x-interpreter-primary-preview-exchange'];
+        if (request.url === '/' && (upstreamResponse.statusCode !== 200 ||
+            !/^text\/html(?:\s*;|$)/i.test(headers['content-type'] ?? ''))) {
+          upstreamResponse.resume();
+          return respondUnavailable(response);
+        }
+        if (exchange) {
+          const current = await resolveUpstream(upstream);
+          if (!subject || !current || current.cookieScope !== cookieScope || current.port !== port ||
+              (access.isSubjectActive && !await access.isSubjectActive(subject)) ||
+              !await access.allowProject(subject, cookieScope) ||
+              exchange.expiresAt * 1000 <= (access.now?.() ?? Date.now())) {
+            upstreamResponse.resume();
+            return respondUnauthorized(response);
+          }
+          headers['x-interpreter-primary-preview-exchange'] = exchange.nonce;
+        }
+        delete headers['set-cookie'];
+        headers['cache-control'] = 'no-store';
+        headers['referrer-policy'] = 'no-referrer';
+        headers['content-security-policy'] = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
+        delete headers.location;
+        delete headers.refresh;
+        delete headers.link;
+      }
+      // Project cookies are stored under that project's own namespace (see simplePreviewHeaders).
+      const setCookies = namespacedSimplePreviewSetCookies(headers['set-cookie'], cookieScope);
+      if (setCookies.length > 0) headers['set-cookie'] = setCookies;
+      else delete headers['set-cookie'];
+      for (const name of HOP_BY_HOP_HEADERS) delete headers[name];
+      response.writeHead(upstreamResponse.statusCode ?? 502, withFrameAncestors(headers, frameAncestor));
+      upstreamResponse.pipe(response);
+    };
+    void forward().catch(() => {
+      upstreamResponse.resume();
+      respondUnavailable(response);
+    });
   });
   proxied.on('error', () => respondUnavailable(response));
   response.on('close', () => {
@@ -489,9 +589,11 @@ export async function startSimplePreviewProxy(options: {
   if (access && !publicOrigin) throw new Error('Public preview access requires its exact origin.');
   const frameAncestor = options.frameAncestorOrigin ?? null;
   const server = http.createServer((request, response) => {
-    void forwardRequest(request, response, options.upstream, access, frameAncestor, publicOrigin);
+    void forwardRequest(request, response, options.upstream, access, frameAncestor, publicOrigin)
+      .catch(() => response.headersSent ? response.destroy() : respondUnauthorized(response));
   });
   server.on('upgrade', (request, socket, head) => {
+    if (access?.allowProject) { socket.destroy(); return; }
     void forwardUpgrade(request, socket, head, options.upstream, access, publicOrigin);
   });
   await new Promise<void>((resolve, reject) => {

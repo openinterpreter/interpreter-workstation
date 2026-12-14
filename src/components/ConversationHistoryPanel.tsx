@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useDeferredValue, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, X } from 'lucide-react';
+import { AlertTriangle, PanelsTopLeft, X } from 'lucide-react';
+import { usePrimaryConversation } from '@/hooks/usePrimaryConversation';
 import { useLayout } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
 import { useConversationSearch } from '../hooks/useConversationSearch';
@@ -295,6 +296,8 @@ export function ConversationTitleContent({
 
 function HistoryItem({
   conv,
+  isPrimary,
+  showInterface,
   searchTerms,
   onSelect,
   onContextMenu,
@@ -309,6 +312,8 @@ function HistoryItem({
   indicatorTone,
 }: {
   conv: ConversationPreview;
+  isPrimary?: boolean;
+  showInterface?: () => void;
   searchTerms: string[];
   onSelect: () => void;
   onContextMenu?: (event: React.MouseEvent<HTMLDivElement>) => void;
@@ -324,6 +329,12 @@ function HistoryItem({
 }) {
   const { t } = useTranslation();
   const fallbackTitle = t('panel.history.untitled');
+  const actions = !isRenaming && <>
+    {isPrimary && <span className="rounded-md bg-muted px-1 text-[10px] text-muted-foreground">Primary</span>}
+    {showInterface && <button type="button" aria-label="Open conversation interface" title="Open interface on the right"
+      className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+      onClick={event => { event.stopPropagation(); showInterface(); }}><PanelsTopLeft size={13} /></button>}
+  </>;
   const tone = indicatorTone ?? 'idle';
   const showIndicator = tone !== 'idle';
   const titleContent = isRenaming ? (
@@ -393,6 +404,7 @@ function HistoryItem({
               </div>
             </div>
           </div>
+          {actions}
           <span className="flex-shrink-0 whitespace-nowrap text-[11px] font-normal tracking-[0.01em] text-muted-foreground/64">
             {formatRelativeTime(conv.updatedAt, t)}
           </span>
@@ -430,6 +442,7 @@ function HistoryItem({
             {titleContent}
           </div>
         </div>
+        {actions}
         <span className="shrink-0 whitespace-nowrap text-[11px] font-normal text-muted-foreground/55">
           {formatRelativeTime(conv.updatedAt, t)}
         </span>
@@ -469,6 +482,7 @@ function HistoryItem({
             {titleContent}
           </div>
         </div>
+        {actions}
         <span className="flex-shrink-0 text-ui-sm text-muted-foreground whitespace-nowrap">
           {formatRelativeTime(conv.updatedAt, t)}
         </span>
@@ -799,7 +813,10 @@ export function ConversationHistoryPanel({
     setRightSidebarOpen,
     setActiveTabRegion,
     updateTabLabel,
+    openInterface,
   } = useLayout();
+  const { bridge, primaryId, setPrimaryId } = usePrimaryConversation(readOnly);
+  const [primaryError, setPrimaryError] = useState(false);
   const activityMap = useAgentActivityMap();
   const pendingApprovalsByAgent = usePendingApprovalsByAgent();
   const [conversationList, setConversationList] = useState<ConversationPreview[]>(
@@ -1114,6 +1131,33 @@ export function ConversationHistoryPanel({
 
     onSelect?.();
   };
+
+  async function showConversation(threadId?: string) {
+    if (!bridge) return;
+    setPrimaryError(false);
+    try {
+      const target = await bridge.conversation(threadId ? { action: 'interface', threadId } : { action: 'primary' });
+      const existing = conversationList.find(row => row.threadId === target.threadId);
+      if (threadId) {
+        if (!existing) throw new Error('Conversation unavailable');
+        handleSelect(existing);
+        openInterface(target.path, target.label);
+        return;
+      }
+      setPrimaryId(target.threadId);
+      handleSelect(existing ?? {
+        agentId: 'agent-' + target.threadId, conversationId: target.threadId, threadId: target.threadId,
+        title: 'Primary', workspacePath: target.workspace, source: 'history', profileId: '',
+        lastMessagePreview: '', messageCount: 0, createdAt: '', updatedAt: '',
+        isArchived: false, isOpen: false, isSelected: false,
+      });
+    } catch { setPrimaryError(true); }
+  }
+  const actionsFor = (conv: ConversationPreview) => ({
+    isPrimary: !!primaryId && primaryId === conv.threadId,
+    showInterface: bridge && conv.threadId && !conv.isArchived
+      ? () => void showConversation(conv.threadId!) : undefined,
+  });
 
   const refreshConversationHistory = useCallback(async () => {
     await loadConversations({ showLoading: false });
@@ -1494,6 +1538,11 @@ export function ConversationHistoryPanel({
 
   return (
     <div className={fillHeight ? 'h-full flex flex-col' : 'flex flex-col'}>
+      {bridge && variant === 'sidebar' && !showArchived && !searchQuery && (
+        <button type="button" className="rounded-md px-2 py-1.5 text-left text-ui-sm font-medium hover:bg-muted"
+          onClick={() => void showConversation()}>Primary</button>
+      )}
+      {primaryError && <span role="alert" className="text-ui-sm">Conversation or interface unavailable.</span>}
       {showHeader && (
         <div
           className="flex items-center justify-between flex-shrink-0"
@@ -1589,6 +1638,7 @@ export function ConversationHistoryPanel({
                     >
                       <HistoryItem
                         conv={conv}
+                        {...actionsFor(conv)}
                         searchTerms={searchTerms}
                         onSelect={() => handleSelect(conv)}
                         onContextMenu={readOnly ? undefined : (event) => {
@@ -1674,6 +1724,7 @@ export function ConversationHistoryPanel({
                   <HistoryItem
                     key={`${conv.source}-${conv.agentId}-${conv.threadId ?? conv.conversationId}`}
                     conv={conv}
+                    {...actionsFor(conv)}
                     searchTerms={searchTerms}
                     onSelect={() => handleSelect(conv)}
                     onContextMenu={readOnly ? undefined : (event) => {
@@ -1751,6 +1802,7 @@ export function ConversationHistoryPanel({
                   <HistoryItem
                     key={`${conv.source}-${conv.agentId}-${conv.threadId ?? conv.conversationId}`}
                     conv={conv}
+                    {...actionsFor(conv)}
                     searchTerms={searchTerms}
                     onSelect={() => handleSelect(conv)}
                     onContextMenu={readOnly ? undefined : (event) => {
