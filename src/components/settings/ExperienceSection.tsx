@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { openFolderDialog, uiSettings, workspace } from '@/ipc';
 import { isWorkstationReadOnly } from '../../remote/workstationConnection';
 import { SettingsRow } from './SettingsSection';
+import { ConnectPhone } from './ConnectPhone';
 
 /** The same persisted experience preference is used in every app window. */
 export function ExperienceSectionContent({ compact = false }: { compact?: boolean } = {}) {
@@ -77,6 +78,7 @@ export function ExperienceSectionContent({ compact = false }: { compact?: boolea
           onClick={() => void selectMode(true)} className={`rounded-md px-3 py-1.5 text-ui-sm ${advanced === true ? 'bg-background shadow-sm' : ''}`}>Advanced</button>
       </div>
     </SettingsRow>
+    {!readOnly && <ConnectPhone />}
     {advanced !== true && (
       <SettingsRow label="Simple control folder" description="Durable guidance and shared context live here. Each interface remains a separate project folder beside it, never nested inside it."
         className={compact ? '!flex-col !items-stretch !gap-2' : undefined}

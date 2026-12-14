@@ -1,6 +1,9 @@
 /** A single durable OIX conversation per Simple workspace. No shadow transcript. */
 import { loadConfig, saveConfig, type AppConfig } from '../configStore';
+import { claimPrimary, primaryProject } from '../primaryProjects';
 import { getSimpleWorkspacePath } from '../simpleWorkspace';
+import type { ConversationAction, ConversationTarget } from '../../shared/types/primaryPhone';
+import { getWorkstationHostPolicy } from '../workstationConnection';
 
 export type SimplePrimaryThreadBinding = { threadId: string | null };
 
@@ -60,9 +63,94 @@ export async function bindSimplePrimaryThread(
     if (current !== null && current !== (request.expectedThreadId ?? null)) {
       throw new Error('Primary conversation changed in another window; reload and retry.');
     }
-    config.simplePrimaryThreads = { ...config.simplePrimaryThreads, [workspace]: threadId };
+    claimPrimary(config, workspace, threadId);
     await deps.save(config);
     return { threadId };
+  });
+}
+
+export async function interfaceOwner(path: string, deps: Persistence = persistence): Promise<string | null> {
+  const config = await deps.load();
+  const keys = Object.entries(config.conversationInterfaces ?? {}).filter(([, value]) => value === path);
+  if (path === primaryProject(config)) {
+    if (keys.length || !config.simpleWorkspacePath) throw new Error('Uncertain Primary interface');
+    return validateThreadId(config.simplePrimaryThreads?.[config.simpleWorkspacePath]);
+  }
+  if (Object.values(config.primaryProjects ?? {}).includes(path)) throw new Error('Inactive Primary interface');
+  if (!keys.length) return null;
+  if (keys.length !== 1) throw new Error('Ambiguous interface');
+  return validateThreadId(JSON.parse(keys[0][0])[1]);
+}
+
+/** Advanced opens a native session, never a transcript copy. No mode change. */
+export async function resolveConversation(request: ConversationAction): Promise<ConversationTarget> {
+  if (getWorkstationHostPolicy().access !== 'read-write') throw new Error('Read-only desktop');
+  const { getCodexService } = await import('../../src/lib/codex/service');
+  const { getActiveSimpleProject, listWorkspaceInterfaceProjects, createWorkspaceInterfaceProject } = await import('../simpleProjects');
+  return openConversation(request, {
+    ...persistence,
+    create: workspace => getCodexService().createThread({ cwd: workspace }),
+    shell: id => getCodexService().readThreadShell(id),
+    primary: getActiveSimpleProject,
+    list: listWorkspaceInterfaceProjects,
+    scaffold: createWorkspaceInterfaceProject,
+  });
+}
+
+type InterfaceRef = { path: string; metadata: { name: string } };
+type ConversationDeps = Persistence & {
+  create(workspace: string): Promise<string>;
+  shell(id: string): Promise<{ id: string; cwd: string; archived?: boolean; ephemeral: boolean }>;
+  primary(): Promise<InterfaceRef>;
+  list(workspace: string): InterfaceRef[];
+  scaffold(workspace: string, name: string): Promise<InterfaceRef>;
+};
+
+export function openConversation(request: ConversationAction, deps: ConversationDeps): Promise<ConversationTarget> {
+  return serialize(async () => {
+    const workspace = await deps.workspace();
+    const config = await deps.load();
+    let primary = config.simplePrimaryThreads?.[workspace];
+    if (request.action === 'primary' && !primary) {
+      const id = validateThreadId(await deps.create(workspace));
+      const latest = await deps.load();
+      if (latest.simpleWorkspacePath !== workspace || latest.simplePrimaryThreads?.[workspace]) {
+        throw new Error('Workspace or Primary changed');
+      }
+      claimPrimary(latest, workspace, id);
+      await deps.save(latest);
+      primary = id;
+    }
+    const threadId = validateThreadId(request.action === 'primary' ? primary : request.threadId);
+    if (threadId === primary) {
+      const project = await deps.primary();
+      const latest = await deps.load();
+      if (latest.simplePrimaryThreads?.[workspace] !== threadId || latest.simpleWorkspacePath !== workspace ||
+          primaryProject(latest) !== project.path) {
+        throw new Error('Primary interface changed');
+      }
+      return { threadId, workspace, path: project.path, label: 'Primary' };
+    }
+    const shell = await deps.shell(threadId);
+    if (shell.id !== threadId || !shell.cwd || shell.archived || shell.ephemeral) throw new Error('No durable workspace');
+    const key = JSON.stringify([shell.cwd, threadId]);
+    const path = config.conversationInterfaces?.[key];
+    // Only accept the original workspace's real, enumerated interface folders.
+    // Never change the active Simple project or silently replace a missing one.
+    const project = path
+      ? deps.list(shell.cwd).find(item => item.path === path)
+      : await deps.scaffold(shell.cwd, 'Chat ' + threadId.slice(-8));
+    if (!project || project.path === config.simpleProjectPath) throw new Error('Interface unavailable');
+    const latest = await deps.load();
+    if (Object.values(latest.primaryProjects ?? {}).includes(project.path) || latest.conversationInterfaces?.[key] !== path ||
+        Object.entries(latest.conversationInterfaces ?? {}).some(([k, p]) => k !== key && p === project.path)) {
+      throw new Error('Interface ownership changed');
+    }
+    if (!path) {
+      latest.conversationInterfaces = { ...latest.conversationInterfaces, [key]: project.path };
+      await deps.save(latest);
+    }
+    return { threadId, workspace: shell.cwd, path: project.path, label: project.metadata.name };
   });
 }
 
@@ -81,6 +169,7 @@ export async function clearSimplePrimaryThread(
     const next = { ...(config.simplePrimaryThreads ?? {}) };
     delete next[workspace];
     config.simplePrimaryThreads = next;
+    config.simpleProjectPath = undefined;
     await deps.save(config);
     return { threadId: null };
   });

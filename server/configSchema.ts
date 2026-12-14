@@ -271,6 +271,8 @@ export const AppConfigSchema = z.object({
   primaryColor: PrimaryColorSchema.optional(),
   lastWorkspace: z.string().nullable().optional(),
   simplePrimaryThreads: z.record(z.string(), z.string()).optional(),
+  conversationInterfaces: z.record(z.string(), z.string()).optional(),
+  primaryProjects: z.record(z.string(), z.string()).optional(),
   simpleOpenProjectPaths: z.array(z.string()).optional(),
   simpleWorkspacePath: z.string().optional(),
   simpleProjectPath: z.string().optional(),
