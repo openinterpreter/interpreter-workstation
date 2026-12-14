@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { resolvePrimaryFrame, checkPrimaryFrame } from '../simpleProjects';
 import { constants, existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -254,7 +255,7 @@ async function ensureManifest(projectPath: string): Promise<string> {
   return contents;
 }
 
-async function ensureScaffold(projectPath: string): Promise<string> {
+export async function ensureScaffold(projectPath: string): Promise<string> {
   await seedSimpleApp(projectPath);
   const appPath = assertSimpleProjectChildPath(projectPath, path.join(projectPath, 'app'));
   const interfacePath = assertSimpleProjectChildPath(projectPath, path.join(projectPath, '.interpreter', 'packages', 'interface'));
@@ -479,6 +480,18 @@ export async function readSimpleProjectAppStatus(explicitProjectPath?: string): 
   };
 }
 
+export async function primaryCanvasStatus(key: unknown, workstationOrigin?: string): Promise<SimpleAppStatus> {
+  const frame = await resolvePrimaryFrame(key, workstationOrigin !== undefined);
+  const status = workstationOrigin !== undefined
+    ? await promoteSimpleProjectApp(workstationOrigin, frame.path)
+    : await readSimpleProjectAppStatus(frame.path);
+  if (status.revision !== frame.revision) throw new Error('Primary project changed');
+  await checkPrimaryFrame(frame);
+  await reportPreviewProject(frame.path, status.ready);
+  await checkPrimaryFrame(frame);
+  return { ...status, primaryFrame: frame };
+}
+
 /** A cookie scope that is stable for one project and differs between projects. */
 export function simplePreviewCookieScope(projectPath: string): string {
   return createHash('sha256').update(projectPath).digest('hex').slice(0, 24);
@@ -488,6 +501,19 @@ export function simplePreviewCookieScope(projectPath: string): string {
  * The running Simple project server for the preview proxy, or null when it is
  * not running: its loopback port and the cookie scope of that project.
  */
+// The phone follows the persisted Primary, not whichever window last reported
+// an Advanced preview. Never start a project on behalf of a remote caller.
+export async function getPrimaryPreviewTarget(): Promise<{ port: number; cookieScope: string } | null> {
+  const selected = await peekSelectedSimpleProject(null);
+  if (selected?.scope !== 'global') return null;
+  const { port } = await resolveSimplePreviewTargetPort({ ...selected, sessionKey: null }, {
+    selected: peekSelectedSimpleProject,
+    status: async path => (await trustedProjectRunner.status(path)).state,
+    isCurrent: () => true, // immutable target; resolver rechecks selection after status
+  });
+  return port === null ? null : { port, cookieScope: simplePreviewCookieScope(selected.path) };
+}
+
 export async function getSimplePreviewTarget(): Promise<{ port: number; cookieScope: string } | null> {
   const target = previewProject;
   const { port, stale } = await resolveSimplePreviewTargetPort(target, {
