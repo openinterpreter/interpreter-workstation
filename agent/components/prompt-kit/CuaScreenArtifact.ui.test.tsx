@@ -112,8 +112,17 @@ describe('CuaScreenArtifact', () => {
       ],
     });
 
+    const openSettings = vi.fn();
+    (window as { windowingAPI?: { openSettings: typeof openSettings } }).windowingAPI = {
+      openSettings,
+    };
+
     rerender(<CuaScreenArtifact artifact={errorArtifact} />);
-    expect(screen.getByText('Computer Use unavailable')).toBeTruthy();
+    expect(screen.getByText('Computer Use permissions needed')).toBeTruthy();
     expect(screen.getByText('Screen Recording permission is required.')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('cua-open-permissions-settings'));
+    expect(openSettings).toHaveBeenCalledTimes(1);
+    expect(openSettings).toHaveBeenCalledWith('runtimePermissions');
   });
 });

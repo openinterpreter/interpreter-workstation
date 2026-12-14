@@ -30,6 +30,7 @@ import { NameScreen } from './screens/NameScreen';
 import { OrganizationScreen } from './screens/OrganizationScreen';
 import { isRemoteWorkstationHost, isWorkstationReadOnly } from '../../remote/workstationConnection';
 import { PrivacyScreen } from './screens/PrivacyScreen';
+import { ComputerUseOnboardingScreen } from './screens/ComputerUseOnboardingScreen';
 import { OverlayPermissionsScreen } from './screens/OverlayPermissionsScreen';
 import { WindowsSandboxSetupScreen } from './screens/WindowsSandboxSetupScreen';
 import { ChromeExtensionScreen } from './screens/ChromeExtensionScreen';
@@ -69,6 +70,7 @@ const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 const STEP_NAME = ONBOARDING_STEP_INDEX.name;
 const STEP_ORGANIZATION = ONBOARDING_STEP_INDEX.organization;
 const STEP_PRIVACY = ONBOARDING_STEP_INDEX.privacy;
+const STEP_COMPUTER_USE = ONBOARDING_STEP_INDEX['computer-use'];
 const STEP_OVERLAY_PERMISSIONS = ONBOARDING_STEP_INDEX['overlay-permissions'];
 const STEP_BROWSER_EXTENSION = ONBOARDING_STEP_INDEX['browser-extension'];
 const STEP_WINDOWS_SANDBOX = ONBOARDING_STEP_INDEX['windows-sandbox'];
@@ -85,6 +87,7 @@ const SIMPLE_ENABLED_STEPS = [
   STEP_NAME,
   STEP_ORGANIZATION,
   STEP_PRIVACY,
+  STEP_COMPUTER_USE,
   STEP_OVERLAY_PERMISSIONS,
   STEP_BROWSER_EXTENSION,
   STEP_MODEL_SETUP,
@@ -516,6 +519,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
 
   const handleGlobalEnterAdvance = useCallback(() => {
     switch (currentStep) {
+      case STEP_COMPUTER_USE:
       case STEP_OVERLAY_PERMISSIONS:
       case STEP_BROWSER_EXTENSION:
       case STEP_WINDOWS_SANDBOX:
@@ -532,6 +536,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
 
   useOnboardingNavigation({
     enabled: [
+      STEP_COMPUTER_USE,
       STEP_OVERLAY_PERMISSIONS,
       STEP_BROWSER_EXTENSION,
       STEP_WINDOWS_SANDBOX,
@@ -550,6 +555,8 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         return <OrganizationScreen onNext={goForward} />;
       case STEP_PRIVACY:
         return <PrivacyScreen onNext={handlePrivacySelect} />;
+      case STEP_COMPUTER_USE:
+        return <ComputerUseOnboardingScreen onNext={goForward} />;
       case STEP_OVERLAY_PERMISSIONS:
         return <OverlayPermissionsScreen onNext={goForward} />;
       case STEP_BROWSER_EXTENSION:

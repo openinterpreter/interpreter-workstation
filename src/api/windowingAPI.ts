@@ -20,6 +20,7 @@ interface LayoutContextGetter {
       openFolder: (path: string, paneId?: string) => string;
       openBrowser: (url: string, paneId?: string, browserId?: string) => void;
       openComputerUse: (artifact: ComputerUseArtifactData) => string;
+      openSettings?: (section?: string) => void;
       closeTab: (tabId: string) => void;
       setActiveTab: (tabId: string) => void;
       moveTab: (tabId: string, targetPaneId: string, index: number) => void;
@@ -325,6 +326,17 @@ export class WindowingAPI {
       }
     } catch (error) {
       console.error('Error closing right sidebar:', error);
+    }
+  }
+
+  openSettings(section?: string): void {
+    if (!this.ensureInitialized()) return;
+
+    try {
+      const { actions } = this.getContext!();
+      actions.openSettings?.(section);
+    } catch (error) {
+      console.error('Error opening settings:', error);
     }
   }
 

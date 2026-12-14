@@ -32,7 +32,9 @@ import {
   SelectTrigger,
 } from '../ui/select';
 import { SettingsRow } from './SettingsSection';
+import { ComputerUsePermissionChecklist } from '../ComputerUsePermissionChecklist';
 import { useAgentActivityMap } from '@/hooks/useAgentActivityMap';
+import { useComputerUsePermissions } from '@/hooks/useComputerUsePermissions';
 import { getRuntimeSystemInfo, nativeTools } from '@/ipc';
 import {
   CODEX_SANDBOX_MODE_CHANGED_EVENT,
@@ -284,6 +286,7 @@ export function NativeToolsSection() {
   "use no memo";
 
   const isMac = getRuntimeSystemInfo().platform === 'darwin';
+  const computerUsePermissions = useComputerUsePermissions({ pollWhileIncomplete: isMac });
   const agentActivityMap = useAgentActivityMap();
   const [codexNetworkAccess, setCodexNetworkAccess] = useState(true);
   const [approvalPolicy, setApprovalPolicy] = useState<ApprovalPolicy>('on-request');
@@ -648,6 +651,24 @@ export function NativeToolsSection() {
           >
             Set up Windows sandbox
           </Button>
+        </SettingsRow>
+      ) : null}
+
+      {isMac ? (
+        <SettingsRow
+          label="Computer Use permissions"
+          description="Grant macOS Accessibility and Screen Recording so Interpreter can inspect and control other apps when you allow it."
+          layout="wide"
+          align="start"
+          contentClassName="lg:justify-end"
+        >
+          <div className="w-full max-w-[36rem]">
+            <ComputerUsePermissionChecklist
+              compact
+              permissions={computerUsePermissions}
+              resetButtonTestId="settings-computer-use-reset-accessibility"
+            />
+          </div>
         </SettingsRow>
       ) : null}
 

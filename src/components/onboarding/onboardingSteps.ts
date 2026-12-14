@@ -17,6 +17,7 @@ export const ONBOARDING_STEPS = [
   { id: 'simple-mcp', telemetryName: 'simple_mcp', enabled: false, includeWhenBucketDetected: false },
   { id: 'model-setup', telemetryName: 'model_setup', enabled: true, includeWhenBucketDetected: true },
   { id: 'model-credits', telemetryName: 'model_credits', enabled: true, includeWhenBucketDetected: true },
+  { id: 'computer-use', telemetryName: 'computer_use', enabled: true, includeWhenBucketDetected: true },
   { id: 'overlay-permissions', telemetryName: 'overlay_permissions', enabled: true, includeWhenBucketDetected: true },
   { id: 'stay-connected', telemetryName: 'stay_connected', enabled: true, includeWhenBucketDetected: true },
   { id: 'feedback', telemetryName: 'feedback', enabled: true, includeWhenBucketDetected: true },
@@ -50,7 +51,7 @@ export function hostOnboardingStepIndices(
 ): number[] {
   return steps.filter((step) => {
     const id = getOnboardingStepId(step);
-    if (id === 'overlay-permissions') return host.workspace === 'filesystem';
+    if (id === 'computer-use' || id === 'overlay-permissions') return host.workspace === 'filesystem';
     if (id === 'browser-extension') return host.onboardingSteps.browserExtension;
     if (id === 'windows-sandbox') {
       if (host.workspace !== 'filesystem') return false;

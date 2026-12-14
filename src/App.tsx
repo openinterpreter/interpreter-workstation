@@ -27,7 +27,6 @@ import { OnboardingFeedbackToast } from "./components/onboarding/OnboardingFeedb
 import { openFeedbackPopover } from "./utils/feedback";
 import { OnboardingOverlay } from "./components/onboarding/OnboardingOverlay";
 import { AppUpdateDialog } from "./components/AppUpdateDialog";
-import { ComputerUseSetupModalHost } from "./components/ComputerUseSetupModalHost";
 import { FeedbackPopover } from "./components/FeedbackPopover";
 import { WhatsNewModal } from "./components/WhatsNewModal";
 import { BrowserSplitOfferNotice } from "./components/BrowserSplitOfferNotice";
@@ -781,6 +780,7 @@ function AppContent() {
         openFolder: layout.openFolder,
         openBrowser: layout.openBrowser,
         openComputerUse: layout.openComputerUse,
+        openSettings: (section?: string) => openSettings(undefined, section),
         closeTab,
         setActiveTab: setActiveTabInLayout,
         moveTab,
@@ -814,6 +814,7 @@ function AppContent() {
     layout.openFolder,
     layout.openBrowser,
     layout.openComputerUse,
+    openSettings,
     closeTab,
     setActiveTabInLayout,
     moveTab,
@@ -1133,7 +1134,6 @@ function AppContent() {
       {!marketingDemoMode ? <UnboundCliApprovals /> : null}
 
       {!marketingDemoMode ? <WorkspaceConfirmationModalHost /> : null}
-      {!marketingDemoMode ? <ComputerUseSetupModalHost /> : null}
       {!marketingDemoMode ? <AppUpdateDialog /> : null}
       {!marketingDemoMode && (isOnboarding === true || advancedMode === true) ? (
         <FeedbackPopover triggerless />

@@ -3,7 +3,7 @@
 ## What's new
 
 - Replaces third-party Sentry SDKs and unused packages with a zero-dependency, opt-in first-party HTTP error and crash reporting client and strips redundant build-time binaries from the runtime bundle.
-- Fixes Settings left-sidebar navigation and Back to chat, live model catalog freshness and Anthropic/mid-chat provider switching, faster turn startup, instant follow-up streaming and message queueing, accurate connected Chrome extension profile counts, Plugins bulk selection, and portaled workspace menus.
+- Fixes Settings left-sidebar navigation and Back to chat, live model catalog freshness and Anthropic/mid-chat provider switching, faster turn startup, instant follow-up streaming and message queueing, dedicated Computer Use onboarding with inline Permissions settings, accurate connected Chrome extension profile counts, Plugins bulk selection, and portaled workspace menus.
 - Cuts the installed desktop application footprint by eliminating duplicated OIX runtime binaries inside `app.asar`, deduplicating the POSIX `oix/bin/i` CLI alias, stripping bundled source maps and TypeScript declarations, and pruning foreign-platform native ONNX binaries.
 - Adds a version-diff What's New modal backed by `shared/changelog.json`, enables `Help → Leave Feedback…` and `Help → What's New…` across Advanced and Simple modes on macOS and Windows, and suppresses What's New on first install.
 - Fixes Windows titlebar and right-panel tab clearance, smooths live command streaming into a single collapsed `Worked for` summary, improves foreground and background Chrome tab automation (`tab_ref`), hides raw extension profile IDs, integrates Windows Sandbox and Overlay permissions into onboarding, and fixes macOS Accessibility/Screen Recording diagnostics.

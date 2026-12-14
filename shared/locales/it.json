@@ -1860,5 +1860,21 @@
   "onboarding.modelSetup.chatgptConnected": "Accesso effettuato con ChatGPT",
   "onboarding.plugins.selectAll": "Seleziona tutto",
   "onboarding.plugins.deselectAll": "Deseleziona tutto",
-  "onboarding.modelSetup.unifiedTitle": "Models"
+  "onboarding.modelSetup.unifiedTitle": "Models",
+  "onboarding.computerUse.title": "Set up Computer Use",
+  "onboarding.computerUse.description": "Let Interpreter read information from and control other apps on your computer when you give it permission to.",
+  "onboarding.computerUse.cardTitle": "Computer Use",
+  "onboarding.computerUse.cardSubtitle": "Grant Accessibility and Screen Recording so Interpreter can read info and act in apps you approve.",
+  "onboarding.computerUse.cardSubtitleNonMac": "Computer Use can inspect and control desktop apps whenever you approve an action.",
+  "onboarding.computerUse.readyLabel": "Ready",
+  "onboarding.computerUse.reviewPermissions": "Review permissions",
+  "onboarding.computerUse.setUpPermissionsButton": "Set Up Permissions",
+  "onboarding.computerUse.accessibilityDescription": "Lets Interpreter read controls and perform actions in other apps when you give it permission.",
+  "onboarding.computerUse.screenRecordingDescription": "Lets Interpreter see what is on screen in native apps when you allow it.",
+  "onboarding.overlayPermissions.permissionsReadyLabel": "Permissions ready",
+  "onboarding.overlayPermissions.readyLabel": "Ready",
+  "onboarding.overlayPermissions.enabling": "Enabling...",
+  "onboarding.overlayPermissions.enableButton": "Enable Overlay",
+  "onboarding.overlayPermissions.setUpPermissionsButton": "Set Up Permissions",
+  "onboarding.overlayPermissions.grant": "Grant"
 }
