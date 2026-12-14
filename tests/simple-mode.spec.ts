@@ -420,11 +420,6 @@ test('Simple first run offers Chrome and optional WhatsApp without Advanced setu
     await reloadAndWaitForPageLoadSignals(page);
     await waitForUiStability(page);
 
-    await expect(page.getByRole('heading', { name: 'Set up overlay permissions' })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByTestId('onboarding-overlay-enable-switch')).toBeVisible({ timeout: 15_000 });
-    await page.getByTestId('onboarding-continue-button').click();
-
-    await expect(page.getByTestId('onboarding-overlay-enable-switch')).toHaveCount(0, { timeout: 15_000 });
     await expect(page.getByRole('heading', { name: 'Connect Interpreter to Chrome' })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('button', { name: 'Get the Chrome extension' })).toBeVisible();
     // An isolated first-run machine may not have the optional browser bridge
@@ -446,10 +441,14 @@ test('Simple first run offers Chrome and optional WhatsApp without Advanced setu
     await setOnboardingState(page, {
       ...createDefaultOnboardingState(),
       completed: false,
-      completedStepIds: ['name', 'privacy', 'overlay-permissions', 'browser-extension', 'simple-mcp', 'model-setup', 'model-credits'],
+      completedStepIds: ['name', 'privacy', 'browser-extension', 'simple-mcp', 'model-setup', 'model-credits'],
     });
     await reloadAndWaitForPageLoadSignals(page);
     await waitForUiStability(page);
+    await expect(page.getByRole('heading', { name: 'Set up Computer Use' })).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Next step' }).click();
+    await expect(page.getByRole('heading', { name: 'Set up Overlay' })).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Next step' }).click();
     await expect(page.getByRole('heading', { name: 'Connect WhatsApp' })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('button', { name: 'Pair WhatsApp' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Talk to Interpreter' })).toHaveCount(0);

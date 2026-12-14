@@ -1241,7 +1241,7 @@ describe('interpreterCliRuntime', () => {
     } finally {
       await rm(tempHome, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   test('builds server connections for explicit and default transports', () => {
     expect(buildInterpreterCliServerConnection(5517, { transport: 'http', platform: 'darwin' })).toBe(

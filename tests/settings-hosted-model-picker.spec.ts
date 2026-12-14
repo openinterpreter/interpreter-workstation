@@ -67,7 +67,7 @@ test('Settings > Models hides hosted inference and persists API model selection'
     if (await modelSelect.locator(`option[value="${targetModelId}"]`).count() > 0) {
       await modelSelect.selectOption(targetModelId);
     } else {
-      await modelSelect.selectOption('__custom__');
+      await modelSelect.selectOption('__custom_model__');
       const customInput = page.locator('[data-testid="profile-custom-model-input"]');
       await expect(customInput).toBeVisible({ timeout: 5000 });
       await customInput.fill(targetModelId);
@@ -85,7 +85,7 @@ test('Settings > Models hides hosted inference and persists API model selection'
     await expect(page.locator(sel.profileProviderTab('api'))).toBeVisible({ timeout: 5000 });
     await expect.poll(async () => {
       const selected = await modelSelect.inputValue();
-      if (selected === '__custom__') {
+      if (selected === '__custom_model__') {
         return await page.locator('[data-testid="profile-custom-model-input"]').inputValue();
       }
       return selected;
