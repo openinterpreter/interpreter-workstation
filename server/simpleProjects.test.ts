@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearConfigCache, setInterpreterHomeDir } from './configStore';
+import { clearConfigCache, setInterpreterHomeDir, loadConfig, saveConfig } from './configStore';
+import { bindSimplePrimaryThread } from './handlers/simplePrimaryThread';
+import { primaryProject } from './primaryProjects';
+import { primaryFrameState, readSimpleAppState, readSimpleAppUiState } from './handlers/simpleApp';
+import { listRecentSimpleProjects, listSimpleProjects, resolvePrimaryFrame } from './simpleProjects';
+import { peekSelectedSimpleProject } from './simpleProjects';
 import { createSimpleProject, getActiveSimpleProject, openSimpleProject, syncSimpleProjectManagedFiles } from './simpleProjects';
 import { SIMPLE_INTERFACE_MANAGED_AGENTS_MARKER } from './simpleInterfaceSkill';
 import { registerWindowSession, runWithWindowSessionOverride, unregisterWindowSession } from './utils/windowSessions';
@@ -110,6 +115,83 @@ describe('standalone Simple interface projects', () => {
     expect(project.path.startsWith(`${controlPath}/`)).toBe(false);
     expect(existsSync(join(controlPath, 'interface'))).toBe(false);
     expect(existsSync(join(project.path, '.interpreter', 'project.json'))).toBe(true);
+  });
+
+  test('menu recents omit a missing Primary without replacing it or opening another workspace', async () => {
+    const a = join(temp, 'Workspace A'), b = join(temp, 'Workspace B');
+    for (const path of [a, b]) mkdirSync(path);
+    await setSimpleWorkspacePath(a);
+    const first = await getActiveSimpleProject();
+    await setSimpleWorkspacePath(b);
+    const second = await getActiveSimpleProject();
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-b' });
+    rmSync(second.path, { recursive: true });
+    rmSync(b, { recursive: true });
+    clearConfigCache();
+
+    const recent = await listRecentSimpleProjects();
+    expect(recent.map(project => project.path)).toEqual([first.path]);
+    expect(primaryProject(await loadConfig())).toBe(second.path);
+    await expect(listSimpleProjects()).rejects.toThrow('selected project folder does not exist');
+    expect(await peekSelectedSimpleProject(null)).toBeNull();
+    expect(existsSync(second.path)).toBe(false);
+    await setSimpleWorkspacePath(a);
+    expect((await listSimpleProjects()).active.path).toBe(first.path);
+  });
+
+  test('a delayed A canvas cannot read or modify B even with identical or missing keys', async () => {
+    const a = join(temp, 'A'), b = join(temp, 'B');
+    for (const path of [a, b]) mkdirSync(path);
+    await setSimpleWorkspacePath(a);
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-a' });
+    const old = await resolvePrimaryFrame(JSON.stringify([a, 'thread-workspace-a']), true);
+    const same = { type: 'state-update', key: 'note', value: 'same', expected: [] };
+    await primaryFrameState(old, same);
+    await setSimpleWorkspacePath(b);
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-b' });
+    const current = await resolvePrimaryFrame(JSON.stringify([b, 'thread-workspace-b']), true);
+    expect(current.path).not.toBe(old.path);
+    await primaryFrameState(current, same);
+    await primaryFrameState(current, { type: 'ui-state-set', value: { scroll: 7 } });
+    await expect(resolvePrimaryFrame(old.key, true)).rejects.toThrow('Primary');
+    for (const request of [
+      { type: 'state-get' }, { type: 'ui-state-get' },
+      { type: 'ui-state-set', value: { scroll: 0 } },
+      { type: 'state-set', expected: { note: 'same' }, value: {} },
+      { ...same, expected: ['same'], value: 'late' }, { ...same, key: 'missing' },
+    ]) await expect(primaryFrameState(old, request)).rejects.toThrow('Primary');
+    for (const frame of [{ ...current, path: old.path }, { ...current, revision: old.revision }]) {
+      await expect(primaryFrameState(frame, { type: 'state-get' })).rejects.toThrow('Primary');
+    }
+    expect(await readSimpleAppState(current.path)).toEqual({ note: 'same' });
+    expect(await readSimpleAppUiState(current.path)).toEqual({ scroll: 7 });
+    expect(await readSimpleAppState(old.path)).toEqual({ note: 'same' });
+    expect(await primaryFrameState(current, { type: 'state-get' })).toEqual({ note: 'same' });
+  });
+
+  test('one profile A→B→A ignores retained global and window A when B has its own Primary', async () => {
+    const a = join(temp, 'Workspace A'), b = join(temp, 'Workspace B');
+    for (const path of [a, b]) mkdirSync(path);
+    await setSimpleWorkspacePath(a);
+    const first = await getActiveSimpleProject();
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-a' });
+    await setSimpleWorkspacePath(b);
+    await bindSimplePrimaryThread({ threadId: 'thread-workspace-b' });
+    await saveConfig({ ...await loadConfig(), simpleProjectPath: first.path });
+    registerWindowSession({ sessionKey: 'old-window', windowId: 550, workspacePath: a, simpleProjectPath: first.path });
+    try {
+      expect(await peekSelectedSimpleProject('old-window')).toBeNull();
+      const second = await runWithWindowSessionOverride('old-window', getActiveSimpleProject);
+      expect(second.path).not.toBe(first.path);
+      await saveConfig({ ...await loadConfig(), simpleProjectPath: first.path });
+      clearConfigCache();
+      expect(primaryProject(await loadConfig())).toBe(second.path);
+      expect((await peekSelectedSimpleProject('old-window'))?.path).toBe(second.path);
+      expect((await runWithWindowSessionOverride('old-window', getActiveSimpleProject)).path).toBe(second.path);
+      await expect(openSimpleProject(first.path)).rejects.toThrow('another conversation');
+      await setSimpleWorkspacePath(a);
+      expect((await getActiveSimpleProject()).path).toBe(first.path);
+    } finally { unregisterWindowSession(550); }
   });
 
   test('rejects nonempty and nested project folders', async () => {
