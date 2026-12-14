@@ -111,9 +111,10 @@ const launchHints = [
   ['sandbox', /No usable sandbox|SUID sandbox helper|Failed to move to new namespace|zygote_host_impl_linux/i],
   ['library', /error while loading shared libraries/i],
   ['display', /Missing X server|cannot open display|platform failed to initialize/i],
-  ['renderer', /\[RendererLoadDebug\] (did-fail-load|render-process-gone)/],
+  ['renderer', /\[RendererLoadDebug\] did-fail-load|\[Main\] render-process-gone:/],
   ['main', /error occurred in the main process|cannot find module/i],
 ] as const;
+let outputDrained: Promise<void> | undefined;
 try {
   const rules = await provision();
   stage = 'launch';
@@ -141,6 +142,7 @@ try {
     },
   });
   child = app;
+  outputDrained = new Promise<void>(done => app.once('close', () => done()));
   const endpoint = await new Promise<string>((done, reject) => {
     const deadline = setTimeout(() => reject(new Error('Renderer launch timed out')), 90_000);
     app.once('error', error => { clearTimeout(deadline); reject(error); });
@@ -149,10 +151,12 @@ try {
     let url = '';
     for (const input of [app.stdout, app.stderr]) {
       createInterface({ input }).on('line', line => {
-        if (launch.cdp && launch.renderer) return;
+        if (stage !== 'launch' && stage !== 'first window') return;
         if (launch.hint === 'unknown') {
-          launch.hint = launchHints.find(([, pattern]) => pattern.test(line.slice(0, 1024)))?.[0] ?? 'unknown';
+          const prefix = line.slice(0, 1024);
+          launch.hint = launchHints.find(([, pattern]) => pattern.test(prefix))?.[0] ?? 'unknown';
         }
+        if (launch.cdp && launch.renderer) return;
         const match = line.match(/^DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[0-9a-f-]+)$/);
         if (match) { url = match[1]!; launch.cdp = true; }
         if (line.includes('[RendererLoadDebug] did-finish-load')) launch.renderer = true;
@@ -232,6 +236,11 @@ try {
 } catch (error) {
   // Never print callback URLs, credentials or the Electron environment.
   if (stage === 'launch' || stage === 'first window') {
+    // CDP attachment can fail before the crash line has drained. Do not
+    // wait indefinitely on a live child or an inherited output descriptor.
+    if (stage === 'first window' && outputDrained) {
+      await Promise.race([outputDrained, new Promise<void>(done => setTimeout(done, 500))]);
+    }
     console.error('Desktop launch state', JSON.stringify({
       ...launch, exit: child?.exitCode ?? null, signal: child?.signalCode ?? null,
     }));
