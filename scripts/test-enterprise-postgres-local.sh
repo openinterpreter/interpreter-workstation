@@ -4,10 +4,21 @@ set -euo pipefail
 umask 077
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-fixture="$(mktemp -d /workspace/private/enterprise-pg.XXXXXXXX)"
+scratch=/workspace/private
 pgbin=/usr/lib/postgresql/14/bin
+if [[ $# == 1 && ( $1 == --desktop || $1 == --packaged ) ]]; then
+  pgbin="$(pg_config --bindir)"
+  [[ -w "$scratch" ]] || scratch=/tmp
+elif [[ $# != 0 ]]; then
+  exit 2
+fi
+fixture="$(mktemp -d "$scratch/enterprise-pg.XXXXXXXX")"
+fixture_mode="${1:-}"
 stop() {
   if [[ -f "$fixture/data/postmaster.pid" ]]; then "$pgbin/pg_ctl" -D "$fixture/data" -m immediate -w stop >/dev/null; fi
+  if [[ "$fixture_mode" == --packaged && -d "$fixture/home" ]]; then
+    /usr/bin/python3 -I -S scripts/ci/prepare-organization-cleanup.py "$fixture"
+  fi
   rm -rf -- "$fixture"
 }
 trap stop EXIT
@@ -159,4 +170,13 @@ export ENTERPRISE_TEST_DB_PASSWORD_NETWORK="$network_password" ENTERPRISE_TEST_D
 export NODE_ENV=test
 printf 'Live PostgreSQL fixture: version %s, loopback-only TLS with ephemeral CA, restricted application role.\n' "$("$pgbin/postgres" --version)"
 cd "$root"
+if [[ "${1:-}" == --desktop || "${1:-}" == --packaged ]]; then
+  mkdir -m 700 "$fixture/home" "$fixture/home/Documents"
+  printf '%s' "$network_password" >"$fixture/network-password"
+  env -i HOME="$fixture/home" PATH="$PATH" LANG=C.UTF-8 NODE_ENV=test NODE_EXTRA_CA_CERTS="$fixture/ca.pem" \
+    ENTERPRISE_TEST_PACKAGED_BIN="${ENTERPRISE_TEST_PACKAGED_BIN:-}" \
+    ENTERPRISE_TEST_DB_PORT="$port" ENTERPRISE_TEST_DB_FIXTURE="$fixture" \
+    xvfb-run -a node --import tsx scripts/test-organization-desktop.mts "$1"
+  exit 0
+fi
 bun test --timeout 60000 server/enterprise/postgresDirectoryStore.live.test.ts
