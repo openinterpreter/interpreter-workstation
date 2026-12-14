@@ -254,8 +254,11 @@ export async function prepareVoiceComposer(page: Page, mode: 'ambient' | 'conver
     ipcMain.handle('voice-extension:check-installed', () => ({ installed: true }));
   });
   await configureTtsModel(page, TTS_TEST_MODEL_ID);
-  if (mode === 'ambient') await configureAmbientVoice(page, 'qwen');
-  else await configureConversationalQwenVoice(page);
+  // Windows preferences support Moonshine only. Keep a valid platform
+  // preference and route this isolated renderer to the fake ASR transport.
+  await page.evaluate(() => { Object.assign(window, { __VOICE_BACKEND__: 'qwen' }); });
+  if (mode === 'ambient') await configureAmbientVoice(page);
+  else await configureConversationalVoice(page);
   await page.evaluate(async selected => {
     if (selected === 'push-to-talk') {
       const result = await window.electron.stt.setSettings({ settings: { voiceMode: selected } });

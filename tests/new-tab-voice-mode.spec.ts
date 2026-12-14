@@ -22,13 +22,29 @@ test('@voice Dictate inserts editable text but never sends a command', async ({ 
       });
   });
   await expect.poll(controlsFit).toBe(true);
-  await page.keyboard.type('draft ');
+  // Exercise the same running-state notification as a live turn without
+  // starting an agent or making a provider request.
+  const streaming = (isRunning: boolean) => group.evaluate((el, running) => {
+    const agentId = el.closest<HTMLElement>('.oa-composer-surface')?.dataset.agentId;
+    if (!agentId) throw new Error('Missing desktop agent');
+    window.dispatchEvent(new CustomEvent('persistent-layer:label-update', {
+      detail: { agentId, isRunning: running },
+    }));
+  }, isRunning);
+  await streaming(true);
+  await expect(group.locator('button')).toHaveCount(3);
+  await expect.poll(controlsFit).toBe(true);
+  await streaming(false);
+  await expect(group.locator('button')).toHaveCount(2);
+  await composer.click();
+  await page.keyboard.type('before after');
+  for (let i = 0; i < 'after'.length; i++) await page.keyboard.press('ArrowLeft');
   await expect(group.locator('button')).toHaveCount(3);
   await expect.poll(controlsFit).toBe(true);
   await page.getByRole('button', { name: 'Dictate', exact: true }).first().click();
-  await expect(composer).toContainText('draft hello make it so', { timeout: 15000 });
+  await expect(composer).toContainText('before hello make it so after', { timeout: 15000 });
   await page.getByRole('button', { name: 'Stop dictation' }).first().click();
   await expect(page.getByRole('button', { name: 'Dictate', exact: true }).first()).toBeEnabled();
-  await expect(composer).toContainText('draft hello make it so');
+  await expect(composer).toContainText('before hello make it so after');
   expect(await sent()).toEqual([]);
 });
