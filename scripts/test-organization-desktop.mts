@@ -151,7 +151,8 @@ try {
   const context = desktop.contexts()[0]!;
   const main = context.pages().find(page => page.url().startsWith('file:') && page.url().includes('/dist/index.html'));
   assert(main);
-  assert.equal(await main.evaluate(() => (window as unknown as { electron: { isPackaged(): boolean } }).electron.isPackaged()), packaged);
+  assert.equal(await main.evaluate(() =>
+    (globalThis as unknown as { electron: { isPackaged(): boolean } }).electron.isPackaged()), packaged);
   main.setDefaultTimeout(25_000);
   stage = 'onboarding';
   const name = main.locator('input[name=name]');
@@ -160,7 +161,7 @@ try {
   if (packaged) assert(main.url().includes('/app.asar/dist/index.html'));
   await main.getByRole('button', { name: /Team or organization/ }).click();
   const section = main.getByRole('region', { name: 'Organization' });
-  async function open(setup: boolean) {
+  const open = async (setup: boolean) => {
     await section.getByRole('button', { name: setup ? /Set up an organization/ : /Open or switch team/ }).click();
     await section.getByLabel('Organization address').fill(host);
     const [page] = await Promise.all([
@@ -170,10 +171,10 @@ try {
     page.setDefaultTimeout(15_000);
     await page.getByText(setup ? 'Set up your organization' : 'Sign in to your team', { exact: true }).waitFor();
     assert.equal(page.url(), origin + '/organization' + (setup ? '#setup' : ''));
-    assert(await page.evaluate(() => !('electron' in window) && !('require' in window)));
+    assert(await page.evaluate(() => !('electron' in globalThis) && !('require' in globalThis)));
     await page.getByRole('link', { name: 'Continue with SSO' }).click();
     return page;
-  }
+  };
   stage = 'admin setup';
   const admin = await open(true);
   stage = 'admin SSO';
