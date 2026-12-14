@@ -96,8 +96,10 @@ test.each(['pending', 'expired', 'revoked'])('DNS return after tab switch: %s', 
     requests.push(path.split('/domains/')[1]!);
     if (path.endsWith('/challenge')) return reply({ name: '_interpreter-workstation.' + domain, value, expiresAt });
     if (path.endsWith('/status?domain=' + domain)) return reply({ domain,
-      challengeExpiresAt: verified ? null : state === 'expired' ? Date.now() - 1 : expiresAt,
-      verifiedUntil: verified ? Date.now() + 60_000 : null });
+      // Status omits elapsed deadlines. Success extends the proof lease
+      // without deleting a challenge whose original deadline is still live.
+      challengeExpiresAt: state === 'expired' ? null : expiresAt,
+      verifiedUntil: verified ? Date.now() + 24 * 60 * 60_000 : null });
     if (path.endsWith('/verify') && init?.body === JSON.stringify({ domain })) {
       verified = true;
       return new Response(null, { status: 204 });
@@ -132,13 +134,14 @@ test.each(['pending', 'expired', 'revoked'])('DNS return after tab switch: %s', 
     expect(screen.queryByText(value)).toBeNull();
     const status = 'status?domain=' + domain;
     if (state === 'expired') {
-      expect(screen.getByText(/DNS challenge expired/)).toBeInTheDocument();
+      expect(screen.getByText(/No current DNS confirmation/)).toBeInTheDocument();
       expect(screen.queryByText('Verify DNS record')).toBeNull();
       expect(requests).toEqual(['challenge', status]);
       return;
     }
     await click('Verify DNS record');
     expect(screen.getByText(/DNS proof observed/)).toBeInTheDocument();
+    expect(screen.queryByText(value)).toBeNull();
     expect(requests).toEqual(['challenge', status, 'verify', status]);
   } finally { hidden.mockRestore(); }
 });
