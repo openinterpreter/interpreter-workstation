@@ -300,7 +300,7 @@
   "crashReport.sendButton": "Enviar informe",
   "crashReport.consentTitle": "Interpreter se cerró inesperadamente",
   "crashReport.consentMessage": "Interpreter falló la última vez que estuvo abierto.",
-  "crashReport.consentDetail": "¿Podemos enviar un informe de fallos para ayudar a corregirlo? Esto envía datos técnicos de diagnóstico a Open Interpreter a través de Sentry.",
+  "crashReport.consentDetail": "¿Podemos enviar un informe de fallos para ayudar a corregirlo? Esto envía datos técnicos de diagnóstico a Open Interpreter.",
   "crashReport.disabledTitle": "No se envió el informe de fallos",
   "crashReport.disabledMessage": "Interpreter falló la última vez que estuvo abierto.",
   "crashReport.disabledDetail": "Compartir análisis de uso está desactivado, así que no se envió ningún informe. Puedes activarlo en Configuración si quieres compartir informes de fallos en el futuro.",

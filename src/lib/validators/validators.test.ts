@@ -181,12 +181,14 @@ describe("lifecycle validators", () => {
 });
 
 describe("HTTP validators", () => {
-  test("stream input accepts only a bounded native client ID", () => {
+  test("existing stream input requires a bounded native client ID; new input does not", () => {
     const body = { message: 'saved input', threadId: 'thr_existing', clientUserMessageId: 'ui_event_1' };
     assert.equal(validateStreamRequestBody(body), true);
+    assert.equal(validateStreamRequestBody({ message: body.message, threadId: null }), true);
     const warn = console.warn;
     console.warn = () => {};
     try {
+      assert.equal(validateStreamRequestBody({ message: body.message, threadId: body.threadId }), false);
       for (const id of ['', 'contains space', 'x'.repeat(161), 42]) {
         assert.equal(validateStreamRequestBody({ ...body, clientUserMessageId: id }), false);
       }
@@ -209,6 +211,7 @@ describe("HTTP validators", () => {
         message: "hello",
         system: "overlay system prompt",
         threadId: "thr_1",
+        clientUserMessageId: "ui_event_1",
       }),
       true,
     );

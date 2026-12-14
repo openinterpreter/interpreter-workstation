@@ -185,6 +185,17 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       - name: Set the public package version
         run: bun scripts/ci/set-version.ts --version "${{ needs.authorize.outputs.version }}"
+      - name: Cache content-addressed native helper & CUA driver builds
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cache/trycua-cua-driver
+            .cache/native-builds
+          key: release-native-builds-${{ matrix.id }}-${{ hashFiles('build-electron.mjs', 'apps/interpreter-overlay/runtime/infra/**/*.swift', 'apps/interpreter-overlay/native/**', 'submodules/interpreter-cua/Cargo.lock', 'submodules/interpreter-cua/crates/**') }}
+          restore-keys: |
+            release-native-builds-${{ matrix.id }}-
+            pkg-smoke-assets-${{ runner.os }}-${{ runner.arch }}-
+            native-builds-${{ runner.os }}-${{ runner.arch }}-
       - name: Patch electron-builder temporary keychain authentication
         if: matrix.os == 'macos'
         run: node scripts/ci/patch-electron-builder-keychain.mjs
@@ -215,7 +226,6 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: PATH="$PWD/scripts/ci/codesign-bin:$PATH" pnpm run package:official -- --mac dmg zip --${{ matrix.arch }} --publish never
       - name: Build signed Windows package
         if: matrix.os == 'windows'
@@ -225,12 +235,9 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           AZURE_CERT_NAME: ${{ secrets.AZURE_CERT_NAME }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: pnpm run package:official -- --win nsis zip --x64 --publish never
       - name: Build Linux package
         if: matrix.os == 'linux'
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: pnpm run package:official -- --linux AppImage deb --x64 --publish never
       - name: Verify official profile and package resources
         if: matrix.id == 'macos-arm64'

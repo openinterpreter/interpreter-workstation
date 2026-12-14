@@ -4,6 +4,7 @@
 // computed from the policy the way the runtime does. It reports variable
 // NAMES only; tests assert on names and booleans, never on values.
 import type { CodexClient } from '../../src/lib/codex/service';
+import { JSONRPCErrorCode, JSONRPCErrorException } from 'json-rpc-2.0';
 
 type Turn = { id: string; status: 'inProgress' | 'completed' | 'interrupted' | 'failed';
   itemsView: 'full'; startedAt: number; completedAt: number | null; error: null; durationMs: null;
@@ -72,25 +73,44 @@ export function createFakeNative(state: FakeNativeState, options: {
   const shell = (thread: FakeThread) => ({ id: thread.id, cwd: thread.cwd, path: null, ephemeral: false,
     parentThreadId: null, status: thread.status === 'active' ? { type: 'active', activeFlags: [] }
       : { type: thread.status }, turns: [] });
+  // Each fixture instance represents one initialized native connection. A
+  // restart creates another instance; pinned calls cannot reconnect in place.
+  const generation = 1;
+  const assertGeneration = (expected?: number) => {
+    if (expected !== undefined && expected !== generation) throw new Error('Native connection changed');
+  };
   const client = {
+    connectedRuntimeGeneration: () => generation,
     subscribe: () => () => {},
     onDisconnect: () => () => {},
     onAuthInvalidated: () => () => {},
-    threadRead: async ({ threadId }: { threadId: string }) => ({ thread: shell(find(threadId)) }),
-    threadTurnsList: async ({ threadId, limit, cursor }: { threadId: string; limit: number; cursor?: string }) => {
+    threadRead: async ({ threadId }: { threadId: string }, expected?: number) => {
+      assertGeneration(expected);
+      return { thread: shell(find(threadId)) };
+    },
+    threadTurnsList: async ({ threadId, limit, cursor }: { threadId: string; limit: number; cursor?: string },
+      expected?: number) => {
+      assertGeneration(expected);
       const newestFirst = [...find(threadId).turns].reverse();
       const start = cursor ? Number(cursor) : 0;
       const data = newestFirst.slice(start, start + limit);
       return { data, nextCursor: start + limit < newestFirst.length ? String(start + limit) : null };
     },
-    threadQueueList: async () => ({ data: [], nextCursor: null }),
-    threadLoadedList: async () => {
+    threadQueueList: async (_params: unknown, expected?: number) => {
+      assertGeneration(expected);
+      return { data: [], nextCursor: null };
+    },
+    threadLoadedList: async (_params: unknown, expected?: number) => {
+      assertGeneration(expected);
       if (loadedListFailures > 0) { loadedListFailures--; throw new Error('native loaded list unavailable'); }
       return { data: state.threads.filter(thread => thread.status !== 'notLoaded').map(thread => thread.id),
         nextCursor: null };
     },
     resumeThread: async (threadId: string, _provider: unknown, _model: unknown, _cwd: unknown,
-      config?: Record<string, unknown> | null) => {
+      config?: Record<string, unknown> | null, _base?: unknown, _developer?: unknown, _roots?: unknown,
+      dispatch?: Parameters<CodexClient['resumeThread']>[8]) => {
+      assertGeneration(dispatch?.generation);
+      dispatch?.beforeDispatch();
       const thread = find(threadId);
       const attempt = ++resumeAttempts;
       try {
@@ -106,9 +126,11 @@ export function createFakeNative(state: FakeNativeState, options: {
           // thread_processor.rs:4442 and 4463: a still-loaded thread refuses a
           // policy and keeps its live environment.
           if (policy && thread.status === 'active') {
-            throw new Error('cannot update shell environment policy of an active thread');
+            throw new JSONRPCErrorException('cannot update shell environment policy of an active thread',
+              JSONRPCErrorCode.InvalidRequest);
           }
-          if (policy) throw new Error('loaded thread may only rotate existing shell environment values');
+          if (policy) throw new JSONRPCErrorException('loaded thread may only rotate existing shell environment values',
+            JSONRPCErrorCode.InvalidRequest);
           return threadId;
         }
         thread.status = 'idle';
@@ -123,7 +145,10 @@ export function createFakeNative(state: FakeNativeState, options: {
         options.afterResume?.(thread, attempt);
       }
     },
-    startTurn: async (params: { threadId: string; message: string; clientUserMessageId?: string }) => {
+    startTurn: async (params: { threadId: string; message: string; clientUserMessageId?: string },
+      expected?: number, beforeDispatch?: () => void) => {
+      assertGeneration(expected);
+      beforeDispatch?.();
       const thread = find(params.threadId);
       // turn_processor.rs:373-386: turn/start uses only a loaded thread; it
       // never loads one.

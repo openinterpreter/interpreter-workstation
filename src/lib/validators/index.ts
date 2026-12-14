@@ -273,7 +273,7 @@ export function validateStreamRequestBody(
     return false;
   }
 
-  if (hasOwn(data, "clientUserMessageId") &&
+  if ((typeof data.threadId === "string" || hasOwn(data, "clientUserMessageId")) &&
       (typeof data.clientUserMessageId !== "string" ||
        !/^[A-Za-z0-9_-]{1,160}$/.test(data.clientUserMessageId))) {
     console.warn("Invalid StreamRequestBody:", [{ message: "clientUserMessageId must be a bounded native ID" }]);
@@ -370,9 +370,8 @@ export function validateSteerRequestBody(
     return false;
   }
 
-  if (hasOwn(data, "clientUserMessageId") &&
-      (typeof data.clientUserMessageId !== "string" ||
-       !/^[A-Za-z0-9_-]{1,160}$/.test(data.clientUserMessageId))) {
+  if (typeof data.clientUserMessageId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,160}$/.test(data.clientUserMessageId)) {
     console.warn("Invalid SteerRequestBody:", [{ message: "clientUserMessageId must be a bounded native ID" }]);
     return false;
   }

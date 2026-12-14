@@ -300,7 +300,7 @@
   "crashReport.sendButton": "发送报告",
   "crashReport.consentTitle": "Interpreter 已崩溃",
   "crashReport.consentMessage": "Interpreter 上次打开时发生了崩溃。",
-  "crashReport.consentDetail": "可以发送一份崩溃报告来帮助修复吗？这会通过 Sentry 向 Open Interpreter 发送技术诊断数据。",
+  "crashReport.consentDetail": "可以发送一份崩溃报告来帮助修复吗？这会向 Open Interpreter 发送技术诊断数据。",
   "crashReport.disabledTitle": "未发送崩溃报告",
   "crashReport.disabledMessage": "Interpreter 上次打开时发生了崩溃。",
   "crashReport.disabledDetail": "“分享使用分析”已关闭，因此没有发送崩溃报告。如果你以后想分享崩溃报告，可以在设置中开启。",

@@ -9,7 +9,7 @@
       "storageKey": "sb-workstation-auth-token"
     },
     "telemetry": {
-      "sentryDsn": "https://08dfb810b5cbe0897400cd839f715727@o4506046614667264.ingest.us.sentry.io/4510858434969600",
+      "errorReportingUrl": "https://www.openinterpreter.com/api/errors",
       "eventsUrl": "https://neyguovvcjxfzhqpkicj.supabase.co",
       "eventsAnonKey": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJIUzI1NiIsInJlZiI6Im5leWd1b3Z2Y2p4ZnpocXBraWNqIiwicm9sZSI6ImFub24iLCJpYXQiOjE2OTcyNjM2MTIsImV4cCI6MjAxMjgzOTYxMn0.yIvfhbJ1FQ-q9VFIds8YvKJkMs-5vFiDgZPLcPGxeIw"
     },

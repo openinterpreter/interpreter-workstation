@@ -46,7 +46,7 @@ export async function startWakeThreadTurn(
  * started, so it is always read, and the scan continues past it. A scan that
  * reaches the page bound fails; it never reports the rest as absent. */
 export async function readTurnsSince(threadId: string, since: string | undefined,
-  service = getCodexService()): Promise<v2.Turn[]> {
+  service = getCodexService(), checkDeadline?: () => void): Promise<v2.Turn[]> {
   const bound = since === undefined ? undefined : Date.parse(since) / 1000;
   const turns: v2.Turn[] = [];
   await service.scanTurnsNewestFirst(threadId, turn => {
@@ -54,16 +54,18 @@ export async function readTurnsSince(threadId: string, since: string | undefined
         typeof turn.completedAt === 'number' && turn.completedAt < bound) return true;
     turns.push(turn);
     return false;
-  });
+  }, undefined, checkDeadline);
+  checkDeadline?.();
   return turns.reverse();
 }
 
 /** The wake queue's view of a thread's history from `since` on: its active
  * turn and every persisted user message and client ID with its turn. */
 export async function inspectThread(threadId: string, since: string | undefined,
-  service = getCodexService()): ReturnType<WakeNative['inspect']> {
+  service = getCodexService(), checkDeadline?: () => void): ReturnType<WakeNative['inspect']> {
+  checkDeadline?.();
   await service.readThreadShell(threadId);
-  const turns = await readTurnsSince(threadId, since, service);
+  const turns = await readTurnsSince(threadId, since, service, checkDeadline);
   const messages: string[] = [];
   const messageTurnIds: string[] = [];
   for (const turn of turns) {
@@ -90,8 +92,8 @@ const TERMINAL_TURN = ['completed', 'interrupted', 'failed'];
 /** The production native adapter of the wake queue. Exported for route tests. */
 export const wakeNative: WakeNative = {
   onGoalInput: resumeBlockedGoalOnNativeInput,
-  inspect(threadId, since) {
-    return inspectThread(threadId, since);
+  inspect(threadId, since, checkDeadline) {
+    return inspectThread(threadId, since, undefined, checkDeadline);
   },
   async custody(threadId, turnId) {
     const service = getCodexService();
@@ -143,6 +145,28 @@ export const wakeNative: WakeNative = {
 };
 
 const defaultWakeSources = new WakeSources(wakeNative);
+
+/** Pair the start and its receipt reader as one opt-in. Leave the default
+ * adapter unchanged until the selected runtime proves durable exact IDs. */
+export function withBoundedWakeStart(native: WakeNative, service = getCodexService): WakeNative {
+  return {
+    ...native,
+    async start(threadId, message, clientId, context) {
+      let phase: 'preflight' | 'resume' | 'start' = 'preflight';
+      try {
+        if (!clientId) throw new Error('Bounded wake start requires an exact input ID');
+        return await service().startBoundedExistingThreadTurn(threadId, message, { mcp_servers: {} },
+          clientId, next => { phase = next; }, wakeNativeInput(context));
+      } catch (error) {
+        throw new WakeAdmissionFailure(phase, error);
+      }
+    },
+    readBoundedStartReceipt(threadId, clientId) {
+      return service().readBoundedStartReceipt(threadId, clientId);
+    },
+  };
+}
+
 export let wakeSources: WakeSources = defaultWakeSources;
 let initialization: Promise<void> | undefined;
 let stopping = false;
