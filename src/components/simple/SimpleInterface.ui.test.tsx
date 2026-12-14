@@ -313,7 +313,10 @@ describe("Simple executable interface", () => {
     expect(notice).not.toHaveTextContent(/alice|secret|latest edit/);
   });
 
-  test("a generated runtime error is redacted but remains a project-code action", async () => {
+  test("a generated runtime error is redacted but remains a project-code action", async ({ onTestFinished }) => {
+    // The next successful background refresh clears the runtime error.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    onTestFinished(() => { vi.useRealTimers(); });
     render(<SimpleInterface onMessage={() => {}} />);
     const frame = (await screen.findByTitle("Interpreter interface")) as HTMLIFrameElement;
     await act(async () => {
@@ -322,8 +325,9 @@ describe("Simple executable interface", () => {
         data: { protocol: "interpreter-interface-v1", type: "runtime-error", message: "App.jsx:4: token=secret /private/alice" },
       }));
     });
-    expect(await screen.findByRole("status")).toHaveTextContent("Fix the interface project's code");
-    expect(screen.getByRole("status")).not.toHaveTextContent(/alice|secret/);
+    const notice = await screen.findByRole("status");
+    expect(notice).toHaveTextContent("Fix the interface project's code");
+    expect(notice).not.toHaveTextContent(/alice|secret/);
   });
 
   test("reloads a frame whose interface never reports ready, a bounded number of times", async () => {
