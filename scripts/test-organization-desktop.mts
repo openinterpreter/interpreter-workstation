@@ -104,6 +104,16 @@ const click = (page: Page, name: string) => page.getByRole('button', { name, exa
 let child: ChildProcess | undefined;
 let desktop: Browser | undefined;
 let stage = 'fixture';
+// Only fixed categories and process metadata may cross the fixture boundary.
+// Never forward a child log line, URL, spawn arguments or exception message.
+const launch = { cdp: false, renderer: false, hint: 'unknown' };
+const launchHints = [
+  ['sandbox', /No usable sandbox|SUID sandbox helper|Failed to move to new namespace|zygote_host_impl_linux/i],
+  ['library', /error while loading shared libraries/i],
+  ['display', /Missing X server|cannot open display|platform failed to initialize/i],
+  ['renderer', /\[RendererLoadDebug\] (did-fail-load|render-process-gone)/],
+  ['main', /error occurred in the main process|cannot find module/i],
+] as const;
 try {
   const rules = await provision();
   stage = 'launch';
@@ -134,15 +144,19 @@ try {
   const endpoint = await new Promise<string>((done, reject) => {
     const deadline = setTimeout(() => reject(new Error('Renderer launch timed out')), 90_000);
     app.once('error', error => { clearTimeout(deadline); reject(error); });
-    app.once('exit', () => { clearTimeout(deadline); reject(new Error('Early desktop exit')); });
-    let ready = false;
+    // Wait for stdio to drain: exit can race the last diagnostic or marker.
+    app.once('close', () => { clearTimeout(deadline); reject(new Error('Early desktop close')); });
     let url = '';
     for (const input of [app.stdout, app.stderr]) {
       createInterface({ input }).on('line', line => {
+        if (launch.cdp && launch.renderer) return;
+        if (launch.hint === 'unknown') {
+          launch.hint = launchHints.find(([, pattern]) => pattern.test(line.slice(0, 1024)))?.[0] ?? 'unknown';
+        }
         const match = line.match(/^DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[0-9a-f-]+)$/);
-        if (match) url = match[1]!;
-        if (line.includes('[RendererLoadDebug] did-finish-load')) ready = true;
-        if (ready && url) { clearTimeout(deadline); done(url); }
+        if (match) { url = match[1]!; launch.cdp = true; }
+        if (line.includes('[RendererLoadDebug] did-finish-load')) launch.renderer = true;
+        if (launch.renderer && launch.cdp) { clearTimeout(deadline); done(url); }
       });
     }
   });
@@ -217,6 +231,11 @@ try {
   console.log('PASS', packaged ? 'packaged' : 'compiled', 'desktop: setup, admin SSO, grant, logout, member SSO, denial, logout');
 } catch (error) {
   // Never print callback URLs, credentials or the Electron environment.
+  if (stage === 'launch' || stage === 'first window') {
+    console.error('Desktop launch state', JSON.stringify({
+      ...launch, exit: child?.exitCode ?? null, signal: child?.signalCode ?? null,
+    }));
+  }
   console.error('Desktop check failed at', stage, error instanceof Error ? error.name : 'unknown');
   if (error instanceof Error) console.error(error.stack?.match(/test-organization-desktop\.mts:\d+:\d+/)?.[0]);
   process.exitCode = 1;
