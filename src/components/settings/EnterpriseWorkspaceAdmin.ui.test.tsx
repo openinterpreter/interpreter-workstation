@@ -1,10 +1,25 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { EnterpriseWorkspaceAdmin } from './EnterpriseWorkspaceAdmin';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('opt-in organization workspace inventory', () => {
+  test('reserved dot identifiers cannot be registered', async () => {
+    const fetchMock = vi.fn(async () => ({ status: 200, json: async () => ({ organizationId: 'org-a', workspaces: [] }) }));
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => { render(<EnterpriseWorkspaceAdmin organizationId="org-a" />); });
+    fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: 'Research' } });
+    for (const value of ['.', '..']) {
+      fireEvent.change(screen.getByLabelText('Workspace identifier'), { target: { value } });
+      expect(screen.getByText('Register workspace')).toBeDisabled();
+      fireEvent.click(screen.getByText('Register workspace'));
+    }
+    expect(fetchMock).toHaveBeenCalledOnce();
+    fireEvent.change(screen.getByLabelText('Workspace identifier'), { target: { value: 'a.b' } });
+    expect(screen.getByText('Register workspace')).toBeEnabled();
+  });
+
   test('registers, confirms deactivation and refetches authoritative scoped data without a bearer', async () => {
     const workspaces: { id: string; name: string; active: boolean }[] = [];
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {

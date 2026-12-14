@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { enterpriseTargetPath } from '../../../shared/enterpriseTarget';
 
 type Action = 'agent.execute' | 'tool.invoke' | 'simple.execute';
 type Grant = { subject: string; actions: Action[] };
@@ -21,7 +22,7 @@ export function EnterpriseWorkspaceGrants({ organizationId, workspaceId, members
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
-  const url = `/api/enterprise/organizations/${encodeURIComponent(organizationId)}/workspaces/${encodeURIComponent(workspaceId)}/grants`;
+  const url = `/api/enterprise/organizations/${encodeURIComponent(organizationId)}/workspaces/${enterpriseTargetPath(workspaceId)}/grants`;
 
   async function refresh(controller: AbortController) {
     const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal });

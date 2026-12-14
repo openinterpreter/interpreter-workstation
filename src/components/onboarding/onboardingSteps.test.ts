@@ -16,6 +16,7 @@ describe('onboarding step registry', () => {
   test('filters onboarding steps per host capability, preserving desktop options', () => {
     const ordinary = [
       'name',
+      'organization',
       'privacy',
       'overlay-permissions',
       'browser-extension',
@@ -28,19 +29,20 @@ describe('onboarding step registry', () => {
     expect(hostOnboardingStepIndices(ordinary, DESKTOP_HOST_CAPABILITIES)).toEqual(ordinary);
     expect(
       hostOnboardingStepIndices(ordinary, BROWSER_PROJECT_CAPABILITIES).map(getOnboardingStepId),
-    ).toEqual(['name', 'privacy', 'model-setup']);
+    ).toEqual(['name', 'organization', 'privacy', 'model-setup']);
   });
 
   test('keeps one ordered source of truth for step indices', () => {
-    expect(TOTAL_ONBOARDING_STEPS).toBe(11);
+    expect(TOTAL_ONBOARDING_STEPS).toBe(12);
     expect(ONBOARDING_STEP_INDEX.name).toBe(0);
-    expect(ONBOARDING_STEP_INDEX.privacy).toBe(1);
-    expect(ONBOARDING_STEP_INDEX['overlay-permissions']).toBe(2);
-    expect(ONBOARDING_STEP_INDEX['browser-extension']).toBe(3);
-    expect(ONBOARDING_STEP_INDEX.plugins).toBe(4);
-    expect(ONBOARDING_STEP_INDEX['simple-mcp']).toBe(5);
-    expect(ONBOARDING_STEP_INDEX['model-setup']).toBe(6);
-    expect(ONBOARDING_STEP_INDEX.feedback).toBe(9);
+    expect(ONBOARDING_STEP_INDEX.organization).toBe(1);
+    expect(ONBOARDING_STEP_INDEX.privacy).toBe(2);
+    expect(ONBOARDING_STEP_INDEX['overlay-permissions']).toBe(3);
+    expect(ONBOARDING_STEP_INDEX['browser-extension']).toBe(4);
+    expect(ONBOARDING_STEP_INDEX.plugins).toBe(5);
+    expect(ONBOARDING_STEP_INDEX['simple-mcp']).toBe(6);
+    expect(ONBOARDING_STEP_INDEX['model-setup']).toBe(7);
+    expect(ONBOARDING_STEP_INDEX.feedback).toBe(10);
   });
 
   test('derives the active desktop flow cleanly without legacy feature slides or workspaces', () => {
@@ -48,6 +50,7 @@ describe('onboarding step registry', () => {
 
     expect(activeStepIds).toEqual([
       'name',
+      'organization',
       'privacy',
       'overlay-permissions',
       'browser-extension',
