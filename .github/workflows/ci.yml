@@ -355,3 +355,19 @@ jobs:
       # especially important on Windows, where package-manager shims require
       # platform-shell resolution.
       - run: pnpm run package:smoke:official
+      - name: Verify organization setup and member access in packaged Electron
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        env:
+          GITHUB_TOKEN: ''
+        run: |
+          test -f dist/linux-unpacked/resources/app.asar
+          pnpm run organization:build
+          # Only configure loopback as root. Drop privileges and the runner
+          # environment before starting any fixture, database or application.
+          sudo -n /usr/bin/unshare --net /bin/sh -ec '
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              /usr/bin/env -i HOME="$3" PATH="$4" LANG=C.UTF-8 \
+              /bin/bash scripts/test-enterprise-postgres-local.sh --packaged
+          ' fixture "$(id -u)" "$(id -g)" "$HOME" "$PATH"

@@ -1,0 +1,235 @@
+// Invoked by test-enterprise-postgres-local.sh with a disposable TLS cluster.
+// The IdP and DNS proof are synthetic; no renderer, IPC, session or API mocks.
+import assert from 'node:assert/strict';
+import { createHash, randomBytes, X509Certificate } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:https';
+import { resolve } from 'node:path';
+import express from 'express';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { networkInterfaces } from 'node:os';
+import { chromium, type Browser, type Page } from 'playwright';
+import { PostgresEnterpriseLoginIngress } from '../server/enterprise/loginIngress';
+import { mountOrganization } from '../server/enterprise/organizationApp';
+import { createEnterprisePostgresPool, TenantPostgresDirectoryStore } from '../server/enterprise/postgresDirectoryStore';
+import { ServerDirectory } from '../server/enterprise/serverDirectory';
+
+const packaged = process.argv[2] === '--packaged';
+assert(packaged || process.argv[2] === '--desktop');
+const fixture = process.env.ENTERPRISE_TEST_DB_FIXTURE!;
+const home = fixture + '/home';
+assert(fixture && process.env.HOME === home && process.env.NODE_ENV === 'test');
+const tls = { key: readFileSync(fixture + '/server.key'), cert: readFileSync(fixture + '/server.pem') };
+const pin = createHash('sha256').update(new X509Certificate(tls.cert).publicKey
+  .export({ type: 'spki', format: 'der' })).digest('base64');
+const host = 'work.northstar.test';
+const origin = 'https://' + host;
+const tenant = 'network-org';
+const pool = createEnterprisePostgresPool({
+  host: '127.0.0.1', port: Number(process.env.ENTERPRISE_TEST_DB_PORT), database: 'enterprise_fixture',
+  user: 'enterprise_fixture_network', password: readFileSync(fixture + '/network-password', 'utf8'),
+  caCertificate: readFileSync(fixture + '/ca.pem', 'utf8'),
+});
+const servers: ReturnType<typeof createServer>[] = [];
+async function listen(app: express.Application) {
+  const server = createServer(tls, app);
+  servers.push(server);
+  await new Promise<void>((done, reject) => server.once('error', reject).listen(0, '127.0.0.1', done));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  return address.port;
+}
+
+let subject = 'rin';
+async function provision() {
+  const idp = express();
+  const idpPort = await listen(idp);
+  const issuer = 'https://127.0.0.1:' + idpPort;
+  const config = {
+    organizationId: tenant, issuer, clientId: 'desktop-fixture', accountDomain: 'northstar.test',
+    redirectUri: origin + '/enterprise/callback', authorizationEndpoint: 'https://id.northstar.test/authorize',
+    tokenEndpoint: issuer + '/token', jwksUri: issuer + '/keys',
+  };
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const key = { ...await exportJWK(publicKey), kid: 'fixture', use: 'sig', alg: 'RS256' };
+  idp.get('/.well-known/openid-configuration', (_req, res) => res.json({
+    issuer, authorization_endpoint: config.authorizationEndpoint, token_endpoint: config.tokenEndpoint,
+    jwks_uri: config.jwksUri, response_types_supported: ['code'], id_token_signing_alg_values_supported: ['RS256'],
+    token_endpoint_auth_methods_supported: ['none'], code_challenge_methods_supported: ['S256'],
+  }));
+  idp.get('/keys', (_req, res) => res.json({ keys: [key] }));
+  const codes = new Map<string, { nonce: string; challenge: string; sub: string }>();
+  idp.get('/authorize', ({ query }, res) => {
+    if (query.redirect_uri !== config.redirectUri || query.client_id !== config.clientId ||
+        query.code_challenge_method !== 'S256' || typeof query.code_challenge !== 'string' ||
+        typeof query.state !== 'string' || typeof query.nonce !== 'string') return void res.sendStatus(400);
+    const code = randomBytes(32).toString('hex');
+    codes.set(code, { nonce: query.nonce, challenge: query.code_challenge, sub: subject });
+    res.redirect(config.redirectUri + '?' + new URLSearchParams({ code, state: query.state }));
+  });
+  idp.post('/token', express.urlencoded({ extended: false }), async ({ body }, res) => {
+    const attempt = codes.get(body.code);
+    codes.delete(body.code);
+    if (!attempt || body.redirect_uri !== config.redirectUri || body.client_id !== config.clientId ||
+        createHash('sha256').update(body.code_verifier).digest('base64url') !== attempt.challenge) {
+      return void res.sendStatus(400);
+    }
+    const token = await new SignJWT({ nonce: attempt.nonce, email: attempt.sub + '@northstar.test', email_verified: true })
+      .setProtectedHeader({ alg: 'RS256', kid: key.kid }).setSubject(attempt.sub).setIssuer(issuer)
+      .setAudience(config.clientId).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+    res.json({ id_token: token });
+  });
+
+  const store = new TenantPostgresDirectoryStore(pool, tenant, 'rls-v2');
+  const directory = new ServerDirectory(store);
+  const ingress = await PostgresEnterpriseLoginIngress.connect(pool, tenant, randomBytes(32));
+  await directory.bootstrap(tenant, 'Northstar Studio', issuer,
+    { organizationId: tenant, displayName: 'Rin Ellis', subject, role: 'admin', active: true });
+  const setup = await directory.createSession(issuer, tenant, subject, Date.now() + 60_000);
+  const proof = await directory.beginDomainProof(setup.identity, config.accountDomain);
+  await new ServerDirectory(store, async () => [[proof.value]]).confirmDomainProof(setup.identity, config.accountDomain);
+  await directory.revokeSession(setup.identity);
+  const app = express();
+  mountOrganization(app, { config, directory, ingress, assets: 'dist-organization' });
+  const orgPort = await listen(app);
+  return 'MAP ' + host + ' 127.0.0.1:' + orgPort + ', MAP id.northstar.test 127.0.0.1:' + idpPort +
+    ', MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1';
+}
+
+const click = (page: Page, name: string) => page.getByRole('button', { name, exact: true }).click();
+let child: ChildProcess | undefined;
+let desktop: Browser | undefined;
+let stage = 'fixture';
+try {
+  const rules = await provision();
+  stage = 'launch';
+  const executablePath = packaged
+    ? ['Interpreter', 'interpreter'].map(name => resolve('dist/linux-unpacked', name)).find(p => existsSync(p))
+    : createRequire(import.meta.url)('electron');
+  assert(executablePath);
+  if (packaged) {
+    assert(existsSync(resolve('dist/linux-unpacked/resources/app.asar')));
+    assert(Object.values(networkInterfaces()).flat().every(address => address?.internal));
+  }
+  // Connect only to this process after its real renderer loads. No injected
+  // Electron loader, Node inspector, modified preload or host profile.
+  const app = spawn(executablePath, [
+    ...(packaged ? [] : [resolve('dist-electron/electron/main.cjs')]),
+    '--disable-gpu', '--disable-background-networking', '--no-proxy-server',
+    '--remote-debugging-port=0', '--host-resolver-rules=' + rules, '--ignore-certificate-errors-spki-list=' + pin,
+  ], {
+    cwd: home,
+    env: {
+      HOME: home, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', NODE_ENV: 'test', SHOW_WINDOW: '1',
+      INTERPRETER_DEBUG_RENDERER_LOAD: '1',
+      DISPLAY: process.env.DISPLAY!, XAUTHORITY: process.env.XAUTHORITY!, XDG_CONFIG_HOME: home + '/config',
+      INTERPRETER_USER_DATA_DIR: home + '/user', INTERPRETER_HOME: home + '/interpreter',
+    },
+  });
+  child = app;
+  const endpoint = await new Promise<string>((done, reject) => {
+    const deadline = setTimeout(() => reject(new Error('Renderer launch timed out')), 90_000);
+    app.once('error', error => { clearTimeout(deadline); reject(error); });
+    app.once('exit', () => { clearTimeout(deadline); reject(new Error('Early desktop exit')); });
+    let ready = false;
+    let url = '';
+    for (const input of [app.stdout, app.stderr]) {
+      createInterface({ input }).on('line', line => {
+        const match = line.match(/^DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[0-9a-f-]+)$/);
+        if (match) url = match[1]!;
+        if (line.includes('[RendererLoadDebug] did-finish-load')) ready = true;
+        if (ready && url) { clearTimeout(deadline); done(url); }
+      });
+    }
+  });
+  stage = 'first window';
+  desktop = await chromium.connectOverCDP(endpoint, { timeout: 25_000 });
+  const context = desktop.contexts()[0]!;
+  const main = context.pages().find(page => page.url().startsWith('file:') && page.url().includes('/dist/index.html'));
+  assert(main);
+  assert.equal(await main.evaluate(() => (window as unknown as { electron: { isPackaged(): boolean } }).electron.isPackaged()), packaged);
+  main.setDefaultTimeout(25_000);
+  stage = 'onboarding';
+  const name = main.locator('input[name=name]');
+  await name.fill('Rin');
+  await name.press('Enter');
+  if (packaged) assert(main.url().includes('/app.asar/dist/index.html'));
+  await main.getByRole('button', { name: /Team or organization/ }).click();
+  const section = main.getByRole('region', { name: 'Organization' });
+  async function open(setup: boolean) {
+    await section.getByRole('button', { name: setup ? /Set up an organization/ : /Open or switch team/ }).click();
+    await section.getByLabel('Organization address').fill(host);
+    const [page] = await Promise.all([
+      context.waitForEvent('page', { timeout: 15_000 }),
+      click(main, 'Open ' + origin),
+    ]);
+    page.setDefaultTimeout(15_000);
+    await page.getByText(setup ? 'Set up your organization' : 'Sign in to your team', { exact: true }).waitFor();
+    assert.equal(page.url(), origin + '/organization' + (setup ? '#setup' : ''));
+    assert(await page.evaluate(() => !('electron' in window) && !('require' in window)));
+    await page.getByRole('link', { name: 'Continue with SSO' }).click();
+    return page;
+  }
+  stage = 'admin setup';
+  const admin = await open(true);
+  stage = 'admin SSO';
+  await admin.getByText('Add a member', { exact: true }).click();
+  await admin.getByLabel('Display name').fill('Lee Chen');
+  await admin.getByLabel('OIDC subject').fill('lee');
+  await click(admin, 'Add member');
+  await admin.getByText(/Member added/).waitFor();
+  stage = 'workspace grant';
+  await admin.getByLabel('Workspace identifier').fill('studio');
+  await admin.getByLabel('Workspace name').fill('Design Studio');
+  await click(admin, 'Register workspace');
+  await click(admin, 'Manage access');
+  await admin.getByLabel('Grant member').selectOption('lee');
+  await admin.getByLabel('Grant capability').selectOption('simple.execute');
+  await click(admin, 'Review grant');
+  await click(admin, 'Confirm grant');
+  await admin.getByText(/Workspace access updated/).waitFor();
+  stage = 'admin logout';
+  await click(admin, 'Sign out');
+  await admin.getByText(/Signed out of this organization session/).waitFor();
+  await admin.reload();
+  await admin.getByText('Sign in to your team').waitFor();
+  await admin.close();
+  await section.getByRole('button', { name: 'Back' }).click();
+  subject = 'lee';
+  stage = 'member join';
+  const member = await open(false);
+  stage = 'member access';
+  await member.getByText(/Lee Chen · Member · SSO verified/).waitFor();
+  await member.getByText('Design Studio').waitFor();
+  await member.getByText('simple.execute').waitFor();
+  assert.equal(await member.getByText('Add a member').count(), 0);
+  assert.equal(await member.evaluate(async () => (await fetch('/api/enterprise/organizations/network-org/overview',
+    { headers: { 'X-Interpreter-CSRF': '1' } })).status), 403);
+  await click(member, 'Sign out');
+  await member.getByText('Sign in to your team').waitFor();
+  await member.reload();
+  await member.getByText('Sign in to your team').waitFor();
+  console.log('PASS', packaged ? 'packaged' : 'compiled', 'desktop: setup, admin SSO, grant, logout, member SSO, denial, logout');
+} catch (error) {
+  // Never print callback URLs, credentials or the Electron environment.
+  console.error('Desktop check failed at', stage, error instanceof Error ? error.name : 'unknown');
+  if (error instanceof Error) console.error(error.stack?.match(/test-organization-desktop\.mts:\d+:\d+/)?.[0]);
+  process.exitCode = 1;
+} finally {
+  await desktop?.close();
+  if (child?.pid && child.exitCode === null && !child.signalCode) {
+    const exited = once(child, 'exit');
+    const deadline = setTimeout(() => child?.kill('SIGKILL'), 15_000);
+    child.kill('SIGTERM');
+    try { await exited; } finally { clearTimeout(deadline); }
+  }
+  await pool.end();
+  for (const server of servers) {
+    server.close();
+    server.closeAllConnections();
+  }
+}
