@@ -13,8 +13,12 @@ elif [[ $# != 0 ]]; then
   exit 2
 fi
 fixture="$(mktemp -d "$scratch/enterprise-pg.XXXXXXXX")"
+fixture_mode="${1:-}"
 stop() {
   if [[ -f "$fixture/data/postmaster.pid" ]]; then "$pgbin/pg_ctl" -D "$fixture/data" -m immediate -w stop >/dev/null; fi
+  if [[ "$fixture_mode" == --packaged && -d "$fixture/home" ]]; then
+    /usr/bin/python3 -I -S scripts/ci/prepare-organization-cleanup.py "$fixture"
+  fi
   rm -rf -- "$fixture"
 }
 trap stop EXIT

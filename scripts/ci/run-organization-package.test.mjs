@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { runPackage } from './run-organization-package.mjs';
@@ -34,6 +36,52 @@ function fixture(fail) {
 
 const order = ['create stage', 'snapshot', 'seal', 'verify', 'add package profile',
   'isolated desktop', 'remove package profile', 'remove stage'];
+
+const prepare = path => spawnSync('/usr/bin/python3',
+  ['-I', '-S', 'scripts/ci/prepare-organization-cleanup.py', path]).status;
+const mode = path => statSync(path).mode & 0o777;
+
+test('only unseals disposable home directories, never link targets or files', t => {
+  const root = mkdtempSync('/tmp/enterprise-pg.AA');
+  const home = root + '/home';
+  const modules = home + '/runtime/node_modules';
+  const other = root + '/outside';
+  t.after(() => {
+    for (const dir of [other, home + '/runtime', modules]) {
+      if (existsSync(dir)) chmodSync(dir, 0o700);
+    }
+    rmSync(root, { recursive: true });
+  });
+  mkdirSync(modules, { recursive: true });
+  mkdirSync(other);
+  writeFileSync(other + '/asset', 'immutable', { mode: 0o400 });
+  linkSync(other + '/asset', modules + '/asset');
+  symlinkSync(other, modules + '/link');
+  symlinkSync('/nonexistent', modules + '/dangling');
+  for (const dir of [other, modules, home + '/runtime']) chmodSync(dir, 0o555);
+  assert.equal(prepare(root), 0);
+  assert.equal(mode(other), 0o555);
+  assert.equal(mode(other + '/asset'), 0o400);
+  assert.equal(mode(modules), 0o755);
+  assert.equal(mode(home + '/runtime'), 0o755);
+  rmSync(home, { recursive: true });
+  assert.equal(mode(other), 0o555);
+});
+
+test('rejects a linked home and a non-private fixture before changing modes', t => {
+  const root = mkdtempSync('/tmp/enterprise-pg.AA');
+  const other = root + '/outside';
+  t.after(() => rmSync(root, { recursive: true }));
+  mkdirSync(other, { mode: 0o500 });
+  symlinkSync(other, root + '/home');
+  assert.equal(prepare(root), 1);
+  assert.equal(mode(other), 0o500);
+  rmSync(root + '/home');
+  mkdirSync(root + '/home', { mode: 0o500 });
+  chmodSync(root, 0o755);
+  assert.equal(prepare(root), 1);
+  assert.equal(mode(root + '/home'), 0o500);
+});
 
 test('limits namespace permission to the sealed executable and drops privileges before launch', () => {
   const { run, calls, phases } = fixture();
