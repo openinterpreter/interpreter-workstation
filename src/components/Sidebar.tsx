@@ -228,13 +228,15 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
   }, [activeTab, closeOpenUtilityViewsIfAny, findOpenBlankAgentTab, openNewTab, setActiveTab, setLeftSidebarTab]);
 
   const handleToggleFilesPanel = useCallback(() => {
-    if (!rightSidebarOpen) {
+    // The sample opens with the Agent visible. Files must switch the panel,
+    // not hide both the file tree and the only way back to the Agent.
+    if (marketingDemoMode || !rightSidebarOpen) {
       dispatchRightPanelTab('files');
       setRightSidebarOpen(true);
     } else {
       toggleRightSidebar();
     }
-  }, [rightSidebarOpen, setRightSidebarOpen, toggleRightSidebar]);
+  }, [marketingDemoMode, rightSidebarOpen, setRightSidebarOpen, toggleRightSidebar]);
 
   const switchWorkspaceTo = useCallback(async (path: string) => {
     const result = await workspaceIpc.set({ workspacePath: path });

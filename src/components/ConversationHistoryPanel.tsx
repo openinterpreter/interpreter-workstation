@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useDeferredValue, useMemo, useRef } f
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, PanelsTopLeft, X } from 'lucide-react';
 import { usePrimaryConversation } from '@/hooks/usePrimaryConversation';
+import { isMarketingDemoMode } from '../demo/marketingDemo';
 import { useLayout } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
 import { useConversationSearch } from '../hooks/useConversationSearch';
@@ -845,6 +846,10 @@ export function ConversationHistoryPanel({
   const deferredSearchQuery = useDeferredValue(searchQuery);
 
   const loadConversations = useCallback(async (options: { showLoading?: boolean } = {}) => {
+    if (isMarketingDemoMode() && !externalConversations) {
+      setLoading(false);
+      return;
+    }
     if (externalConversations) {
       setConversationList([...externalConversations]);
       setLoading(false);
