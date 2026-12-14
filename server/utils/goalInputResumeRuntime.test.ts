@@ -472,6 +472,43 @@ describe('bounded custody retry before a Goal resume on input', () => {
       expect(f.notices).toEqual(['resume_custody_unknown']);
     });
 
+  test.each(['queued', 'probing'])('custody deadline expires while %s for a revision', async phase => {
+    const f = fixture();
+    const frozen = { goalId: GOAL, goalCreatedAt: 1, goalUpdatedAt: 2,
+      missionRevision: 1, lifecycleRevision: 3, goalStatus: 'usageLimited' as const };
+    await f.ledger.custodyFailed('unreadable', frozen);
+    f.advance(GOAL_INPUT_CUSTODY_DEADLINE_MS - 500);
+    expect(goalInputCustodyDue(f.retry(), f.now())).toBe(true);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const read = f.deps.read;
+    f.deps.read = async id => {
+      const observed = await read(id);
+      await wait;
+      return observed;
+    };
+    // A different admission occupies the same thread's gate in the queued case.
+    const first = phase === 'queued' ? f.deps.revisions!.read(THREAD, f.deps) : undefined;
+    const pending = resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(f.reads()).toBe(1);
+    f.advance(1_000);
+    release();
+    if (first) expect(await first).toBeDefined();
+    expect(await pending).toBe(false);
+    expect(await resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps)).toBe(false);
+    expect(f.reads()).toBe(1);
+    expect(f.custodyReads()).toBe(0);
+    expect(f.resumes()).toBe(0);
+    expect(f.intent()).toBeUndefined();
+    expect(f.retry()?.exhaustedAt).toBeDefined();
+    expect(f.retry()?.noticedAt).toBeDefined();
+    expect(f.retry()?.goal).toEqual(frozen);
+    expect(f.notices).toEqual(['resume_custody_unknown']);
+    expect(f.statuses).toEqual(['usageLimited<-usageLimited']);
+    expect(f.custodyNotices).toEqual([{ failure: 'unreadable', attempts: 1 }]);
+  });
+
   test('a pass after the deadline sends the one notice without a custody read', async () => {
     const f = fixture();
     let custodyReads = 0;

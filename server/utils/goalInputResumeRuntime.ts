@@ -31,7 +31,8 @@ export class GoalInputRevisionGate {
   private pruneAt = 0;
   constructor(private readonly now = () => performance.now()) {}
 
-  async read(id: string, deps: GoalInputResumeDeps): Promise<Read | undefined> {
+  async read(id: string, deps: GoalInputResumeDeps,
+    canProbeAfterWait?: () => Promise<boolean>): Promise<Read | undefined> {
     const queued = this.now();
     // Retired threads may never probe again. Keep a grace period for a
     // late retry tick, but do not retain old thread IDs for process life.
@@ -47,7 +48,10 @@ export class GoalInputRevisionGate {
     const tail = new Promise<void>(resolve => { release = resolve; });
     this.tails.set(id, tail);
     try {
-      if (previous) await previous;
+      if (previous) {
+        await previous;
+        if (canProbeAfterWait && !await canProbeAfterWait()) return;
+      }
       const prior = this.failures.get(id);
       const now = this.now();
       // Don't let a backlog chain slow reads indefinitely during stop().
@@ -148,7 +152,21 @@ export async function resumeBlockedGoalOnInput(admission: GoalInputAdmission,
     await noticeCustodyUnknown(admission, retry, ledger, deps);
     return false;
   }
-  const observed = await (deps.revisions ?? nativeRevisions).read(admission.threadId, deps);
+  // Only the ledger can expire a custody retry. Check again before a queued
+  // probe and after the probe, without keeping the thread gate during notice I/O.
+  const canProbeAfterWait = retry ? async () => {
+    const current = await ledger.custodyRetry();
+    return !!current && !current.exhaustedAt && !current.noticedAt;
+  } : undefined;
+  const observed = await (deps.revisions ?? nativeRevisions).read(admission.threadId, deps, canProbeAfterWait);
+  if (retry) {
+    const current = await ledger.custodyRetry();
+    if (!current || current.noticedAt) return false;
+    if (current.exhaustedAt) {
+      await noticeCustodyUnknown(admission, current, ledger, deps);
+      return false;
+    }
+  }
   if (!observed) return false;
   const { goal, revision } = observed;
   if (!goal || !revision || goal.threadId !== admission.threadId ||
