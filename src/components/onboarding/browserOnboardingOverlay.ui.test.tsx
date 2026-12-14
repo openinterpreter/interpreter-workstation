@@ -63,6 +63,7 @@ test('browser host follows streamlined overlay through active steps without nati
   fireEvent.contextMenu(await screen.findByText('Name screen'));
   expect(mock.themeGet).not.toHaveBeenCalled();
   fireEvent.click(await screen.findByText('Name screen'));
+  fireEvent.click(await screen.findByText('Personal'));
   fireEvent.click(await screen.findByText('Privacy screen'));
   fireEvent.click(await screen.findByText('Model setup screen'));
   await waitFor(() => expect(complete).toHaveBeenCalledOnce());
