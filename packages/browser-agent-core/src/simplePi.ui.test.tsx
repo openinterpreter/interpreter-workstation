@@ -224,7 +224,11 @@ test('stock Simple settings inspect the live bound workspace without native proj
       <SimpleBrowserProject backend={backend} projectFiles={projectFilesWorkspaceCapability('field_lab', files)}
         canvas={<div>Canvas</div>} onOpenSettings={() => {}} onCloseSettings={() => {}} onLeaveFeedback={() => {}} />
     </ToastProvider></LowerLeftNoticeProvider>);
-    fireEvent.click(await screen.findByLabelText('Open Settings'));
+    // The settings toggle mounts before the asynchronous profile finishes
+    // activating the conversation. Interact with the ready shell.
+    await screen.findByTestId('main-composer-input');
+    fireEvent.click(screen.getByLabelText('Open Settings'));
+    expect(screen.getByLabelText('Back to conversation')).toHaveAttribute('aria-expanded', 'true');
     expect(projects).not.toHaveBeenCalled();
     expect(presentation).not.toHaveBeenCalled();
     expect(screen.queryByText('Open folder')).toBeNull();
