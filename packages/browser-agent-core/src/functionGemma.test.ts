@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { createAssistantMessageEventStream, getCurrentTools, type Model } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, getCurrentTools, type Model, type ToolCall } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import { createFunctionGemmaStream, type FunctionGemmaGraph } from './functionGemma';
 import { BrowserPiAppServerSession } from './piSession';
@@ -14,7 +14,7 @@ const graph: FunctionGemmaGraph = { entry: ['classify'], nodes: [
 ] };
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-function fixture(second = 'double', args: Record<string, unknown> = { value: 4 }) {
+function fixture(second = 'double', args: ToolCall['arguments'] = { value: 4 }) {
   const offered: string[][] = [];
   const executed: string[] = [];
   const selector: StreamFn = (model, context) => {

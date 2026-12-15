@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from 'bun:test';
-import { BrowserLocalModelCatalog, DEFAULT_BROWSER_GGUF_MODEL, createBrowserModelDownload } from './modelCatalog';
+import { BrowserLocalModelCatalog, DEFAULT_BROWSER_GGUF_MODEL, createBrowserModelDownload,
+  type BrowserModelDescriptor } from './modelCatalog';
 import { MemoryPiTranscriptStore } from './piTranscript';
 import type { Model } from '@earendil-works/pi-ai';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
@@ -113,7 +114,7 @@ test('backend activates the experimental chain only for the explicitly named mod
     graph: { entry: ['not_registered'], nodes: [{ tool: 'not_registered', next: [] }] } };
   const catalog = new BrowserLocalModelCatalog([descriptor, { ...descriptor, id: 'model_two' }], origin);
   const options = { threadId: 'experimental_thread', tools: [], systemPrompt: '',
-    storage: new MemoryPiTranscriptStore(), load: async (entry: typeof descriptor) => ({
+    storage: new MemoryPiTranscriptStore(), load: async (entry: BrowserModelDescriptor) => ({
       model: { id: entry.id, name: 'Local', provider: 'browser', api: 'browser-local',
         input: ['text'], contextWindow: 4096, maxTokens: 384 } as Model<any>,
       streamFn: () => createAssistantMessageEventStream(),

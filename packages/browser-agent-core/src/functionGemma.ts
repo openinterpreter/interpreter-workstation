@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools,
-  normalizeContext, validateToolArguments, type AssistantMessage, type Tool,
+  normalizeContext, validateToolArguments, type AssistantMessage, type Tool, type ToolCall,
   type TranscriptContext } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 
@@ -119,10 +119,12 @@ export function createFunctionGemmaStream(selector: StreamFn, config: FunctionGe
         // Validate using the same schema implementation Pi uses before letting
         // the selection reach its dispatcher. Never publish selector prose or IDs.
         const args: unknown = validateToolArguments(tool, call);
-        if (!args || typeof args !== 'object' || Array.isArray(args) || !fits(JSON.stringify(args)))
+        if (!args || typeof args !== 'object' || Array.isArray(args))
           throw new Error('FunctionGemma validated arguments outside bound');
-        const verified = { type: 'toolCall' as const, id: `functiongemma_${crypto.randomUUID()}`,
-          name: tool.name, arguments: args as Record<string, unknown> };
+        const encoded = JSON.stringify(args);
+        if (!fits(encoded)) throw new Error('FunctionGemma validated arguments outside bound');
+        const verified: ToolCall = { type: 'toolCall', id: `functiongemma_${crypto.randomUUID()}`,
+          name: tool.name, arguments: JSON.parse(encoded) };
         response.content = [verified];
         response.usage = selection.usage;
         response.stopReason = 'toolUse';
