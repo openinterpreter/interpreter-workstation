@@ -1,19 +1,8 @@
-import { useEffect, useState } from 'react';
 import type { BrowserProjectHost } from '../../browser-project/host';
-import type { BrowserProjectFiles } from '../../browser-project/workspace';
-
-type Directory = Awaited<ReturnType<NonNullable<BrowserProjectFiles['inspect']>>>;
+import { useBrowserFilePreview, useBrowserProjectFiles, type Directory } from '../../hooks/useBrowserProjectFiles';
 
 function FilePreview({ directory, name }: { directory: Directory; name: string }) {
-  const [text, setText] = useState<string | null>();
-  useEffect(() => {
-    let current = true;
-    void directory.readText(name).then(
-      content => { if (current) setText(content); },
-      () => { if (current) setText(null); },
-    );
-    return () => { current = false; };
-  }, [directory, name]);
+  const text = useBrowserFilePreview(directory, name);
 
   if (text === undefined) return <p role="status">Reading file…</p>;
   if (text === null) return <p role="alert">File unavailable. Refresh the project to try again.</p>;
@@ -27,32 +16,14 @@ export function BrowserProjectSettings({ host, workspacePath }: {
   host: BrowserProjectHost;
   workspacePath: string;
 }) {
-  const [revision, setRevision] = useState(0);
-  const [snapshot, setSnapshot] = useState<{
-    host: BrowserProjectHost; revision: number; directory: Directory | null;
-  }>();
-  const [selected, setSelected] = useState<string | null>(null);
-  const matches = workspacePath === host.workspacePath && workspacePath === `browser-project:${host.session.projectId}`;
-  const inspect = host.projectFiles.inspect;
-  useEffect(() => {
-    setSelected(null);
-    if (!matches || !inspect) return;
-    let current = true;
-    void inspect(workspacePath).then(
-      directory => { if (current) setSnapshot({ host, revision, directory }); },
-      () => { if (current) setSnapshot({ host, revision, directory: null }); },
-    );
-    return () => { current = false; };
-  }, [host, inspect, matches, revision, workspacePath]);
-
-  const directory = snapshot?.host === host && snapshot.revision === revision ? snapshot.directory : undefined;
+  const { directory, available, selected, setSelected, refresh } = useBrowserProjectFiles(host, workspacePath);
   return <section className="mb-7" aria-labelledby="simple-interface-heading">
     <div className="flex items-center justify-between gap-3">
       <h2 id="simple-interface-heading" className="font-medium text-ui-sm">Browser project</h2>
-      {matches && inspect && <button type="button" onClick={() => setRevision(value => value + 1)}
+      {available && <button type="button" onClick={refresh}
         className="rounded-full px-3 py-1 text-ui-sm hover:bg-foreground/[0.06]">Refresh files</button>}
     </div>
-    {!matches || !inspect || directory === null ? <p role="alert">Project files unavailable.</p>
+    {!available || directory === null ? <p role="alert">Project files unavailable.</p>
       : !directory ? <p role="status">Reading project…</p>
       : <>
         <p className="mb-2 truncate text-ui-sm text-muted-foreground">{host.session.projectId}</p>
