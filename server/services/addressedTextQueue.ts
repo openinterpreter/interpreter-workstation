@@ -47,6 +47,8 @@ export interface TextQueuePorts {
   wakeClientId(wake: Wake): string;
   // Return the row actually stored, not an echoed request.
   submit(wake: Wake): Promise<Receipt>;
+  // Process-local permission to check this exact queued revision before dispatch.
+  onQueued?(receipt: Receipt, current: () => boolean): void;
 }
 
 const exact = (value: object, keys: string[]) =>
@@ -87,8 +89,8 @@ export function openAddressedText(ports: TextQueuePorts) {
     save({ phase: reason });
     return { state: reason };
   }
-  function check(): View | undefined {
-    if (ports.read()?.revision !== revision) state = { phase: 'held' };
+  function check(row = ports.read()): View | undefined {
+    if (row?.revision !== revision) state = { phase: 'held' };
     switch (state.phase) {
       case 'cancelled': case 'revoked': case 'expired': case 'held': case 'unavailable':
         return { state: state.phase };
@@ -106,10 +108,24 @@ export function openAddressedText(ports: TextQueuePorts) {
     return { state: state.phase === 'offering' ? 'held' : state.phase };
   }
 
+  function bindQueued() {
+    if (state.phase !== 'queued' || !ports.onQueued) return;
+    const { input, contentSha256 } = state;
+    const queuedRevision = revision;
+    ports.onQueued({ ...wakeFor(bound, input), contentSha256 }, () => {
+      const row = ports.read();
+      if (!row || check(row) || state.phase !== 'queued' || revision !== queuedRevision) return false;
+      return same(bound, row.binding) && row.state.phase === 'queued' &&
+        row.state.contentSha256 === contentSha256 && row.state.input.id === input.id &&
+        row.state.input.at === input.at && row.state.input.text === input.text;
+    });
+  }
+
   if (!saved) save(state);
   // A lost acknowledgment is not permission to submit again.
   if (state.phase === 'offering') stop('held');
   check();
+  bindQueued();
 
   async function send(request: Input): Promise<View> {
     const closed = check();
@@ -144,6 +160,7 @@ export function openAddressedText(ports: TextQueuePorts) {
         actual.text !== input.text) return stop('held');
     if (typeof receipt.contentSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.contentSha256)) return stop('held');
     save({ phase: 'queued', input, contentSha256: receipt.contentSha256 });
+    bindQueued();
     return view();
   }
 

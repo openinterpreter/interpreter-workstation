@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WakeSources, type WakeNative } from '../utils/wakeSources';
+import { WakeSources, wakeClientId, type WakeNative } from '../utils/wakeSources';
 import { wakeFor, type TextBinding } from './addressedTextQueue';
 import { openTextWake } from './addressedTextWake';
 import { createPhoneSlot } from './addressedTextPhone';
@@ -181,10 +181,13 @@ for (const state of ['cancelled', 'expired', 'revoked'] as const) {
     f.env.now = Date.parse(at);
     await f.restart();
     await f.wakes.tick();
-    await f.consume();
+    expect(f.offers).toHaveLength(0);
     const next = attach('reopen');
+    await f.wakes.tick();
+    expect(f.offers).toHaveLength(0);
     expect(await next.owner!.observe()).toBeFalse();
-    expect(await next.owner!.publish(recipientTurn, commandFor(f.offers[0].clientId, inputId))).toBeFalse();
+    const clientId = wakeClientId(wakeFor(binding, { ...input, id: inputId, at }));
+    expect(await next.owner!.publish(recipientTurn, commandFor(clientId, inputId))).toBeFalse();
     expect(next.phone.view()).toEqual({ state });
   });
 }
@@ -257,7 +260,7 @@ test('phone: lost acknowledgment never exposes the failure or retries after reop
   await reopened.phone.send(input.text);
   expect(reopened.phone.view()).toEqual({ state: 'held' });
   await f.wakes.tick();
-  expect(f.offers).toHaveLength(1);
+  expect(f.offers).toHaveLength(0);
 });
 
 for (const [name, draft] of [['2001 UTF-16 units', '😀'.repeat(1000) + 'x'], ['blank', ' \t\n ']]) {
@@ -393,11 +396,100 @@ for (const reason of ['cancelled', 'revoked', 'expired', 'recipient changed', 'd
   });
 }
 
+test('restart: a same-label replacement cannot release the old input or block another wake', async () => {
+  const { f, connect, attach, grant } = await phoneFixture();
+  const first = connect();
+  await first.phone.send(input.text);
+  await f.restart();
+  const other = attach('create', { ...grant, exchange: second.exchange });
+  expect(other.phone.consent()?.publicLabel).toBe(grant.publicLabel);
+  other.phone.confirm();
+  await other.phone.send(input.text);
+  await f.wakes.ingest(binding.threadId, 'ordinary', 'next', 'unrelated');
+  await f.wakes.tick();
+  expect(f.offers.map(o => o.clientId)).toEqual([
+    wakeClientId(wakeFor(second, { ...input, id: other.owner!.inputId, at })),
+    wakeClientId({ threadId: binding.threadId, sourceId: 'ordinary', eventId: 'next' }),
+  ]);
+  f.env.revoked = true;
+  expect(attach('reopen').phone.view().state).toBe('revoked');
+  f.env.revoked = false;
+  await f.restart();
+  expect(attach('reopen').phone.view().state).toBe('revoked');
+  await f.wakes.tick();
+  expect(f.offers).toHaveLength(2);
+});
+
+for (const route of ['start', 'steer'] as const) {
+  test('restart: withdrawal during native ' + route + ' wait prevents handoff', async () => {
+    const f = await fixture();
+    await f.enqueue();
+    await f.restart();
+    const next = f.open();
+    let waits = 0;
+    async function dispatch(check?: () => void) {
+      await Promise.resolve();
+      waits++;
+      f.env.revoked = true;
+      check?.();
+      f.offers.push({ clientId: 'unexpected', message: 'unexpected' });
+      return 'unexpected';
+    }
+    if (route === 'start') {
+      f.native.inspect = async () => ({ messages: [], clientIds: [] });
+      f.native.start = (_thread, _message, _id, _context, check) => dispatch(check);
+    } else {
+      f.native.steer = (_thread, _turn, _message, _id, _context, check) => dispatch(check);
+    }
+    await f.wakes.tick();
+    expect(waits).toBe(1);
+    expect(f.offers).toHaveLength(0);
+    expect(next.client.view().state).toBe('revoked');
+    await f.restart();
+    await f.wakes.tick();
+    expect(waits).toBe(1);
+  });
+}
+
+test('restart: an uncertain offer stays in custody for a late receipt, not a second send', async () => {
+  const f = await fixture();
+  const session = await f.enqueue();
+  const steer = f.native.steer;
+  f.native.steer = async (...args) => {
+    await steer(...args);
+    throw new Error('lost response');
+  };
+  await f.wakes.tick();
+  expect(f.offers).toHaveLength(1);
+  session.client.cancel();
+  await f.restart();
+  const next = f.open();
+  await f.wakes.tick();
+  expect(f.wakes.list(binding.threadId).events[0].status).toBe('offered');
+  await f.consume();
+  expect(f.wakes.list(binding.threadId).events[0].status).toBe('admitted');
+  expect(next.client.view().state).toBe('cancelled');
+  expect(f.offers).toHaveLength(1);
+});
+
+test('restart: the same key in a different ledger cannot release a changed human body', async () => {
+  const a = await fixture();
+  const b = await fixture();
+  await a.enqueue();
+  await b.enqueue(binding, 'Other body');
+  await b.restart();
+  a.open(binding, 'reopen', b.wakes);
+  await b.wakes.tick();
+  expect(b.offers).toHaveLength(0);
+});
+
 test('a queued human message survives restart; neither steer nor admission is a reply', async () => {
   const f = await fixture();
   const first = await f.enqueue();
   expect(f.offers).toHaveLength(0);
   await f.restart();
+  await f.wakes.tick();
+  expect(f.offers).toHaveLength(0);
   const next = f.open();
   expect(await next.client.send(input)).toEqual({ state: 'queued' });
   await f.wakes.tick();

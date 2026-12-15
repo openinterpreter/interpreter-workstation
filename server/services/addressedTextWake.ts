@@ -28,6 +28,9 @@ export function openTextWake(owner: Owner, mode: 'create' | 'reopen') {
       return active;
     },
     wakeClientId,
+    onQueued(receipt, current) {
+      wakes.bindAddressedInput(receipt, context, current);
+    },
     async submit(input) {
       if (wakes.receiptFormat() !== 1) throw new Error('Wake store unavailable');
       const event = await wakes.ingest(input.threadId, input.sourceId, input.eventId, context, undefined, input.human);

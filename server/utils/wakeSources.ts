@@ -406,6 +406,7 @@ export const WAKE_COMMAND_OUTPUT = 'ndjson' as const;
 /** Source of programmatic input addressed to an existing thread. It has no
  * source record; its event IDs are the callers' client message IDs. */
 export const THREAD_INPUT_SOURCE = 'thread-input' as const;
+const ADDRESSED_TEXT_SOURCE = 'addressed-text';
 /** Longest accepted event message, in UTF-16 code units. */
 export const WAKE_MESSAGE_LIMIT = MAX_MESSAGE;
 /** True for a valid thread, source or event ID. */
@@ -702,6 +703,8 @@ export class WakeSources {
   /** Offered inputs whose turn ID is in memory but not yet on disk: they are
    * not reported accepted until a write succeeds. */
   private readonly turnsUnsaved = new Set<WakeEvent>();
+  // Custody survives restart; permission to offer an addressed input does not.
+  private readonly addressedChecks = new WeakMap<WakeEvent, () => boolean>();
   // An exact receipt is not public custody until the whole transition is saved.
   private readonly exactAdmissionsUnsaved = new Map<WakeEvent, WakeEvent>();
   /** Running onAdmitted hand-overs, by thread, source and event. */
@@ -942,6 +945,7 @@ export class WakeSources {
 
   /** Forget the in-memory observations about one input once it leaves offered/pending custody. */
   private forgetEvent(event: WakeEvent): void {
+    this.addressedChecks.delete(event);
     this.steerRefusals.delete(`${event.threadId}:${event.sourceId}:${event.eventId}`);
     this.proofSeenAt.delete(eventKey(event.threadId, event.sourceId, event.eventId));
   }
@@ -1164,6 +1168,30 @@ export class WakeSources {
     const receipt = this.receipts.get(eventKey(threadId, sourceId, eventId));
     if (receipt) return { ...receipt, threadId, sourceId, eventId, status: 'admitted', message: '' };
     return this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
+  }
+
+  /** Only the exchange owner binds a queued record, after commit or exact reopen.
+   * No lookup by thread alone, and no inherited permission on a replacement row. */
+  bindAddressedInput(receipt: { threadId: string; sourceId: string; eventId: string;
+    human: WakeHumanMessage; contentSha256: string }, context: string, current: () => boolean): void {
+    const { threadId, sourceId, eventId, contentSha256, human } = receipt;
+    if (sourceId !== ADDRESSED_TEXT_SOURCE) return;
+    const event = this.eventOrReceipt(threadId, sourceId, eventId);
+    if (!event || event.status !== 'pending') return;
+    this.addressedChecks.delete(event);
+    if (event.sender || event.projectBinding !== undefined || event.message !== context ||
+        !event.human || event.contentSha256 !== contentSha256 ||
+        contentDigest(context, undefined, human) !== contentSha256 ||
+        contentDigest(context, undefined, event.human) !== contentSha256) return;
+    this.addressedChecks.set(event, current);
+  }
+
+  private addressedCurrent(event: WakeEvent): boolean {
+    try {
+      if (this.addressedChecks.get(event)?.() === true) return true;
+    } catch { /* Missing or uncertain owner state never authorizes dispatch. */ }
+    this.addressedChecks.delete(event);
+    return false;
   }
 
   /** A copy of one event, or undefined. */
@@ -2283,8 +2311,9 @@ export class WakeSources {
       // re-offer, or an offer under review fences the later inputs of the
       // thread: nothing more is offered on it in this pass, though its later
       // offered inputs are still reconciled. Other threads continue
-      // independently. Only pending inputs of a paused or cancelled source are
-      // skipped without fencing; an offered input fences whatever its source.
+      // independently. Pending inputs of a paused or cancelled source, and
+      // unbound addressed inputs, are skipped without fencing. An offered
+      // input fences whatever its source.
       // History is read once per thread per pass, back only to the oldest
       // input still awaiting admission, and that read serves every input.
       let oldest = queue[0]!.createdAt;
@@ -2311,6 +2340,7 @@ export class WakeSources {
           // Never offered while paused; never offered at all for a cancelled
           // source. Neither holds back the thread's other inputs.
           if (paused || source?.status === 'cancelled') continue;
+          if (event.sourceId === ADDRESSED_TEXT_SOURCE && !this.addressedCurrent(event)) continue;
           // Backoff gates only the act of offering; it fences what follows.
           // An input offered before may have landed late: deliver checks its
           // receipt first and applies these gates only to offering it.
@@ -2477,7 +2507,9 @@ export class WakeSources {
       admissionPhase = 'persist';
       // Revalidate after queue residence, after saving intent and at native
       // dispatch. Never use a replacement host to deliver an older cut.
-      const checkOffer = event.projectBinding !== undefined || this.reservedProjectWake(event.sourceId, event.eventId)
+      const checkOffer = event.sourceId === ADDRESSED_TEXT_SOURCE
+        ? () => { if (!this.addressedCurrent(event)) throw new DestinationRefused(); }
+        : event.projectBinding !== undefined || this.reservedProjectWake(event.sourceId, event.eventId)
         ? () => {
           const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
           if (source?.kind !== 'command' || source.paused || source.status === 'cancelled' ||
@@ -2543,7 +2575,9 @@ export class WakeSources {
           if (!this.state.events.includes(event) || (event.status !== 'pending' && event.status !== 'offered')) return;
           this.forgetEvent(event);
           event.status = 'held';
-          event.error = 'Project wake destination changed; review required';
+          event.error = event.sourceId === ADDRESSED_TEXT_SOURCE
+            ? 'Addressed input no longer authorized; review required'
+            : 'Project wake destination changed; review required';
           delete event.offeredAt; delete event.nextAttemptAt; delete event.exactStartReceiptPending;
           const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
           // A pre-upgrade public row may coincide with an unrelated valid
