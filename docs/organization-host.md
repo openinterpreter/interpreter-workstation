@@ -15,6 +15,12 @@ view lists assigned workspaces and grants; these do not convert a local
 folder into managed storage or authorize the desktop to run a managed job.
 Do not use the remote desktop password as an organization login.
 
+If Workstation cannot complete sign-in after your provider returns, use
+**Return to sign-in** on the denial page instead of refreshing the callback.
+This returns to the same organization without automatically trying SSO again.
+If the problem persists, ask your administrator to check your access. Do not
+share the callback address.
+
 ## Operator setup
 
 Use a dedicated process, unshared origin and TLS listener. Do not proxy
@@ -83,6 +89,8 @@ onboarding and isolated organization windows. It enrolls a member, grants
 workspace access, signs out, joins as that member, verifies the grant and an
 admin denial, and checks sign-out across reload. It then deactivates the
 member and verifies that a fresh SSO callback returns 401 without a session.
+It returns to sign-in in the same window without forwarding the callback
+address, then reopens the organization and checks for signed-out access.
 After restoration, the member signs in again without the old workspace grant
 and still cannot read the admin overview. The operator bootstrap, DNS
 answer and identity provider are synthetic. The production routes, cookie

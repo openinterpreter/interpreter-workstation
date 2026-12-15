@@ -12,6 +12,8 @@ type HttpOptions = Readonly<{
   /** Exact application origin and callback URI are installation-time pins, not request-derived. */
   applicationOrigin: string;
   successPath: string;
+  /** Static host-owned document, never derived from the request or provider. */
+  callbackDeniedDocument?: string;
   /** Optional, separate, operator-pinned renewal UX path. This router is
    * itself unmounted by the desktop server; absence leaves recovery 404. */
   recoverySuccessPath?: string;
@@ -74,7 +76,8 @@ export function cookie(req: Request, name: string): string | null {
 }
 
 /** Not mounted by the desktop server. Requires a separately reviewed HTTPS deployment. */
-export function createOidcHttpRouter({ config, integration, applicationOrigin, successPath, recoverySuccessPath, ingress }: HttpOptions): Router {
+export function createOidcHttpRouter({ config, integration, applicationOrigin, successPath, recoverySuccessPath,
+  callbackDeniedDocument, ingress }: HttpOptions): Router {
   const origin = new URL(applicationOrigin);
   const callback = new URL(config.redirectUri);
   const successDestination = new URL(successPath, origin);
@@ -167,15 +170,26 @@ export function createOidcHttpRouter({ config, integration, applicationOrigin, s
         !/^[A-Za-z0-9_-]{43}$/.test(state[0] ?? '') ||
         url.searchParams.size !== 2 || !binding) return void res.status(400).end();
     res.clearCookie(bindingName, cookieOptions);
+    function deny() {
+      res.status(401);
+      if (!callbackDeniedDocument || req.method !== 'GET' ||
+          req.get('sec-fetch-mode') !== 'navigate' || req.get('sec-fetch-dest') !== 'document') {
+        return void res.end();
+      }
+      // Do not run the portal or load scripts while the callback query is in the address bar.
+      res.set('Content-Security-Policy',
+        "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+      res.type('html').send(callbackDeniedDocument);
+    }
     try {
       const result = await integration.complete({ code: code[0]!, state: state[0]!, browserBinding: binding },
         { allowDomainRecovery: Boolean(recoverySuccessPath) });
-      if (result.expiresAt <= Date.now() || (result.recoveryOnly && !recoverySuccessPath)) return void res.status(401).end();
+      if (result.expiresAt <= Date.now() || (result.recoveryOnly && !recoverySuccessPath)) return deny();
       res.cookie(sessionName, result.token, { ...cookieOptions, maxAge: Math.max(0, result.expiresAt - Date.now()) });
       return void res.redirect(303, result.recoveryOnly ? recoverySuccessPath! : successPath);
     } catch {
       // Do not expose an IdP error, verifier details or any token in URLs/logs.
-      return void res.status(401).end();
+      return deny();
     }
   });
   return router;

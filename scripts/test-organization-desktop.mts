@@ -1,3 +1,4 @@
+/// <reference lib="dom" />
 // Invoked by test-enterprise-postgres-local.sh with a disposable TLS cluster.
 // The IdP and DNS proof are synthetic; no renderer, IPC, session or API mocks.
 import assert from 'node:assert/strict';
@@ -270,6 +271,18 @@ try {
   ]);
   assert.equal(denial.status(), 401);
   assert.equal(memberTokensIssued, 2);
+  stage = 'return from denied sign-in';
+  await team.getByRole('heading', { name: 'We couldn’t sign you in' }).waitFor();
+  const back = team.getByRole('link', { name: 'Return to sign-in' });
+  assert.equal(await back.getAttribute('href'), '/organization');
+  assert(await back.evaluate(link => getComputedStyle(link).display === 'block'));
+  assert(await team.evaluate(() => !document.scripts.length && !('electron' in globalThis) &&
+    !('require' in globalThis) && !document.body.textContent?.includes('Lee Chen')));
+  await back.click();
+  await team.getByRole('heading', { name: 'Sign in to your team' }).waitFor();
+  assert.equal(team.url(), origin + '/organization');
+  assert(await team.evaluate(() => !document.referrer && !('electron' in globalThis) && !('require' in globalThis)));
+  assert.equal(memberTokensIssued, 2);
   stage = 'inactive member session';
   // Reopen from onboarding in the same origin-scoped Electron session.
   await team.close();
@@ -306,7 +319,7 @@ try {
   assert.equal(await reentry.getByText('simple.execute').count(), 0);
   await signOut(reentry, 'member');
   console.log('PASS', packaged ? 'packaged' : 'compiled',
-    'desktop: setup, grant, member SSO, admin denial, inactive callback 401, fresh member SSO without grants, logout');
+    'desktop: setup, grant, member SSO, admin denial, inactive callback 401, same-window return, fresh member SSO without grants, logout');
 } catch (error) {
   // Never print callback URLs, credentials or the Electron environment.
   if (stage === 'launch' || stage === 'first window') {
