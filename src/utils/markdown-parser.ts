@@ -28,7 +28,30 @@ function buildInlineParagraphContent(text: string, baseDir?: string): TiptapNode
   return inlineContent.length > 0 ? inlineContent : [{ type: 'text', text: EMPTY_TASK_PLACEHOLDER }];
 }
 
-export function markdownToTiptap(markdown: string, baseDir?: string): { type: 'doc'; content: TiptapNode[] } {
+// Each review side has its own line stream. Carry the header across hunk
+// boundaries for display only; never splice it into the source being resolved.
+export function createTablePreview() {
+  let header = '';
+  let firstRow = '';
+  return (fragment: string) => {
+    if (!fragment) return '';
+    const prefix = /^[ \t]*\|/.test(fragment) ? header : '';
+    // A terminating newline ends a row, not the table. A blank line ends both.
+    for (const line of fragment.replace(/\r?\n$/, '').split(/\r?\n/)) {
+      const row = line.trim();
+      if (!row.startsWith('|')) {
+        firstRow = header = '';
+      } else if (!firstRow) {
+        firstRow = row;
+      } else if (!header && /^\|(?:\s*:?-+:?\s*\|)+$/.test(row)) {
+        header = firstRow + '\n' + row + '\n';
+      }
+    }
+    return prefix + fragment;
+  };
+}
+
+export function markdownToTiptap(markdown: string, baseDir?: string, options?: { reviewFragment: boolean }): { type: 'doc'; content: TiptapNode[] } {
   const normalizedMarkdown = markdown.replace(/\r\n?/g, '\n');
   const lines = normalizedMarkdown.split('\n');
   const content: TiptapNode[] = [];
@@ -183,7 +206,12 @@ export function markdownToTiptap(markdown: string, baseDir?: string): { type: 'd
         i++;
       }
 
-      if (tableRows.length > 0 && headerSeparatorIndex > 0) {
+      // A split header, missing separator or blank cell cannot safely go
+      // through parseTable (which drops empty cells). Keep the source visible.
+      if (options?.reviewFragment && (headerSeparatorIndex !== 1 ||
+          tableRows.some(row => /\|\s*\|/.test(row)))) {
+        content.push({ type: 'codeBlock', content: [{ type: 'text', text: tableRows.join('\n') }] });
+      } else if (tableRows.length > 0 && headerSeparatorIndex > 0) {
         // Parse table
         const tableNode = parseTable(tableRows, headerSeparatorIndex, baseDir);
         if (tableNode) {

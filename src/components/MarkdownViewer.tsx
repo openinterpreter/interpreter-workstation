@@ -2,7 +2,7 @@ import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { motion, useReducedMotion } from 'motion/react';
 import { TipTapViewer, TipTapViewerRef, SearchMatch } from './TipTapViewer';
-import { markdownToTiptap, tiptapToMarkdown } from '../utils/markdown-parser';
+import { createTablePreview, markdownToTiptap, tiptapToMarkdown } from '../utils/markdown-parser';
 import {
   extractMarkdownFrontmatter,
   mapMarkdownSourceLineRangeToBody,
@@ -87,7 +87,25 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
   const [diffSegments, setDiffSegments] = useState<DiffSegment[]>([]);
   const [showingDiff, setShowingDiff] = useState(false);
   const [diskContent, setDiskContent] = useState<string>('');
-  const [currentMarkdownRef, setCurrentMarkdownRef] = useState<string>('');
+  const previewSegments = useMemo(() => {
+    if (!diffSegments.length) return [];
+    const current = createTablePreview();
+    const proposed = createTablePreview();
+    return diffSegments.map(segment => {
+      if (segment.type === 'unchanged') {
+        const source = segment.content ?? '';
+        const left = current(source);
+        const right = proposed(source);
+        // Don't label shared rows with just one side of a changed header.
+        return { ...segment, content: left === right ? left : source };
+      }
+      return {
+        ...segment,
+        oldContent: current(segment.oldContent ?? ''),
+        newContent: proposed(segment.newContent ?? ''),
+      };
+    });
+  }, [diffSegments]);
 
   // In-editor animation state
   const [animating, setAnimating] = useState(false);
@@ -262,6 +280,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
       setShowLoading(false);
       setError(null);
       setShowingDiff(false);
+      resolvedDocumentRef.current = '';
       setDiffSegments([]);
       setContent(null);
       setFrontmatter(null);
@@ -409,7 +428,8 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
     }
 
     saveTimeoutRef.current = window.setTimeout(() => {
-      saveContent();
+      saveTimeoutRef.current = null;
+      void saveContent();
     }, SAVE_DEBOUNCE_MS);
   }, [saveContent]);
 
@@ -462,9 +482,10 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
   const applyDiskMarkdownUpdate = useCallback(async (newDiskMarkdown: string) => {
     try {
       let baseMarkdown: string;
-      if (showingDiff && resolvedDocumentRef.current) {
+      if (showingDiff) {
         baseMarkdown = resolvedDocumentRef.current;
-      } else if (animating) {
+      } else if (animating || (saveStatus === 'saved' && saveTimeoutRef.current === null && !saveInFlightRef.current)) {
+        // Re-serializing an untouched editor can normalize the source on Undo.
         baseMarkdown = lastSavedContentRef.current;
       } else {
         const currentJson = editorRef.current?.getJSON();
@@ -484,10 +505,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
           resolvedDocumentRef.current = '';
         }
         return;
-      }
-
-      if (!resolvedDocumentRef.current) {
-        resolvedDocumentRef.current = baseMarkdown;
       }
 
       console.log('[MarkdownViewer] External change detected, calculating diff');
@@ -515,7 +532,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
           lastSavedContent: lastSavedContentRef.current,
           editorContent: baseMarkdown,
         })) {
-          setCurrentMarkdownRef(baseMarkdown);
+          resolvedDocumentRef.current = baseMarkdown;
           setDiskContent(newDiskMarkdown);
           setDiffSegments(segments);
           setShowingDiff(true);
@@ -548,7 +565,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
     } catch (err) {
       console.error('[MarkdownViewer] Error during diff calculation:', err);
     }
-  }, [animating, applyMarkdownDocument, calculateDiffSegments, reviewMarkdownEdits, serializeEditorMarkdown, showingDiff]);
+  }, [animating, applyMarkdownDocument, calculateDiffSegments, reviewMarkdownEdits, saveStatus, serializeEditorMarkdown, showingDiff]);
 
   const readSettledDiskMarkdown = useCallback(async (): Promise<string> => {
     let previous = (await readFile(filePath)).content || '';
@@ -728,14 +745,6 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
     };
   }, [filePath, resolveSourceLineTarget]);
 
-  // Helper to build content from segments - join with '' to preserve exact structure
-  const buildContentFromSegments = useCallback((segments: DiffSegment[]): string => {
-    return segments
-      .filter(s => s.type === 'unchanged')
-      .map(s => s.content ?? '')
-      .join(''); // Empty join preserves original line structure
-  }, []);
-
   // Cancel animation on unmount
   useEffect(() => {
     return () => {
@@ -743,114 +752,35 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
     };
   }, []);
 
-  // Handle keeping a diff (accept agent's change for this hunk)
-  const handleKeepHunk = useCallback((segmentId: number) => {
-    setDiffSegments(prev => {
-      const updated = prev.map(seg => {
-        if (seg.id === segmentId && seg.type === 'diff') {
-          // Convert diff to unchanged with new content
-          return {
-            type: 'unchanged' as const,
-            id: seg.id,
-            content: seg.newContent || '',
-          };
-        }
-        return seg;
-      });
+  // Resolve only outstanding hunks. Bulk actions must respect earlier individual
+  // choices, and no preview-only table headers may reach the saved document.
+  const resolveDiff = (choice: 'oldContent' | 'newContent', id?: number) => {
+    const updated = diffSegments.map(segment =>
+      segment.type === 'diff' && (id === undefined || id === segment.id)
+        ? { type: 'unchanged' as const, id: segment.id, content: segment[choice] ?? '' }
+        : segment
+    );
+    const markdown = updated.map(segment =>
+      segment.type === 'unchanged' ? segment.content : segment.oldContent
+    ).join('');
 
-      // Update the resolved document to reflect this decision
-      // For unresolved diffs, use oldContent; for resolved (unchanged), use content
-      // Join with '' to preserve exact structure
-      const currentResolved = updated
-        .map(seg => seg.type === 'unchanged' ? (seg.content ?? '') : (seg.oldContent ?? ''))
-        .join('');
-      resolvedDocumentRef.current = currentResolved;
+    if (updated.some(segment => segment.type === 'diff')) {
+      resolvedDocumentRef.current = markdown;
+      setDiffSegments(updated);
+      return;
+    }
 
-      // Check if any diffs remain
-      const hasRemainingDiffs = updated.some(s => s.type === 'diff');
-      if (!hasRemainingDiffs) {
-        // All resolved - build final content and apply
-        const finalContent = buildContentFromSegments(updated);
-
-        applyMarkdownDocument(finalContent);
-        lastSavedContentRef.current = finalContent;
-        setShowingDiff(false);
-        setSaveStatus('saved');
-        resolvedDocumentRef.current = '';
-
-        // Save to disk
-        writeFile(filePath, finalContent).catch(console.error);
-      }
-
-      return updated;
-    });
-  }, [applyMarkdownDocument, buildContentFromSegments, filePath]);
-
-  // Handle undoing a diff (reject agent's change, keep current)
-  const handleUndoHunk = useCallback((segmentId: number) => {
-    setDiffSegments(prev => {
-      const updated = prev.map(seg => {
-        if (seg.id === segmentId && seg.type === 'diff') {
-          // Convert diff to unchanged with old content
-          return {
-            type: 'unchanged' as const,
-            id: seg.id,
-            content: seg.oldContent || '',
-          };
-        }
-        return seg;
-      });
-
-      // Update the resolved document to reflect current state
-      // Join with '' to preserve exact structure
-      const currentResolved = updated
-        .map(seg => seg.type === 'unchanged' ? (seg.content ?? '') : (seg.oldContent ?? ''))
-        .join('');
-      resolvedDocumentRef.current = currentResolved;
-
-      // Check if any diffs remain
-      const hasRemainingDiffs = updated.some(s => s.type === 'diff');
-      if (!hasRemainingDiffs) {
-        // All resolved - build final content and apply
-        const finalContent = buildContentFromSegments(updated);
-
-        applyMarkdownDocument(finalContent);
-        lastSavedContentRef.current = finalContent;
-        setShowingDiff(false);
-        setSaveStatus('saved');
-        resolvedDocumentRef.current = '';
-
-        // Save to disk
-        writeFile(filePath, finalContent).catch(console.error);
-      }
-
-      return updated;
-    });
-  }, [applyMarkdownDocument, buildContentFromSegments, filePath]);
-
-  // Handle keep all (accept all agent changes)
-  const handleKeepAll = useCallback(() => {
-    applyMarkdownDocument(diskContent);
-    lastSavedContentRef.current = diskContent;
-    setDiffSegments([]);
-    setShowingDiff(false);
-    setSaveStatus('saved');
-    resolvedDocumentRef.current = '';
-  }, [applyMarkdownDocument, diskContent]);
-
-  // Handle undo all (reject all agent changes)
-  const handleUndoAll = useCallback(() => {
-    // Restore current content and save to overwrite disk
-    applyMarkdownDocument(currentMarkdownRef);
+    applyMarkdownDocument(markdown);
     setDiffSegments([]);
     setShowingDiff(false);
     resolvedDocumentRef.current = '';
-
-    lastSavedContentRef.current = currentMarkdownRef;
-    writeFile(filePath, currentMarkdownRef).then(() => {
+    if (markdown === diskContent) {
+      lastSavedContentRef.current = markdown;
       setSaveStatus('saved');
-    }).catch(console.error);
-  }, [applyMarkdownDocument, currentMarkdownRef, filePath]);
+    } else {
+      void persistMarkdown(markdown);
+    }
+  };
 
   // Search functions
   const performSearch = useCallback((query: string) => {
@@ -1279,13 +1209,13 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
         {showingDiff ? (
           // Inline diff view - shows full document with diff strips
           <div className="pb-4">
-            {diffSegments.map((segment) => {
+            {previewSegments.map((segment) => {
               if (segment.type === 'unchanged') {
                 // Render unchanged content normally
                 return segment.content ? (
                   <div key={segment.id} className="px-4 py-3">
                     <TipTapViewer
-                      content={markdownToTiptap(segment.content, baseDir)}
+                      content={markdownToTiptap(segment.content, baseDir, { reviewFragment: true })}
                       className="text-foreground"
                       resolveImageSrc={resolveImageSrc}
                     />
@@ -1308,7 +1238,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
                         <div className="mb-3 flex items-center justify-between gap-3 text-[11px] uppercase tracking-[0.08em] text-muted-foreground">
                           <span>Current</span>
                           <Button
-                            onClick={() => handleUndoHunk(segment.id)}
+                            onClick={() => resolveDiff('oldContent', segment.id)}
                             variant="ghost"
                             size="xs"
                             className="relative right-0 top-0"
@@ -1317,7 +1247,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
                           </Button>
                         </div>
                         <TipTapViewer
-                          content={markdownToTiptap(segment.oldContent, baseDir)}
+                          content={markdownToTiptap(segment.oldContent, baseDir, { reviewFragment: true })}
                           className="text-foreground"
                           resolveImageSrc={resolveImageSrc}
                         />
@@ -1337,7 +1267,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
                         <div className="mb-3 flex items-center justify-between gap-3 text-[11px] uppercase tracking-[0.08em] text-muted-foreground">
                           <span>Proposed</span>
                           <Button
-                            onClick={() => handleKeepHunk(segment.id)}
+                            onClick={() => resolveDiff('newContent', segment.id)}
                             variant="ghost"
                             size="xs"
                             className="relative right-0 top-0"
@@ -1346,7 +1276,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
                           </Button>
                         </div>
                         <TipTapViewer
-                          content={markdownToTiptap(segment.newContent, baseDir)}
+                          content={markdownToTiptap(segment.newContent, baseDir, { reviewFragment: true })}
                           className="text-foreground"
                           resolveImageSrc={resolveImageSrc}
                         />
@@ -1417,7 +1347,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
           </div>
           <div className="flex gap-2">
             <Button
-              onClick={handleUndoAll}
+              onClick={() => resolveDiff('oldContent')}
               variant="ghost"
               size="xs"
               data-testid="undo-all-button"
@@ -1425,7 +1355,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
               Undo All
             </Button>
             <Button
-              onClick={handleKeepAll}
+              onClick={() => resolveDiff('newContent')}
               variant="ghost"
               size="xs"
               data-testid="keep-all-button"
