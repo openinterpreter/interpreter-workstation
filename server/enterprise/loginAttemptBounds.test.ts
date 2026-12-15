@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { beforeAll, describe, expect, test } from 'bun:test';
 import express from 'express';
 import request from 'supertest';
 import { createHash } from 'node:crypto';
@@ -42,12 +42,19 @@ function memoryStore() {
     } };
 }
 
+// Share only the synthetic issuer's signing key. Every test gets its own
+// directory, discovery cache, pending nonces and counters.
+let issuerKeys: Awaited<ReturnType<typeof generateKeyPair>>;
+beforeAll(async () => {
+  issuerKeys = await generateKeyPair('RS256');
+});
+
 async function setup() {
   const memory = memoryStore();
   const directory = new ServerDirectory(memory.store);
   await directory.bootstrap('org-a', 'Acme', config.issuer,
     { organizationId: 'org-a', subject: 'alice', displayName: 'Alice', role: 'admin', active: true });
-  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const { publicKey, privateKey } = issuerKeys;
   const jwk = { ...await exportJWK(publicKey), kid: 'bounds-key', alg: 'RS256', use: 'sig' };
   const nonces = new Map<string, string>(); // code_challenge -> nonce, as an IdP would remember it.
   let discoveries = 0;
@@ -71,6 +78,19 @@ async function setup() {
       .setIssuedAt().setExpirationTime('5m').sign(privateKey) });
   };
   const integration = new OidcIntegration(config, directory, fetchMock);
+  // Abandoned starts need no issuer-side nonce map. Run all of them sequentially
+  // on one disposable snapshot, including real quota, eviction and byte checks.
+  // Commit once through the validating store before exercising the real callback.
+  const populate = async (clients: readonly string[]) => {
+    const snapshot = await memory.store.read();
+    const staging = new ServerDirectory({
+      read: async () => decodeDirectoryState(JSON.stringify(snapshot)),
+      change: async (fn) => fn(snapshot),
+    });
+    const starts = new OidcIntegration(config, staging, fetchMock);
+    for (const client of clients) await starts.begin(client);
+    await memory.store.change((data) => { Object.assign(data, snapshot); });
+  };
   const authorize = (authorizationUrl: string) => {
     const url = new URL(authorizationUrl);
     nonces.set(url.searchParams.get('code_challenge')!, url.searchParams.get('nonce')!);
@@ -86,7 +106,7 @@ async function setup() {
     app.use(createOidcHttpRouter({ config, integration, applicationOrigin: origin, successPath: '/settings' }));
     return app;
   };
-  return { ...memory, directory, integration, begin, authorize, router,
+  return { ...memory, directory, integration, begin, populate, authorize, router,
     discoveries: () => discoveries, tokenRequests: () => tokenRequests };
 }
 
@@ -159,20 +179,24 @@ describe('anonymous OIDC login start and callback cannot block a tenant or force
   });
 
   test('many networks with more attempts each cannot evict a lightly loaded client', async () => {
-    const { directory, integration, begin, raw } = await setup();
+    const { directory, integration, begin, raw, populate } = await setup();
     const user = await begin('203.0.113.9');
-    for (let network = 0; network < 200; network++) {
-      for (let repeat = 0; repeat < 2; repeat++) await begin(`198.18.0.${network}`);
-    }
-    expect(Object.keys(decodeDirectoryState(raw()).attempts).length).toBeLessThanOrEqual(MAX_ACTIVE_LOGIN_ATTEMPTS_PER_ORGANIZATION);
+    const networks = Array.from({ length: 200 }, (_, i) => `198.18.0.${i}`);
+    await populate(networks.flatMap((client) => [client, client]));
+    const attempts = Object.values(decodeDirectoryState(raw()).attempts);
+    expect(attempts).toHaveLength(MAX_ACTIVE_LOGIN_ATTEMPTS_PER_ORGANIZATION);
+    expect(new Set(attempts.map((attempt) => attempt.clientHash)).size).toBe(networks.length + 1);
     const session = await integration.complete({ code: 'genuine', state: user.state, browserBinding: user.browserBinding });
     expect((await directory.verifySession(session.token))?.subject).toBe('alice');
   });
 
   test('expired attempts do not count against the client or the tenant', async () => {
-    const { directory, integration, begin, edit, raw } = await setup();
-    for (let i = 0; i < MAX_ACTIVE_LOGIN_ATTEMPTS_PER_CLIENT; i++) await begin('203.0.113.9');
-    for (let network = 0; network < MAX_ACTIVE_LOGIN_ATTEMPTS_PER_ORGANIZATION; network++) await begin(`198.18.1.${network}`);
+    const { directory, integration, begin, edit, raw, populate } = await setup();
+    await populate([
+      ...Array<string>(MAX_ACTIVE_LOGIN_ATTEMPTS_PER_CLIENT).fill('203.0.113.9'),
+      ...Array.from({ length: MAX_ACTIVE_LOGIN_ATTEMPTS_PER_ORGANIZATION }, (_, i) => `198.18.1.${i}`),
+    ]);
+    expect(Object.keys(decodeDirectoryState(raw()).attempts)).toHaveLength(MAX_ACTIVE_LOGIN_ATTEMPTS_PER_ORGANIZATION);
     edit((data) => { for (const attempt of Object.values(data.attempts)) attempt.expiresAt = Date.now() - 1; });
     const user = await begin('203.0.113.9');
     for (let i = 0; i < MAX_ACTIVE_LOGIN_ATTEMPTS_PER_CLIENT - 2; i++) await begin('203.0.113.9');
