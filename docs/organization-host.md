@@ -79,9 +79,12 @@ TLS PostgreSQL, local HTTPS IdP and tenant-denial checks.
 On Linux, build the desktop main process, preload, renderer and organization
 client, then run `pnpm exec bash scripts/test-enterprise-postgres-local.sh --desktop`
 with PostgreSQL server tools, OpenSSL and Xvfb available. The test drives
-onboarding and two isolated organization windows. It enrolls a member, grants
+onboarding and isolated organization windows. It enrolls a member, grants
 workspace access, signs out, joins as that member, verifies the grant and an
-admin denial, and checks sign-out across reload. The operator bootstrap, DNS
+admin denial, and checks sign-out across reload. It then deactivates the
+member and verifies that a fresh SSO callback returns 401 without a session.
+After restoration, the member signs in again without the old workspace grant
+and still cannot read the admin overview. The operator bootstrap, DNS
 answer and identity provider are synthetic. The production routes, cookie
 exchange, directory, login admission and Electron bridge are not mocked.
 
