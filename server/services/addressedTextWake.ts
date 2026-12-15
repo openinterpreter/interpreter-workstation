@@ -1,5 +1,5 @@
 import { wakeClientId, type WakeSources } from '../utils/wakeSources';
-import { openAddressedText, wakeFor, type TextQueuePorts } from './addressedTextQueue';
+import { isAddressedText, openAddressedText, wakeFor, type TextQueuePorts } from './addressedTextQueue';
 import { addressedTextStore } from './addressedTextStore';
 
 const context = 'One addressed text input. Only an explicitly addressed text reply can be returned.';
@@ -9,6 +9,8 @@ type Owner = Pick<TextQueuePorts, 'now' | 'originalTimestamp' | 'resolve'> & {
   wakes: WakeSources;
 };
 type ReceiptSet = { threadId: string; clientTurns: ReadonlyArray<{ clientId: string; turnId: string }> };
+type ReplyCommand = { kind: 'addressed-reply'; clientId: string; inputId: string; text: string };
+type RecipientTurn = { recipient: string; threadId: string; turnId: string };
 
 // No registration or background dispatch. The owner supplies a verified
 // binding and exact native receipt observations, never a transcript. Only
@@ -71,5 +73,42 @@ export function openTextWake(owner: Owner, mode: 'create' | 'reopen') {
     return evidence.consume({ kind: 'consumed', threadId: wake.threadId, clientId, turnId: event.turnId });
   }
 
-  return { client, owner: { reconcile, reply: evidence.reply } };
+  async function inspect(): Promise<ReceiptSet | undefined> {
+    const phase = client.view().state;
+    if (phase !== 'queued' && phase !== 'consumed' && phase !== 'answered') return;
+    const row = store.read();
+    if (!row || !('contentSha256' in row.state)) return;
+    const { threadId, sourceId, eventId } = wakeFor(row.binding, row.state.input);
+    // A busy or timed-out read supplies no proof. Still reconcile any
+    // negative evidence in the durable ledger, without retrying the read.
+    const clientTurns = await wakes.inspectInputTurns(threadId, sourceId, eventId).catch(() => []);
+    return { threadId, clientTurns };
+  }
+
+  async function observe() {
+    const receipts = await inspect();
+    return !!receipts && reconcile(receipts);
+  }
+
+  // current is the trusted recipient's execution context, not command data.
+  // No target selection by latest turn, speaker text, or phone-supplied ID.
+  async function publish(current: () => RecipientTurn | undefined, command: ReplyCommand) {
+    if (!command || Array.isArray(command) || Object.keys(command).length !== 4 ||
+        !['kind', 'clientId', 'inputId', 'text'].every(key => Object.prototype.hasOwnProperty.call(command, key))) return false;
+    const { kind, inputId, clientId, text } = command;
+    if (kind !== 'addressed-reply' || !isAddressedText(text) || client.view().state !== 'consumed') return false;
+    const row = store.read();
+    if (!row || row.state.phase !== 'consumed' || inputId !== row.state.input.id ||
+        clientId !== wakeClientId(wakeFor(row.binding, row.state.input))) return false;
+    const { threadId, recipient: from, subject: to } = row.binding;
+    const { turnId } = row.state;
+    const matches = (turn: RecipientTurn | undefined) => turn?.recipient === from &&
+      turn.threadId === threadId && turn.turnId === turnId;
+    if (!matches(current())) return false;
+    const receipts = await inspect();
+    if (!receipts || !reconcile(receipts) || !matches(current())) return false;
+    return evidence.reply({ kind, inputId, clientId, threadId, turnId, from, to, text });
+  }
+
+  return { client, owner: { reconcile, reply: evidence.reply }, bridge: { observe, publish } };
 }

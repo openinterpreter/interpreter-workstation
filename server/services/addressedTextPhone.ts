@@ -98,7 +98,7 @@ export function createPhoneSlot() {
         try { wake?.client.cancel(); } catch { failed = true; }
       },
     };
-    return { phone, owner: wake && { ...wake.owner, inputId: inputFor(ports.exchange) } };
+    return { phone, owner: wake && { ...wake.bridge, inputId: inputFor(ports.exchange) } };
   }
   return { open, clear() { current = undefined; } };
 }

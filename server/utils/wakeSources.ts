@@ -1172,6 +1172,18 @@ export class WakeSources {
     return event && this.copy(event);
   }
 
+  /** Read only the exact native receipts for an already durable admission.
+   * Never join a scan begun before the caller asked, or collapse duplicates.
+   * The caller must recheck the ledger after the read. */
+  async inspectInputTurns(threadId: string, sourceId: string, eventId: string) {
+    const event = this.eventOrReceipt(threadId, sourceId, eventId);
+    if (!this.receiptFormat() || event?.status !== 'admitted' || !event.turnId) return [];
+    const clientId = wakeClientId(event);
+    const native = await this.inspectWithDeadline(threadId, inspectSince(event.createdAt), true);
+    return (native.clientTurns ?? []).filter(item => item.clientId === clientId)
+      .map(({ turnId }) => ({ clientId, turnId }));
+  }
+
   /** Threads this queue serves (a live source or an input awaiting
    * admission), each with the number of inputs still pending or offered. */
   threadInputs(): Map<string, number> {
