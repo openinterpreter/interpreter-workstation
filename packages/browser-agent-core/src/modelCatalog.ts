@@ -6,6 +6,18 @@ import type { BrowserPiTranscriptStore } from './piTranscript';
 import type { InputModality } from '../../../server/handlers/codex-generated-types/InputModality';
 import { acquireGgufAsset } from './ggufStore';
 
+export type BrowserInferenceEvent =
+  | { type: 'ready'; backend: 'cpu' | 'webgpu'; loadMs: number; fallback: boolean;
+      offloadedLayers: number; totalLayers: number }
+  | { type: 'lost'; backend: 'webgpu' }
+  | { type: 'generation'; backend: 'cpu' | 'webgpu'; firstTokenMs: number | null;
+      tokensPerSecond: number | null };
+
+export type BrowserInferenceOptions = {
+  acceleration?: 'auto' | 'cpu' | 'gpu-required';
+  onInference?: (event: BrowserInferenceEvent) => void;
+};
+
 /** Host capability: map only a registered catalogue ID and asset key to an
  * authenticated route on this browser origin. The host authorizes every GET.
  * The pinned descriptor URL remains the model's verified cache identity. */
@@ -36,7 +48,7 @@ export type BrowserModelDescriptor = Readonly<{
 export type BrowserModelRuntime = Readonly<{ model: Model<any>; streamFn: StreamFn;
   dispose?: () => void }>;
 
-/** Public, revision- and digest-pinned CPU/WASM browser default; weights are fetched on demand. */
+/** Public, revision- and digest-pinned local model; weights are fetched on demand. */
 export const DEFAULT_BROWSER_GGUF_MODEL: BrowserModelDescriptor = Object.freeze({
   id: 'ggml-org/Qwen3-1.7B-GGUF', name: 'Qwen3 1.7B (local)',
   contextTokens: 8192,
@@ -221,7 +233,7 @@ export class BrowserLocalModelCatalog {
   }
 
   /** The registered loader supplies only transport; Pi remains the model/tool engine. */
-  async openSession(options: { projectId: string; modelId?: string; threadId: string;
+  async openSession(options: BrowserInferenceOptions & { projectId: string; modelId?: string; threadId: string;
     providerId?: string; signal?: AbortSignal; tools: AgentTool<any>[];
     systemPrompt: string; storage?: BrowserPiTranscriptStore; timeoutMs?: number; maxTurns?: number;
     presentationValidator?: PresentationValidator;
@@ -237,8 +249,10 @@ export class BrowserLocalModelCatalog {
       const blob = await this.acquireGguf(descriptor, options.signal);
       const { createWllamaRuntime } = await import('./wllamaEngine');
       runtime = await createWllamaRuntime(descriptor, blob,
-        options.providerId ?? 'browser-local', options.signal);
+        options.providerId ?? 'browser-local', options.signal, undefined, options);
     } else {
+      if (options.acceleration !== undefined)
+        throw new Error('Custom loaders cannot verify browser acceleration');
       const verified = new Map<string, Uint8Array>();
       for (const entry of descriptor.assets)
         verified.set(entry.path, await this.asset(descriptor.id, entry.path));
