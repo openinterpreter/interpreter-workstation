@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { TextBinding } from './addressedTextQueue';
+import { isAddressedText, type TextBinding } from './addressedTextQueue';
 import { openTextWake } from './addressedTextWake';
 
 const scope = 'one-text-exchange';
@@ -61,7 +61,7 @@ export function createPhoneSlot() {
         const result = wake.client.view();
         // The queue maps a persisted, unacknowledged offer to held on
         // restart. Distinguish a live call from that ambiguous outcome.
-        if (pending && result.state === 'held') return { state: 'sending' };
+        if (pending && result.state === 'held' && wake.client.isOffering()) return { state: 'sending' };
         if (result.state === 'answered') return { state: 'answered', reply: result.reply };
         return { state: result.state };
       } catch {
@@ -85,7 +85,9 @@ export function createPhoneSlot() {
         if (current !== token || pending || failed || !wake || !grant) return;
         try {
           if (wake.client.view().state !== 'connected') return;
-          pending = true;
+          // Let the queue persist a hold for invalid drafts without ever
+          // presenting them as in flight. Do not normalize valid text.
+          pending = isAddressedText(text);
           await wake.client.send({ id: inputFor(grant.exchange), text });
         } catch { failed = true; }
         finally { pending = false; }

@@ -53,7 +53,7 @@ const exact = (value: object, keys: string[]) =>
   !!value && !Array.isArray(value) && Object.keys(value).length === keys.length &&
   keys.every(key => Object.prototype.hasOwnProperty.call(value, key));
 const id = (value: string) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
-const text = (value: string) => typeof value === 'string' && !!value.trim() && value.length <= 2000;
+export const isAddressedText = (value: string) => typeof value === 'string' && !!value.trim() && value.length <= 2000;
 const timestamp = (value: string) => typeof value === 'string' && value.length === 24 &&
   Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const same = (a: TextBinding, b: TextBinding) => a.exchange === b.exchange &&
@@ -115,7 +115,7 @@ export function openAddressedText(ports: TextQueuePorts) {
     const closed = check();
     if (closed) return closed;
     if (state.phase === 'confirm') return view();
-    if (!exact(request, ['id', 'text']) || !id(request.id) || !text(request.text)) return stop('held');
+    if (!exact(request, ['id', 'text']) || !id(request.id) || !isAddressedText(request.text)) return stop('held');
     const input = { id: request.id, text: request.text, at: ports.originalTimestamp(request.id) };
     const wake = wakeFor(bound, input);
     if (!timestamp(input.at)) return stop('held');
@@ -150,6 +150,7 @@ export function openAddressedText(ports: TextQueuePorts) {
   return {
     client: {
       view,
+      isOffering: () => state.phase === 'offering',
       destination: () => check() ? undefined : bound.recipient,
       confirm() {
         if (!check() && state.phase === 'confirm') save({ phase: 'connected' });
@@ -182,7 +183,7 @@ export function openAddressedText(ports: TextQueuePorts) {
             event.kind !== 'addressed-reply' || event.threadId !== bound.threadId ||
             event.inputId !== state.input.id || event.turnId !== state.turnId ||
             event.clientId !== ports.wakeClientId(wakeFor(bound, state.input)) ||
-            event.from !== bound.recipient || event.to !== bound.subject || !text(event.text)) return false;
+            event.from !== bound.recipient || event.to !== bound.subject || !isAddressedText(event.text)) return false;
         save({ ...state, phase: 'answered', reply: event.text });
         return true;
       },

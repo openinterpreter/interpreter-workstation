@@ -141,17 +141,17 @@ test('phone: show scope, confirm, send once and project only the addressed reply
   expect(f.offers).toHaveLength(1);
 });
 
-test('phone: a screen switch drops stale actions and the pending completion carries no view', async () => {
+test('phone: a same-label switch drops stale actions and the pending completion carries no view', async () => {
   const { f, slot, connect, attach, grant } = await phoneFixture();
   const { phone } = connect();
   const pending = phone.send(input.text);
-  const replacement = attach('create', { ...grant, exchange: second.exchange, publicLabel: 'Another Desk' });
+  const replacement = attach('create', { ...grant, exchange: second.exchange });
   phone.confirm();
   phone.cancel();
   expect(await pending).toBeUndefined();
   expect(phone.view()).toEqual({ state: 'unavailable' });
   expect(phone.consent()).toBeUndefined();
-  expect(replacement.phone.consent()).toEqual({ publicLabel: 'Another Desk', scope: grant.scope });
+  expect(replacement.phone.consent()).toEqual({ publicLabel: grant.publicLabel, scope: grant.scope });
   slot.clear();
   replacement.phone.confirm();
   await replacement.phone.send('stale');
@@ -255,16 +255,44 @@ test('phone: lost acknowledgment never exposes the failure or retries after reop
   expect(f.offers).toHaveLength(1);
 });
 
-test('phone: over 2000 UTF-16 units holds without submission or automatic retry', async () => {
-  const { f, connect, attach } = await phoneFixture();
+for (const [name, draft] of [['2001 UTF-16 units', '😀'.repeat(1000) + 'x'], ['blank', ' \t\n ']]) {
+  test('phone: ' + name + ' holds immediately without submission or automatic retry', async () => {
+    const { f, connect, attach } = await phoneFixture();
+    const { phone } = connect();
+    const pending = phone.send(draft);
+    const immediate = phone.view();
+    await pending;
+    expect(immediate).toEqual({ state: 'held' });
+    expect(phone.view()).toEqual({ state: 'held' });
+    await f.restart();
+    const next = attach('reopen');
+    await next.phone.send(input.text);
+    expect(next.phone.view()).toEqual({ state: 'held' });
+    expect(f.wakes.list(binding.threadId).events).toHaveLength(0);
+  });
+}
+
+test('phone: refused original timestamp never looks like an in-flight offer', async () => {
+  const { f, connect } = await phoneFixture();
   const { phone } = connect();
-  await phone.send('😀'.repeat(1000) + 'x');
+  f.env.stamp = 'invalid';
+  const pending = phone.send(input.text);
   expect(phone.view()).toEqual({ state: 'held' });
-  await f.restart();
-  const next = attach('reopen');
-  await next.phone.send(input.text);
-  expect(next.phone.view()).toEqual({ state: 'held' });
+  await pending;
+  expect(phone.view()).toEqual({ state: 'held' });
   expect(f.wakes.list(binding.threadId).events).toHaveLength(0);
+});
+
+test('phone: valid untrimmed text at the limit shows sending then queues exactly once', async () => {
+  const { f, connect } = await phoneFixture();
+  const { phone } = connect();
+  const draft = ' ' + '😀'.repeat(999) + '\n';
+  const pending = phone.send(draft);
+  expect(phone.view()).toEqual({ state: 'sending' });
+  await pending;
+  expect(phone.view()).toEqual({ state: 'queued' });
+  await f.wakes.tick();
+  expect(f.offers.map(item => item.message)).toEqual(['Text from sample-reader\n' + at + '\n\n' + draft]);
 });
 
 test('a queued human message survives restart; neither steer nor admission is a reply', async () => {
