@@ -1,0 +1,239 @@
+import { afterEach, expect, spyOn, test } from 'bun:test';
+import fs from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { WakeSources, type WakeNative } from '../utils/wakeSources';
+import { wakeFor, type TextBinding } from './addressedTextQueue';
+import { openTextWake } from './addressedTextWake';
+
+const at = '2030-02-03T12:00:00.000Z';
+const binding = {
+  exchange: 'exchange-a', subject: 'reader', from: 'sample-reader',
+  recipient: 'recipient', threadId: 'thread', expiresAt: Date.parse(at) + 60_000,
+};
+const second = { ...binding, exchange: 'exchange-b' };
+const input = { id: 'same-id', text: '  First line\nsecond line  ' };
+const reply = (clientId: string, text = 'Reply A') => ({
+  kind: 'addressed-reply' as const, threadId: binding.threadId, inputId: input.id,
+  turnId: 'later', clientId, from: binding.recipient, to: binding.subject, text,
+});
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
+
+// Two independent on-disk ledgers. The only native peer is a scripted driver;
+// no schedules, accounts, app-server, background ticks or thread history.
+async function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'text-wake-'));
+  const directory = mkdtempSync(join(root, 'records-'));
+  const offers: Array<{ clientId: string; message: string; context?: string }> = [];
+  const observed = { threadId: binding.threadId, clientTurns: [] as Array<{ clientId: string; turnId: string }> };
+  const env = { now: Date.parse(at), stamp: at, revoked: false };
+  const native: WakeNative = {
+    async inspect() {
+      return { activeTurnId: 'offered', messages: [], clientTurns: observed.clientTurns,
+        clientIds: observed.clientTurns.map(item => item.clientId) };
+    },
+    async steer(_threadId, turn, message, clientId, context) {
+      if (!clientId) throw new Error('No native ID');
+      offers.push({ clientId, message, context });
+      return turn;
+    },
+    async start() { throw new Error('Expected steer'); },
+  };
+  const make = () => new WakeSources(native, root, 30_000, { intervalMs: 0, followUpMs: 0 });
+  let wakes = make();
+  cleanups.push(async () => {
+    try { await wakes.stop(); } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  await wakes.initialize();
+  async function restart() {
+    await wakes.stop();
+    wakes = make();
+    await wakes.initialize();
+  }
+  function open(selected: TextBinding = binding, mode: 'create' | 'reopen' = 'reopen', ledger = wakes) {
+    return openTextWake({
+      directory, exchange: selected.exchange, wakes: ledger,
+      resolve: () => env.revoked ? 'revoked' : selected,
+      now: () => env.now, originalTimestamp: () => env.stamp,
+    }, mode)!;
+  }
+  async function enqueue(selected = binding, text = input.text) {
+    const session = open(selected, 'create');
+    expect(session.client.confirm().state).toBe('connected');
+    expect((await session.client.send({ ...input, text })).state).toBe('queued');
+    return session;
+  }
+  async function consume() {
+    for (const { clientId } of offers) observed.clientTurns.push({ clientId, turnId: 'later' });
+    await wakes.tick();
+  }
+  return { directory, open, restart, enqueue, consume, observed, offers, env, get wakes() { return wakes; } };
+}
+
+test('a queued human message survives restart; neither steer nor admission is a reply', async () => {
+  const f = await fixture();
+  const first = await f.enqueue();
+  expect(f.offers).toHaveLength(0);
+  await f.restart();
+  const next = f.open();
+  expect(await next.client.send(input)).toEqual({ state: 'queued' });
+  await f.wakes.tick();
+  expect(f.offers).toHaveLength(1);
+  const { clientId, message, context } = f.offers[0];
+  expect(message).toBe('Text from sample-reader\n' + at + '\n\n' + input.text);
+  expect(context).toStartWith('[Wake event addressed-text/');
+  expect(context).not.toContain(input.text);
+  const offered = { threadId: binding.threadId, clientTurns: [{ clientId, turnId: 'offered' }] };
+  expect(next.owner.reconcile(offered)).toBeFalse();
+  expect(next.owner.reply(reply(clientId))).toBeFalse();
+  await f.consume();
+  expect(next.owner.reconcile({ ...f.observed, threadId: 'another' })).toBeFalse();
+  expect(next.owner.reconcile({ threadId: binding.threadId, clientTurns: [] })).toBeFalse();
+  expect(next.client.view()).toEqual({ state: 'queued' });
+  expect(next.owner.reconcile(f.observed)).toBeTrue();
+  expect(first.client.view()).toEqual({ state: 'held' });
+  await f.restart();
+  const consumed = f.open();
+  expect(consumed.client.view()).toEqual({ state: 'consumed' });
+  expect(consumed.owner.reply({ ...reply(clientId), turnId: 'offered' })).toBeFalse();
+  expect(consumed.owner.reply(reply(clientId))).toBeTrue();
+  await f.restart();
+  expect(await f.open().client.send(input)).toEqual({ state: 'answered', reply: 'Reply A' });
+  expect(f.open().owner.reply(reply(clientId, 'Replacement'))).toBeFalse();
+  await f.wakes.tick();
+  expect(f.offers).toHaveLength(1);
+  expect(f.wakes.list(binding.threadId).events).toHaveLength(1);
+  f.env.revoked = true;
+  expect(f.open().client.view()).toEqual({ state: 'revoked' });
+  f.env.revoked = false;
+  expect(f.open().client.view()).toEqual({ state: 'revoked' });
+});
+
+for (const body of [input.text, 'Different']) {
+  test('same turn and caller ID; replies isolated with ' + (body === input.text ? 'equal' : 'different') + ' bodies', async () => {
+    const f = await fixture();
+    await f.enqueue();
+    await f.enqueue(second, body);
+    await f.wakes.tick();
+    await f.wakes.tick();
+    expect(f.offers).toHaveLength(2);
+    const [a, b] = f.offers.map(item => item.clientId);
+    expect(a).not.toBe(b);
+    await f.consume();
+    await f.restart();
+    for (const selected of [binding, second]) expect(f.open(selected).owner.reconcile(f.observed)).toBeTrue();
+    expect(f.open().owner.reply(reply(a))).toBeTrue();
+    for (const id of [a, '', input.id]) expect(f.open(second).owner.reply(reply(id))).toBeFalse();
+    expect(f.open(second).client.view()).toEqual({ state: 'consumed' });
+    expect(f.open(second).owner.reply(reply(b, 'Reply B'))).toBeTrue();
+    await f.restart();
+    expect(f.open().client.view()).toEqual({ state: 'answered', reply: 'Reply A' });
+    expect(f.open(second).client.view()).toEqual({ state: 'answered', reply: 'Reply B' });
+    expect(f.offers).toHaveLength(2);
+  });
+}
+
+test('changed retry cannot silently use an old native human record', async () => {
+  const f = await fixture();
+  const session = f.open(binding, 'create');
+  session.client.confirm();
+  const wake = wakeFor(binding, { ...input, at });
+  await f.wakes.ingest(wake.threadId, wake.sourceId, wake.eventId,
+    'One addressed text input. Only an explicitly addressed text reply can be returned.',
+    undefined, { ...wake.human, text: 'original' });
+  expect(await session.client.send(input)).toEqual({ state: 'held' });
+  await f.restart();
+  expect(await f.open().client.send(input)).toEqual({ state: 'held' });
+  expect(f.wakes.list(binding.threadId).events).toHaveLength(1);
+});
+
+test('conflicting native turn evidence holds across reopen', async () => {
+  const f = await fixture();
+  const session = await f.enqueue();
+  await f.wakes.tick();
+  await f.consume();
+  const { clientId } = f.offers[0];
+  f.observed.clientTurns.push({ clientId, turnId: 'other' });
+  expect(session.owner.reconcile(f.observed)).toBeFalse();
+  expect(f.open().client.view()).toEqual({ state: 'held' });
+  expect(f.open().owner.reply(reply(clientId))).toBeFalse();
+});
+
+for (const phase of ['consumed', 'answered']) {
+  for (const proof of ['multiple', 'different', 'absent']) {
+    test(phase + ' with an unavailable ledger and ' + proof + ' turn evidence', async () => {
+      const f = await fixture();
+      const session = await f.enqueue();
+      await f.wakes.tick();
+      await f.consume();
+      const { clientId } = f.offers[0];
+      expect(session.owner.reconcile(f.observed)).toBeTrue();
+      if (phase === 'answered') expect(session.owner.reply(reply(clientId))).toBeTrue();
+      const before = session.client.view();
+      const unavailable = spyOn(f.wakes, 'storedInput').mockReturnValue(undefined);
+      try {
+        const clientTurns = proof === 'multiple' ? [...f.observed.clientTurns] : [];
+        if (proof !== 'absent') clientTurns.push({ clientId, turnId: 'another' });
+        expect(session.owner.reconcile({ threadId: binding.threadId, clientTurns })).toBeFalse();
+      } finally { unavailable.mockRestore(); }
+      await f.restart();
+      const reopened = f.open();
+      expect(reopened.client.view()).toEqual(proof === 'absent' ? before : { state: 'held' });
+      if (proof !== 'absent') expect(reopened.owner.reply(reply(clientId))).toBeFalse();
+      expect(f.offers).toHaveLength(1);
+    });
+  }
+}
+
+test('a visible rename cannot credit a reply until the directory sync succeeds', async () => {
+  const f = await fixture();
+  const session = await f.enqueue();
+  await f.wakes.tick();
+  await f.consume();
+  expect(session.owner.reconcile(f.observed)).toBeTrue();
+  const { clientId } = f.offers[0];
+  const sync = fs.fsyncSync;
+  const fault = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+    if (fs.fstatSync(fd).isDirectory()) throw new Error('directory not synced');
+    sync(fd);
+  });
+  try {
+    expect(() => session.owner.reply(reply(clientId))).toThrow('directory not synced');
+    expect(() => f.open().client.view()).toThrow('directory not synced');
+  } finally { fault.mockRestore(); }
+  await f.restart();
+  expect(f.open().client.view()).toEqual({ state: 'answered', reply: 'Reply A' });
+  expect(f.open().owner.reply(reply(clientId, 'Another'))).toBeFalse();
+  expect(f.offers).toHaveLength(1);
+});
+
+test('same native ID in a different ledger cannot confirm a changed human body after admission', async () => {
+  const a = await fixture();
+  const b = await fixture();
+  await a.enqueue();
+  await b.enqueue(binding, 'Other body');
+  await b.wakes.tick();
+  await b.consume();
+  expect(b.open().owner.reconcile(b.observed)).toBeTrue();
+  expect(a.open(binding, 'reopen', b.wakes).owner.reconcile(b.observed)).toBeFalse();
+  expect(a.open().client.view()).toEqual({ state: 'held' });
+});
+
+test('missing, duplicated, interrupted and damaged records never start a fresh exchange', async () => {
+  const f = await fixture();
+  expect(() => f.open()).toThrow();
+  await f.enqueue();
+  expect(() => f.open(binding, 'create')).toThrow();
+  const [name] = readdirSync(f.directory);
+  const file = join(f.directory, name);
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  writeFileSync(file + '.pending', 'incomplete');
+  expect(() => f.open()).toThrow();
+  rmSync(file + '.pending');
+  writeFileSync(file, '{"data":"{}","checksum":"damaged"}');
+  expect(() => f.open()).toThrow();
+  expect(f.offers).toHaveLength(0);
+});
