@@ -40,6 +40,10 @@ try {
   await open('field-lantern');
   const sales = study.locator('#sales');
   await sales.waitFor();
+  await p.locator('button[role="tab"][title="study.html"][aria-selected="true"]').waitFor();
+  await p.locator('iframe[title="study.html"][srcdoc][data-loaded="true"]').waitFor();
+  assert.equal(await p.evaluate(() => performance.getEntriesByType('resource')
+    .some(entry => entry.name.includes('/moonshine.min-'))), false, 'speech runtime stays off the startup path');
   assert.equal(await p.locator('iframe[srcdoc]').count(), 1);
   const current = p.locator('[data-persistent-region="pane"][data-persistent-visible="true"]');
   const composer = p.locator('[data-testid="main-composer-input"]:visible');
