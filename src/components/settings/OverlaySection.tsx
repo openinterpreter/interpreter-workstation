@@ -2,10 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { getProfiles, getRecentWorkspaces, type RecentWorkspaceFolder } from "@/api";
 import { getRuntimeSystemInfo, openExternal, overlaySettings } from "@/ipc";
-import { useAuth } from "@/contexts/AuthContext";
 import { useLayoutActions } from "@/hooks/useLayout";
 import { cn } from "@/lib/utils";
-import { shouldResetOverlaySetupState } from "@/lib/overlaySetup";
 import { trackOverlaySettingChanged, trackSettingChanged } from "@/utils/telemetry";
 import { isMacPlatform } from "@/utils/platformShortcuts";
 import {
@@ -13,10 +11,7 @@ import {
   type InterpreterOverlayMode,
   type InterpreterOverlaySettings,
 } from "../../../apps/interpreter-overlay/shared/settings";
-import type { InterpreterOverlayAccessState } from "../../../server/lib/subscriptionStatus";
-import { WORKSTATION_PRO_PRICE_ID } from "../../../shared/constants/interpreter-plans";
-import { getInterpreterHostedApiBaseUrl } from "../../../shared/hostedApi";
-import { CheckCircle2, ExternalLink, LockKeyhole } from "lucide-react";
+import { CheckCircle2 } from "lucide-react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
@@ -37,15 +32,6 @@ import {
 } from "../ui/alert-dialog";
 import { SettingsCard } from "./SettingsSection";
 import type { Profile } from "../../../shared/types/profile";
-import { useToast } from "@/contexts/ToastContext";
-
-function getHostedBillingBaseUrl(): string {
-  const baseUrl = getInterpreterHostedApiBaseUrl();
-  if (!baseUrl) {
-    throw new Error("Hosted billing is not configured for this distribution.");
-  }
-  return baseUrl;
-}
 
 function getHotkeyKey(key: string): string | null {
   if (key.length === 1 && /[a-z0-9]/i.test(key)) {
@@ -116,27 +102,9 @@ interface OverlayPermissionStatus {
   screenRecordingStatus: OverlayScreenRecordingStatus;
 }
 
-interface StripeCustomerResponse {
-  data?: {
-    customer_id?: string;
-  };
-}
-
-interface StripeCheckoutResponse {
-  data?: {
-    sessionUrl?: string;
-  };
-  sessionUrl?: string;
-  error?: unknown;
-}
-
 type MissingOverlayPermission = "accessibility" | "screen-recording";
 const ADVANCED_VOICE_DESKTOP_WORKSPACE_VALUE = "__advanced_voice_desktop__";
 const OVERLAY_TEXT_DEFAULT_PROFILE_VALUE = "__overlay_text_default_profile__";
-
-function getBillingErrorMessage(defaultMessage: string, error?: unknown): string {
-  return typeof error === "string" && error.trim() ? error : defaultMessage;
-}
 
 function getNextMissingOverlayPermission(
   status: OverlayPermissionStatus,
@@ -174,9 +142,6 @@ export function OverlaySectionContent() {
   "use no memo";
 
   const { t } = useTranslation();
-  const { user, session, loading: authLoading } = useAuth();
-  const { openSettings } = useLayoutActions();
-  const { showToast } = useToast();
   const runtimePlatform = getRuntimeSystemInfo().platform;
   const requiresAccessibilityPermission = isMacPlatform(runtimePlatform);
   const usesOverlayPermissionSetupDialog =
@@ -202,14 +167,7 @@ export function OverlaySectionContent() {
   >(null);
   const [voiceProfiles, setVoiceProfiles] = useState<Profile[]>([]);
   const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspaceFolder[]>([]);
-  const [overlayAccessState, setOverlayAccessState] =
-    useState<InterpreterOverlayAccessState | null>(null);
-  const [overlayAccessLoading, setOverlayAccessLoading] = useState(true);
-  const [isOpeningCheckout, setIsOpeningCheckout] = useState(false);
-  const isOverlayEligible = overlayAccessState?.allowed === true;
-  const settingsLocked = !overlayAccessLoading && !isOverlayEligible;
-  const controlsDisabled =
-    loading || overlayAccessLoading || isRequestingPermissions || settingsLocked;
+  const controlsDisabled = loading || isRequestingPermissions;
   const controlCardStyle = {
     borderWidth: "var(--border-width)",
     borderColor:
@@ -238,42 +196,6 @@ export function OverlaySectionContent() {
   }, []);
 
   useEffect(() => {
-    if (authLoading) {
-      return;
-    }
-
-    let cancelled = false;
-
-    async function loadOverlayAccessState() {
-      setOverlayAccessLoading(true);
-      try {
-        const response = await overlaySettings.getAccessState({ forceRefresh: true });
-        if (!cancelled) {
-          setOverlayAccessState(response.state);
-        }
-      } catch (error) {
-        console.error("Failed to load overlay access state:", error);
-        if (!cancelled) {
-          setOverlayAccessState({
-            allowed: false,
-            reason: "error",
-            detail: error instanceof Error ? error.message : String(error),
-          });
-        }
-      } finally {
-        if (!cancelled) {
-          setOverlayAccessLoading(false);
-        }
-      }
-    }
-
-    void loadOverlayAccessState();
-    return () => {
-      cancelled = true;
-    };
-  }, [authLoading, user?.id]);
-
-  useEffect(() => {
     let cancelled = false;
     void Promise.all([
       getProfiles().catch(() => ({ profiles: [] as Profile[] })),
@@ -289,27 +211,6 @@ export function OverlaySectionContent() {
       cancelled = true;
     };
   }, []);
-
-  useEffect(() => {
-    if (
-      !shouldResetOverlaySetupState({
-        settingsLoading: loading,
-        authLoading,
-        paidPlanLoading: overlayAccessLoading,
-        isOverlayEligible,
-        settingsEnabled: settingsState.enabled,
-        permissionSetupPending: settingsState.permissionSetupPending,
-      })
-    ) {
-      return;
-    }
-
-    void persistSettings({
-      ...settingsState,
-      enabled: false,
-      permissionSetupPending: false,
-    });
-  }, [authLoading, isOverlayEligible, loading, overlayAccessLoading, settingsState]);
 
   useEffect(() => {
     if (loading || showPermissionSetup) {
@@ -343,21 +244,12 @@ export function OverlaySectionContent() {
     }
   }
 
-  function scopeSettingsToCurrentAccount(
-    nextSettings: InterpreterOverlaySettings,
-  ): InterpreterOverlaySettings {
-    return {
-      ...nextSettings,
-      accountUserId: user?.id ?? null,
-    };
-  }
-
   async function saveSettings(nextSettings: InterpreterOverlaySettings) {
     if (controlsDisabled) {
       return;
     }
 
-    const accountScopedSettings = scopeSettingsToCurrentAccount(nextSettings);
+    const accountScopedSettings = nextSettings;
 
     if (settingsState.enabled !== accountScopedSettings.enabled) {
       trackOverlaySettingChanged({
@@ -435,12 +327,10 @@ export function OverlaySectionContent() {
           setPermissionRequestError(
             response.error ?? "Screen capture is still unavailable.",
           );
-          await persistSettings(
-            scopeSettingsToCurrentAccount({
-              ...settingsState,
-              permissionSetupPending: true,
-            }),
-          );
+          await persistSettings({
+            ...settingsState,
+            permissionSetupPending: true,
+          });
           setShowPermissionSetup(true);
           return;
         }
@@ -455,12 +345,10 @@ export function OverlaySectionContent() {
         setPermissionRequestError(
           error instanceof Error ? error.message : String(error),
         );
-        await persistSettings(
-          scopeSettingsToCurrentAccount({
-            ...settingsState,
-            permissionSetupPending: true,
-          }),
-        );
+        await persistSettings({
+          ...settingsState,
+          permissionSetupPending: true,
+        });
         setShowPermissionSetup(true);
       } finally {
         setActivePermissionRequest(null);
@@ -471,116 +359,11 @@ export function OverlaySectionContent() {
 
     setPermissionStatus(null);
     setPermissionRequestError(null);
-    await persistSettings(
-      scopeSettingsToCurrentAccount({
-        ...settingsState,
-        permissionSetupPending: true,
-      }),
-    );
-    setShowPermissionSetup(true);
-  }
-
-  async function resolveStripeCustomerId(): Promise<string | null> {
-    if (!session?.access_token) {
-      showToast(
-        "Sign in before upgrading to unlock Interpreter Overlay.",
-        "error",
-        7000,
-      );
-      openSettings(undefined, "account");
-      return null;
-    }
-
-    const customerResponse = await fetch(`${getHostedBillingBaseUrl()}/v0/stripe/new_customer`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": session.access_token,
-      },
-      body: JSON.stringify({ customer_email: user?.email }),
+    await persistSettings({
+      ...settingsState,
+      permissionSetupPending: true,
     });
-
-    let customerResult: StripeCustomerResponse | null = null;
-    try {
-      customerResult = await customerResponse.json() as StripeCustomerResponse;
-    } catch (parseError) {
-      console.error("[OverlaySection] Failed to parse checkout customer response", parseError);
-    }
-
-    if (!customerResponse.ok) {
-      console.error("[OverlaySection] Failed to resolve Stripe customer for checkout", {
-        status: customerResponse.status,
-        result: customerResult,
-      });
-      showToast("Unable to open checkout right now. Please try again.", "error", 8000);
-      return null;
-    }
-
-    const customerId = customerResult?.data?.customer_id;
-    if (!customerId) {
-      console.error("[OverlaySection] new_customer response missing customer_id", customerResult);
-      showToast("Unable to open checkout right now. Please try again.", "error", 8000);
-      return null;
-    }
-
-    return customerId;
-  }
-
-  async function handleOverlayUpgrade() {
-    if (isOpeningCheckout) {
-      return;
-    }
-
-    setIsOpeningCheckout(true);
-    const genericCheckoutError = "Unable to open checkout right now. Please try again.";
-    try {
-      const customerId = await resolveStripeCustomerId();
-      if (!customerId || !session?.access_token) {
-        return;
-      }
-
-      const response = await fetch(`${getHostedBillingBaseUrl()}/v0/stripe/checkout_session`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": session.access_token,
-        },
-        body: JSON.stringify({
-          customerId,
-          priceId: WORKSTATION_PRO_PRICE_ID,
-        }),
-      });
-
-      let result: StripeCheckoutResponse | null = null;
-      try {
-        result = await response.json() as StripeCheckoutResponse;
-      } catch (parseError) {
-        console.error("[OverlaySection] Failed to parse checkout session response", parseError);
-      }
-
-      if (!response.ok) {
-        console.error("[OverlaySection] Checkout session request failed", {
-          status: response.status,
-          result,
-        });
-        showToast(getBillingErrorMessage(genericCheckoutError, result?.error), "error", 9000);
-        return;
-      }
-
-      const sessionUrl = result?.data?.sessionUrl || result?.sessionUrl;
-      if (!sessionUrl) {
-        console.error("[OverlaySection] Checkout session response missing sessionUrl", result);
-        showToast(genericCheckoutError, "error", 8000);
-        return;
-      }
-
-      await openExternal(sessionUrl);
-    } catch (error) {
-      console.error("[OverlaySection] Error creating checkout session:", error);
-      showToast(genericCheckoutError, "error", 8000);
-    } finally {
-      setIsOpeningCheckout(false);
-    }
+    setShowPermissionSetup(true);
   }
 
   async function cancelPermissionSetup() {
@@ -588,12 +371,10 @@ export function OverlaySectionContent() {
     setPermissionStatus(null);
     setPermissionRequestError(null);
 
-    await persistSettings(
-      scopeSettingsToCurrentAccount({
-        ...settingsState,
-        permissionSetupPending: false,
-      }),
-    );
+    await persistSettings({
+      ...settingsState,
+      permissionSetupPending: false,
+    });
   }
 
   async function refreshPermissionStatus(options?: {
@@ -1060,62 +841,6 @@ export function OverlaySectionContent() {
       </AlertDialog>
 
       <div className="space-y-3 py-[18px]">
-        {settingsLocked ? (
-          <SettingsCard
-            tone="muted"
-            className="rounded-[16px] px-4 py-4 sm:px-5"
-            style={{
-              borderWidth: "var(--border-width)",
-              borderColor:
-                "color-mix(in srgb, var(--oa-border, var(--border)) 72%, transparent)",
-              background:
-                "linear-gradient(180deg, color-mix(in srgb, var(--card) 96%, var(--oa-bg-subtle) 4%) 0%, var(--card) 100%)",
-            }}
-          >
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span
-                    className="flex size-8 shrink-0 items-center justify-center rounded-[10px] text-foreground"
-                    style={{
-                      border:
-                        "var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 74%, transparent)",
-                      background:
-                        "color-mix(in srgb, var(--oa-bg-subtle) 38%, var(--card) 62%)",
-                    }}
-                  >
-                    <LockKeyhole className="size-4" aria-hidden="true" />
-                  </span>
-                  <div className="text-ui-sm font-medium leading-6 text-foreground">
-                    Upgrade to unlock Interpreter Overlay
-                  </div>
-                </div>
-                <div className="mt-3 max-w-2xl space-y-2 text-ui-sm leading-6 text-muted-foreground text-pretty">
-                  <p>
-                    Overlay lets Interpreter work from a global shortcut, read the active screen,
-                    and help fill forms or operate desktop apps without opening the main window.
-                  </p>
-                  <p>
-                    It is available on paid plans. The shortcut and form-filling requests stay off
-                    until this account has an active paid subscription.
-                  </p>
-                </div>
-              </div>
-              <div className="flex w-full justify-start sm:w-auto sm:justify-end">
-                <Button
-                  type="button"
-                  onClick={() => void handleOverlayUpgrade()}
-                  disabled={isOpeningCheckout}
-                  className="gap-2"
-                >
-                  {isOpeningCheckout ? "Opening checkout..." : "Upgrade to unlock"}
-                  {!isOpeningCheckout ? <ExternalLink className="size-4" aria-hidden="true" /> : null}
-                </Button>
-              </div>
-            </div>
-          </SettingsCard>
-        ) : null}
-
         <SettingsCard
           tone="muted"
           className={cn(

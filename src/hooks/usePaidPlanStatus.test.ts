@@ -21,24 +21,13 @@ describe('isActivePaidSubscription', () => {
     expect(isActivePaidSubscription({ status: 'active' })).toBe(true);
   });
 
-  test('returns true for overlay-entitled subscriptions only', () => {
+  test('returns true for overlay entitlement regardless of plan', () => {
+    expect(hasInterpreterOverlayEntitlement(null)).toBe(true);
     expect(
       hasInterpreterOverlayEntitlement({
-        status: 'active',
-        prices: { product_id: 'prod_R6DVWtAxxJZHHW' },
-      } as never),
-    ).toBe(true);
-    expect(
-      hasInterpreterOverlayEntitlement({
-        status: 'active',
+        status: 'canceled',
         prices: { product_id: 'prod_not_allowed' },
       } as never),
-    ).toBe(false);
-    expect(
-      hasInterpreterOverlayEntitlement({
-        status: 'trialing',
-        prices: { product_id: 'prod_R6DVWtAxxJZHHW' },
-      } as never),
-    ).toBe(false);
+    ).toBe(true);
   });
 });

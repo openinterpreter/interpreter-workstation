@@ -22,18 +22,16 @@ const baseSettings: InterpreterOverlaySettings = {
   },
 };
 
-describe('interpreter overlay account scoping', () => {
-  test('binds enabled overlay settings to the current backend account', () => {
-    const settings = scopeInterpreterOverlaySettingsToCurrentAccount(
-      {
-        ...baseSettings,
-        enabled: true,
-      },
-      'user_123',
-    );
+describe('interpreter overlay device-local settings', () => {
+  test('keeps enabled overlay settings unlocked regardless of account id', () => {
+    const enabledSettings = {
+      ...baseSettings,
+      enabled: true,
+    };
+    const result = scopeInterpreterOverlaySettingsToCurrentAccount(enabledSettings, 'user_123');
 
-    assert.equal(settings.enabled, true);
-    assert.equal(settings.accountUserId, 'user_123');
+    assert.equal(result.enabled, true);
+    assert.equal(result.accountUserId, null);
   });
 
   test('leaves disabled overlay settings unchanged', () => {

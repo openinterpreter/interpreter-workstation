@@ -26,7 +26,7 @@
           "category": "fix",
           "icon": "layout",
           "title": "Settings sidebar navigation & onboarding polish",
-          "description": "Adds dedicated Computer Use onboarding and inline Permissions setup, opens Settings in the left sidebar with Back to chat, filters Chrome extension cards to connected profiles, and adds bulk Plugins selection."
+          "description": "Adds dedicated Computer Use onboarding and inline Permissions setup, opens Settings in the left sidebar with Back to chat, filters Chrome extension cards to connected profiles, adds bulk Plugins selection, and removes paid-account gating from Interpreter Overlay."
         },
         {
           "id": "lighter-first-party-runtime",

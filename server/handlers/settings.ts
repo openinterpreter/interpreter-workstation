@@ -321,16 +321,9 @@ export async function getInterpreterOverlaySettingsAccessState(
 
 export function scopeInterpreterOverlaySettingsToCurrentAccount(
   settings: InterpreterOverlaySettings,
-  currentUserId: string | null,
+  _currentUserId: string | null,
 ): InterpreterOverlaySettings {
-  if (!settings.enabled) {
-    return settings;
-  }
-
-  return {
-    ...settings,
-    accountUserId: currentUserId,
-  };
+  return settings;
 }
 
 export async function setInterpreterOverlaySettings(

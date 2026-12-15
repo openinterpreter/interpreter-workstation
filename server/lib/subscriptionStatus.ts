@@ -1,11 +1,8 @@
-import { isInterpreterOverlayAllowedProductId } from '../../shared/constants/interpreter-overlay-entitlement';
-import { getCurrentServerAccessTokenSync } from './authTokens';
 import { distributionProductConfig } from '../../shared/productConfig';
 
 const SUPABASE_URL = distributionProductConfig.auth.url;
 const SUPABASE_ANON_KEY = distributionProductConfig.auth.anonKey;
 const SUBSCRIPTION_LOOKUP_TIMEOUT_MS = 5000;
-const INTERPRETER_OVERLAY_ACCESS_CACHE_TTL_MS = 60000;
 
 export interface SubscriptionBackendConfig {
   url: string;
@@ -44,13 +41,6 @@ class InvalidAuthSessionError extends Error {
   }
 }
 
-let interpreterOverlayAccessCache: {
-  accessToken: string | null;
-  backendUrl: string;
-  checkedAt: number;
-  state: InterpreterOverlayAccessState;
-} | null = null;
-
 export function isActivePaidSubscription(
   subscription: SubscriptionRecord | null | undefined,
 ): boolean {
@@ -58,10 +48,9 @@ export function isActivePaidSubscription(
 }
 
 export function hasInterpreterOverlayEntitlement(
-  subscription: SubscriptionRecord | null | undefined,
+  _subscription?: SubscriptionRecord | null | undefined,
 ): boolean {
-  return isActivePaidSubscription(subscription)
-    && isInterpreterOverlayAllowedProductId(subscription?.prices?.product_id);
+  return true;
 }
 
 export async function hasActivePaidSubscriptionForAccessToken(
@@ -112,83 +101,24 @@ export async function hasActivePaidSubscriptionForAccessToken(
   }
 
   return (payload as SubscriptionRecord[]).some((subscription) =>
-    hasInterpreterOverlayEntitlement(subscription),
+    isActivePaidSubscription(subscription),
   );
 }
 
 export async function getInterpreterOverlayAccessStateForAccessToken(
-  accessToken: string | null,
-  options?: {
+  _accessToken: string | null,
+  _options?: {
     forceRefresh?: boolean;
     subscriptionBackend?: SubscriptionBackendConfig;
   },
 ): Promise<InterpreterOverlayAccessState> {
-  if (process.env.FORM_TESTS_MODE === 'true') {
-    return { allowed: true, reason: 'allowed' };
-  }
-
-  const subscriptionBackend = options?.subscriptionBackend ?? DEFAULT_SUBSCRIPTION_BACKEND;
-
-  // Community and self-managed distributions that do not configure a hosted
-  // account backend get the local overlay feature without a subscription gate.
-  if (!subscriptionBackend.url || !subscriptionBackend.anonKey) {
-    return { allowed: true, reason: 'allowed' };
-  }
-
-  if (!accessToken) {
-    return { allowed: false, reason: 'signed-out' };
-  }
-
-  const now = Date.now();
-  if (
-    !options?.forceRefresh
-    && interpreterOverlayAccessCache?.accessToken === accessToken
-    && interpreterOverlayAccessCache.backendUrl === subscriptionBackend.url
-    && now - interpreterOverlayAccessCache.checkedAt < INTERPRETER_OVERLAY_ACCESS_CACHE_TTL_MS
-  ) {
-    return interpreterOverlayAccessCache.state;
-  }
-
-  let state: InterpreterOverlayAccessState;
-  try {
-    const allowed = await hasActivePaidSubscriptionForAccessToken(accessToken, subscriptionBackend);
-    state = allowed
-      ? { allowed: true, reason: 'allowed' }
-      : { allowed: false, reason: 'unpaid' };
-  } catch (error) {
-    if (error instanceof InvalidAuthSessionError) {
-      state = {
-        allowed: false,
-        reason: 'signed-out',
-        detail: 'Please sign in again to verify your plan.',
-      };
-    } else {
-      state = {
-        allowed: false,
-        reason: 'error',
-        detail: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }
-
-  interpreterOverlayAccessCache = {
-    accessToken,
-    backendUrl: subscriptionBackend.url,
-    checkedAt: now,
-    state,
-  };
-  return state;
+  return { allowed: true, reason: 'allowed' };
 }
 
 export async function getInterpreterOverlayAccessState(
-  options?: { forceRefresh?: boolean },
+  _options?: { forceRefresh?: boolean },
 ): Promise<InterpreterOverlayAccessState> {
-  return getInterpreterOverlayAccessStateForAccessToken(
-    getCurrentServerAccessTokenSync(),
-    options,
-  );
+  return { allowed: true, reason: 'allowed' };
 }
 
-export function clearInterpreterOverlayAccessStateCacheForTest(): void {
-  interpreterOverlayAccessCache = null;
-}
+export function clearInterpreterOverlayAccessStateCacheForTest(): void {}
