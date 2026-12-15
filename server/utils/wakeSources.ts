@@ -407,6 +407,13 @@ export const WAKE_COMMAND_OUTPUT = 'ndjson' as const;
  * source record; its event IDs are the callers' client message IDs. */
 export const THREAD_INPUT_SOURCE = 'thread-input' as const;
 const ADDRESSED_TEXT_SOURCE = 'addressed-text';
+export const ADDRESSED_TEXT_CONTEXT = 'One addressed text input. Only an explicitly addressed text reply can be returned.';
+// A schedule may share this source name. Existing addressed rows carry a
+// fixed context and a hashed exchange/input key. Guard ambiguous human or
+// incomplete rows under such a key too; never infer permission from the name.
+const needsAddressedBinding = (event: WakeEvent) => event.sourceId === ADDRESSED_TEXT_SOURCE &&
+  (event.message === ADDRESSED_TEXT_CONTEXT || (/^[a-f0-9]{64}$/.test(event.eventId) &&
+    (event.human !== undefined || event.contentSha256 !== contentDigest(event.message, event.sender))));
 /** Longest accepted event message, in UTF-16 code units. */
 export const WAKE_MESSAGE_LIMIT = MAX_MESSAGE;
 /** True for a valid thread, source or event ID. */
@@ -1173,11 +1180,12 @@ export class WakeSources {
   /** Only the exchange owner binds a queued record, after commit or exact reopen.
    * No lookup by thread alone, and no inherited permission on a replacement row. */
   bindAddressedInput(receipt: { threadId: string; sourceId: string; eventId: string;
-    human: WakeHumanMessage; contentSha256: string }, context: string, current: () => boolean): void {
+    human: WakeHumanMessage; contentSha256: string }, current: () => boolean): void {
+    const context = ADDRESSED_TEXT_CONTEXT;
     const { threadId, sourceId, eventId, contentSha256, human } = receipt;
     if (sourceId !== ADDRESSED_TEXT_SOURCE) return;
     const event = this.eventOrReceipt(threadId, sourceId, eventId);
-    if (!event || event.status !== 'pending') return;
+    if (!event || event.status !== 'pending' || !needsAddressedBinding(event)) return;
     this.addressedChecks.delete(event);
     if (event.sender || event.projectBinding !== undefined || event.message !== context ||
         !event.human || event.contentSha256 !== contentSha256 ||
@@ -2340,7 +2348,7 @@ export class WakeSources {
           // Never offered while paused; never offered at all for a cancelled
           // source. Neither holds back the thread's other inputs.
           if (paused || source?.status === 'cancelled') continue;
-          if (event.sourceId === ADDRESSED_TEXT_SOURCE && !this.addressedCurrent(event)) continue;
+          if (needsAddressedBinding(event) && !this.addressedCurrent(event)) continue;
           // Backoff gates only the act of offering; it fences what follows.
           // An input offered before may have landed late: deliver checks its
           // receipt first and applies these gates only to offering it.
@@ -2507,7 +2515,7 @@ export class WakeSources {
       admissionPhase = 'persist';
       // Revalidate after queue residence, after saving intent and at native
       // dispatch. Never use a replacement host to deliver an older cut.
-      const checkOffer = event.sourceId === ADDRESSED_TEXT_SOURCE
+      const checkOffer = needsAddressedBinding(event)
         ? () => { if (!this.addressedCurrent(event)) throw new DestinationRefused(); }
         : event.projectBinding !== undefined || this.reservedProjectWake(event.sourceId, event.eventId)
         ? () => {
@@ -2575,7 +2583,7 @@ export class WakeSources {
           if (!this.state.events.includes(event) || (event.status !== 'pending' && event.status !== 'offered')) return;
           this.forgetEvent(event);
           event.status = 'held';
-          event.error = event.sourceId === ADDRESSED_TEXT_SOURCE
+          event.error = needsAddressedBinding(event)
             ? 'Addressed input no longer authorized; review required'
             : 'Project wake destination changed; review required';
           delete event.offeredAt; delete event.nextAttemptAt; delete event.exactStartReceiptPending;

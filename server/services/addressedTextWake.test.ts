@@ -396,6 +396,24 @@ for (const reason of ['cancelled', 'revoked', 'expired', 'recipient changed', 'd
   });
 }
 
+test('restart: an ordinary wake sharing the source name still delivers alongside a withdrawn input', async () => {
+  const f = await fixture();
+  const session = await f.enqueue();
+  session.client.cancel();
+  const ordinary = { threadId: binding.threadId, sourceId: 'addressed-text', eventId: 'ordinary' };
+  const hashed = { ...ordinary, eventId: 'a'.repeat(64) };
+  // A human with a hash-shaped key and changed context is not an ordinary reminder.
+  await f.wakes.ingest(ordinary.threadId, ordinary.sourceId, 'b'.repeat(64), 'different', undefined,
+    { from: binding.from, at, text: input.text });
+  await f.wakes.ingest(ordinary.threadId, ordinary.sourceId, ordinary.eventId, 'reminder');
+  await f.wakes.ingest(hashed.threadId, hashed.sourceId, hashed.eventId, 'second reminder');
+  await f.restart();
+  await f.wakes.tick();
+  expect(f.offers.map(o => o.clientId)).toEqual([wakeClientId(ordinary), wakeClientId(hashed)]);
+  expect(f.offers[0].message).toEndWith('reminder');
+  expect(f.open().client.view().state).toBe('cancelled');
+});
+
 test('restart: a same-label replacement cannot release the old input or block another wake', async () => {
   const { f, connect, attach, grant } = await phoneFixture();
   const first = connect();
