@@ -7,6 +7,25 @@ import { OidcIntegration, type OidcConfiguration } from './oidc';
 import type { ServerDirectory } from './serverDirectory';
 import type { PostgresEnterpriseLoginIngress } from './loginIngress';
 
+// Same response for every denied exchange. No tenant, identity, provider or callback data.
+const callbackDeniedDocument = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign-in unsuccessful · Workstation</title>
+  <link rel="stylesheet" href="/assets/sign-in-return.css">
+</head>
+<body>
+  <main>
+    <header>Workstation <span>/ Organization</span></header>
+    <h1>We couldn’t sign you in</h1>
+    <p>Try again with your work account. If you still can’t sign in, ask your administrator to check your access.</p>
+    <a href="/organization" rel="noreferrer">Return to sign-in</a>
+  </main>
+</body>
+</html>`;
+
 /** Dedicated TLS listener. Never mount on the agent, desktop or remote IPC server. */
 export function mountOrganization(app: Application, options: {
   config: OidcConfiguration; directory: ServerDirectory; ingress: Pick<PostgresEnterpriseLoginIngress, 'admit'>;
@@ -22,7 +41,8 @@ export function mountOrganization(app: Application, options: {
     throw new Error('Invalid organization host');
   }
   const oidc = createOidcHttpRouter({ config, integration: new OidcIntegration(config, directory, options.request),
-    applicationOrigin: origin.origin, ingress, successPath: '/organization', recoverySuccessPath: '/organization/recovery' });
+    applicationOrigin: origin.origin, ingress, callbackDeniedDocument,
+    successPath: '/organization', recoverySuccessPath: '/organization/recovery' });
   app.disable('x-powered-by');
   app.disable('etag');
   app.use((req, res, next) => {

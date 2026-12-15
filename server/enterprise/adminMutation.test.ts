@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, setSystemTime, test } from 'bun:test';
 import express from 'express';
 import request from 'supertest';
 import { createHash } from 'node:crypto';
@@ -11,8 +11,13 @@ import { enterpriseTargetPath } from '../../shared/enterpriseTarget';
 
 const origin = 'http://127.0.0.1:39394';
 const issuer = 'https://idp.example/tenant';
+// Denials coalesce in fixed ten-minute UTC windows, not ten minutes from the first request.
+const auditBoundary = Date.parse('2026-12-15T13:20:00Z');
 const paths: string[] = [];
-afterEach(async () => { await Promise.all(paths.splice(0).map((path) => rm(path, { recursive: true, force: true }))); });
+afterEach(async () => {
+  setSystemTime();
+  await Promise.all(paths.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+});
 
 async function fixture() {
   const parent = await mkdtemp(join(tmpdir(), 'enterprise-admin-'));
@@ -168,6 +173,7 @@ describe('unmounted same-origin member deactivation', () => {
   });
 
   test('administrator demotion preserves a recoverable admin, revokes sessions and audits only the actor tenant', async () => {
+    setSystemTime(auditBoundary - 1);
     const { directory, admin, member, identity, post } = await fixture();
     const path = '/api/enterprise/organizations/org-a/members/dave/demote';
     const before = (await directory.auditSummary('org-a')).eventCount;
@@ -218,6 +224,7 @@ describe('unmounted same-origin member deactivation', () => {
     expect((await directory.auditSummary('org-a')).eventCount).toBe(after);
   });
   test('repeatable member HTTP denials cannot starve an administrator mutation or write into another tenant', async () => {
+    setSystemTime(auditBoundary - 1);
     const { directory, admin, member, identity, path, post } = await fixture();
     const before = (await directory.auditSummary('org-a')).eventCount;
     const foreignBefore = (await directory.auditSummary('org-b')).eventCount;
@@ -232,6 +239,21 @@ describe('unmounted same-origin member deactivation', () => {
         targetDigest: `member:${createHash('sha256').update('carol').digest('hex').slice(0, 16)}`,
       });
     expect(denial?.targetSubject).toBeUndefined();
+    // The next denial closes the previous window without losing or double-counting it.
+    setSystemTime(auditBoundary);
+    expect((await post(path, member)).status).toBe(403);
+    // The first listAudit also committed one successful administrator read.
+    expect((await directory.auditSummary('org-a')).eventCount).toBe(before + 3);
+    const afterRollover = await directory.listAudit(identity);
+    expect(afterRollover.filter((event) => event.action === 'organization.audit.read')).toEqual([
+      expect.objectContaining({ subject: 'alice', outcome: 'allowed' }),
+    ]);
+    const windows = afterRollover.filter((event) =>
+      event.action === 'organization.member.deactivate' && event.subject === 'carol' && event.outcome === 'denied');
+    expect(windows.map(({ firstAt, count }) => [firstAt, count])).toEqual([
+      [new Date(auditBoundary - 1).toISOString(), 128],
+      [new Date(auditBoundary).toISOString(), 1],
+    ]);
     expect((await post(path, admin)).status).toBe(204);
     expect((await directory.getMember('org-a', 'carol'))?.active).toBe(false);
     expect(await directory.verifySession(member)).toBeNull();
