@@ -406,6 +406,19 @@ export const WAKE_COMMAND_OUTPUT = 'ndjson' as const;
 /** Source of programmatic input addressed to an existing thread. It has no
  * source record; its event IDs are the callers' client message IDs. */
 export const THREAD_INPUT_SOURCE = 'thread-input' as const;
+const ADDRESSED_TEXT_SOURCE = 'addressed-text';
+export const ADDRESSED_TEXT_CONTEXT = 'One addressed text input. Only an explicitly addressed text reply can be returned.';
+// A schedule may share this source name. Existing addressed rows carry a
+// fixed context and a hashed exchange/input key. Guard ambiguous human or
+// incomplete rows under such a key too; never infer permission from the name.
+const needsAddressedBinding = (event: WakeEvent) => event.sourceId === ADDRESSED_TEXT_SOURCE &&
+  (event.message === ADDRESSED_TEXT_CONTEXT || (/^[a-f0-9]{64}$/.test(event.eventId) &&
+    (event.human !== undefined || event.contentSha256 !== contentDigest(event.message, event.sender))));
+// An addressed input is owned by its exchange, never by a configured
+// schedule or command that happens to use the same source ID.
+function belongsToSource(event: WakeEvent, threadId: string, id: string): boolean {
+  return event.threadId === threadId && event.sourceId === id && !needsAddressedBinding(event);
+}
 /** Longest accepted event message, in UTF-16 code units. */
 export const WAKE_MESSAGE_LIMIT = MAX_MESSAGE;
 /** True for a valid thread, source or event ID. */
@@ -702,6 +715,8 @@ export class WakeSources {
   /** Offered inputs whose turn ID is in memory but not yet on disk: they are
    * not reported accepted until a write succeeds. */
   private readonly turnsUnsaved = new Set<WakeEvent>();
+  // Custody survives restart; permission to offer an addressed input does not.
+  private readonly addressedChecks = new WeakMap<WakeEvent, () => boolean>();
   // An exact receipt is not public custody until the whole transition is saved.
   private readonly exactAdmissionsUnsaved = new Map<WakeEvent, WakeEvent>();
   /** Running onAdmitted hand-overs, by thread, source and event. */
@@ -848,16 +863,16 @@ export class WakeSources {
       // after a restart without creating a second consumer. A source stopped
       // by a runtime refusal or operator review stays stopped.
       if (source.kind === 'command' && source.status === 'error' && !source.nextAt &&
-          !source.stopped && !this.state.events.some(event => event.threadId === source.threadId &&
-            event.sourceId === source.id && event.status === 'held')) {
+          !source.stopped && !this.state.events.some(event => belongsToSource(event, source.threadId, source.id) &&
+            event.status === 'held')) {
         source.nextAt = new Date(Date.now() + 300_000).toISOString();
       }
       if (source.kind === 'schedule' && source.status === 'waiting') {
         // Reconcile state written by an older, two-write schedule transition.
         // A persisted event is authoritative even when its sequence did not
         // make it into the source record before a crash.
-        const latest = this.state.events.filter(e => e.threadId === source.threadId &&
-          e.sourceId === source.id && e.eventId.startsWith(`${source.id}-`))
+        const latest = this.state.events.filter(e => belongsToSource(e, source.threadId, source.id) &&
+          e.eventId.startsWith(`${source.id}-`))
           .map(e => ({ event: e, sequence: Number(e.eventId.slice(source.id.length + 1)) }))
           .filter(e => Number.isSafeInteger(e.sequence) && e.sequence > source.sequence)
           .sort((a, b) => b.sequence - a.sequence)[0];
@@ -942,6 +957,7 @@ export class WakeSources {
 
   /** Forget the in-memory observations about one input once it leaves offered/pending custody. */
   private forgetEvent(event: WakeEvent): void {
+    this.addressedChecks.delete(event);
     this.steerRefusals.delete(`${event.threadId}:${event.sourceId}:${event.eventId}`);
     this.proofSeenAt.delete(eventKey(event.threadId, event.sourceId, event.eventId));
   }
@@ -1164,6 +1180,31 @@ export class WakeSources {
     const receipt = this.receipts.get(eventKey(threadId, sourceId, eventId));
     if (receipt) return { ...receipt, threadId, sourceId, eventId, status: 'admitted', message: '' };
     return this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
+  }
+
+  /** Only the exchange owner binds a queued record, after commit or exact reopen.
+   * No lookup by thread alone, and no inherited permission on a replacement row. */
+  bindAddressedInput(receipt: { threadId: string; sourceId: string; eventId: string;
+    human: WakeHumanMessage; contentSha256: string }, current: () => boolean): void {
+    const context = ADDRESSED_TEXT_CONTEXT;
+    const { threadId, sourceId, eventId, contentSha256, human } = receipt;
+    if (sourceId !== ADDRESSED_TEXT_SOURCE) return;
+    const event = this.eventOrReceipt(threadId, sourceId, eventId);
+    if (!event || event.status !== 'pending' || !needsAddressedBinding(event)) return;
+    this.addressedChecks.delete(event);
+    if (event.sender || event.projectBinding !== undefined || event.message !== context ||
+        !event.human || event.contentSha256 !== contentSha256 ||
+        contentDigest(context, undefined, human) !== contentSha256 ||
+        contentDigest(context, undefined, event.human) !== contentSha256) return;
+    this.addressedChecks.set(event, current);
+  }
+
+  private addressedCurrent(event: WakeEvent): boolean {
+    try {
+      if (this.addressedChecks.get(event)?.() === true) return true;
+    } catch { /* Missing or uncertain owner state never authorizes dispatch. */ }
+    this.addressedChecks.delete(event);
+    return false;
   }
 
   /** A copy of one event, or undefined. */
@@ -1515,7 +1556,7 @@ export class WakeSources {
   recoverySnapshot(threadId: string, id: string) {
     const source = this.state.sources.find(s => s.threadId === threadId && s.id === id);
     if (!source) throw new WakeRecoveryError('invalid_request');
-    const events = this.state.events.filter(e => e.threadId === threadId && e.sourceId === id);
+    const events = this.state.events.filter(e => belongsToSource(e, threadId, id));
     if (events.some(e => this.exactAdmissionsUnsaved.has(e))) {
       throw new WakeRecoveryError('custody_unavailable');
     }
@@ -1597,7 +1638,7 @@ export class WakeSources {
       // unchanged revision means the native read above still applies.
       const current = this.recoverySnapshot(threadId, id);
       if (current.revision !== expectedRevision) throw new WakeRecoveryError('stale_revision');
-      const owned = this.state.events.find(e => e.threadId === threadId && e.sourceId === id &&
+      const owned = this.state.events.find(e => belongsToSource(e, threadId, id) &&
         e.eventId === eventId && e.status === 'offered')!;
       if (exactTurnId) this.admitExactStartReceipt(owned, exactTurnId, Date.now());
       else {
@@ -1623,7 +1664,13 @@ export class WakeSources {
     this.admitObserved(event, now);
   }
 
+  private configuredSource(event: WakeEvent): WakeSource | undefined {
+    if (needsAddressedBinding(event)) return undefined;
+    return this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+  }
+
   private admitObserved(event: WakeEvent, now: number): void {
+    const source = this.configuredSource(event);
     this.forgetEvent(event);
     event.status = 'admitted'; event.message = ''; delete event.human; event.admittedAt = new Date().toISOString();
     if (event.turnId && !isProjectReport(event.eventId)) event.goalInputPending = true;
@@ -1631,14 +1678,13 @@ export class WakeSources {
     delete event.error; delete event.failure; delete event.offeredAt; delete event.nextAttemptAt;
     // Without its turn no outcome can be watched: say so instead of staying silent.
     if (event.sender && !event.turnId) event.outcomeReturn = 'turn_unknown';
-    const source =this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
     // A command still in flight owns its own re-arm. Admission may settle
     // during that run, but must not overwrite the running or stopped state.
     if (source && source.status !== 'cancelled' && !source.stopped &&
         !this.inFlight.has(sourceKey(source.threadId, source.id)) &&
         !(source.kind === 'command' && source.status === 'error' && !source.nextAt &&
-          this.state.events.some(item => item.threadId === source.threadId &&
-            item.sourceId === source.id && (item.status === 'pending' || item.status === 'offered')))) {
+          this.state.events.some(item => belongsToSource(item, source.threadId, source.id) &&
+            (item.status === 'pending' || item.status === 'offered')))) {
       delete source.error;
       delete source.stopped;
       source.status = 'delivered';
@@ -1651,8 +1697,8 @@ export class WakeSources {
         // again at once: the command may have more ready input. While inputs
         // remain, their stable IDs stay in the durable ledger while the next
         // command poll may discover later input without resubmitting them.
-        const remaining = this.state.events.some(e => e.threadId === source.threadId &&
-          e.sourceId === source.id && (e.status === 'pending' || e.status === 'offered'));
+        const remaining = this.state.events.some(e => belongsToSource(e, source.threadId, source.id) &&
+          (e.status === 'pending' || e.status === 'offered'));
         const immediate = source.moreAvailable === true && !remaining;
         source.nextAt = new Date(now + (immediate ? 0 : commandRearmMs(source))).toISOString(); source.status = 'waiting';
         if (immediate) this.requestTick();
@@ -1711,11 +1757,11 @@ export class WakeSources {
       const source = this.state.sources.find(item => item.threadId === threadId && item.id === id);
       if (!source?.paused || source.status === 'cancelled' || this.commands.has(key) ||
           this.commandTasksBySource.has(key) || this.inFlight.has(inFlightKey) ||
-          this.state.events.some(event => event.threadId === threadId && event.sourceId === id &&
+          this.state.events.some(event => belongsToSource(event, threadId, id) &&
             this.inFlight.has(eventKey(threadId, id, event.eventId)))) {
         throw new Error('Wake source drain changed or remains in flight; source custody must be rechecked');
       }
-      const events = this.state.events.filter(event => event.threadId === threadId && event.sourceId === id);
+      const events = this.state.events.filter(event => belongsToSource(event, threadId, id));
       return { source: structuredClone(source), drain: {
         drained: true as const, commandInFlight: false as const, nativeOfferInFlight: false as const,
         pendingEvents: events.filter(event => event.status === 'pending').length,
@@ -1815,7 +1861,7 @@ export class WakeSources {
       if (old?.status === 'running' || this.inFlight.has(key) ||
           this.commands.has(taskKey) || this.commandTasksBySource.has(taskKey))
         throw new Error('Wait for the running command before changing it');
-      if (old && this.state.events.some(e => e.sourceId === old.id && e.threadId === old.threadId &&
+      if (old && this.state.events.some(e => belongsToSource(e, old.threadId, old.id) &&
         (e.status === 'pending' || e.status === 'offered'))) {
         throw new Error('Cannot change a source while its input awaits native admission');
       }
@@ -1843,7 +1889,7 @@ export class WakeSources {
       const source = this.state.sources.find(item => item.threadId === threadId && item.id === id);
       if (!source || source.kind !== 'command' || !Array.isArray(source.argv))
         throw new Error('Command source unavailable');
-      const events = this.state.events.filter(item => item.threadId === threadId && item.sourceId === id);
+      const events = this.state.events.filter(item => belongsToSource(item, threadId, id));
       return { sourceId: id, threadId, status: source.status, paused: source.paused === true,
         sequence: source.sequence, argvSha256: createHash('sha256').update(JSON.stringify(source.argv)).digest('hex'),
         pendingEvents: events.filter(item => item.status === 'pending').length,
@@ -1870,7 +1916,7 @@ export class WakeSources {
           source.status === 'running' || !Array.isArray(source.argv) ||
           createHash('sha256').update(JSON.stringify(source.argv)).digest('hex') !== expectedArgvSha256 ||
           this.commands.has(key) || this.commandTasksBySource.has(key) || this.inFlight.has(sourceKey(threadId, id)) ||
-          this.state.events.some(event => event.threadId === threadId && event.sourceId === id &&
+          this.state.events.some(event => belongsToSource(event, threadId, id) &&
             this.inFlight.has(eventKey(threadId, id, event.eventId)))) {
         throw new PausedCommandConflictError();
       }
@@ -1901,7 +1947,7 @@ export class WakeSources {
       this.commands.get(`${threadId}:${id}`)?.kill('SIGKILL');
       // Offered input may already be in the native turn; never retract or replay it.
       this.state.events = this.state.events.filter(e => {
-        const removed = e.sourceId === id && e.threadId === threadId && e.status === 'pending';
+        const removed = belongsToSource(e, threadId, id) && e.status === 'pending';
         if (removed) this.forgetEvent(e);
         return !removed;
       });
@@ -2111,7 +2157,7 @@ export class WakeSources {
       current.status = 'held';
       current.error = 'Operator-held ambiguous native offer; not admitted or replayed';
       delete current.nextAttemptAt;
-      const source = this.state.sources.find(s => s.threadId === threadId && s.id === sourceId);
+      const source = this.configuredSource(current);
       if (source && source.status !== 'cancelled') {
         source.status = 'error';
         source.nextAt = undefined;
@@ -2174,7 +2220,7 @@ export class WakeSources {
       current.status = 'held';
       current.error = `Operator-held historical ambiguous native offer; decision ${decisionRef}; latest terminal turn ${expectedLatestTurnId}; not admitted or replayed`;
       delete current.nextAttemptAt;
-      const source = this.state.sources.find(s => s.threadId === threadId && s.id === sourceId);
+      const source = this.configuredSource(current);
       if (source && source.status !== 'cancelled') {
         source.status = 'error'; source.nextAt = undefined;
         source.error = 'Operator-held historical ambiguous native offer; review source before rearming';
@@ -2215,7 +2261,7 @@ export class WakeSources {
           // awaits admission. Schedules and errored commands retain their
           // original admission fence (including operator-held errors).
           ((source.kind === 'schedule' || source.status === 'error') &&
-            this.state.events.some(e => e.threadId === source.threadId && e.sourceId === source.id &&
+            this.state.events.some(e => belongsToSource(e, source.threadId, source.id) &&
               (e.status === 'pending' || e.status === 'offered')))) continue;
       if (source.kind === 'schedule') {
         await this.exclusive(async () => {
@@ -2283,8 +2329,9 @@ export class WakeSources {
       // re-offer, or an offer under review fences the later inputs of the
       // thread: nothing more is offered on it in this pass, though its later
       // offered inputs are still reconciled. Other threads continue
-      // independently. Only pending inputs of a paused or cancelled source are
-      // skipped without fencing; an offered input fences whatever its source.
+      // independently. Pending inputs of a paused or cancelled source, and
+      // unbound addressed inputs, are skipped without fencing. An offered
+      // input fences whatever its source.
       // History is read once per thread per pass, back only to the oldest
       // input still awaiting admission, and that read serves every input.
       let oldest = queue[0]!.createdAt;
@@ -2305,12 +2352,13 @@ export class WakeSources {
         if (this.stopping) break;
         // Removed by cancel, or settled meanwhile by an operator decision.
         if (!this.state.events.includes(event) || (event.status !== 'pending' && event.status !== 'offered')) continue;
-        const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+        const source = this.configuredSource(event);
         const paused = source?.paused === true;
         if (event.status === 'pending') {
           // Never offered while paused; never offered at all for a cancelled
           // source. Neither holds back the thread's other inputs.
           if (paused || source?.status === 'cancelled') continue;
+          if (needsAddressedBinding(event) && !this.addressedCurrent(event)) continue;
           // Backoff gates only the act of offering; it fences what follows.
           // An input offered before may have landed late: deliver checks its
           // receipt first and applies these gates only to offering it.
@@ -2477,9 +2525,11 @@ export class WakeSources {
       admissionPhase = 'persist';
       // Revalidate after queue residence, after saving intent and at native
       // dispatch. Never use a replacement host to deliver an older cut.
-      const checkOffer = event.projectBinding !== undefined || this.reservedProjectWake(event.sourceId, event.eventId)
+      const checkOffer = needsAddressedBinding(event)
+        ? () => { if (!this.addressedCurrent(event)) throw new DestinationRefused(); }
+        : event.projectBinding !== undefined || this.reservedProjectWake(event.sourceId, event.eventId)
         ? () => {
-          const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+          const source = this.configuredSource(event);
           if (source?.kind !== 'command' || source.paused || source.status === 'cancelled' ||
               source.stopped || !source.argv) throw new DestinationRefused();
           if (event.projectBinding === undefined && !this.requiresProjectPermit(event.sourceId, event.eventId) &&
@@ -2490,7 +2540,7 @@ export class WakeSources {
       const offering = await this.exclusive(async () => {
         // Removed by cancel, its source paused or cancelled, or settled while
         // the history was read: it is not offered, and holds nothing back.
-        const current = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+        const current = this.configuredSource(event);
         if (!this.state.events.includes(event) || event.status !== 'pending' ||
             current?.status === 'cancelled' || current?.paused) return false;
         checkOffer?.();
@@ -2543,9 +2593,11 @@ export class WakeSources {
           if (!this.state.events.includes(event) || (event.status !== 'pending' && event.status !== 'offered')) return;
           this.forgetEvent(event);
           event.status = 'held';
-          event.error = 'Project wake destination changed; review required';
+          event.error = needsAddressedBinding(event)
+            ? 'Addressed input no longer authorized; review required'
+            : 'Project wake destination changed; review required';
           delete event.offeredAt; delete event.nextAttemptAt; delete event.exactStartReceiptPending;
-          const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+          const source = this.configuredSource(event);
           // A pre-upgrade public row may coincide with an unrelated valid
           // command. Hold the row, not the command it never belonged to.
           if (source && source.status !== 'cancelled' && event.projectBinding !== undefined) {
@@ -2565,7 +2617,7 @@ export class WakeSources {
           event.error = 'The thread takes work only through its parent thread';
           delete event.offeredAt; delete event.nextAttemptAt; delete event.failure;
           delete event.exactStartReceiptPending;
-          const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+          const source = this.configuredSource(event);
           if (source && source.status !== 'cancelled') {
             source.status = 'error'; source.nextAt = undefined; source.error = event.error;
             source.stopped = 'refusal';
@@ -2599,7 +2651,7 @@ export class WakeSources {
           if (repeated) {
             event.error = 'Active turn refused the input; retrying';
             event.nextAttemptAt = new Date(now + 60_000).toISOString();
-            const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+            const source = this.configuredSource(event);
             if (source && source.status !== 'cancelled') { source.status = 'error'; source.error = event.error; }
           }
           await this.saveTransition();
@@ -2653,7 +2705,7 @@ export class WakeSources {
       if (event.status === 'pending') {
         event.nextAttemptAt = new Date(now + (/operator action/.test(explanation) ? 300_000 : 60_000)).toISOString();
       }
-      const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+      const source = this.configuredSource(event);
       if (source && source.status !== 'cancelled') {
         source.status = 'error';
         source.error = explanation;
@@ -2738,7 +2790,7 @@ export class WakeSources {
       if (!this.state.events.includes(event) || event.status !== 'offered' ||
           event.offeredAt !== expected.offeredAt || event.turnId !== expected.turnId) return contrary();
       this.forgetEvent(event);
-      const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+      const source = this.configuredSource(event);
       if (source?.status === 'cancelled') {
         this.state.events = this.state.events.filter(e => e !== event);
         await this.saveTransition();
@@ -2873,7 +2925,7 @@ export class WakeSources {
         if (source.paused || source.stopped ||
             !(source.status === 'waiting' || (source.status === 'error' && !!source.nextAt)) ||
             (source.status === 'error' && this.state.events.some(event =>
-              event.threadId === source.threadId && event.sourceId === source.id &&
+              belongsToSource(event, source.threadId, source.id) &&
               (event.status === 'pending' || event.status === 'offered')))) return false;
         source.status = 'running';
         await this.save();
@@ -2915,8 +2967,8 @@ export class WakeSources {
             source.status = 'waiting';
             transitioned = true;
             delete source.error;
-            const outstanding = this.state.events.some(event => event.threadId === source.threadId &&
-              event.sourceId === source.id && (event.status === 'pending' || event.status === 'offered'));
+            const outstanding = this.state.events.some(event => belongsToSource(event, source.threadId, source.id) &&
+              (event.status === 'pending' || event.status === 'offered'));
             source.moreAvailable = source.moreAvailable === true && outstanding;
             source.nextAt = new Date(Date.now() + commandRearmMs(source)).toISOString();
           }
@@ -2934,8 +2986,8 @@ export class WakeSources {
           source.status = 'waiting';
           transitioned = true;
           delete source.error;
-          const outstanding = this.state.events.some(event => event.threadId === source.threadId &&
-            event.sourceId === source.id && (event.status === 'pending' || event.status === 'offered'));
+          const outstanding = this.state.events.some(event => belongsToSource(event, source.threadId, source.id) &&
+            (event.status === 'pending' || event.status === 'offered'));
           // An empty or duplicate-only re-poll cannot erase an earlier fresh
           // batch's immediate drain before its last admission.
           source.moreAvailable = fresh.length > 0 || (source.moreAvailable === true && outstanding);

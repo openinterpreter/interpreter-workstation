@@ -1,8 +1,7 @@
-import { wakeClientId, type WakeSources } from '../utils/wakeSources';
+import { ADDRESSED_TEXT_CONTEXT as context, wakeClientId, type WakeSources } from '../utils/wakeSources';
 import { isAddressedText, openAddressedText, wakeFor, type TextQueuePorts } from './addressedTextQueue';
 import { addressedTextStore } from './addressedTextStore';
 
-const context = 'One addressed text input. Only an explicitly addressed text reply can be returned.';
 type Owner = Pick<TextQueuePorts, 'now' | 'originalTimestamp' | 'resolve'> & {
   directory: string;
   exchange: string;
@@ -28,6 +27,9 @@ export function openTextWake(owner: Owner, mode: 'create' | 'reopen') {
       return active;
     },
     wakeClientId,
+    onQueued(receipt, current) {
+      wakes.bindAddressedInput(receipt, current);
+    },
     async submit(input) {
       if (wakes.receiptFormat() !== 1) throw new Error('Wake store unavailable');
       const event = await wakes.ingest(input.threadId, input.sourceId, input.eventId, context, undefined, input.human);
