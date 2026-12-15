@@ -192,6 +192,93 @@ test.each([false, true])('restored tool changes bind the actual user index (prio
   (await open(['measure'])).dispose();
 });
 
+test('ungated prefill keeps prior messages without presentation validation', async () => {
+  const inputs: string[] = [];
+  const session = await BrowserPiAppServerSession.open({ ...options,
+    streamFn: (model, context, settings) => {
+      inputs.push(JSON.stringify(context.messages));
+      return streamFn(model, context, settings);
+    },
+  }, new MemoryPiTranscriptStore());
+  try {
+    await session.send(request);
+    await session.send({ ...request, message: 'Continue' });
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1]).toMatch(/Explain.*Verified answer.*Continue/);
+  } finally { session.dispose(); }
+});
+
+test.each([0, 8000])('gated prefill filters failed and interrupted groups before budgeting (%i padding)', async (padding: number) => {
+  const store = new DurableTestStore();
+  const read = () => store.read(options.projectId, options.threadId);
+  const contexts: string[] = [];
+  let runs = 0;
+  let session: BrowserPiAppServerSession;
+  const open = (names: string[]) => BrowserPiAppServerSession.open({
+    ...options, model: { ...model, contextWindow: 16384 }, systemPrompt: 'Check the result.',
+    tools: names.map(name => ({ name, label: name, description: name,
+      parameters: { type: 'object', properties: {} }, execute: async () => {
+        // Together, these two discarded groups would evict the first accepted answer.
+        const text = 'sample-' + (++runs) + (runs === 2 || runs === 3 ? 'x'.repeat(padding) : '');
+        return { content: [{ type: 'text' as const, text }], details: null };
+      } })),
+    presentationValidator: candidate => candidate.answer === 'Wrong unit'
+      ? { accept: false, reason: 'unit-claim' } : { accept: true },
+    presentationCorrection: { enabled: true },
+    streamFn: createBrowserGgufStream({ async complete(messages, tools, _signal, emit) {
+      contexts.push(JSON.stringify(messages));
+      if (messages[messages.length - 1]?.role === 'user') {
+        emit({ choices: [{ delta: { tool_calls: [{ index: 0,
+          function: { name: tools[tools.length - 1]!.function.name, arguments: '{}' } }] }, finish_reason: 'tool_calls' }] });
+        return;
+      }
+      if (runs === 2) throw new Error('failed after tool');
+      if (runs === 3) { session.stop({ threadId: options.threadId }); return; }
+      const content = runs === 4 && tools.length ? 'Wrong unit' : 'Accepted result ' + runs;
+      emit({ choices: [{ delta: { content }, finish_reason: 'stop' }] });
+    } }),
+  }, store);
+  session = await open(['measure']);
+  const send = (message: string) => session.send({ ...request, message });
+  try {
+    expect(await send('First accepted')).toBe('pi-turn-1');
+    expect(await send('Failure marker')).toBe('pi-turn-5');
+  } finally { session.dispose(); }
+  session = await open(['measure', 'inspect']);
+  try {
+    expect(await send('Interrupt marker')).toBe('pi-turn-9');
+  } finally { session.dispose(); }
+  const before = (await read())!;
+  expect(before.failedTurns).toEqual({ 'pi-turn-5': 'failed' });
+  expect(before.interruptedTurnIds).toEqual(['pi-turn-9']);
+  expect(before.messages).toHaveLength(12);
+  session = await open(['measure', 'inspect']);
+  const start = contexts.length;
+  try {
+    expect(await send('Inspect now')).toBe('pi-turn-12');
+    expect(contexts.slice(start)).toHaveLength(3);
+    for (const input of contexts.slice(start)) {
+      expect(input).toContain('First accepted');
+      expect(input).toContain('sample-1');
+      expect(input).toContain('Inspect now');
+      expect(input).not.toMatch(/Failure marker|Interrupt marker|sample-[23]|Wrong unit/);
+    }
+    expect(contexts[contexts.length - 1]).toContain('sample-4');
+  } finally { session.dispose(); }
+  const after = (await read())!;
+  expect(after.messages.slice(0, 12)).toEqual(before.messages);
+  expect(after.interruptedTurnIds).toEqual(before.interruptedTurnIds);
+  expect(after.failedTurns).toEqual(before.failedTurns);
+  session = await open(['measure', 'inspect']);
+  try {
+    expect(session.historyThread().turns.map(t => t.id)).toEqual(['pi-turn-1', 'pi-turn-5', 'pi-turn-9', 'pi-turn-12']);
+    expect(await send('After reopen')).toBe('pi-turn-16');
+    expect(contexts[contexts.length - 1]).toContain('Accepted result 4');
+    expect(contexts[contexts.length - 1]).not.toMatch(/Failure marker|Interrupt marker|sample-[23]/);
+    expect(runs).toBe(5);
+  } finally { session.dispose(); }
+});
+
 test.each(['initial', 'empty'])('restored pre-tool rollback with %s prefix supports one declaration', async kind => {
   let journal: BrowserPiTranscript | undefined;
   class CaptureStore extends DurableTestStore {
