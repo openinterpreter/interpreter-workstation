@@ -27,7 +27,7 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
 // Two independent on-disk ledgers. The only native peer is a scripted driver;
-// no schedules, accounts, app-server, background ticks or thread history.
+// no accounts, app-server, background ticks or thread history.
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'text-wake-'));
   const directory = mkdtempSync(join(root, 'records-'));
@@ -395,6 +395,46 @@ for (const reason of ['cancelled', 'revoked', 'expired', 'recipient changed', 'd
     expect(f.offers).toHaveLength(1);
   });
 }
+
+const reminder = { kind: 'schedule' as const, id: 'addressed-text', threadId: binding.threadId, message: 'reminder' };
+
+test('restart: same-name schedule fires independently of withdrawn addressed input', async () => {
+  const f = await fixture();
+  await f.wakes.put({ ...reminder, at: new Date(Date.now() - 1000).toISOString() });
+  (await f.enqueue()).client.cancel();
+  await f.restart();
+  await f.wakes.tick();
+  await f.consume();
+  expect(f.offers.map(o => o.clientId)).toEqual([wakeClientId({
+    threadId: binding.threadId, sourceId: reminder.id, eventId: 'addressed-text-1',
+  })]);
+  expect(f.wakes.list(binding.threadId).sources[0].status).toBe('delivered');
+  expect(f.open().client.view().state).toBe('cancelled');
+});
+
+test('restart: addressed admission does not consume a future same-name schedule', async () => {
+  const f = await fixture();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  await f.wakes.put({ ...reminder, at: future });
+  await f.enqueue();
+  await f.restart();
+  f.open();
+  await f.wakes.tick();
+  await f.consume();
+  expect(f.offers).toHaveLength(1);
+  expect(f.wakes.list(binding.threadId).sources[0]).toMatchObject({ status: 'waiting', nextAt: future, sequence: 0 });
+});
+
+test('restart: cancelling a same-name schedule cannot delete a queued addressed input', async () => {
+  const f = await fixture();
+  await f.wakes.put({ ...reminder, at: new Date(Date.now() + 3600_000).toISOString() });
+  await f.enqueue();
+  await f.wakes.cancel(binding.threadId, reminder.id);
+  await f.restart();
+  f.open();
+  await f.wakes.tick();
+  expect(f.offers.map(o => o.clientId)).toEqual([wakeClientId(wakeFor(binding, { ...input, at }))]);
+});
 
 test('restart: an ordinary wake sharing the source name still delivers alongside a withdrawn input', async () => {
   const f = await fixture();
