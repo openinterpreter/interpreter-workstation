@@ -45,6 +45,7 @@ async function listen(app: express.Application) {
 }
 
 let subject = 'rin';
+let memberTokensIssued = 0;
 async function provision() {
   const idp = express();
   const idpPort = await listen(idp);
@@ -81,6 +82,7 @@ async function provision() {
     const token = await new SignJWT({ nonce: attempt.nonce, email: attempt.sub + '@northstar.test', email_verified: true })
       .setProtectedHeader({ alg: 'RS256', kid: key.kid }).setSubject(attempt.sub).setIssuer(issuer)
       .setAudience(config.clientId).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+    if (attempt.sub === 'lee') memberTokensIssued++;
     res.json({ id_token: token });
   });
 
@@ -197,12 +199,29 @@ try {
     await page.getByText(setup ? 'Set up your organization' : 'Sign in to your team', { exact: true }).waitFor();
     assert.equal(page.url(), origin + '/organization' + (setup ? '#setup' : ''));
     assert(await page.evaluate(() => !('electron' in globalThis) && !('require' in globalThis)));
-    await page.getByRole('link', { name: 'Continue with SSO' }).click();
     return page;
+  };
+  const signIn = async (page: Page, as: 'rin' | 'lee') => {
+    subject = as;
+    await page.getByRole('link', { name: 'Continue with SSO' }).click();
+  };
+  const signOut = async (page: Page, role: 'admin' | 'member') => {
+    await click(page, 'Sign out');
+    if (role === 'admin') await page.getByText(/Signed out of this organization session/).waitFor();
+    else await page.getByText('Sign in to your team').waitFor();
+    await page.reload();
+    await page.getByText('Sign in to your team').waitFor();
+  };
+  const assertMemberOnly = async (page: Page) => {
+    await page.getByText(/Lee Chen · Member · SSO verified/).waitFor();
+    assert.equal(await page.getByText('Add a member').count(), 0);
+    assert.equal(await page.evaluate(async () => (await fetch('/api/enterprise/organizations/network-org/overview',
+      { headers: { 'X-Interpreter-CSRF': '1' } })).status), 403);
   };
   stage = 'admin setup';
   const admin = await open(true);
   stage = 'admin SSO';
+  await signIn(admin, 'rin');
   await admin.getByText('Add a member', { exact: true }).click();
   await admin.getByLabel('Display name').fill('Lee Chen');
   await admin.getByLabel('OIDC subject').fill('lee');
@@ -219,27 +238,75 @@ try {
   await click(admin, 'Confirm grant');
   await admin.getByText(/Workspace access updated/).waitFor();
   stage = 'admin logout';
-  await click(admin, 'Sign out');
-  await admin.getByText(/Signed out of this organization session/).waitFor();
-  await admin.reload();
-  await admin.getByText('Sign in to your team').waitFor();
+  await signOut(admin, 'admin');
   await admin.close();
   await section.getByRole('button', { name: 'Back' }).click();
-  subject = 'lee';
   stage = 'member join';
-  const member = await open(false);
+  const team = await open(false);
+  await signIn(team, 'lee');
   stage = 'member access';
-  await member.getByText(/Lee Chen · Member · SSO verified/).waitFor();
-  await member.getByText('Design Studio').waitFor();
-  await member.getByText('simple.execute').waitFor();
-  assert.equal(await member.getByText('Add a member').count(), 0);
-  assert.equal(await member.evaluate(async () => (await fetch('/api/enterprise/organizations/network-org/overview',
-    { headers: { 'X-Interpreter-CSRF': '1' } })).status), 403);
-  await click(member, 'Sign out');
-  await member.getByText('Sign in to your team').waitFor();
-  await member.reload();
-  await member.getByText('Sign in to your team').waitFor();
-  console.log('PASS', packaged ? 'packaged' : 'compiled', 'desktop: setup, admin SSO, grant, logout, member SSO, denial, logout');
+  await assertMemberOnly(team);
+  await team.getByText('Design Studio').waitFor();
+  await team.getByText('simple.execute').waitFor();
+  await signOut(team, 'member');
+
+  stage = 'deactivate member';
+  await signIn(team, 'rin');
+  const row = team.getByRole('row').filter({ hasText: 'Lee Chen' });
+  await row.getByRole('button', { name: 'Deactivate', exact: true }).click();
+  await click(team, 'Confirm deactivation');
+  await team.getByText('Member access deactivated.', { exact: true }).waitFor();
+  await row.getByRole('button', { name: 'Restore as member' }).waitFor();
+  await signOut(team, 'admin');
+
+  // The issuer still authenticates Lee. Only the organization refuses access.
+  stage = 'inactive member callback';
+  const [denial] = await Promise.all([
+    team.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.request().isNavigationRequest() && url.origin === origin && url.pathname === '/enterprise/callback';
+    }),
+    signIn(team, 'lee'),
+  ]);
+  assert.equal(denial.status(), 401);
+  assert.equal(memberTokensIssued, 2);
+  stage = 'inactive member session';
+  // Reopen from onboarding in the same origin-scoped Electron session.
+  await team.close();
+  await section.getByRole('button', { name: 'Back' }).click();
+  const reentry = await open(false);
+  const sessionState = () => reentry.evaluate(async expectedTenant => {
+    const response = await fetch('/api/enterprise/session', {
+      headers: { 'X-Interpreter-CSRF': '1' }, cache: 'no-store', redirect: 'error',
+    });
+    const body: unknown = await response.json();
+    if (response.status !== 200 || !body || typeof body !== 'object' ||
+        !('organizationId' in body) || body.organizationId !== expectedTenant || !('access' in body)) return 'invalid';
+    const access = body.access;
+    if (access === null) return 'signed-out';
+    return access && typeof access === 'object' && 'role' in access && access.role === 'member' &&
+      'workspaces' in access && Array.isArray(access.workspaces) && access.workspaces.length === 0
+      ? 'member-without-grants' : 'unexpected-access';
+  }, tenant);
+  assert.equal(await sessionState(), 'signed-out');
+
+  stage = 'restore member';
+  await signIn(reentry, 'rin');
+  await reentry.getByRole('row').filter({ hasText: 'Lee Chen' }).getByRole('button', { name: 'Restore as member' }).click();
+  await click(reentry, 'Confirm restoration');
+  await reentry.getByText('Member access restored. A new sign-in is required.', { exact: true }).waitFor();
+  await signOut(reentry, 'admin');
+  stage = 'restored member fresh SSO';
+  await signIn(reentry, 'lee');
+  await assertMemberOnly(reentry);
+  assert.equal(memberTokensIssued, 3);
+  assert.equal(await sessionState(), 'member-without-grants');
+  await reentry.getByText('No workspace access yet. Ask your administrator to assign access.').waitFor();
+  assert.equal(await reentry.getByText('Design Studio').count(), 0);
+  assert.equal(await reentry.getByText('simple.execute').count(), 0);
+  await signOut(reentry, 'member');
+  console.log('PASS', packaged ? 'packaged' : 'compiled',
+    'desktop: setup, grant, member SSO, admin denial, inactive callback 401, fresh member SSO without grants, logout');
 } catch (error) {
   // Never print callback URLs, credentials or the Electron environment.
   if (stage === 'launch' || stage === 'first window') {
