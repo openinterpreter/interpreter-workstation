@@ -26,7 +26,7 @@ type State =
 type RecordState = { revision: number; binding: TextBinding; state: State };
 type Consumption = { kind: 'consumed'; threadId: string; clientId: string; turnId: string };
 type Reply = {
-  kind: 'addressed-reply'; threadId: string; inputId: string; turnId: string;
+  kind: 'addressed-reply'; threadId: string; inputId: string; turnId: string; clientId: string;
   from: string; to: string; text: string;
 };
 type View = { state: Exclude<State['phase'], 'offering' | 'answered'> } | { state: 'answered'; reply: string };
@@ -169,10 +169,13 @@ export function openAddressedText(ports: TextQueuePorts) {
         return true;
       },
       reply(event: Reply) {
+        // A turn can consume two exchanges with the same caller-chosen input ID.
+        // Only the native ID also binds this reply to the specific exchange.
         if (check() || state.phase !== 'consumed' ||
-            !exact(event, ['kind', 'threadId', 'inputId', 'turnId', 'from', 'to', 'text']) ||
+            !exact(event, ['kind', 'threadId', 'inputId', 'turnId', 'clientId', 'from', 'to', 'text']) ||
             event.kind !== 'addressed-reply' || event.threadId !== bound.threadId ||
             event.inputId !== state.input.id || event.turnId !== state.turnId ||
+            event.clientId !== ports.wakeClientId(wakeFor(bound, state.input)) ||
             event.from !== bound.recipient || event.to !== bound.subject || !text(event.text)) return false;
         save({ ...state, phase: 'answered', reply: event.text });
         return true;

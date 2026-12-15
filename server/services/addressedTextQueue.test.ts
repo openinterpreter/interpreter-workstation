@@ -11,7 +11,7 @@ const binding = {
   exchange: 'sample-exchange', subject: 'reader', from: 'sample-reader',
   recipient: 'sample-recipient', threadId: 'sample-thread', expiresAt: Date.parse(at) + 60_000,
 };
-const reply = {
+const replyFields = {
   kind: 'addressed-reply', threadId: binding.threadId, inputId: input.id,
   turnId: 'consuming', from: binding.recipient, to: binding.subject, text: 'Only this reply',
 } as const;
@@ -75,6 +75,7 @@ test('confirmation is not Send; exact retry after reopen submits once; consumpti
   f.env.now += 500;
   const second = f.open();
   expect(await second.client.send({ ...input })).toEqual({ state: 'queued' });
+  const reply = { ...replyFields, clientId: f.receipt().clientId };
   expect(second.evidence.reply(reply)).toBeFalse();
   const proof = f.receipt();
   expect(second.evidence.consume({ ...proof, clientId: input.id })).toBeFalse();
@@ -162,12 +163,35 @@ test('reopen during an offer never submits again or promotes late completion', a
   expect(f.calls).toHaveLength(1);
 });
 
+test('one turn consuming two exchanges cannot share an addressed reply after reopen', async () => {
+  const a = fixture();
+  const b = fixture();
+  b.env.active = { ...binding, exchange: 'different-exchange' };
+  const first = await a.queued();
+  const second = b.open();
+  second.client.confirm();
+  expect(await second.client.send({ ...input, text: 'different question' })).toEqual({ state: 'queued' });
+  expect(a.receipt().clientId).not.toBe(b.receipt().clientId);
+  expect(second.evidence.consume(a.receipt())).toBeFalse();
+  expect(first.evidence.consume(a.receipt())).toBeTrue();
+  expect(second.evidence.consume(b.receipt())).toBeTrue();
+  expect(b.open().evidence.reply(replyFields as never)).toBeFalse();
+  const forA = { ...replyFields, clientId: a.receipt().clientId };
+  expect(a.open().evidence.reply(forA)).toBeTrue();
+  expect(b.open().evidence.reply(forA)).toBeFalse();
+  const reopened = b.open();
+  expect(reopened.client.view()).toEqual({ state: 'consumed' });
+  expect(reopened.evidence.reply({ ...replyFields, clientId: b.receipt().clientId, text: 'B only' })).toBeTrue();
+  expect(b.open().client.view()).toEqual({ state: 'answered', reply: 'B only' });
+  expect(a.calls.length + b.calls.length).toBe(2);
+});
+
 test('ambiguous consuming turn suppresses output', async () => {
   const f = fixture();
   const s = await f.queued();
   expect(s.evidence.consume(f.receipt())).toBeTrue();
   expect(s.evidence.consume({ ...f.receipt(), turnId: 'another' })).toBeFalse();
-  expect(s.evidence.reply(reply)).toBeFalse();
+  expect(s.evidence.reply({ ...replyFields, clientId: f.receipt().clientId })).toBeFalse();
   expect(f.open().client.view()).toEqual({ state: 'held' });
 });
 
@@ -177,6 +201,7 @@ for (const reason of ['expired', 'cancelled', 'revoked']) {
       const f = fixture();
       const s = await f.queued();
       expect(s.evidence.consume(f.receipt())).toBeTrue();
+      const reply = { ...replyFields, clientId: f.receipt().clientId };
       if (answered) expect(s.evidence.reply(reply)).toBeTrue();
       if (reason === 'expired') f.env.now = binding.expiresAt;
       if (reason === 'cancelled') s.client.cancel();
