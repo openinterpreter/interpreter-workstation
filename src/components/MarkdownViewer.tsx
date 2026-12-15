@@ -97,10 +97,11 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
         const left = current(source);
         const right = proposed(source);
         // Don't label shared rows with just one side of a changed header.
-        return { ...segment, content: left === right ? left : source };
+        return { ...segment, content: left === right ? left : source, literalLeadingRows: left !== right };
       }
       return {
         ...segment,
+        literalLeadingRows: false,
         oldContent: current(segment.oldContent ?? ''),
         newContent: proposed(segment.newContent ?? ''),
       };
@@ -1205,7 +1206,10 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
                 return segment.content ? (
                   <div key={segment.id} className="px-4 py-3">
                     <TipTapViewer
-                      content={markdownToTiptap(segment.content, baseDir, { reviewFragment: true })}
+                      content={markdownToTiptap(segment.content, baseDir, {
+                        reviewFragment: true,
+                        literalLeadingRows: segment.literalLeadingRows,
+                      })}
                       className="text-foreground"
                       resolveImageSrc={resolveImageSrc}
                     />

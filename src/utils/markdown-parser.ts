@@ -66,7 +66,7 @@ export function createTablePreview() {
   };
 }
 
-export function markdownToTiptap(markdown: string, baseDir?: string, options?: { reviewFragment: boolean }): { type: 'doc'; content: TiptapNode[] } {
+export function markdownToTiptap(markdown: string, baseDir?: string, options?: { reviewFragment: boolean; literalLeadingRows?: boolean }): { type: 'doc'; content: TiptapNode[] } {
   const normalizedMarkdown = markdown.replace(/\r\n?/g, '\n');
   const lines = normalizedMarkdown.split('\n');
   const content: TiptapNode[] = [];
@@ -206,12 +206,14 @@ export function markdownToTiptap(markdown: string, baseDir?: string, options?: {
 
     // Table (starts with |)
     if (line.trim().startsWith('|')) {
+      // With different headers on each side, shared body rows are not a new table.
+      const literal = i === 0 && options?.literalLeadingRows;
       const tableRows: string[] = [];
       while (i < lines.length && lines[i].trim().startsWith('|')) {
         tableRows.push(lines[i++].trim());
       }
 
-      if (tableRows.length >= 2 && hasTableHeader(tableRows[0], tableRows[1])) {
+      if (!literal && tableRows.length >= 2 && hasTableHeader(tableRows[0], tableRows[1])) {
         content.push(parseTable(tableRows, baseDir));
       } else if (options?.reviewFragment) {
         // Never infer a new header from a partial table or hide its data.

@@ -166,3 +166,16 @@ test('duplicate refresh keeps earlier Undo; a later revision replaces the remain
   expect(screen.getByText('Dill').closest('tr')?.textContent).toBe('Dill04Empty');
   expect(disk.writeFile).not.toHaveBeenCalled();
 });
+
+test('alignment-only edits show every shared row even if a data row resembles a separator', async () => {
+  const rows = '| Sage | 30 |\n| - | - |\n| Mint | 20 |';
+  const base = '| Item | Units |\n| --- | --- |\n' + rows + '\n\nNotes.';
+  const changed = base.replace('--- | --- |', '--- | ---: |');
+  await review(changed, base);
+  expect(screen.getByText(/Sage/).textContent).toBe(rows);
+  expect(screen.getByText('Notes.')).toBeTruthy();
+  fireEvent.click(screen.getByText('Keep'));
+  expect(screen.getAllByRole('row').map(row => row.textContent)).toEqual(['ItemUnits', 'Sage30', '--', 'Mint20']);
+  expect(disk.text).toBe(changed);
+  expect(disk.writeFile).not.toHaveBeenCalled();
+});
