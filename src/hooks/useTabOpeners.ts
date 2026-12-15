@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useRef } from 'react';
 import { tr } from '../i18n';
+import { isLanternPath } from '../demo/fieldLantern';
 import { trackNewChat, trackSettingsOpened } from '@/utils/telemetry';
 import { recordFileOpenActivity } from '../api';
 import { focusComposer } from '../../agent/utils/focusComposer';
@@ -180,6 +181,16 @@ export function useTabOpeners({
   }, [updateState]);
 
   const openFile = useCallback((path: string, paneId?: string, page?: number) => {
+    // The standalone sample preloads all three outputs in the main pane.
+    // A Files or mention click must not move them into the Agent sidebar.
+    if (isLanternPath(path)) {
+      updateState(prev => {
+        const tab = findTabByPath(prev.tabs, path);
+        const pane = tab && findPaneByTabId(prev.tree, tab.id);
+        return tab && pane ? openTabInMainPane(prev, tab.id, pane.id, prev.tabs) : prev;
+      });
+      return;
+    }
     // Record the file open for the new-tab suggestion signals (best-effort, non-blocking).
     void recordFileOpenActivity(path);
 

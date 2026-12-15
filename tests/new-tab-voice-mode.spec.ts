@@ -1,128 +1,50 @@
-import { test, expect, pauseErrorChecking, resumeErrorChecking } from './fixtures';
-import { sel } from './selectors';
-import { ElectronInstanceManager } from './electron-instance';
-import {
-  applyEnv,
-  configureOverlayVoiceForTest,
-  snapshotEnv,
-  type EnvSnapshot,
-} from './voice-test-utils';
+import { test, expect } from './fixtures';
+import { prepareVoiceComposer, useComposerAudioFixture } from './voice-test-utils';
 
-let envSnapshot: EnvSnapshot;
+let restore: () => void;
+test.beforeAll(() => { restore = useComposerAudioFixture('hello make it so'); });
+test.afterAll(() => restore());
+test.skip(process.platform === 'darwin' && Boolean(process.env.CI), 'Fake audio capture runs on Linux and Windows CI.');
 
-function normalize(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-test.beforeAll(() => {
-  envSnapshot = snapshotEnv([
-    'FORM_TESTS_MODE',
-    'FORM_TESTS_DEBUG_PORT',
-    'INTERPRETER_OVERLAY_SERVER_URL',
-    'INTERPRETER_OVERLAY_DEBUG_PORT',
-    'INTERPRETER_OVERLAY_DEBUG_TOKEN',
-    'INTERPRETER_OVERLAY_DISABLE_ADVANCED_VOICE_CREATE_CALL',
-  ]);
-  const envOverrides: Record<string, string | undefined> = {
-    FORM_TESTS_MODE: 'true',
-    FORM_TESTS_DEBUG_PORT: '0',
-    INTERPRETER_OVERLAY_SERVER_URL: 'http://127.0.0.1:9',
-    INTERPRETER_OVERLAY_DEBUG_PORT: undefined,
-    INTERPRETER_OVERLAY_DEBUG_TOKEN: undefined,
-    INTERPRETER_OVERLAY_DISABLE_ADVANCED_VOICE_CREATE_CALL: 'true',
-  };
-  applyEnv(envOverrides);
-});
-
-test.afterAll(async () => {
-  applyEnv(envSnapshot);
-  ElectronInstanceManager.invalidate();
-});
-
-test.skip(
-  process.platform === 'darwin' && Boolean(process.env.CI),
-  'Fake microphone voice mode is unstable on macOS CI and remains covered on Linux and Windows CI.',
-);
-
-test('@voice agent composer voice button starts overlay voice mode', async ({ page }) => {
-  test.setTimeout(150000);
-
-  await page.waitForLoadState('networkidle');
-  await page.waitForTimeout(1000);
-
-  await page.evaluate(() => {
-    (window as any).__voiceLatencyEvents = [];
-  });
-  await configureOverlayVoiceForTest(page);
-
-  const composer = page.locator(sel('mainComposerInput')).first();
-  const voiceButton = page.locator(sel('mainComposerVoiceButton')).first();
-
-  await page.evaluate(() => {
-    (window as any).__messageCountEvents = [];
-    (window as any).__voiceSendEvents = [];
-
-    window.addEventListener('persistent-layer:message-count-change', (event: Event) => {
-      const detail = (event as CustomEvent).detail || {};
-      (window as any).__messageCountEvents.push({
-        agentId: typeof detail.agentId === 'string' ? detail.agentId : '',
-        count: typeof detail.count === 'number' ? detail.count : 0,
+test('@voice Dictate inserts editable text but never sends a command', async ({ page }) => {
+  test.setTimeout(120000);
+  const { tab, composer, sent } = await prepareVoiceComposer(page, 'conversational');
+  const group = tab.getByTestId('composer-voice-controls');
+  const controlsFit = () => group.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    const slot = el.parentElement!.getBoundingClientRect();
+    const surface = el.closest('.oa-composer-surface')!.getBoundingClientRect();
+    return box.left >= slot.left && box.right <= slot.right &&
+      box.left >= surface.left && box.right <= surface.right &&
+      [...el.querySelectorAll('button')].every(button => {
+        const rect = button.getBoundingClientRect();
+        return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
       });
-    });
-
-    window.addEventListener('agent-runtime:send', (event: Event) => {
-      const detail = (event as CustomEvent).detail || {};
-      (window as any).__voiceSendEvents.push({
-        tabId: typeof detail.tabId === 'string' ? detail.tabId : '',
-        text: typeof detail.text === 'string' ? detail.text : '',
-      });
-    });
   });
-
-  const composerInitiallyVisible = await composer.isVisible().catch(() => false);
-  if (!composerInitiallyVisible) {
-    const onboardingVisible = await page.getByText('Complete onboarding to start chatting').isVisible().catch(() => false);
-    test.skip(onboardingVisible, 'Onboarding state does not expose agent composer controls');
-
-    const newAgentButton = page.locator(sel('newAgentButton')).first();
-    const hasNewAgentButton = await newAgentButton.isVisible().catch(() => false);
-    if (hasNewAgentButton) {
-      await newAgentButton.click();
-    }
-  }
-
-  const composerVisibleNow = await composer.isVisible().catch(() => false);
-  test.skip(!composerVisibleNow, 'No active agent composer available in this environment');
-
-  await expect(composer).toBeVisible({ timeout: 15000 });
-  await expect(voiceButton).toBeVisible({ timeout: 15000 });
-
+  await expect.poll(controlsFit).toBe(true);
+  // Exercise the same running-state notification as a live turn without
+  // starting an agent or making a provider request.
+  const streaming = (isRunning: boolean) => group.evaluate((el, running) => {
+    const agentId = el.closest<HTMLElement>('.oa-composer-surface')?.dataset.agentId;
+    if (!agentId) throw new Error('Missing desktop agent');
+    window.dispatchEvent(new CustomEvent('persistent-layer:label-update', {
+      detail: { agentId, isRunning: running },
+    }));
+  }, isRunning);
+  await streaming(true);
+  await expect(group.locator('button')).toHaveCount(3);
+  await expect.poll(controlsFit).toBe(true);
+  await streaming(false);
+  await expect(group.locator('button')).toHaveCount(2);
   await composer.click();
-  const modifier = process.platform === 'darwin' ? 'Meta' : 'Control';
-  await page.keyboard.press(`${modifier}+A`);
-  await page.keyboard.press('Backspace');
-  await expect.poll(async () => normalize(await composer.innerText()), { timeout: 5000 }).toBe('');
-
-  pauseErrorChecking(page);
-  try {
-    await voiceButton.click();
-
-    await expect.poll(
-      async () => await page.evaluate(() => {
-        const events = (window as any).__voiceLatencyEvents as Array<{
-          type?: string;
-          surface?: string;
-          selectedTextLength?: number;
-        }>;
-        return events.some((event) =>
-          event.type === 'overlay-window-voice-started'
-            && event.surface === 'main-composer'
-            && event.selectedTextLength === 0
-        );
-      }),
-      { timeout: 5000 },
-    ).toBe(true);
-  } finally {
-    resumeErrorChecking(page);
-  }
+  await page.keyboard.type('before after');
+  for (let i = 0; i < 'after'.length; i++) await page.keyboard.press('ArrowLeft');
+  await expect(group.locator('button')).toHaveCount(3);
+  await expect.poll(controlsFit).toBe(true);
+  await tab.getByRole('button', { name: 'Dictate', exact: true }).click();
+  await expect(composer).toContainText('before hello make it so after', { timeout: 15000 });
+  await tab.getByRole('button', { name: 'Stop dictation' }).click();
+  await expect(tab.getByRole('button', { name: 'Dictate', exact: true })).toBeEnabled();
+  await expect(composer).toContainText('before hello make it so after');
+  expect(await sent()).toEqual([]);
 });

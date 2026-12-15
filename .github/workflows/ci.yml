@@ -355,3 +355,14 @@ jobs:
       # especially important on Windows, where package-manager shims require
       # platform-shell resolution.
       - run: pnpm run package:smoke:official
+      - name: Verify organization setup and member access in packaged Electron
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        env:
+          GITHUB_TOKEN: ''
+          ORGANIZATION_RUNNER: ${{ runner.environment }}
+        run: |
+          test -f dist/linux-unpacked/resources/app.asar
+          pnpm run organization:build
+          node --test scripts/ci/run-organization-package.test.mjs
+          node scripts/ci/run-organization-package.mjs

@@ -1,120 +1,95 @@
-import { test, expect, pauseErrorChecking, resumeErrorChecking } from './fixtures';
-import { sel } from './selectors';
-import { ElectronInstanceManager } from './electron-instance';
-import {
-  applyEnv,
-  configureOverlayVoiceForTest,
-  snapshotEnv,
-  type EnvSnapshot,
-} from './voice-test-utils';
+import { test, expect, withSetupPhase } from './fixtures';
+import { prepareVoiceComposer, useComposerAudioFixture } from './voice-test-utils';
 
-let envSnapshot: EnvSnapshot;
+let restore: () => void;
+test.beforeAll(() => { restore = useComposerAudioFixture('check the weather'); });
+test.afterAll(() => restore());
+test.skip(process.platform === 'darwin' && Boolean(process.env.CI), 'Fake audio capture runs on Linux and Windows CI.');
 
-function normalize(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-test.beforeAll(() => {
-  envSnapshot = snapshotEnv([
-    'FORM_TESTS_MODE',
-    'FORM_TESTS_DEBUG_PORT',
-    'INTERPRETER_OVERLAY_SERVER_URL',
-    'INTERPRETER_OVERLAY_DEBUG_PORT',
-    'INTERPRETER_OVERLAY_DEBUG_TOKEN',
-    'INTERPRETER_OVERLAY_DISABLE_ADVANCED_VOICE_CREATE_CALL',
-  ]);
-  const envOverrides: Record<string, string | undefined> = {
-    FORM_TESTS_MODE: 'true',
-    FORM_TESTS_DEBUG_PORT: '0',
-    INTERPRETER_OVERLAY_SERVER_URL: 'http://127.0.0.1:9',
-    INTERPRETER_OVERLAY_DEBUG_PORT: undefined,
-    INTERPRETER_OVERLAY_DEBUG_TOKEN: undefined,
-    INTERPRETER_OVERLAY_DISABLE_ADVANCED_VOICE_CREATE_CALL: 'true',
-  };
-  applyEnv(envOverrides);
-});
-
-test.afterAll(async () => {
-  applyEnv(envSnapshot);
-  ElectronInstanceManager.invalidate();
-});
-
-test.skip(
-  process.platform === 'darwin' && Boolean(process.env.CI),
-  'Fake microphone voice mode is unstable on macOS CI and remains covered on Linux and Windows CI.',
-);
-
-test('@voice voice button delegates to overlay voice mode', async ({ page }) => {
+test('@voice Voice takes a conversational turn hands free', async ({ page }) => {
   test.setTimeout(120000);
+  const { voice, exit, sent, composer } = await prepareVoiceComposer(page, 'conversational');
+  await page.keyboard.type('unsent draft');
+  await voice.click();
+  await expect(exit).toBeVisible({ timeout: 15000 });
+  await expect.poll(sent, { timeout: 15000 }).toContain('check the weather');
+  await exit.click();
+  await expect(composer).toContainText('unsent draft');
+  expect(await sent()).not.toContain('unsent draft');
+});
 
-  await page.waitForLoadState('networkidle');
-  await page.waitForTimeout(1000);
+test('@voice Push to talk sends on release, not while held', async ({ page }) => {
+  test.setTimeout(120000);
+  const { voice, exit, sent } = await prepareVoiceComposer(page, 'push-to-talk');
+  await voice.click();
+  await expect(exit).toBeVisible({ timeout: 15000 });
+  await page.keyboard.down('Space');
+  await expect(page.getByText('check the weather', { exact: true }).first()).toBeVisible({ timeout: 15000 });
+  expect(await sent()).toEqual([]);
+  await page.keyboard.up('Space');
+  await expect.poll(sent, { timeout: 15000 }).toEqual(['check the weather']);
+  await exit.click();
+});
 
+test('@voice Space interrupted by window blur cancels instead of sending', async ({ page }) => {
+  test.setTimeout(120000);
+  const { voice, exit, sent } = await prepareVoiceComposer(page, 'push-to-talk');
+  await voice.click();
+  await expect(exit).toBeVisible({ timeout: 15000 });
+  await page.keyboard.down('Space');
+  await expect(page.getByText('check the weather', { exact: true }).first()).toBeVisible({ timeout: 15000 });
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await expect(exit).toBeHidden();
+  await page.keyboard.up('Space');
+  await expect(voice).toBeEnabled();
+  expect(await sent()).toEqual([]);
+});
+
+test('@voice reports denied microphone permission and restores controls', async ({ page }) => {
+  test.setTimeout(120000);
+  const { voice, sent } = await prepareVoiceComposer(page, 'conversational');
   await page.evaluate(() => {
-    (window as any).__voiceLatencyEvents = [];
-  });
-  await configureOverlayVoiceForTest(page);
-
-  const composer = page.locator(sel('mainComposerInput')).first();
-  const voiceButton = page.locator(sel('mainComposerVoiceButton')).first();
-
-  await page.evaluate(() => {
-    (window as any).__voiceSendEvents = [];
-    window.addEventListener('agent-runtime:send', (event: Event) => {
-      const detail = (event as CustomEvent).detail;
-      (window as any).__voiceSendEvents.push({
-        text: typeof detail?.text === 'string' ? detail.text : '',
-        tabId: typeof detail?.tabId === 'string' ? detail.tabId : '',
-      });
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+      configurable: true,
+      value: async () => { throw new DOMException('Microphone permission denied', 'NotAllowedError'); },
     });
   });
-
-  const composerInitiallyVisible = await composer.isVisible().catch(() => false);
-  if (!composerInitiallyVisible) {
-    const onboardingVisible = await page.getByText('Complete onboarding to start chatting').isVisible().catch(() => false);
-    test.skip(onboardingVisible, 'Onboarding state does not expose agent composer controls');
-
-    const newAgentButton = page.locator(sel('newAgentButton')).first();
-    const hasNewAgentButton = await newAgentButton.isVisible().catch(() => false);
-    if (hasNewAgentButton) {
-      await newAgentButton.click();
-    }
-  }
-
-  const composerVisibleNow = await composer.isVisible().catch(() => false);
-  test.skip(!composerVisibleNow, 'No active agent composer available in this environment');
-
-  await expect(composer).toBeVisible({ timeout: 15000 });
-  await expect(voiceButton).toBeVisible({ timeout: 15000 });
-
-  await composer.click();
-  const modifier = process.platform === 'darwin' ? 'Meta' : 'Control';
-  await page.keyboard.press(`${modifier}+A`);
-  await page.keyboard.press('Backspace');
-
-  await expect.poll(async () => normalize(await composer.innerText()), { timeout: 5000 }).toBe('');
-
-  pauseErrorChecking(page);
   try {
-    // Starts voice mode (mic button when composer is empty).
-    await voiceButton.click();
-
-    await expect.poll(
-      async () => await page.evaluate(() => {
-        const events = (window as any).__voiceLatencyEvents as Array<{
-          type?: string;
-          surface?: string;
-          selectedTextLength?: number;
-        }>;
-        return events.some((event) =>
-          event.type === 'overlay-window-voice-started'
-            && event.surface === 'main-composer'
-            && event.selectedTextLength === 0
-        );
-      }),
-      { timeout: 5000 },
-    ).toBe(true);
+    // The expected rejection is also logged to the console.
+    await withSetupPhase(page, async () => {
+      await voice.click();
+      await expect(page.getByText(/Check microphone permissions/i).first()).toBeVisible();
+    });
+    await expect(voice).toBeEnabled();
+    expect(await sent()).toEqual([]);
   } finally {
-    resumeErrorChecking(page);
+    await page.evaluate(() => { Reflect.deleteProperty(navigator.mediaDevices, 'getUserMedia'); });
   }
+});
+
+test('@voice Settings remembers the selected mode when the panel reopens', async ({ page }) => {
+  test.setTimeout(120000);
+  await prepareVoiceComposer(page, 'conversational');
+  const settings = (open: boolean) => page.evaluate(show => {
+    const layout = (window as typeof window & {
+      __layoutContext?: import('../src/contexts/LayoutContext').LayoutActions;
+    }).__layoutContext;
+    if (!layout) throw new Error('Missing desktop layout');
+    if (show) layout.openSettings(undefined, 'textToSpeech');
+    else layout.toggleSettings();
+  }, open);
+  await settings(true);
+  const modes = page.getByRole('group', { name: 'Voice', exact: true });
+  await expect(modes.getByRole('radio')).toHaveCount(3);
+  for (const mode of ['ambient', 'push-to-talk', 'conversational']) {
+    const choice = modes.locator(`input[value="${mode}"]`);
+    await choice.check();
+    await expect.poll(() => page.evaluate(async () =>
+      (await window.electron.stt.getSettings()).settings.voiceMode)).toBe(mode);
+    await settings(false);
+    await expect(modes).toBeHidden();
+    await settings(true);
+    await expect(choice).toBeChecked();
+  }
+  await settings(false);
 });

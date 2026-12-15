@@ -1,7 +1,9 @@
 import { beforeAll, afterEach, expect, test, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
+import { webcrypto } from 'node:crypto';
+import { simpleInterfaceClient } from '../../../src/components/simple/simpleInterfaceClient';
 import { LowerLeftNoticeProvider } from '../../../src/contexts/LowerLeftNoticesContext';
 import { ToastProvider } from '../../../src/contexts/ToastContext';
 import { BrowserPiAppServerSession } from './piSession';
@@ -202,6 +204,47 @@ test('real SimpleShell, AgentThread, ComposerArea and useChat render a Pi browse
   await userEvent.setup().type(editor, 'Hello{Enter}');
   await waitFor(() => expect(screen.getByText('Genuine Pi reply')).toBeInTheDocument());
   expect(session.agent.state.messages.some(message => message.role === 'user')).toBe(true);
+});
+
+test('stock Simple settings inspect the live bound workspace without native projects or a second session', async () => {
+  const model = { id: 'workspace', name: 'Workspace', api: 'browser-local', provider: 'browser',
+    baseUrl: '', input: ['text' as const], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    reasoning: false, contextWindow: 4096, maxTokens: 256 };
+  const session = new BrowserPiAppServerSession({ projectId: 'field_lab', threadId: 'same_thread',
+    model, systemPrompt: '', tools: [], streamFn: () => createAssistantMessageEventStream() });
+  const backend = readyBackend(session);
+  const open = vi.spyOn(backend, 'openSession');
+  const projects = vi.spyOn(simpleInterfaceClient, 'projects');
+  const presentation = vi.spyOn(simpleInterfaceClient, 'presentation');
+  const files = new MemoryProjectFiles();
+  vi.stubGlobal('crypto', webcrypto);
+  try {
+    const revision = await files.write('report.txt', '<b>local only</b>', null);
+    render(<LowerLeftNoticeProvider><ToastProvider>
+      <SimpleBrowserProject backend={backend} projectFiles={projectFilesWorkspaceCapability('field_lab', files)}
+        canvas={<div>Canvas</div>} onOpenSettings={() => {}} onCloseSettings={() => {}} onLeaveFeedback={() => {}} />
+    </ToastProvider></LowerLeftNoticeProvider>);
+    // The settings toggle mounts before the asynchronous profile finishes
+    // activating the conversation. Interact with the ready shell.
+    await screen.findByTestId('main-composer-input');
+    fireEvent.click(screen.getByLabelText('Open Settings'));
+    expect(screen.getByLabelText('Back to conversation')).toHaveAttribute('aria-expanded', 'true');
+    expect(projects).not.toHaveBeenCalled();
+    expect(presentation).not.toHaveBeenCalled();
+    expect(screen.queryByText('Open folder')).toBeNull();
+    expect(screen.queryByText('New interface')).toBeNull();
+    expect(await screen.findByText('field_lab')).toBeInTheDocument();
+    fireEvent.click(await screen.findByText('report.txt'));
+    expect(await screen.findByText('<b>local only</b>')).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Back to conversation'));
+    await files.write('report.txt', 'Updated by the same session', revision);
+    fireEvent.click(screen.getByLabelText('Open Settings'));
+    fireEvent.click(await screen.findByText('report.txt'));
+    expect(await screen.findByText('Updated by the same session')).toBeInTheDocument();
+    expect(open).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 test('re-rendering the real Simple canvas retains the same project/thread host binding', async () => {

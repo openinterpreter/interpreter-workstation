@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
@@ -90,6 +90,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
   const [recentFolders, setRecentFolders] = useState<RecentWorkspaceFolder[]>([]);
   const [workspaceMenuPos, setWorkspaceMenuPos] = useState<{ x: number; y: number } | null>(null);
 
+  const searchButtonRef = useRef<HTMLButtonElement>(null);
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const { isCommandHeld, activatedKey } = useCommandOverlay();
 
@@ -236,13 +237,15 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
   }, [activeTab, closeOpenUtilityViewsIfAny, findOpenBlankAgentTab, openNewTab, setActiveTab, setLeftSidebarTab]);
 
   const handleToggleFilesPanel = useCallback(() => {
-    if (!rightSidebarOpen) {
+    // The sample opens with the Agent visible. Files must switch the panel,
+    // not hide both the file tree and the only way back to the Agent.
+    if (marketingDemoMode || !rightSidebarOpen) {
       dispatchRightPanelTab('files');
       setRightSidebarOpen(true);
     } else {
       toggleRightSidebar();
     }
-  }, [rightSidebarOpen, setRightSidebarOpen, toggleRightSidebar]);
+  }, [marketingDemoMode, rightSidebarOpen, setRightSidebarOpen, toggleRightSidebar]);
 
   const switchWorkspaceTo = useCallback(async (path: string) => {
     const result = await workspaceIpc.set({ workspacePath: path });
@@ -328,7 +331,22 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
         )}
 
         {!isSettingsActive ? (
-          <div style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}>
+          <div className="flex shrink-0 items-center gap-0.5" style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}>
+            <TooltipWrapper tooltip={t('help.history.search.title')} tooltipSide="bottom">
+              <button
+                type="button"
+                ref={searchButtonRef}
+                aria-label={t('help.history.search.title')}
+                aria-expanded={sessionSearchOpen && activeTab !== 'inbox'}
+                onClick={() => {
+                  if (activeTab === 'inbox') setLeftSidebarTab('explorer');
+                  setSessionSearchOpen(activeTab === 'inbox' || !sessionSearchOpen);
+                }}
+                className="oa-hover-chip titlebar-button flex size-7 items-center justify-center rounded-md text-muted-foreground/80 hover:text-foreground aria-expanded:bg-foreground/[0.08]"
+              >
+                <Search className="size-[15px]" />
+              </button>
+            </TooltipWrapper>
             <TooltipButton
               variant="ghost"
               size="icon-element"
@@ -466,23 +484,6 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
                 Workspaces
               </span>
               <div className="flex items-center gap-0.5">
-                <TooltipWrapper
-                  tooltip="Search sessions"
-                  tooltipSide="bottom"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setSessionSearchOpen(prev => !prev)}
-                    aria-label="Search sessions"
-                    className={`flex size-6 items-center justify-center rounded-[6px] transition-colors ${
-                      sessionSearchOpen
-                        ? 'bg-foreground/[0.08] text-foreground'
-                        : 'text-muted-foreground/75 hover:bg-foreground/[0.05] hover:text-foreground'
-                    }`}
-                  >
-                    <Search className="size-3.5" />
-                  </button>
-                </TooltipWrapper>
                 {!readOnlyWorkstation ? (
                   <TooltipWrapper
                     tooltip="Switch or open workspace"
@@ -543,6 +544,11 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
                 variant="sidebar"
                 fillHeight
                 searchOpen={sessionSearchOpen}
+                onDismissSearch={() => {
+                  setSessionSearchOpen(false);
+                  searchButtonRef.current?.focus();
+                }}
+                onSelect={() => setSessionSearchOpen(false)}
                 activeThreadId={activeThreadId}
                 activeAgentId={activeAgentId}
                 onOpenConversation={handleOpenSessionFromSidebar}

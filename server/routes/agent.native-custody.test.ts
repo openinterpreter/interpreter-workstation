@@ -377,6 +377,33 @@ describe('programmatic input to an existing thread', () => {
     expect(response.status).toBe(400);
   });
 
+  test('the wake-event route rejects reserved project inputs before reading the target thread', async () => {
+    process.env.WORKSTATION_WAKE_TOKEN = 'test-private-token';
+    const root = await mkdtemp(path.join(os.tmpdir(), 'project-route-'));
+    const binding = { computer: 'fixture', threadId: id, sourceId: 'bound-command',
+      argvSha256: 'a'.repeat(64), idleMinutes: 30 as const, current: () => null };
+    const wake = new WakeSources(threadNative().native, root, 30_000, { intervalMs: 0, followUpMs: 0 }, binding);
+    const read = spyOn(getCodexService(), 'readThreadShell').mockRejectedValue(new Error('no read'));
+    try {
+      await wake.initialize();
+      useWakeSourcesForTest(wake);
+      for (const [sourceId, eventId] of [[binding.sourceId, 'ordinary'], ['producer', 'projects-unknown-2026121501'],
+        ['producer', 'projects-due-' + 'a'.repeat(64)]]) {
+        const response = await request(app).post(`/api/agent/threads/${id}/wake-events`)
+          .set('Authorization', 'Bearer test-private-token').send({ sourceId, eventId, message: 'untrusted' });
+        expect(response.status).toBe(400);
+        expect(response.text).not.toContain('untrusted');
+      }
+      expect(read).not.toHaveBeenCalled();
+      expect(wake.list(id).events).toEqual([]);
+    } finally {
+      read.mockRestore();
+      useWakeSourcesForTest();
+      await wake.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('the wake-event route refuses input for a cancelled source and retains nothing', async () => {
     process.env.WORKSTATION_WAKE_TOKEN = 'test-private-token';
     await withThreadInput(threadNative().native, async (wake) => {

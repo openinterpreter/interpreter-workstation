@@ -6,6 +6,7 @@ import { clearConfigCache, setInterpreterHomeDir } from '../configStore';
 import { createSimpleProject } from '../simpleProjects';
 import { promoteSimpleProjectApp, readSimpleProjectAppStatus, resetSimpleProjectRuntimeForTest } from './simpleProjectRuntime';
 import { stopSimpleAssetWatchersForTest } from './simpleAssetRevision';
+import { trustedProjectRunner } from './projectRunner';
 
 async function eventually<T>(read: () => Promise<T>, accept: (value: T) => boolean): Promise<T> {
   const deadline = Date.now() + 30_000;
@@ -85,6 +86,22 @@ describe('full-stack Simple project runtime', () => {
       (value) => value?.backend === true,
     );
     expect(health).toEqual({ runtime: 'next', backend: true });
+    const lease = trustedProjectRunner.previewLease(projectPath, Number(new URL(runtimeUrl).port))!;
+    expect(lease.signal.aborted).toBe(false);
+    const headers = { 'x-interpreter-preview-challenge': lease.challenge };
+    const page = await fetch(runtimeUrl, { headers });
+    expect(page.headers.get('x-interpreter-preview-proof') === lease.proof).toBe(true);
+    const html = await page.text();
+    expect(html.includes(lease.proof) || html.includes(lease.challenge)).toBe(false);
+    const chunk = html.match(/src="(\/_next\/static\/[^"]+\.js[^"]*)"/)?.[1];
+    expect(chunk).toBeDefined();
+    const script = await fetch(new URL(chunk!, runtimeUrl), { headers });
+    expect(script.ok).toBe(true);
+    expect(script.headers.get('x-interpreter-preview-proof') === lease.proof).toBe(true);
+    await script.body?.cancel();
+    const local = await fetch(runtimeUrl);
+    expect(local.headers.has('x-interpreter-preview-proof')).toBe(false);
+    await local.body?.cancel();
 
     writeFileSync(
       join(projectPath, 'src', 'App.jsx'),
@@ -105,5 +122,8 @@ describe('full-stack Simple project runtime', () => {
       (value) => (value.assetRevision ?? 0) > beforeAssetChange,
     );
     expect(changed.runtimeUrl).toBe(runtimeUrl);
+    const stopping = trustedProjectRunner.stop(projectPath);
+    expect(lease.signal.aborted).toBe(true);
+    await stopping;
   }, 150_000); // Cold Next compilation has a bounded 120-second startup budget.
 });

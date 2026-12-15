@@ -1,5 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { Sidebar } from './Sidebar';
+import { EXPLORER_BUTTON_ID } from '../../shared/element-ids';
 import type { LayoutState } from '../../shared/types/layout';
 
 import { ConversationHistoryPanel, type ConversationPreview } from './ConversationHistoryPanel';
@@ -41,7 +43,10 @@ const translationMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../hooks/useLayout', () => ({
-  useLayout: () => layoutState.current,
+  useLayout: () => ({
+    ...layoutState.current,
+    state: { ...layoutState.current.state, leftSidebar: { activeTab: 'explorer' }, rightSidebar: { isOpen: false } },
+  }),
 }));
 
 vi.mock('../hooks/useAgentActivityMap', () => ({
@@ -52,7 +57,14 @@ vi.mock('../hooks/usePendingApprovalsByAgent', () => ({
   usePendingApprovalsByAgent: () => new Map(),
 }));
 
+vi.mock('../api', () => ({ getWorkspace: async () => ({ workspace: null }) }));
+vi.mock('../contexts/CommandOverlayContext', () => ({ useCommandOverlay: () => ({}) }));
+vi.mock('./RightPanel', () => ({ dispatchRightPanelTab: vi.fn() }));
+vi.mock('./InboxSidebar', () => ({ InboxSidebar: () => null }));
+vi.mock('./ContextMenu', () => ({ ContextMenu: () => null }));
 vi.mock('@/ipc', () => ({
+  getRuntimeSystemInfo: () => ({ platform: 'darwin' }),
+  workspace: { onChanged: () => () => {} },
   agentThreads: {
     archiveThread: vi.fn(async () => ({ success: true })),
     deleteAll: vi.fn(async () => ({ success: true })),
@@ -101,6 +113,38 @@ describe('ConversationHistoryPanel refresh behavior', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  test('sidebar search sits left of the toggle and opens a matching scoped thread', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(createThreadListResponse('Alpha')));
+    const open = vi.fn();
+    window.addEventListener('conversation-history:open', open);
+    try {
+      render(<Sidebar onFileOpen={vi.fn()} />);
+      const button = screen.getByRole('button', { name: 'Search conversations' });
+      const toggle = screen.getByTestId(EXPLORER_BUTTON_ID);
+      expect(button.parentElement).toBe(toggle.parentElement);
+      expect(button.nextElementSibling).toBe(toggle);
+      fireEvent.click(button);
+      const field = screen.getByRole('textbox', { name: 'Search conversations' });
+      expect(field).toHaveFocus();
+      fireEvent.change(field, { target: { value: 'unmatched' } });
+      await screen.findByText('explorer.search.noMatchesFound');
+      fireEvent.keyDown(field, { key: 'Escape' });
+      expect(button).toHaveFocus();
+      expect(field).not.toBeInTheDocument();
+      fireEvent.click(button);
+      const reopened = screen.getByRole('textbox', { name: 'Search conversations' });
+      expect(reopened).toHaveValue('');
+      fireEvent.change(reopened, { target: { value: 'ALPH' } });
+      await screen.findByTestId('conversation-thread-1');
+      fireEvent.keyDown(reopened, { key: 'ArrowDown' });
+      fireEvent.keyDown(reopened, { key: 'Enter' });
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ detail: expect.objectContaining({ threadId: 'thread-1' }) }));
+      expect(reopened).not.toBeInTheDocument();
+    } finally {
+      window.removeEventListener('conversation-history:open', open);
+    }
   });
 
   test('keeps_existing_conversations_visible_while_history_refreshes', async () => {
@@ -312,7 +356,7 @@ describe('ConversationHistoryPanel refresh behavior', () => {
       sidebarPane: null,
     };
 
-    render(
+    const view = render(
       <ConversationHistoryPanel
         variant="sidebar"
         activeThreadId="thread-oldest"
@@ -336,5 +380,16 @@ describe('ConversationHistoryPanel refresh behavior', () => {
     const backgroundOpenItem = screen.getByTestId('conversation-thread-tie-b');
     expect(activeItem.className).toContain('bg-[var(--oa-bg-active)]');
     expect(backgroundOpenItem.className).not.toContain('bg-[var(--oa-bg-active)]');
+
+    // Both matches are in the original scope. Choose the second, already
+    // open thread; it should activate the existing tab, not dispatch an open.
+    view.rerender(<ConversationHistoryPanel variant="sidebar" searchOpen />);
+    const search = screen.getByRole('textbox', { name: 'Search conversations' });
+    fireEvent.change(search, { target: { value: 'tie' } });
+    await waitFor(() => expect(screen.queryByTestId('conversation-thread-newest')).toBeNull());
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(layoutState.current.setActiveTab).toHaveBeenCalledWith('tab-tie-b');
   });
 });

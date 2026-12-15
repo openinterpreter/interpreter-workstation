@@ -111,7 +111,7 @@ function ExplorerContent({
     && !!window.electron?.files?.writeBinary;
   const runtimePlatform = getShortcutPlatform();
   const publicWorkstationPublication = isPublicWorkstationPublication();
-  const readOnlyWorkstation = isWorkstationReadOnly();
+  const readOnlyWorkstation = isWorkstationReadOnly() || isMarketingDemoMode();
   const canUseNativeFileManager = canUseHostNativeFileManager();
   const openFolderShortcutLabel = formatPrimaryShortcut('O');
   const hasFixedRoot = !!rootPathOverride;

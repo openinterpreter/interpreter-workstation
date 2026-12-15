@@ -139,6 +139,7 @@ async function checkLive(binary: string, version: string, root: string, env: Nod
   const { ScriptedLocalProvider } = await import("../src/lib/codex/test-fixtures/scripted-local-provider");
   const { NotificationRecorder } = await import("../src/lib/codex/test-fixtures/notification-recorder");
   const { verifyGoalDocument } = await import("../src/lib/codex/goal-document");
+  const { checkGoalRevisionPause } = await import("../src/lib/codex/test-fixtures/oix-goal-revision-contract");
   const workspace = join(root, "workspace");
   await mkdir(workspace);
   const codeHome = join(root, "oix");
@@ -248,17 +249,7 @@ async function checkLive(binary: string, version: string, root: string, env: Nod
     };
     const updated = document + "Updated.";
     await client.threadGoalDocumentSet({ threadId, document: updated, ...expected });
-    const updatedGoal = await client.threadGoalGet({ threadId });
-    assert(updatedGoal.revision);
-    assert(updatedGoal.revision.missionRevision > revision.missionRevision);
-    await expectRpcRefusal(client.threadGoalRevisionSet({ threadId, status: "paused", ...expected }));
-    const paused = await client.threadGoalRevisionSet({ threadId, status: "paused",
-      expectedGoalId: updatedGoal.revision.goalId,
-      expectedStatus: "active",
-      expectedMissionRevision: updatedGoal.revision.missionRevision,
-      expectedLifecycleRevision: updatedGoal.revision.lifecycleRevision,
-    });
-    assert.equal(paused.goal.status, "paused");
+    const paused = await checkGoalRevisionPause(client, threadId, revision);
     assert(goalUpdateIds.has(revision.goalId), "Goal update did not carry the immutable Goal ID");
     const reread = await client.threadGoalDocumentGet({ threadId });
     verifyGoalDocument(threadId, reread.document, reread.content);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer as createHttpsServer, request as httpsRequest } from 'node:https';
 import type { TLSSocket } from 'node:tls';
 import express from 'express';
@@ -15,6 +15,7 @@ import { OidcIntegration, providerMetadataUri, type OidcConfiguration } from './
 import { createOidcHttpRouter } from './oidcHttp';
 import { createEnterpriseRuntimeGate } from './runtimeGate';
 import { mountOrganization } from './organizationApp';
+import { PostgresEnterpriseLoginIngress } from './loginIngress';
 import ipcRouter from '../routes/ipc';
 
 // Intentionally skipped by ordinary unit tests: the isolated OS-package fixture
@@ -439,6 +440,9 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
       // An explicit opt-in HTTP seam uses two TLS pools and a synthetic DNS
       // resolver. This never enables SSO or queries a customer domain.
       const fresh = await a.createSession('https://issuer.invalid/a', 'rls-a', 'alice', Date.now() + 60_000);
+      // The second phase must exercise a live foreign admin, not a denial
+      // caused by the first phase's 60s credential expiring in this 90s test.
+      const freshB = await b.createSession('https://issuer.invalid/b', 'rls-b', 'bob', Date.now() + 60_000);
       let answer: string[][] = [];
       let dnsQueries = 0;
       const verifyingHost = new ServerDirectory(new TenantPostgresDirectoryStore(otherA, 'rls-a', 'rls'),
@@ -483,7 +487,7 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
       });
       expect(await aOther.verifySession(stale.token)).toBeNull();
       expect((await domainStatus(stale.token)).status).toBe(403);
-      expect((await b.verifySession(sessionB.token))?.organizationId).toBe('rls-b');
+      expect((await b.verifySession(freshB.token))?.organizationId).toBe('rls-b');
       expect(await a.domainVerified('rls-a', 'https://issuer.invalid/a', 'fixture.test')).toBe(true);
       expect(await a.domainVerified('rls-a', 'https://issuer.invalid/b', 'fixture.test')).toBe(false);
       expect(await b.domainVerified('rls-b', 'https://issuer.invalid/b', 'fixture.test')).toBe(false);
@@ -600,10 +604,10 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
       expect((await startDomainLogin()).status).toBe(503);
       // After operator release, another tenant takes the name only by
       // verifying it; the former holder can challenge but not re-verify.
-      const transfer = await b.beginDomainProof(sessionB.identity, 'fixture.test');
+      const transfer = await b.beginDomainProof(freshB.identity, 'fixture.test');
       expect((await poolB.query(`SELECT domain FROM public.interpreter_enterprise_rls_domain_claim
         WHERE domain = 'fixture.test'`)).rowCount).toBe(0);
-      await rlsVerifier(poolB, 'rls-b', transfer.value).confirmDomainProof(sessionB.identity, 'fixture.test');
+      await rlsVerifier(poolB, 'rls-b', transfer.value).confirmDomainProof(freshB.identity, 'fixture.test');
       const reclaim = await a.beginDomainProof(fresh.identity, 'fixture.test');
       await expect(rlsVerifier(otherA, 'rls-a', reclaim.value).confirmDomainProof(fresh.identity, 'fixture.test'))
         .rejects.toThrow('Access denied');
@@ -680,7 +684,8 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           .set('X-Interpreter-CSRF', '1').set('If-Match', `"${suspended!.deactivationId}"`)
           .set('Cookie', `interpreter-enterprise-session=${token}`).send({});
         expect((await restore(worker.token)).status).toBe(403);
-        expect((await restore(sessionB.token)).status).toBe(403);
+        expect(await b.verifySession(freshB.token)).toEqual(freshB.identity);
+        expect((await restore(freshB.token)).status).toBe(403);
         expect((await restore(fresh.token, 'rls-b')).status).toBe(403);
         expect((await a.getMember('rls-a', 'admin-d'))?.active).toBe(false);
         const race = await Promise.all([restore(fresh.token), restore(fresh.token)]);
@@ -691,7 +696,7 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           .rejects.toThrow('login epoch mismatch');
         const member = await a.createSession('https://issuer.invalid/a', 'rls-a', 'admin-d', Date.now() + 60_000, 1);
         expect(await aOther.readAdmin(member.identity, 'overview')).toBeNull();
-        expect(await b.verifySession(sessionB.token)).not.toBeNull();
+        expect(await b.verifySession(freshB.token)).toEqual(freshB.identity);
       } finally { restoreHttp.close(); }
       // The fixture operator can simulate loss of one audit record. The app
       // role cannot delete it, and the next locked authorization must deny.
@@ -712,7 +717,7 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           .set('Host', '127.0.0.1:39394').set('Cookie', `interpreter-enterprise-session=${fresh.token}`)).status).toBe(503);
       } finally { damagedHttp.close(); }
       await expect(aOther.revokeSession(fresh.identity)).rejects.toThrow('audit ledger is out of sync');
-      expect((await b.verifySession(sessionB.token))?.organizationId).toBe('rls-b');
+      expect((await b.verifySession(freshB.token))?.organizationId).toBe('rls-b');
       const beforeRewrite = (await poolB.query('SELECT id FROM public.interpreter_enterprise_rls_audit')).rowCount;
       // A privileged fixture operator rewrites an event but leaves the row
       // count unchanged. The app role cannot do this; both reads and the HTTP
@@ -725,7 +730,7 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
       expect(rewrite.status).toBe(0);
       expect((await poolB.query('SELECT count(*)::int AS count FROM public.interpreter_enterprise_rls_audit WHERE organization_id = $1', ['rls-b']))
         .rows[0]?.count).toBe(beforeRewrite);
-      await expect(b.verifySession(sessionB.token)).rejects.toThrow('audit ledger is out of sync');
+      await expect(b.verifySession(freshB.token)).rejects.toThrow('audit ledger is out of sync');
       const rewrittenApp = express();
       expect(mountEnterpriseAdminRoutes(rewrittenApp, { enabled: true, applicationOrigin: origin,
         allowInsecureLoopbackForTests: true, organizationId: 'rls-b', issuer: 'https://issuer.invalid/b',
@@ -733,7 +738,7 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
       const rewrittenHttp = rewrittenApp.listen(0, '127.0.0.1');
       try {
         expect((await request(rewrittenHttp).get('/api/enterprise/organizations/rls-b/activity/export')
-          .set('Host', '127.0.0.1:39394').set('Cookie', `interpreter-enterprise-session=${sessionB.token}`)).status).toBe(503);
+          .set('Host', '127.0.0.1:39394').set('Cookie', `interpreter-enterprise-session=${freshB.token}`)).status).toBe(503);
       } finally { rewrittenHttp.close(); }
     } finally { await poolA.end(); await otherA.end(); await poolB.end(); }
   }, 90_000);
@@ -877,15 +882,19 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           req.end(init?.body instanceof URLSearchParams ? init.body.toString() : undefined);
         });
       };
-      const directory = new ServerDirectory(new TenantPostgresDirectoryStore(first, 'network-org', 'rls'));
-      const verifier = new ServerDirectory(new TenantPostgresDirectoryStore(second, 'network-org', 'rls'));
+      const directory = new ServerDirectory(new TenantPostgresDirectoryStore(first, 'network-org', 'rls-v2'));
+      const verifier = new ServerDirectory(new TenantPostgresDirectoryStore(second, 'network-org', 'rls-v2'));
+      const ingressKey = randomBytes(32);
+      const ingress = await PostgresEnterpriseLoginIngress.connect(second, 'network-org', ingressKey);
+      await expect(PostgresEnterpriseLoginIngress.connect(first, 'foreign-org', ingressKey))
+        .rejects.toThrow('RLS and TLS boundary');
       await directory.bootstrap('network-org', 'Network organization', issuer,
         { organizationId: 'network-org', subject: 'alice', displayName: 'Alice', role: 'admin', active: true });
       const setup = await directory.createSession(issuer, 'network-org', 'alice', Date.now() + 60_000);
       await directory.setMember(setup.identity, { organizationId: 'network-org', subject: opaqueSubject,
         displayName: 'Synthetic OIDC admin', role: 'admin', active: true });
       const domainChallenge = await directory.beginDomainProof(setup.identity, 'network.test');
-      await new ServerDirectory(new TenantPostgresDirectoryStore(second, 'network-org', 'rls'),
+      await new ServerDirectory(new TenantPostgresDirectoryStore(second, 'network-org', 'rls-v2'),
         async () => [[domainChallenge.value]]).confirmDomainProof(setup.identity, 'network.test');
       const app = express();
       const callbackServer = createHttpsServer(tls, app);
@@ -899,9 +908,7 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
           authorizationEndpoint: `${issuer}/authorize`, tokenEndpoint: `${issuer}/token`, jwksUri: `${issuer}/keys`,
           redirectUri: `${origin}/enterprise/callback`, accountDomain: 'network.test' };
         expectedRedirectUri = config.redirectUri;
-        // Test-only admitted transport; this fixture does not prove a deployed shared rate limiter.
-        mountOrganization(app, { config, directory: verifier, request: pinnedFetch, assets: 'dist-organization',
-          ingress: { admit: async () => true } });
+        mountOrganization(app, { config, directory: verifier, request: pinnedFetch, assets: 'dist-organization', ingress });
         const call = (path: string, cookie?: string) => new Promise<{ status: number; cookies: string[]; location?: string }>((resolve, reject) => {
           const req = httpsRequest({ hostname: '127.0.0.1', port: callbackAddress.port, path,
             headers: cookie ? { Cookie: cookie } : {}, ca, rejectUnauthorized: true }, (res) => {
@@ -941,6 +948,9 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
         expect((await call('/api/enterprise/organizations/network-org/overview', session)).status).toBe(200);
         expect((await call('/api/enterprise/organizations/foreign-org/overview', session)).status).toBe(403);
         expect(finished.location).toBe('/organization');
+        const admitted = await first.query(`SELECT DISTINCT operation FROM public.interpreter_enterprise_rls_login_ingress
+          WHERE organization_id = 'network-org' ORDER BY operation`);
+        expect(admitted.rows).toEqual([{ operation: 'callback' }, { operation: 'login' }]);
         const inspect = (credential: string, body?: object, source = origin, path = '/api/enterprise/session') =>
           new Promise<{ status?: number; text: string }>((resolve, reject) => {
             const req = httpsRequest({ hostname: '127.0.0.1', port: callbackAddress.port,
@@ -977,16 +987,39 @@ describe.skipIf(!live)('actual TLS PostgreSQL: tenant isolation, revocation and 
         expect(summary.text).not.toContain('alice');
         expect((await inspect(memberCookie, { ...member, subject: 'intruder' }, origin, enroll)).status).toBe(403);
         expect((await call('/api/enterprise/organizations/network-org/overview', memberCookie)).status).toBe(403);
+        const audit = '/api/enterprise/organizations/network-org/activity/page?limit=1&purpose=export';
+        expect((await call(audit, memberCookie)).status).toBe(403);
+        expect((await call(audit.replace('network-org', 'foreign-org'), session)).status).toBe(403);
+        const page = await inspect(session, undefined, origin, audit);
+        expect(page.status).toBe(200);
+        const { organizationId, events, upperId, nextId } = JSON.parse(page.text);
+        expect(organizationId).toBe('network-org');
+        expect(events).toHaveLength(1);
+        expect(events[0].event.organizationId).toBe(organizationId);
+        expect(nextId).toBe(events[0].id);
+        expect(upperId).toBeGreaterThan(nextId);
+        const continuation = audit + `&after=${nextId}&upper=${upperId}`;
+        const nextPage = await inspect(session, undefined, origin, continuation);
+        expect(nextPage.status).toBe(200);
+        const continued = JSON.parse(nextPage.text);
+        expect(continued.organizationId).toBe(organizationId);
+        expect(continued.upperId).toBe(upperId);
+        expect(continued.events).toHaveLength(1);
+        expect(continued.events[0].event.organizationId).toBe(organizationId);
+        expect(continued.events[0].id).toBeGreaterThan(nextId);
+        expect(continued.events[0].id).toBeLessThanOrEqual(upperId);
         await directory.setRuntimeGrant(setup.identity, 'design', 'newbie', 'simple.execute', false);
         expect(JSON.parse((await inspect(memberCookie)).text).access.workspaces).toEqual([]);
         await directory.revokeSession(joined.identity);
         expect(JSON.parse((await inspect(memberCookie)).text).access).toBeNull();
         await directory.deactivateMember(setup.identity, opaqueSubject);
         expect(JSON.parse((await inspect(session)).text).access).toBeNull();
+        expect((await inspect(session, undefined, origin, continuation)).status).toBe(403);
         expect((await call('/api/enterprise/organizations/network-org/overview', session)).status).toBe(403);
         const persisted = await second.query(`SELECT content FROM public.interpreter_enterprise_rls_directory
           WHERE organization_id = 'network-org'`);
         expect(persisted.rows[0]?.content).not.toContain(session.split('=')[1]!);
+        expect(JSON.parse(persisted.rows[0].content)).toMatchObject({ version: 2, audit: [] });
       } finally { await new Promise<void>((resolve) => callbackServer.close(() => resolve())); }
     } finally {
       await new Promise<void>((resolve) => idpServer.close(() => resolve()));

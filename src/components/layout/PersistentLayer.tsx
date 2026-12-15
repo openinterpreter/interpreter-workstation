@@ -451,6 +451,10 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
   }, [agentId, getComposerFlipElement]);
 
   const handleGoalCommand = useCallback(async (commandText: string): Promise<boolean> => {
+    if (marketingDemoMode) {
+      showToast('Goals are unavailable in this sample.', 'error', 5000);
+      return true;
+    }
     if (!threadId) {
       showToast('Start the thread before setting a goal.', 'error', 5000);
       return true;
@@ -478,7 +482,7 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
       );
       return false;
     }
-  }, [showToast, threadId]);
+  }, [marketingDemoMode, showToast, threadId]);
 
   const handleSend = useCallback((
     text: string,
@@ -666,10 +670,11 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
     ? planChecklist
     : null;
   const conversationBottomGap = isSidebar ? 28 : 48;
+  const liveThreadId = marketingDemoMode ? null : threadId;
   const accessoryStack = (
     <ThreadAccessoryStack>
-      {threadId ? <ThreadGoalBar threadId={threadId} readOnly={readOnlyWorkstation} /> : null}
-      {threadId ? <ThreadWakeSources threadId={threadId} readOnly={readOnlyWorkstation} /> : null}
+      {liveThreadId ? <ThreadGoalBar threadId={liveThreadId} readOnly={readOnlyWorkstation} /> : null}
+      {liveThreadId ? <ThreadWakeSources threadId={liveThreadId} readOnly={readOnlyWorkstation} /> : null}
       {!showEditorEmptyState && visiblePlan && planKey ? (
         <PlanChecklistCard
           plan={visiblePlan}
@@ -679,7 +684,7 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
       ) : null}
     </ThreadAccessoryStack>
   );
-  const hasAccessoryStack = Boolean(threadId || (visiblePlan && planKey));
+  const hasAccessoryStack = Boolean(liveThreadId || (visiblePlan && planKey));
 
   useLayoutEffect(() => {
     if (!readOnlyWorkstation || showEditorEmptyState || !accessoryStackRef.current) {

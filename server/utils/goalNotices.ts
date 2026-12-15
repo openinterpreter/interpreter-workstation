@@ -3,6 +3,7 @@ import { GoalRevisionUnavailableError, verifyThreadGoalRevision, type ThreadGoal
 import type { CodexClient } from '../../src/lib/codex/service';
 import type { AppServerNotification } from '../../src/lib/codex/protocol';
 import { CAPACITY_RETRY_PENDING, GOAL_NOTICE_STATUSES, type GoalAssigner, type GoalNotice, type GoalNoticeReason,
+  supersedesGoalRefusal, type GoalRecordOptions, type GoalRefusal, type OutcomeReturns,
   type GoalNoticeStatus, type GoalUnroutedReason } from './outcomeReturns';
 import type { SubmissionSender } from './nativeSubmissionJournal';
 
@@ -33,7 +34,7 @@ export const GOAL_NOTICE_RECONCILE_LIMIT = 50;
 const RECONCILE_CONCURRENCY = 5;
 const TRACKED_THREAD_LIMIT = 1_000;
 const FAILED_TURNS_KEPT = 4;
-const CAPACITY_NOTICE_READ_BACKOFF_MS = 5 * 60_000;
+const NOTICE_READ_BACKOFF_MS = 5 * 60_000;
 const STOPPED: ReadonlySet<GoalNoticeStatus> = new Set(['paused', 'blocked', 'usageLimited', 'budgetLimited']);
 
 /** The native Goal fields a notice uses. */
@@ -47,6 +48,9 @@ export type GoalNoticesDeps = {
    * null for a thread with no recorded attributed input. */
   bindAssigner(threadId: string, goalCreatedAt: number, turnId: string | null,
     goalId?: string): Promise<GoalAssigner | null>;
+  /** A refused notice may only use its existing binding, never establish a new one. */
+  existingAssigner(threadId: string, goalCreatedAt: number, goalId: string): GoalAssigner | null;
+  recovery: Pick<OutcomeReturns, 'onGoalRoom' | 'refusedGoals' | 'forgetRefusal' | 'supersedeRefusal'>;
   /** The last notice recorded for the thread, or null; `unrouted` when it was
    * recorded without a recipient. */
   lastNotice(threadId: string): Promise<(GoalNotice & { unrouted?: boolean }) | null>;
@@ -54,9 +58,9 @@ export type GoalNoticesDeps = {
    * `perRecipient` gives each of several recipients of one change its own entry.
    * False when the store is full of undelivered entries and refused it. */
   record(threadId: string, route: { sender: SubmissionSender } | { unrouted: GoalUnroutedReason },
-    notice: GoalNotice, options?: { perRecipient?: boolean }): Promise<boolean | void>;
-  /** The thread's current native Goal identity and revisions; may throw. */
-  readRevision(threadId: string): Promise<{ createdAt: number; revision: ThreadGoalRevision } | null>;
+    notice: GoalNotice, options?: GoalRecordOptions): Promise<boolean | void>;
+  /** Null only for verified absence. Unavailable or invalid reads throw. */
+  readRevision(threadId: string): Promise<{ createdAt: number; updatedAt: number; revision: ThreadGoalRevision } | null>;
   /** The automatic capacity resume's view of the thread. */
   autoResumeState(threadId: string): GoalAutoResumeState | null;
   /** Recheck an exhausted episode's exact native Goal/failed-turn identity
@@ -153,6 +157,7 @@ type Pending = {
 };
 type ThreadState = { lastSeen?: GoalNoticeStatus; failedTurns: string[]; pending?: Pending; generation: number;
   sawGoalNotification?: boolean;
+  observedKey?: string;
   startupGoalReadTimer?: { handle?: unknown };
   /** Creation time of the Goal whose assigner record is known to exist. */
   boundGoal?: string };
@@ -162,9 +167,19 @@ export class GoalNotices {
   private chain = Promise.resolve();
   private stopped = false;
   private readonly settleMs: number;
+  private readonly unsubscribeRoom: () => void;
+  private roomQueued = false;
 
   constructor(private readonly deps: GoalNoticesDeps) {
     this.settleMs = deps.settleMs ?? GOAL_NOTICE_SETTLE_MS;
+    this.unsubscribeRoom = deps.recovery.onGoalRoom(() => {
+      if (this.stopped || this.roomQueued) return;
+      this.roomQueued = true;
+      void this.serialize(async () => {
+        this.roomQueued = false;
+        if (!this.stopped) await this.recover();
+      }).catch(() => this.deps.log('[goal-notices] refusal recovery unavailable'));
+    });
   }
 
   handleNotification(notification: AppServerNotification): void {
@@ -189,6 +204,8 @@ export class GoalNotices {
       state.sawGoalNotification = true;
       this.cancel(state);
       state.lastSeen = undefined;
+      state.observedKey = undefined;
+      this.supersede(threadId);
       return;
     }
 
@@ -207,6 +224,8 @@ export class GoalNotices {
     state.sawGoalNotification = true;
     this.clearStartupGoalReadTimer(state);
     const goalKey = JSON.stringify([goal.createdAt, goal.goalId ?? null]);
+    if (state.observedKey !== goalKey || state.lastSeen !== goal.status) this.supersede(threadId, goal);
+    state.observedKey = goalKey;
     if (state.boundGoal !== goalKey) this.bind(threadId, state, goal, turnId);
     const previous = state.lastSeen;
     state.lastSeen = goal.status;
@@ -232,8 +251,12 @@ export class GoalNotices {
   /** Once at startup: report a Goal that stopped, completed or resumed while
    * this server was not running and was never reported. */
   async reconcile(): Promise<void> {
+    // Never recreate a refused change from a recent sender or an approximate
+    // timestamp. These threads already have exact durable custody.
+    const held = new Set<string>();
+    await this.serialize(() => this.recover(held));
     const threads = [...new Set([...(this.deps.capacityThreads?.() ?? []),
-      ...await this.deps.recentSenderThreads(GOAL_NOTICE_RECONCILE_LIMIT)])].slice(0, 500);
+      ...await this.deps.recentSenderThreads(GOAL_NOTICE_RECONCILE_LIMIT)])].filter(id => !held.has(id)).slice(0, 500);
     let next = 0;
     const worker = async () => {
       while (!this.stopped && next < threads.length) {
@@ -264,7 +287,7 @@ export class GoalNotices {
           state.startupGoalReadTimer = undefined;
           void this.reconcileThread(threadId, state, exact)
             .catch(error => this.deps.log(`[goal-notices] failed threadId=${threadId} error=${String(error)}`));
-        }, Math.max(this.settleMs, CAPACITY_NOTICE_READ_BACKOFF_MS));
+        }, Math.max(this.settleMs, NOTICE_READ_BACKOFF_MS));
         return;
       }
       // The read's own error text may carry runtime detail; only the id is logged.
@@ -316,6 +339,7 @@ export class GoalNotices {
 
   stop(): void {
     this.stopped = true;
+    this.unsubscribeRoom();
     for (const state of this.threads.values()) this.cancel(state);
     this.threads.clear();
   }
@@ -377,7 +401,7 @@ export class GoalNotices {
   private armCapacityRetry(threadId: string, state: ThreadState, pending: Pending, retry: CapacityNoticeRetry): void {
     if (!this.matchesCapacityEpisode(threadId, retry.expected, retry.reason)) return;
     state.pending = { ...pending, capacityRetry: retry };
-    this.arm(threadId, state, Math.max(this.settleMs, CAPACITY_NOTICE_READ_BACKOFF_MS));
+    this.arm(threadId, state, Math.max(this.settleMs, NOTICE_READ_BACKOFF_MS));
   }
 
   private async settle(threadId: string, state: ThreadState, generation: number): Promise<void> {
@@ -453,6 +477,96 @@ export class GoalNotices {
     });
   }
 
+  private supersede(threadId: string, goal?: ObservedGoal): void {
+    void this.deps.recovery.supersedeRefusal(threadId, goal)
+      .catch(() => this.deps.log(`[goal-notices] refusal cancellation unavailable threadId=${threadId}`));
+  }
+
+  /** Only startup and a durable room increase enter here. Spend at most the
+   * available slots; a competing claimant leaves the refusal on disk. */
+  private async recover(held?: Set<string>): Promise<void> {
+    const snapshot = await this.deps.recovery.refusedGoals();
+    let room = snapshot.room;
+    for (const row of snapshot.rows) {
+      held?.add(row.threadId);
+      if (room <= 0 || this.stopped) continue;
+      try {
+        if (await this.recoverOne(row)) room--;
+      } catch {
+        // Unavailable read or ambiguous write: no speculation and no resend.
+        this.deps.log(`[goal-notices] recovery unavailable threadId=${row.threadId}`);
+      }
+    }
+  }
+
+  private async recoverOne({ threadId, token, notice, sender, perRecipient }: GoalRefusal): Promise<boolean> {
+    const state = this.state(threadId);
+    const generation = state.generation;
+    const current = () => !this.stopped && this.threads.get(threadId) === state && state.generation === generation;
+    const stale = async () => {
+      await this.deps.recovery.forgetRefusal(token);
+      return false;
+    };
+    // An ID-less refresh at the same creation time proves neither replacement
+    // nor identity. Keep custody until an exact native observation resolves it.
+    if (state.sawGoalNotification && (state.lastSeen !== notice.status ||
+        (state.observedKey !== JSON.stringify([notice.createdAt, notice.goalId]) &&
+         state.observedKey !== JSON.stringify([notice.createdAt, null])))) return stale();
+    const last = await this.deps.lastNotice(threadId);
+    if (!current()) return false;
+    const read = await this.deps.readRevision(threadId);
+    if (!current()) return false;
+    // A clear while offline has no live notification to retire this token.
+    if (read === null) return stale();
+    const { revision } = read;
+    // The startup scan excludes held threads even if no slots are available
+    // yet. Reconcile a later change here, from the same exact read, before
+    // giving up the token. A lost slot race thus preserves the wake source.
+    const { goalId, status, missionRevision, lifecycleRevision } = revision;
+    const observed: GoalRefusal['notice'] = { goalId, status, missionRevision, lifecycleRevision,
+      createdAt: read.createdAt, updatedAt: read.updatedAt, reason: 'unknown' };
+    const successor = supersedesGoalRefusal(notice, observed);
+    if (successor) {
+      const episode = revision.status === 'blocked' ? this.deps.autoResumeState(threadId) : null;
+      if (episode && episode.state !== 'exhausted') return false;
+      if (episode) observed.reason = capacityOutcomeReason(episode);
+      if (revision.goalId !== notice.goalId) {
+        // A different Goal needs independent custody; never inherit a sender.
+        const other = this.deps.existingAssigner(threadId, read.createdAt, revision.goalId);
+        if (!other || !('sender' in other)) return stale();
+        sender = other.sender;
+      }
+      notice = observed;
+      perRecipient = false;
+    } else if (read.createdAt !== notice.createdAt || revision.status !== notice.status ||
+        revision.goalId !== notice.goalId || revision.missionRevision !== notice.missionRevision ||
+        revision.lifecycleRevision !== notice.lifecycleRevision) return stale();
+    if (perRecipient ? !last?.unrouted || last.status !== 'blocked' || last.goalId !== notice.goalId ||
+        last.createdAt !== notice.createdAt : !this.due(notice, last, notice)) return stale();
+    const bound = this.deps.existingAssigner(threadId, notice.createdAt, notice.goalId);
+    if (!bound || !('sender' in bound) || bound.threadId !== threadId || bound.goalId !== notice.goalId ||
+        bound.goalCreatedAt !== notice.createdAt || bound.sender.thread !== sender.thread ||
+        bound.sender.computer !== sender.computer) return stale();
+    const capacity = notice.reason === 'model_capacity_exhausted' || notice.reason === 'resume_result_unconfirmed' ||
+      notice.reason === 'capacity_resume_not_submitted';
+    const valid = () => current() && (notice.status !== 'blocked' || (capacity
+      ? this.matchesCapacityEpisode(threadId, revision, notice.reason) : !this.deps.autoResumeState(threadId)));
+    if (!valid()) return false;
+    const result = await this.deps.record(threadId, { sender }, notice, { perRecipient,
+      recovery: { token, current: valid, successor } });
+    return result !== false;
+  }
+
+  private due(goal: ObservedGoal & { reason: GoalNoticeReason }, last: GoalNotice | null,
+    expected?: ThreadGoalRevision): boolean {
+    if (goal.reason !== 'capacity_resume_not_submitted' && goal.reason !== 'resume_result_unconfirmed') {
+      return goalNoticeDue(goal, last);
+    }
+    return !last || last.inputId !== undefined || last.reason !== goal.reason ||
+      last.goalId !== expected?.goalId || last.status !== expected?.status ||
+      last.missionRevision !== expected?.missionRevision || last.lifecycleRevision !== expected?.lifecycleRevision;
+  }
+
   private async decide(threadId: string, goal: ObservedGoal, cause: { reason: GoalNoticeReason;
     from?: GoalNoticeStatus }, turnId: string | null, current: () => boolean = () => true,
     expected?: ThreadGoalRevision, startup = false, onRevisionUnavailable?: () => void): Promise<void> {
@@ -489,13 +603,7 @@ export class GoalNotices {
       'sender' in assigner;
     // Capacity dispatch outcomes are different observations from an ordinary
     // blocked notice, even when both describe the same Goal and timestamp.
-    const exactDispatchOutcome = cause.reason === 'capacity_resume_not_submitted' ||
-      cause.reason === 'resume_result_unconfirmed';
-    const due = renotice || (exactDispatchOutcome
-      ? !last || last.inputId !== undefined || last.reason !== cause.reason ||
-        last.goalId !== expected?.goalId || last.status !== expected?.status ||
-        last.missionRevision !== expected?.missionRevision || last.lifecycleRevision !== expected?.lifecycleRevision
-      : goalNoticeDue({ ...goal, reason: cause.reason }, last));
+    const due = renotice || this.due({ ...goal, reason: cause.reason }, last, expected);
     if (!due || this.stopped || !current()) return;
     let identity: Pick<GoalNotice, 'goalId' | 'missionRevision' | 'lifecycleRevision'>;
     try { identity = await this.identity(threadId, goal); }
@@ -525,7 +633,9 @@ export class GoalNotices {
         'delivery=none listed=outcome-returns');
       return;
     }
-    if (await this.deps.record(threadId, assigner, notice, renotice ? { perRecipient: true } : undefined) === false) {
+    const retainOnFull = goal.status === 'complete' ||
+      (goal.status === 'blocked' && cause.reason !== CAPACITY_RETRY_PENDING);
+    if (await this.deps.record(threadId, assigner, notice, { perRecipient: renotice, retainOnFull }) === false) {
       return refused();
     }
     this.deps.log(`[goal-notices] queued threadId=${threadId} status=${goal.status} reason=${cause.reason}` +

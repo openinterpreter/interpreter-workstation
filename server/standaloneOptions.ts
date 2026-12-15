@@ -17,6 +17,7 @@ export type CliOptions = {
   timeoutMs?: number;
   workspace?: string;
   workerProfile?: string;
+  landingFd?: 3;
   home?: string;
   port?: number | 'auto';
   host?: string;
@@ -106,6 +107,11 @@ export function parseCliOptions(argv: string[]): CliOptions {
       case '--thread-id':
         options.threadId = nextValue(index, arg);
         index += 1;
+        break;
+      case '--landing-fd':
+        if (options.landingFd || nextValue(index, arg) !== '3') throw new Error('Expected one --landing-fd 3');
+        options.landingFd = 3;
+        index++;
         break;
       case '--worker-profile':
         if (options.workerProfile !== undefined) throw new Error('Duplicate --worker-profile');
@@ -254,6 +260,12 @@ export function parseCliOptions(argv: string[]): CliOptions {
     throw new Error('--timeout-ms must be a positive number');
   }
 
+  if (options.landingFd && (!options.workerProfile || options.help || options.home ||
+      options.message || options.messageFile || options.threadId || options.devAutoApproveTools ||
+      options.shutdownAfterTask || shouldOverrideDefaultProfile(options) ||
+      options.codexApprovalPolicy || options.codexSandboxMode || options.codexNetworkAccess !== undefined)) {
+    throw new Error('Isolated landing requires a persistent worker with a preconfigured home and profile');
+  }
   return options;
 }
 

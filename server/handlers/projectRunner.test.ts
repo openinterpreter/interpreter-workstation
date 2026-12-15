@@ -205,6 +205,37 @@ describe('projectRunner', () => {
     }, 5000, 'launcher server shutdown');
   }, 15_000);
 
+  test('proof-bearing projects do not expose raw startup streams on failure', async () => {
+    const dir = await createRunnableProject();
+    await writeFile(path.join(dir, 'server.mjs'), `
+      import { writeFileSync } from 'node:fs';
+      const { INTERPRETER_PREVIEW_PROOF: proof, INTERPRETER_PREVIEW_CHALLENGE: challenge } = process.env;
+      writeFileSync('fixture.json', JSON.stringify([proof, challenge]));
+      process.stdout.write('fixture-output:' + proof.slice(0, 8));
+      process.stderr.write('fixture-error:' + challenge);
+      process.stdout.write(proof.slice(8));
+      process.exitCode = 1;
+    `);
+    const logs: unknown[] = [], events: unknown[] = [];
+    setElectronBroadcaster((channel, data) => { events.push([channel, data]); });
+    const original = console.log;
+    console.log = (...args) => { logs.push(args); };
+    try {
+      const result = await trustedProjectRunner.start(dir, { INTERPRETER_WORKSTATION_ORIGIN: 'http://127.0.0.1' }, 10_000);
+      expect(result.success).toBe(false);
+      const values: string[] = JSON.parse(await readFile(path.join(dir, 'fixture.json'), 'utf8'));
+      expect(events.length).toBeGreaterThan(0);
+      const output = JSON.stringify([logs, events, result]);
+      expect(output).not.toMatch(/fixture-output|fixture-error/);
+      for (const value of values) {
+        expect(value.length).toBeGreaterThan(8);
+        expect(output.includes(value)).toBe(false);
+      }
+    } finally {
+      console.log = original;
+    }
+  }, 15_000);
+
   test('broadcasts project runner updates to every window for the current workspace', async () => {
     const projectDir = await createRunnableProject();
     const broadcasts: Array<{ channel: string; data: unknown; scope: unknown }> = [];

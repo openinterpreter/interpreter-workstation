@@ -648,7 +648,7 @@ export async function appendQwenAsrStreamChunk(sessionId: string, pcmChunk: Buff
 
   if (VOICE_DEBUG && (chunkNum % 10 === 1 || chunkNum <= 3)) {
     const sanitized = getSanitizedTranscript(session);
-    console.log(`[VoiceStream] chunk#${chunkNum} ${chunkBytes}B speech=${isSpeech} transcript="${sanitized.slice(-60)}"`);
+    console.log(`[VoiceStream] chunk#${chunkNum} ${chunkBytes}B speech=${isSpeech} chars=${sanitized.length}`);
   }
 
   if (session.isFake) {

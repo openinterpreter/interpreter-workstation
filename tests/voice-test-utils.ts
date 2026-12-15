@@ -5,6 +5,7 @@ import { randomUUID } from 'crypto';
 import type { Page } from '@playwright/test';
 import { expect } from './fixtures';
 import { sel } from './selectors';
+import { ElectronInstanceManager } from './electron-instance';
 import {
   clearUserConfig,
   getTestWorkspace,
@@ -13,7 +14,6 @@ import {
   waitForResponseWithErrorCheck,
 } from './helpers';
 import type { TtsModelId } from '../shared/types/tts';
-import { DEFAULT_INTERPRETER_OVERLAY_SETTINGS } from '../apps/interpreter-overlay/shared/settings';
 
 export const TEST_QWEN_INSTALL_ROOT = path.join(os.tmpdir(), 'workstation-test-qwen-install');
 export const TEST_MOONSHINE_INSTALL_ROOT = path.join(os.tmpdir(), 'workstation-test-moonshine-install');
@@ -228,18 +228,70 @@ export async function configureConversationalVoice(page: Page, backend = getPref
   }, { backend });
 }
 
-export async function configureOverlayVoiceForTest(page: Page): Promise<void> {
-  await page.evaluate(async ({ settings }) => {
-    const response = await window.electron.overlaySettings.set({
-      ...settings,
-      enabled: true,
-      permissionSetupPending: false,
-      advancedVoiceEnabled: true,
-    });
-    if (!response.success) {
-      throw new Error('Failed to enable overlay voice settings for test');
+// Never route composer checks through a live overlay, microphone or provider.
+export function useComposerAudioFixture(transcript: string): () => void {
+  const previous = snapshotEnv(['TEST_FAKE_AUDIO_FILE', 'TEST_FAKE_ASR_TEXT']);
+  applyEnv({
+    TEST_FAKE_AUDIO_FILE: path.resolve('tests/fixtures/audio/voice-mode-send.wav'),
+    TEST_FAKE_ASR_TEXT: transcript,
+  });
+  return () => {
+    applyEnv(previous);
+  };
+}
+
+export async function prepareVoiceComposer(page: Page, mode: 'ambient' | 'conversational' | 'push-to-talk') {
+  await ensureAgentComposerReady(page);
+  // Fake ASR consumes PCM but needs no model download. Only stub the install
+  // probe inside this fixture's disposable Electron instance, never the app.
+  const app = await ElectronInstanceManager.getInstance();
+  await app.evaluate(({ ipcMain }) => {
+    if (!process.env.TEST_FAKE_ASR_TEXT || !process.env.TEST_FAKE_AUDIO_FILE ||
+        !process.argv.includes('--use-fake-device-for-media-stream')) {
+      throw new Error('Expected a fake microphone and fake ASR.');
     }
-  }, { settings: DEFAULT_INTERPRETER_OVERLAY_SETTINGS });
+    ipcMain.removeHandler('voice-extension:check-installed');
+    // A reused page must not prewarm real Moonshine before the next setup.
+    ipcMain.handle('voice-extension:check-installed', (_event, request) => ({
+      installed: request?.backend === 'qwen',
+    }));
+  });
+  await configureTtsModel(page, TTS_TEST_MODEL_ID);
+  // Windows preferences support Moonshine only. Keep a valid platform
+  // preference and route this isolated renderer to the fake ASR transport.
+  await page.evaluate(() => { Object.assign(window, { __VOICE_BACKEND__: 'qwen' }); });
+  if (mode === 'ambient') await configureAmbientVoice(page);
+  else await configureConversationalVoice(page);
+  const id = await page.evaluate(async selected => {
+    if (selected === 'push-to-talk') {
+      const result = await window.electron.stt.setSettings({ settings: { voiceMode: selected } });
+      if (!result.success) throw new Error(result.error);
+    }
+    const sent: string[] = [];
+    Object.assign(window, { composerVoiceSends: sent });
+    window.addEventListener('agent-runtime:send', event => {
+      event.stopImmediatePropagation();
+      sent.push((event as CustomEvent).detail.text);
+    }, true);
+    // The fake agent never starts a server turn. Keep cancellation local too:
+    // there is no corresponding agent turn for the server to interrupt.
+    window.addEventListener('agent-runtime:cancel', event => event.stopImmediatePropagation(), true);
+    const layout = (window as typeof window & {
+      __layoutContext?: import('../src/contexts/LayoutContext').LayoutActions;
+    }).__layoutContext;
+    if (!layout) throw new Error('Missing desktop layout');
+    return layout.openNewTab();
+  }, mode);
+  const tab = page.locator(`[data-persistent-tab="${id}"][data-persistent-visible="true"]`);
+  const composer = tab.locator(sel('mainComposerInput'));
+  await composer.click();
+  return {
+    tab,
+    composer,
+    sent: () => page.evaluate(() => (window as Window & { composerVoiceSends?: string[] }).composerVoiceSends),
+    voice: tab.locator(sel('mainComposerVoiceButton')),
+    exit: tab.getByRole('button', { name: 'Exit voice mode' }),
+  };
 }
 
 export async function configureAmbientVoice(page: Page, backend = getPreferredTestVoiceBackend()): Promise<void> {

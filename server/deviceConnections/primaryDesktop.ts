@@ -8,7 +8,7 @@ import { getWorkstationHostPolicy } from '../workstationConnection';
 import { sanitizePublicThreadText } from '../utils/publicThreadSnapshot';
 import { getPrimaryPreviewTarget, simplePreviewCookieScope } from '../handlers/simpleProjectRuntime';
 import { readSimpleAppState, writeSimpleAppState, updateSimpleAppState } from '../handlers/simpleApp';
-import { createSimplePreviewTicket, startSimplePreviewProxy, withSimplePreviewTicket } from '../utils/simplePreviewProxy';
+import { createPrimaryPreviewTicket, startSimplePreviewProxy, withSimplePreviewTicket } from '../utils/simplePreviewProxy';
 import { extractNotificationThreadId, getCodexService, subscribeCodexNotifications } from '../../src/lib/codex/service';
 import type { PhoneCommand, PhoneStatus } from '../../shared/types/primaryPhone';
 import { DeviceRegistry, type DevicePersistence } from './deviceRegistry';
@@ -120,15 +120,16 @@ export async function startPrimaryDesktop(env = process.env) {
   const source = nativeSource();
   const gateway = new PrimaryGateway(origin, registry, source);
   const signingKey = randomBytes(32).toString('hex');
-  const authorized = async (id: string) => gateway.authorize(await registry.get(id)).catch(() => null);
+  const authorized = async (id: string) => gateway.authorizeSession(await registry.get(id)).catch(() => null);
   const proxy = preview && previewPort ? await startSimplePreviewProxy({
     port: previewPort, upstream: getPrimaryPreviewTarget, publicOrigin: preview, frameAncestorOrigin: origin,
     access: {
       signingKey,
+      onRevoke: listener => registry.onRevoke(listener),
       isSubjectActive: async id => !!await authorized(id),
       allowProject: async (id, scope) => {
         const target = await authorized(id);
-        return !!target && scope === simplePreviewCookieScope(target.project);
+        return target && scope === simplePreviewCookieScope(target.binding.project) ? target.expiresAt : null;
       },
     },
   }) : null;
@@ -146,7 +147,7 @@ export async function startPrimaryDesktop(env = process.env) {
     source.preview = { origin: preview, async ticket(target, id) {
       const upstream = await getPrimaryPreviewTarget();
       if (upstream?.cookieScope !== simplePreviewCookieScope(target.project)) return null;
-      return withSimplePreviewTicket(preview + '/', createSimplePreviewTicket(id, signingKey));
+      return withSimplePreviewTicket(preview + '/', createPrimaryPreviewTicket(id, signingKey, upstream));
     } };
   }
   try {

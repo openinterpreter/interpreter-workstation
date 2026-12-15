@@ -464,7 +464,7 @@ export type CodexClient = {
     effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
     summary?: "auto" | "concise" | "detailed" | "none" | null;
     additionalWritableRoots?: string[];
-  }, expectedGeneration?: number, beforeBoundedDispatch?: () => void): Promise<v2.Turn>;
+  }, expectedGeneration?: number, beforeBoundedDispatch?: () => void, checkOffer?: () => void): Promise<v2.Turn>;
   steerTurn(params: {
     threadId: string;
     turnId: string;
@@ -472,7 +472,7 @@ export type CodexClient = {
     clientUserMessageId?: string;
     attachments?: StreamImageAttachment[];
     skills?: StreamSkillReference[];
-  }): Promise<v2.TurnSteerResponse>;
+  }, checkOffer?: () => void): Promise<v2.TurnSteerResponse>;
   interruptTurn(threadId: string, turnId: string): Promise<void>;
   threadBackgroundTerminalsClean(
     threadId: string,
@@ -934,7 +934,7 @@ export class CodexService {
   }
 
   private async submitAdmittedNativeInput(
-    input: { kind: 'start'; params: Parameters<CodexClient['startTurn']>[0];
+    input: { checkOffer?: () => void } & ({ kind: 'start'; params: Parameters<CodexClient['startTurn']>[0];
       existingThread?: { config?: Record<string, JsonValue>;
         model?: string | null; modelProvider?: string | null;
         baseInstructions?: string; developerInstructions?: string;
@@ -948,9 +948,11 @@ export class CodexService {
         /** A producer already read the target shell on this connection. */
         observedGeneration?: number;
         onPhase?: (phase: 'resume' | 'start') => void } }
-      | { kind: 'steer'; params: Parameters<CodexClient['steerTurn']>[0] },
+      | { kind: 'steer'; params: Parameters<CodexClient['steerTurn']>[0] }),
     admission: ThreadAdmissionLease,
   ): Promise<{ turnId: string; status?: v2.TurnStatus }> {
+    // Thread admission may have waited behind another sender.
+    input.checkOffer?.();
     if (input.kind === 'start') {
       const { threadId } = input.params;
       const connectedGeneration = input.existingThread ? this.client.connectedRuntimeGeneration?.() : undefined;
@@ -1013,7 +1015,9 @@ export class CodexService {
               }
             });
           } else {
-            turn = await this.client.startTurn(input.params, generation);
+            turn = input.checkOffer
+              ? await this.client.startTurn(input.params, generation, undefined, input.checkOffer)
+              : await this.client.startTurn(input.params, generation);
           }
         } catch (error) {
           if (error instanceof NativeStartAdmissionUnconfirmed) throw error;
@@ -1034,7 +1038,9 @@ export class CodexService {
         throw input.existingThread ? await this.subagentInputRefusal(error, threadId, generation) : error;
       }
     }
-    const response = await this.client.steerTurn(input.params);
+    const response = input.checkOffer
+      ? await this.client.steerTurn(input.params, input.checkOffer)
+      : await this.client.steerTurn(input.params);
     if (response?.turnId !== input.params.turnId) {
       throw new Error('Exact native steer receipt could not be verified');
     }
@@ -2591,8 +2597,9 @@ export class CodexService {
     clientUserMessageId?: string,
     onAdmissionPhase?: (phase: 'resume' | 'start') => void,
     options?: NativeInputOptions,
+    checkOffer?: () => void,
   ): Promise<string> {
-    const turn = await this.submitNativeInput({ kind: 'start', params: {
+    const turn = await this.submitNativeInput({ kind: 'start', checkOffer, params: {
       threadId, message, cwd, clientUserMessageId, ...options,
     }, existingThread: { config, onPhase: onAdmissionPhase } });
     return turn.turnId;
@@ -2772,8 +2779,11 @@ export class CodexService {
           }, waitMs);
         }),
       ]);
-      failure = undefined;
-      if (performance.now() >= expiresAt) throw new GoalRevisionUnavailableError();
+      // A reply can win the promise race after the cutoff but before the timer runs.
+      if (performance.now() >= expiresAt) {
+        failure = 'revision_deadline';
+        throw new GoalRevisionUnavailableError();
+      }
       failure = report && omittedGoalRevision(result, threadId) ? 'revision_missing' : 'revision_invalid';
       const revision = verifyThreadGoalRevision(result.goal, (result as { revision?: unknown }).revision,
         threadId);
@@ -3156,6 +3166,7 @@ export class CodexService {
       attachments?: StreamImageAttachment[];
       skills?: StreamSkillReference[];
     } & NativeInputOptions,
+    checkOffer?: () => void,
   ): Promise<string> {
     const activeTurnId = params.turnId ?? this.activeTurns.get(threadId);
     if (!activeTurnId) {
@@ -3163,7 +3174,7 @@ export class CodexService {
     }
 
     // Never retarget a reserved input using an ID from an error message.
-    const response = await this.submitNativeInput({ kind: 'steer', params: {
+    const response = await this.submitNativeInput({ kind: 'steer', checkOffer, params: {
       threadId,
       turnId: activeTurnId,
       message: params.message,
@@ -3271,7 +3282,30 @@ export function subscribeCodexNotifications(
   return () => persistentNotificationSubscribers.delete(handler);
 }
 
+let landing = false;
+
+/** Publish only to passive metadata until the supervisor commits. Nothing
+ * may create a second owner, attach request handlers or start a mirror. */
+export async function prepareLandingOwner(signal: AbortSignal): Promise<() => void> {
+  if (landing || sharedClient || sharedMcpClient || service) throw Error('Expected fresh owner');
+  landing = true;
+  const owner = new CodexAppServerClient();
+  const activate = await owner.initializeForLanding(signal);
+  signal.throwIfAborted();
+  sharedClient = owner;
+  return () => {
+    if (!landing || sharedClient !== owner || owner.connectedRuntimeGeneration() === undefined) {
+      throw Error('Landing owner unavailable');
+    }
+    activate();
+    attachCodexServerRequestApprovals(owner);
+    attachPersistentNotificationSubscribers(owner);
+    landing = false;
+  };
+}
+
 export function getCodexClient(): CodexClient {
+  if (landing) throw Error('Runtime isolated');
   if (!sharedClient) {
     // Keep the shared app-server runtime profile-driven:
     // - OpenAI OAuth uses persisted ChatGPT auth in CODEX_HOME
@@ -3290,6 +3324,7 @@ export function getCodexClient(): CodexClient {
 }
 
 export function getMcpCodexClient(): CodexClient {
+  if (landing) throw Error('Runtime isolated');
   if (!sharedMcpClient) {
     // App MCP servers need an app-server runtime connection for status reads
     // and approved `mcpServer/tool/call` RPCs. Keep this helper synced from

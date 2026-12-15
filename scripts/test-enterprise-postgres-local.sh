@@ -4,10 +4,21 @@ set -euo pipefail
 umask 077
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-fixture="$(mktemp -d /workspace/private/enterprise-pg.XXXXXXXX)"
+scratch=/workspace/private
 pgbin=/usr/lib/postgresql/14/bin
+if [[ $# == 1 && ( $1 == --desktop || $1 == --packaged ) ]]; then
+  pgbin="$(pg_config --bindir)"
+  [[ -w "$scratch" ]] || scratch=/tmp
+elif [[ $# != 0 ]]; then
+  exit 2
+fi
+fixture="$(mktemp -d "$scratch/enterprise-pg.XXXXXXXX")"
+fixture_mode="${1:-}"
 stop() {
   if [[ -f "$fixture/data/postmaster.pid" ]]; then "$pgbin/pg_ctl" -D "$fixture/data" -m immediate -w stop >/dev/null; fi
+  if [[ "$fixture_mode" == --packaged && -d "$fixture/home" ]]; then
+    /usr/bin/python3 -I -S scripts/ci/prepare-organization-cleanup.py "$fixture"
+  fi
   rm -rf -- "$fixture"
 }
 trap stop EXIT
@@ -56,8 +67,18 @@ printf "CREATE ROLE enterprise_fixture_network LOGIN NOINHERIT NOBYPASSRLS PASSW
 # never a second handwritten schema that can silently drift from source.
 bun -e 'import { ENTERPRISE_DIRECTORY_SCHEMA, ENTERPRISE_TENANT_DIRECTORY_SCHEMA, ENTERPRISE_RLS_TENANT_DIRECTORY_SCHEMA } from "./server/enterprise/postgresDirectoryStore.ts"; process.stdout.write([ENTERPRISE_DIRECTORY_SCHEMA, ENTERPRISE_TENANT_DIRECTORY_SCHEMA, ENTERPRISE_RLS_TENANT_DIRECTORY_SCHEMA].join(";\n") + ";\n")' |
   "${psql_local[@]}" -d enterprise_fixture >/dev/null
-"${psql_local[@]}" -d enterprise_fixture >/dev/null <<'SQL'
+bun -e 'import { ENTERPRISE_RLS_LOGIN_INGRESS_SCHEMA } from "./server/enterprise/loginIngress.ts"; process.stdout.write(ENTERPRISE_RLS_LOGIN_INGRESS_SCHEMA + ";\n")' |
+  "${psql_local[@]}" -d enterprise_fixture >/dev/null
+# Use the operator transformation only for the mounted HTTPS tenant. Other
+# fixtures still exercise legacy rows and the migration refusal cases below.
+network_snapshot="$(bun -e 'import { prepareLedgerOnlySnapshot } from "./server/enterprise/rlsAuditMigration.ts";
+  process.stdout.write(prepareLedgerOnlySnapshot("network-org", JSON.stringify({
+    version: 1, organizations: {}, attempts: {}, sessions: {}, audit: []
+  }), []))')"
+"${psql_local[@]}" -d enterprise_fixture -v network_snapshot="$network_snapshot" >/dev/null <<'SQL'
 GRANT CONNECT ON DATABASE enterprise_fixture TO enterprise_fixture;
+GRANT SELECT, INSERT, UPDATE(network_digest, window_bucket, hits)
+  ON public.interpreter_enterprise_rls_login_ingress TO enterprise_fixture_network;
 GRANT SELECT, INSERT, UPDATE ON public.interpreter_enterprise_directory TO enterprise_fixture;
 GRANT SELECT, INSERT, UPDATE ON public.interpreter_enterprise_tenant_directory TO enterprise_fixture;
 GRANT CONNECT ON DATABASE enterprise_fixture TO enterprise_fixture_a, enterprise_fixture_b, enterprise_fixture_recovery, enterprise_fixture_network, enterprise_fixture_https;
@@ -74,7 +95,7 @@ INSERT INTO public.interpreter_enterprise_rls_directory (organization_id, databa
   VALUES ('rls-a', 'enterprise_fixture_a', '{"version":1,"organizations":{},"attempts":{},"sessions":{},"audit":[]}'),
          ('rls-b', 'enterprise_fixture_b', '{"version":1,"organizations":{},"attempts":{},"sessions":{},"audit":[]}'),
          ('rls-recovery', 'enterprise_fixture_recovery', '{"version":1,"organizations":{},"attempts":{},"sessions":{},"audit":[]}'),
-         ('network-org', 'enterprise_fixture_network', '{"version":1,"organizations":{},"attempts":{},"sessions":{},"audit":[]}'),
+         ('network-org', 'enterprise_fixture_network', :'network_snapshot'),
          ('https-org', 'enterprise_fixture_https', '{"version":1,"organizations":{},"attempts":{},"sessions":{},"audit":[]}');
 SQL
 "${psql_local[@]}" -d enterprise_fixture -c "INSERT INTO public.interpreter_enterprise_directory (id, content) VALUES (1, '{\"version\":1,\"organizations\":{},\"attempts\":{},\"sessions\":{},\"audit\":[]}');" >/dev/null
@@ -149,4 +170,13 @@ export ENTERPRISE_TEST_DB_PASSWORD_NETWORK="$network_password" ENTERPRISE_TEST_D
 export NODE_ENV=test
 printf 'Live PostgreSQL fixture: version %s, loopback-only TLS with ephemeral CA, restricted application role.\n' "$("$pgbin/postgres" --version)"
 cd "$root"
+if [[ "${1:-}" == --desktop || "${1:-}" == --packaged ]]; then
+  mkdir -m 700 "$fixture/home" "$fixture/home/Documents"
+  printf '%s' "$network_password" >"$fixture/network-password"
+  env -i HOME="$fixture/home" PATH="$PATH" LANG=C.UTF-8 NODE_ENV=test NODE_EXTRA_CA_CERTS="$fixture/ca.pem" \
+    ENTERPRISE_TEST_PACKAGED_BIN="${ENTERPRISE_TEST_PACKAGED_BIN:-}" \
+    ENTERPRISE_TEST_DB_PORT="$port" ENTERPRISE_TEST_DB_FIXTURE="$fixture" \
+    xvfb-run -a node --import tsx scripts/test-organization-desktop.mts "$1"
+  exit 0
+fi
 bun test --timeout 60000 server/enterprise/postgresDirectoryStore.live.test.ts

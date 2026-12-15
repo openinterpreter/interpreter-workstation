@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Field Lantern · Market study</title>
+<style>
+  * { box-sizing: border-box }
+  body {
+    margin: 0;
+    background: white;
+    color: #1b1d21;
+    font: clamp(13px, 1.7vw, 15px)/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    --muted: #585f6b;
+    --line: 1px solid #e3e5e9;
+    --blue: #2666ce;
+  }
+  main { max-width: 890px; margin: auto; padding: clamp(16px, 2.5vw, 22px) 5% 32px }
+  h1, h2, p { margin: 0 }
+  h1 { font-size: clamp(21px, 3vw, 26px); letter-spacing: -.035em; font-weight: 650; line-height: 1.2 }
+  h2 { font-size: 1.12em; letter-spacing: -.02em; font-weight: 620 }
+  p { margin-top: 7px; text-wrap: pretty }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 6px; white-space: nowrap }
+  th, td { padding: 6px 0; border-bottom: var(--line); text-align: right }
+  th:first-child { text-align: left }
+  tbody th { font-weight: 550 }
+  thead th, label, .result { font-weight: 500; font-size: .92em; color: var(--muted) }
+  .visits { width: 50% }
+  .visits > span { display: flex; align-items: center; gap: 12px; margin-left: 8% }
+  .track { flex: 1; background: #f0f2f5; border-radius: 2px }
+  .bar { display: block; height: 9px; border-radius: inherit; background: var(--blue) }
+  tr + tr .bar { width: 72.59%; background: #87ace7 }
+  .source, #math, details { color: var(--muted); font-size: .92em }
+  a { color: var(--blue); text-underline-offset: 2px }
+  section { margin-top: 18px }
+  .forecast { display: grid; grid-template-columns: 1fr 23% 24%; gap: 6%; margin-top: 8px }
+  .result { text-align: right }
+  #units { float: right; color: #1b1d21 }
+  input, #net { display: block; height: 32px; margin: 5px 0 0; width: 100% }
+  input { font: inherit; color: #1b1d21; font-size: 1.1em; accent-color: var(--blue) }
+  input[type=number] { border: 1px solid #bbc1ca; border-radius: 6px; padding-left: 9px }
+  #net { font-size: 1.85em; font-weight: 600; letter-spacing: -.04em; line-height: 32px; color: #087550 }
+  #net.loss { color: #b2372b }
+  #math { margin-top: 6px }
+  details { margin-top: 7px }
+  summary { color: var(--blue); width: fit-content }
+  section + section { padding-top: 15px; border-top: var(--line) }
+  @media (max-width: 600px) {
+    th, td { padding: 5px 0 }
+    .visits { width: 43% }
+    section { margin-top: 15px }
+  }
+  @media (max-width: 390px) {
+    .track { display: none }
+    .visits { width: auto }
+    .visits span { justify-content: flex-end }
+    .forecast { gap: 3%; grid-template-columns: 1fr 24% 27% }
+    main { padding-inline: 3% }
+    body { font-size: 12px }
+  }
+</style>
+<main>
+  <h1>Field Lantern retail pilot</h1>
+  <p>Test 40 lanterns at $45 each near <strong>Yosemite</strong>. It drew 38% more visits than Joshua Tree in 2024.</p>
+
+  <table aria-label="2024 park visits and local visitor spending">
+    <thead>
+      <tr><th scope="col">Park</th><th scope="col">Recreation visits</th><th scope="col">Local spending</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <th scope="row">Yosemite</th>
+        <td class="visits"><span><span class="track" aria-hidden="true"><i class="bar"></i></span>4,121,807</span></td>
+        <td>$628.96M</td>
+      </tr>
+      <tr>
+        <th scope="row">Joshua Tree</th>
+        <td class="visits"><span><span class="track" aria-hidden="true"><i class="bar"></i></span>2,991,874</span></td>
+        <td>$179.29M</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="source">Source: <a href="https://irma.nps.gov/DataStore/FileSource/Get/2315417?filename=NPS-2024_Visitor_Spending_Effects.pdf" target="_blank" rel="noopener noreferrer">NPS 2024 Visitor Spending Effects, Table 4</a></div>
+
+  <section>
+    <h2>Four-week sales forecast</h2>
+    <div class="forecast">
+      <label for="sales">Units sold <span id="units"></span>
+        <input id="sales" type="range" min="0" max="40" value="32">
+      </label>
+      <label for="proceeds">Payout/sale ($)
+        <input id="proceeds" type="number" min="1" max="45" step="1" value="27" required aria-describedby="math">
+      </label>
+      <div class="result">Pilot result<output id="net" for="sales proceeds" aria-live="polite"></output></div>
+    </div>
+    <p id="math"></p>
+    <details>
+      <summary>Cost assumptions</summary>
+      <p>The shop keeps $18 of each $45 sale by default. Edit the payout per sale to try other terms. Stock costs $15 × 40 plus $210 for setup. Unsold units have no resale value in this estimate. Freight, returns and staffing are extra.</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>What would change the decision?</h2>
+    <p>Compare shop traffic and shelf placement over the same four weeks. Choose Joshua Tree if it projects more sales on equal terms and covers costs. If neither shop breaks even, hold the order.</p>
+    <p>Park visits include repeat trips, and spending includes food and lodging. Neither measures demand for a lantern. Track daily shop entries, demos, sales and returns. Check for seasonal closures and reorder only if the margin covers all remaining costs.</p>
+    <p class="source"><a href="https://irma.nps.gov/DataStore/downloadfile/722329#page=56" target="_blank" rel="noopener noreferrer">Check visit counts in the NPS Statistical Abstract, Table 6</a></p>
+  </section>
+</main>
+<script>
+  const sales = document.querySelector('#sales');
+  const proceeds = document.querySelector('#proceeds');
+  const net = document.querySelector('#net');
+  const math = document.querySelector('#math');
+  const cost = 40 * 15 + 210;
+  function recalculate() {
+    const sold = sales.valueAsNumber;
+    document.querySelector('#units').textContent = sold + ' / 40';
+    if (!proceeds.validity.valid) {
+      net.textContent = '—';
+      net.classList.remove('loss');
+      math.textContent = 'Enter whole dollars from $1 to $45 per sale.';
+      return;
+    }
+    const revenue = sold * proceeds.valueAsNumber;
+    const result = revenue - cost;
+    const threshold = Math.ceil(cost / proceeds.valueAsNumber);
+    net.textContent = (result < 0 ? '−' : '') + '$' + Math.abs(result);
+    net.classList.toggle('loss', result < 0);
+    math.textContent = sold + ' × $' + proceeds.valueAsNumber + ' − $' + cost + ' in costs. Break-even: ' +
+      threshold + ' sales' + (threshold > 40 ? ' (exceeds stock).' : '.');
+  }
+  sales.addEventListener('input', recalculate);
+  proceeds.addEventListener('input', recalculate);
+  recalculate();
+</script>
+</html>

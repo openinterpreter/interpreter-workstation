@@ -58,6 +58,7 @@ import { OnboardingOverlay } from './OnboardingOverlay';
 test('browser host follows streamlined overlay through active steps without native probes', async () => {
   mock.completed = false;
   vi.clearAllMocks();
+  const open = vi.spyOn(window, 'open').mockReturnValue(null);
   const complete = vi.fn();
   render(<OnboardingOverlay simpleMode onComplete={complete} />);
   fireEvent.contextMenu(await screen.findByText('Name screen'));
@@ -71,4 +72,45 @@ test('browser host follows streamlined overlay through active steps without nati
   expect(mock.detect).not.toHaveBeenCalled();
   expect(mock.discover).not.toHaveBeenCalled();
   expect(mock.getSimple).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
 });
+
+test.each([
+  ['Join a team', '/organization'],
+  ['Set up an organization', '/organization#setup'],
+])('browser overlay opens %s separately, without completing local setup', async (choice, path) => {
+  mock.completed = false;
+  const open = vi.spyOn(window, 'open').mockReturnValue(null);
+  const complete = vi.fn();
+  render(<OnboardingOverlay simpleMode onComplete={complete} />);
+  fireEvent.click(await screen.findByText('Name screen'));
+  fireEvent.click(await screen.findByText('Team or organization'));
+  fireEvent.click(screen.getByText(choice));
+  fireEvent.change(screen.getByLabelText('Organization address'), { target: { value: 'work.northstar.test' } });
+  expect(open).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Open https://work.northstar.test'));
+  expect(open).toHaveBeenCalledExactlyOnceWith('https://work.northstar.test' + path, '_blank', 'noopener,noreferrer');
+  expect(await screen.findByText(/Complete sign-in/)).toBeInTheDocument();
+  expect(complete).not.toHaveBeenCalled();
+  expect(mock.completed).toBe(false);
+  fireEvent.click(screen.getByText('Continue Workstation setup'));
+  expect(await screen.findByText('Privacy screen')).toBeInTheDocument();
+});
+
+test.each(['?surface=workstation&access=read-write', '?access=read-only'])(
+  'restricted overlay skips the organization step (%s)', async query => {
+    const previous = window.location.href;
+    try {
+      window.history.replaceState(null, '', query);
+      mock.completed = false;
+      const open = vi.spyOn(window, 'open').mockReturnValue(null);
+      render(<OnboardingOverlay simpleMode onComplete={vi.fn()} />);
+      fireEvent.click(await screen.findByText('Name screen'));
+      expect(await screen.findByText('Privacy screen')).toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: 'Organization' })).toBeNull();
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      window.history.replaceState(null, '', previous);
+    }
+  },
+);

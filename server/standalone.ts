@@ -139,10 +139,16 @@ async function shutdownServer(
 }
 
 export async function runStandaloneCli(argv: string[] = process.argv.slice(2)) {
+  const deadline = performance.now() + 30_000;
   const cliOptions = parseCliOptions(argv);
   if (cliOptions.help) {
     printHeadlessTaskHelp("bun server/standalone.ts");
     return;
+  }
+  if (cliOptions.landingFd && (!process.env.AGENT_HOST_WORKER_PROFILE_SHA256 ||
+      !path.isAbsolute(process.env.INTERPRETER_OIX_PATH ?? '') ||
+      process.env.INTERPRETER_MACHINE_RUN_DIR?.trim())) {
+    throw new Error('Landing requires pinned profile, explicit OIX binary and persistent configuration');
   }
   installWorkerProfile(cliOptions.workerProfile);
   const hasTaskRequest = hasHeadlessTaskRequest(cliOptions);
@@ -174,7 +180,7 @@ export async function runStandaloneCli(argv: string[] = process.argv.slice(2)) {
   // A persistent sidecar must honor the same explicit model and sandbox flags
   // as a one-shot task. This makes the configured profile available to later
   // HTTP-created turns without manufacturing a startup conversation.
-  if (!hasTaskRequest) {
+  if (!hasTaskRequest && !cliOptions.landingFd) {
     const runtimeConfig = applyMachineRuntimeDefaults(
       buildProgrammaticTaskRuntimeConfig(cliOptions),
     );
@@ -185,6 +191,14 @@ export async function runStandaloneCli(argv: string[] = process.argv.slice(2)) {
   // Headless Bun sidecars do not need workspace file watching, and on Windows
   // the native watcher crashes reliably enough to break browser-control flows.
   process.env.INTERPRETER_DISABLE_FILE_WATCHER = '1';
+  process.env.WORKSTATION_EXPLICIT_WORKSPACE = path.resolve(workspace);
+  if (cliOptions.landingFd) {
+    // Importing server.ts starts background producers, even before listen().
+    const policy = await import('./workstationConnection');
+    policy.validateWorkstationHostPolicy(policy.getWorkstationHostPolicy());
+    const { landWorker } = await import('./utils/landingRuntime');
+    await landWorker(cliOptions.landingFd, deadline);
+  }
   const interpreterCliPath = materializeInterpreterCliLauncher();
   const devCallerToken = "dev-tools-cli";
   if (cliOptions.devAutoApproveTools) {
@@ -195,8 +209,6 @@ export async function runStandaloneCli(argv: string[] = process.argv.slice(2)) {
       workspacePath: path.resolve(workspace),
     });
   }
-
-  process.env.WORKSTATION_EXPLICIT_WORKSPACE = path.resolve(workspace);
 
   const serverModule = await import("./server");
   const { getWorkstationHostPolicy, validateWorkstationHostPolicy } = await import('./workstationConnection');

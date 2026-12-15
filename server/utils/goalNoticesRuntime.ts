@@ -26,6 +26,16 @@ export function startGoalNotices(): void {
       await readyOutcomeReturns();
       return outcomeReturns.bindGoalAssigner(threadId, goalCreatedAt, turnId, goalId);
     },
+    existingAssigner: (threadId, createdAt, goalId) => outcomeReturns.existingGoalAssigner(threadId, createdAt, goalId),
+    recovery: {
+      onGoalRoom: listener => outcomeReturns.onGoalRoom(listener),
+      refusedGoals: async () => { await readyOutcomeReturns(); return outcomeReturns.refusedGoals(); },
+      forgetRefusal: token => outcomeReturns.forgetRefusal(token),
+      supersedeRefusal: async (threadId, goal) => {
+        await readyOutcomeReturns();
+        return outcomeReturns.supersedeRefusal(threadId, goal);
+      },
+    },
     lastNotice: async threadId => {
       await readyOutcomeReturns();
       const last = outcomeReturns.lastGoalNotice(threadId);
@@ -38,7 +48,9 @@ export function startGoalNotices(): void {
     // Bounded, and never reconnects the runtime; an old runtime has no revision.
     readRevision: async threadId => {
       const { goal, revision } = await getCodexService().getThreadGoalWithRevision(threadId);
-      return goal && revision ? { createdAt: goal.createdAt, revision } : null;
+      if (goal === null && revision === null) return null;
+      if (!goal || !revision) throw new Error('Incomplete Goal revision');
+      return { createdAt: goal.createdAt, updatedAt: goal.updatedAt, revision };
     },
     autoResumeState: goalAutoResumeState,
     refreshAutoResumeIdentity: refreshGoalAutoResumeTerminalIdentity,

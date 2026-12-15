@@ -21,7 +21,8 @@ import { EditorSectionContent } from './settings/EditorSection';
 import { LanguageSectionContent } from './settings/LanguageSection';
 import { TextToSpeechSectionContent } from './settings/TextToSpeechSection';
 import { SoundsSectionContent } from './settings/SoundsSection';
-import { SpeechToTextSectionContent, VoiceModesOverviewCard } from './settings/SpeechToTextSection';
+import { VoiceModePicker } from './settings/VoiceModePicker';
+import { SpeechToTextSectionContent } from './settings/SpeechToTextSection';
 import { McpSettingsSectionContent } from './settings/McpSettingsSection';
 import { Button } from './ui/button';
 import { openFeedbackPopover } from '../utils/feedback';
@@ -472,7 +473,7 @@ export function GlobalSettings({
 
                 {activeTab === "textToSpeech" && (
                   <SettingsPane>
-                    <VoiceModesOverviewCard />
+                    <VoiceModePicker />
 
                     <SettingsSection title={t('settings.stt.title')}>
                       <SpeechToTextSectionContent />

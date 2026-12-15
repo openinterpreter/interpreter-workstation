@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Field Lantern · Model</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#272c29;background:#ebe9e1;font:14px system-ui,sans-serif}
+main{height:100dvh;min-height:360px;display:grid;grid-template-rows:auto 1fr auto}
+header,footer,nav{display:flex;align-items:center;justify-content:space-between;gap:7px;flex-wrap:wrap}
+header,footer{padding:14px 4%}strong{font:bold 12px monospace;letter-spacing:.09em;text-transform:uppercase}
+h1{font:normal clamp(22px,4vw,43px) Georgia,serif;letter-spacing:-.04em;margin:5px 0 0}
+section{position:relative;background:radial-gradient(ellipse,#fffdf5,transparent 72%);min-height:0}
+canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}canvas:active{cursor:grabbing}
+button{background:#fffdf5;color:inherit;border:1px solid #bbbcb2;border-radius:50px;padding:9px 15px;font:inherit;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#203c35;color:white}button:focus-visible,canvas:focus-visible{outline:3px solid #d94c12;outline-offset:-3px}
+footer{border-top:1px solid #c4c6bd}#angle{font:13px monospace}p{margin:0;font-size:13px}
+</style>
+<main>
+<header><div><strong>Field Lantern &nbsp; / &nbsp; 02</strong><h1>Pocket lantern</h1></div>
+<button id="save">Export OBJ ↓</button></header>
+<section><canvas tabindex="0" aria-label="3D lantern. Drag or use arrow keys to rotate."></canvas></section>
+<footer><nav><button id="fold" aria-pressed="false">Fold handle</button><button id="lamp" aria-pressed="true">Light on</button><button id="reset">Reset</button></nav>
+<span id="angle"></span><p>Drag or use arrow keys to rotate. Turn to the back for the charging port.</p></footer>
+</main>
+<script>
+const canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d');
+const fold=document.querySelector('#fold'), lamp=document.querySelector('#lamp');
+const {sin,cos,PI}=Math, tau=2*PI, orange=[248,93,18], charcoal=[40,48,48], metal=[155,148,132];
+const faces=[];
+let yaw,pitch,lit,folded;
+function rotateX([x,y,z],a){return [x,y*cos(a)-z*sin(a),y*sin(a)+z*cos(a)]}
+function rotateY([x,y,z],a){return [x*cos(a)+z*sin(a),y,z*cos(a)-x*sin(a)]}
+function join(rings,color){
+  for(let i=1;i<rings.length;i++){
+    const a=rings[i-1],b=rings[i];
+    for(let j=0;j<a.length;j++){
+      const k=(j+1)%a.length;
+      faces.push({vertices:[a[j],a[k],b[k],b[j]],color});
+    }
+  }
+}
+// Revolve a profile about the vertical axis. Diffuser ribs are geometry, not a texture.
+function shell(profile,color,ribs=false){
+  const count=ribs?144:64;
+  join(profile.map(([radius,y])=>Array.from({length:count},(_,i)=>{
+    const r=radius+(ribs && i%2 ? .012:0), a=i*tau/count;
+    return [sin(a)*r,y,cos(a)*r];
+  })),color);
+}
+function disc(x,y,z,r,length,a,color){
+  const ring=(dz,radius)=>Array.from({length:32},(_,i)=>{
+    const [u,v,w]=rotateY([radius*cos(i*tau/32),radius*sin(i*tau/32),dz],a);
+    return [x+u,y+v,z+w];
+  });
+  join([ring(0,r),ring(length,r),ring(length+.003,0)],color);
+}
+function mesh(){
+  faces.length=0;
+  shell([[0,-1.15],[.65,-1.15],[.70,-1.11],[.71,-1.03]],charcoal);
+  shell([[.70,-1.04],[.765,-1.01],[.80,-.93],[.80,-.42],[.78,-.38],[.72,-.36],[.70,-.33]],orange);
+  shell([[.74,-.36],[.74,-.31],[.69,-.30]],charcoal);
+  shell([[.69,-.31],[.695,.57]],lit?[255,211,117]:[204,184,144],true);
+  shell([[.70,.54],[.76,.55],[.81,.60],[.81,.76],[.76,.81],[.65,.84],[0,.84]],orange);
+  shell([[.44,.842],[.44,.85],[.41,.865],[0,.865]],charcoal);
+  for(const sign of [-1,1]){
+    disc(sign*.78,.67,0,.139,.15,sign*PI/2,charcoal);
+    disc(sign*.93,.67,0,.082,.015,sign*PI/2,metal);
+  }
+  disc(0,-.69,.77,.165,.055,0,charcoal);
+  disc(0,-.69,.827,.096,.008,0,lit?[255,229,128]:metal);
+  // Recessed rear port, with rounded ends.
+  join([[.789,.19,.075],[.812,.19,.075],[.813,0,0]].map(([z,w,h])=>
+    Array.from({length:32},(_,i)=>[w*Math.tanh(3*cos(i*tau/32)),-.69+h*sin(i*tau/32),-z])),charcoal);
+  disc(0,-.52,-.80,.032,.012,PI,metal);
+  // Sweep a round tube over a U-shaped centre line, hinged at both side buttons.
+  const path=[[-.87,0,0],[-.87,.35,0]];
+  for(let i=0;i<=40;i++){
+    const t=i*PI/40;
+    path.push([-.87*cos(t),.35+.87*sin(t),t]);
+  }
+  path.push([.87,0,PI]);
+  join(path.map(([x,y,t])=>Array.from({length:16},(_,i)=>{
+    const r=.065*cos(i*tau/16);
+    const [u,v,w]=rotateX([x-r*cos(t),y+r*sin(t),.065*sin(i*tau/16)],folded?-2.76:0);
+    return [u,.67+v,w];
+  })),charcoal);
+}
+function draw(){
+  if(!canvas.clientWidth || !canvas.clientHeight)return;
+  const density=Math.min(devicePixelRatio,1280/Math.max(canvas.clientWidth,canvas.clientHeight));
+  const w=canvas.width=Math.round(canvas.clientWidth*density),h=canvas.height=Math.round(canvas.clientHeight*density);
+  const size=Math.min(w/3.6,h/3.65);
+  ctx.translate(w/2,h/2);ctx.scale(size,size);
+  ctx.save();ctx.translate(0,1.38);ctx.scale(1,.17);
+  const shadow=ctx.createRadialGradient(0,0,.12,0,0,1.38);
+  shadow.addColorStop(0,'#36241060');shadow.addColorStop(1,'#36241000');
+  ctx.fillStyle=shadow;ctx.fillRect(-1.4,-1.4,2.8,2.8);ctx.restore();
+  if(lit){
+    const halo=ctx.createRadialGradient(0,.18,.4,0,.18,1.44);
+    halo.addColorStop(0,'#ffc34790');halo.addColorStop(1,'#ffbd2200');
+    ctx.fillStyle=halo;ctx.fillRect(-2,-2,4,4);
+  }
+  // Rasterize the mesh into a depth buffer so the switch, port and hinges
+  // occlude correctly even when seen edge-on. No GPU or external library.
+  const image=ctx.getImageData(0,0,w,h);
+  const depth=new Float32Array(w*h).fill(-Infinity);
+  function triangle(a,b,c,rgb){
+    const dx=b[0]-a[0],dy=b[1]-a[1],ex=c[0]-a[0],ey=c[1]-a[1];
+    const det=dx*ey-dy*ex;
+    if(Math.abs(det)<1e-8)return;
+    const left=Math.max(0,Math.floor(Math.min(a[0],b[0],c[0])));
+    const right=Math.min(w-1,Math.ceil(Math.max(a[0],b[0],c[0])));
+    const top=Math.max(0,Math.floor(Math.min(a[1],b[1],c[1])));
+    const bottom=Math.min(h-1,Math.ceil(Math.max(a[1],b[1],c[1])));
+    for(let y=top;y<=bottom;y++)for(let x=left;x<=right;x++){
+      const u=((x-a[0])*ey-(y-a[1])*ex)/det;
+      const v=((y-a[1])*dx-(x-a[0])*dy)/det;
+      if(u<0||v<0||u+v>1)continue;
+      const i=y*w+x,z=a[2]+u*(b[2]-a[2])+v*(c[2]-a[2]);
+      if(z<=depth[i])continue;
+      depth[i]=z;
+      image.data.set(rgb,4*i);
+    }
+  }
+  for(const {vertices,color} of faces){
+    const points=vertices.map(([x,y,z])=>rotateX(rotateY([x,y-.33,z],yaw),pitch));
+    const [a,b,c,d]=points;
+    const [x,y,z]=c.map((v,i)=>v-a[i]), [u,v,w]=d.map((n,i)=>n-b[i]);
+    const nx=y*w-z*v,ny=z*u-x*w,nz=x*v-y*u;
+    const norm=Math.hypot(nx,ny,nz);
+    if(!norm)continue;
+    const facing=Math.sign(nz);
+    const light=Math.max(0,(-.49*nx+.67*ny+.55*nz)*facing/norm);
+    const glow=lit&&color[1]===211;
+    const shade=glow ? .94+.25*light : .60+.52*light;
+    const rgb=[...color.map(c=>c*shade+23*light**8),255];
+    const p=points.map(([x,y,z])=>[canvas.width/2+x*size,h/2-y*size,z]);
+    triangle(p[0],p[1],p[2],rgb);
+    triangle(p[0],p[2],p[3],rgb);
+  }
+  ctx.putImageData(image,0,0);
+  document.querySelector('#angle').textContent=Math.round((yaw%tau+tau)%tau*360/tau)+'°';
+}
+function refresh(){
+  fold.setAttribute('aria-pressed',String(folded));fold.textContent=folded?'Unfold handle':'Fold handle';
+  lamp.setAttribute('aria-pressed',String(lit));lamp.textContent=lit?'Light on':'Light off';
+  mesh();draw();
+}
+function reset(){yaw=-.47;pitch=.21;lit=true;folded=false;refresh()}
+function turn(dx,dy){yaw+=dx;pitch=Math.max(-.75,Math.min(.75,pitch+dy));draw()}
+canvas.onpointerdown=e=>{canvas.focus();canvas.setPointerCapture(e.pointerId)};
+canvas.onpointermove=e=>{if(canvas.hasPointerCapture(e.pointerId))turn(e.movementX*.012,e.movementY*.01)};
+canvas.onkeydown=e=>{
+  const delta={ArrowRight:[PI/12,0],ArrowLeft:[-PI/12,0],ArrowUp:[0,.1],ArrowDown:[0,-.1]}[e.key];
+  if(delta){e.preventDefault();turn(...delta)}
+};
+fold.onclick=()=>{folded=!folded;refresh()};
+lamp.onclick=()=>{lit=!lit;refresh()};
+document.querySelector('#reset').onclick=reset;
+document.querySelector('#save').onclick=()=>{
+  const lines=['o Field_Lantern'];
+  for(const face of faces){
+    for(const point of face.vertices)lines.push('v '+point.map(n=>n.toFixed(6)).join(' '));
+    lines.push('f -4 -3 -2 -1');
+  }
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/plain'}));
+  a.download='field-lantern.obj';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+};
+new ResizeObserver(draw).observe(canvas);
+reset();
+</script>
+</html>

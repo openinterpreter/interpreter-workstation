@@ -1,8 +1,11 @@
-import { getCodexService } from '../../src/lib/codex/service';
+import { createHash } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+import { getCodexService, runtimeOwnerMetadata } from '../../src/lib/codex/service';
 import type { NativeInputOptions } from '../../src/lib/codex/app-server-client';
 import type { v2 } from '../handlers/codex-generated-types/index';
 import { isSubagentDirectInputRefusal, SubagentDirectInputError } from '../../src/lib/codex/subagent-input';
-import { WakeSources, WakeAdmissionFailure, wakeClientId, type WakeNative } from './wakeSources';
+import { WakeSources, WakeAdmissionFailure, wakeClientId, type WakeNative,
+  type ProjectDestination, type ProjectRunner } from './wakeSources';
 import { recordOutcomeReturn } from './outcomeReturnsRuntime';
 import { resumeBlockedGoalOnNativeInput } from './goalInputResumeRuntime';
 
@@ -19,6 +22,7 @@ export async function startWakeThreadTurn(
   service = getCodexService(),
   clientUserMessageId?: string,
   context?: string,
+  checkOffer?: () => void,
 ): Promise<string> {
   let thread;
   try { thread = await service.readThreadShell(threadId); }
@@ -33,7 +37,7 @@ export async function startWakeThreadTurn(
   let phase: 'resume' | 'start' = 'resume';
   try { return await service.startExistingThreadTurn(threadId, message, thread.cwd ?? undefined, {
     mcp_servers: {},
-  }, clientUserMessageId, next => { phase = next; }, wakeNativeInput(context)); }
+  }, clientUserMessageId, next => { checkOffer?.(); phase = next; }, wakeNativeInput(context), checkOffer); }
   catch (error) { throw new WakeAdmissionFailure(phase, error); }
 }
 
@@ -119,10 +123,10 @@ export const wakeNative: WakeNative = {
       threadStatus: custody.status,
     };
   },
-  async steer(threadId, turnId, message, clientUserMessageId, context) {
+  async steer(threadId, turnId, message, clientUserMessageId, context, checkOffer) {
     try {
       return await getCodexService().steer(threadId,
-        { turnId, message, clientUserMessageId, ...wakeNativeInput(context) });
+        { turnId, message, clientUserMessageId, ...wakeNativeInput(context) }, checkOffer);
     } catch (error) {
       if (!isSubagentDirectInputRefusal(error) || error instanceof SubagentDirectInputError) throw error;
       // Name the parent thread, so the sender can hand the work to it instead.
@@ -132,8 +136,8 @@ export const wakeNative: WakeNative = {
       throw new SubagentDirectInputError(threadId, parentThreadId);
     }
   },
-  async start(threadId, message, clientUserMessageId, context) {
-    return startWakeThreadTurn(threadId, message, getCodexService(), clientUserMessageId, context);
+  async start(threadId, message, clientUserMessageId, context, checkOffer) {
+    return startWakeThreadTurn(threadId, message, getCodexService(), clientUserMessageId, context, checkOffer);
   },
   // The outcome of the turn that admitted a sender-attributed input goes back
   // to its sender. The event ID is the sender's client message ID, so an
@@ -144,6 +148,48 @@ export const wakeNative: WakeNative = {
   },
 };
 
+type FleetGrant = Readonly<{
+  computer: string; threadId: string; sourceId: 'fleet-stalled'; generation: string;
+  executableSha256: string; argvSha256: string;
+}>;
+
+// Process bootstrap only. The host must authenticate both the original
+// enrollment and current executable/registration independently of wake state.
+// A digest, command output or request body is never an enrollment.
+let fleetHost: { destination: ProjectDestination; run: ProjectRunner } | undefined;
+const hash = (parts: readonly unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+export function registerFleetWakeHost<T>(
+  enrollment: FleetGrant & { argv: readonly string[] },
+  readCurrent: () => FleetGrant | null,
+  runBoundFleetWake: (source: Parameters<ProjectRunner>[0], policy: ProjectDestination, inputs: T) => Promise<string>,
+  inputs: T,
+): void {
+  const { computer, threadId, sourceId, executableSha256, argvSha256, generation, argv } = enrollment;
+  if (initialization || stopping || fleetHost || sourceId !== 'fleet-stalled' ||
+      ![computer, threadId, generation].every(id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(id)) ||
+      !/^[a-f0-9]{64}$/.test(executableSha256) || !Array.isArray(argv) || !isAbsolute(argv[0] ?? '') ||
+      !argv.every(arg => typeof arg === 'string' && arg && !arg.includes('\0')) ||
+      argv[1] !== 'agents' || argv[2] !== 'overview' || argv[3] !== '--wake-stalled' ||
+      argv[4] !== '--idle-minutes' || argv[5] !== '30' || hash(argv) !== argvSha256) {
+    throw new Error('Invalid fleet wake registration');
+  }
+  const destination: ProjectDestination = Object.freeze({
+    computer, threadId, sourceId, argvSha256, idleMinutes: 30,
+    current() {
+      const host = readCurrent();
+      if (!host || host.computer !== computer || host.threadId !== threadId || host.sourceId !== sourceId ||
+          host.argvSha256 !== argvSha256 || host.executableSha256 !== executableSha256 ||
+          host.generation !== generation) return null;
+      const { runtimeInstanceId, initializedOwnerGeneration } = runtimeOwnerMetadata();
+      if (initializedOwnerGeneration === null) return null;
+      return { computer, generation: hash([generation, executableSha256, runtimeInstanceId, initializedOwnerGeneration]) };
+    },
+  });
+  fleetHost = { destination, run: (source, _, signal) => runBoundFleetWake(source, {
+    ...destination, current: () => signal.aborted ? null : destination.current(),
+  }, inputs) };
+}
+
 const defaultWakeSources = new WakeSources(wakeNative);
 
 /** Pair the start and its receipt reader as one opt-in. Leave the default
@@ -151,12 +197,12 @@ const defaultWakeSources = new WakeSources(wakeNative);
 export function withBoundedWakeStart(native: WakeNative, service = getCodexService): WakeNative {
   return {
     ...native,
-    async start(threadId, message, clientId, context) {
+    async start(threadId, message, clientId, context, checkOffer) {
       let phase: 'preflight' | 'resume' | 'start' = 'preflight';
       try {
         if (!clientId) throw new Error('Bounded wake start requires an exact input ID');
         return await service().startBoundedExistingThreadTurn(threadId, message, { mcp_servers: {} },
-          clientId, next => { phase = next; }, wakeNativeInput(context));
+          clientId, next => { checkOffer?.(); phase = next; }, wakeNativeInput(context));
       } catch (error) {
         throw new WakeAdmissionFailure(phase, error);
       }
@@ -175,10 +221,13 @@ export function wakeReceiptFormat(): 1 | null {
   return stopping ? null : wakeSources.receiptFormat();
 }
 
-export function readyWakeSources(): Promise<void> {
+export function readyWakeSources(mode?: 'isolated'): Promise<void> {
   if (stopping) return Promise.reject(new Error('Wake admission is draining for restart'));
+  if (mode && initialization) return Promise.reject(new Error('Wake initialization already started'));
   const instance = wakeSources;
-  return initialization ??= instance.initialize().catch(error => {
+  // Normal startup and isolated landing must take the same immutable
+  // host/runner pair before loading state, never after dispatch starts.
+  return initialization ??= instance.initialize(mode, instance === defaultWakeSources ? fleetHost : undefined).catch(error => {
     initialization = undefined;
     throw error;
   });

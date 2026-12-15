@@ -1,5 +1,6 @@
 import { Agent, type AgentEvent, type AgentMessage, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
-import { normalizeContext, type Message, type Model } from '@earendil-works/pi-ai';
+import { createInitialSystemMessage, getCurrentTools, getToolStateChanges, normalizeContext, toToolDeclaration,
+  type Message, type Model, type SystemMessage, type Tool } from '@earendil-works/pi-ai';
 import type { StreamRequestBody, StopRequestBody } from '../../../src/lib/codex/api-types';
 import type { SseStreamEvent } from '../../../src/lib/codex/event-mapper';
 import type { AppServerNotification } from '../../../src/lib/codex/protocol';
@@ -51,6 +52,49 @@ export const DEFAULT_BROWSER_TURN_TIMEOUT_MS = 10 * 60_000;
 export const MAX_BROWSER_TURN_TIMEOUT_MS = 90 * 60_000;
 const textEncoder = new TextEncoder();
 
+// Match Pi's declareToolChanges before issuing any wire IDs or journal writes.
+// Pi recomputes the delta even when supplied explicitly with a prompt.
+function declaration(previous: Tool[], current: Tool[], timestamp: number): SystemMessage | undefined {
+  if (current.some(tool => !tool || typeof tool.name !== 'string' || !tool.name ||
+      typeof tool.description !== 'string' || !tool.parameters || typeof tool.parameters !== 'object' ||
+      Array.isArray(tool.parameters)) || new Set(current.map(tool => tool.name)).size !== current.length)
+    throw new BrowserPresentationError('incomplete');
+  const { toolsAdded, toolsRemoved } = getToolStateChanges(previous, current);
+  if (!toolsAdded.length && !toolsRemoved.length) return;
+  return { role: 'system', content: '', timestamp,
+    ...(toolsAdded.length ? { toolsAdded } : {}), ...(toolsRemoved.length ? { toolsRemoved } : {}) };
+}
+
+// Only a canonical, nonempty tool delta immediately before a user can delimit
+// turns. Never search past arbitrary instructions, malformed or stacked updates.
+function checkDeclarations(messages: AgentMessage[]): void {
+  let tools: Tool[] = [];
+  for (const [index, message] of messages.entries()) {
+    if (message.role !== 'system') continue;
+    const prior: SystemMessage = { role: 'system', content: '', timestamp: 0, toolsAdded: tools };
+    const current = getCurrentTools([prior, message]);
+    // A pre-tool rollback can leave just Pi's initial timestamp-zero header
+    // (or no messages). It is not itself a pending tool change.
+    if (index === 0 && message.timestamp === 0) {
+      if (typeof message.content !== 'string' || JSON.stringify(message) !==
+          JSON.stringify(createInitialSystemMessage(message.content, current.map(toToolDeclaration))))
+        throw new BrowserPresentationError('incomplete');
+    } else if (message.timestamp <= 0 || messages[index + 1]?.role !== 'user' ||
+        JSON.stringify(message) !== JSON.stringify(declaration(tools, current, message.timestamp))) {
+      throw new BrowserPresentationError('incomplete');
+    }
+    tools = current;
+  }
+}
+
+// Rebind only the model input. Trimming a prior group must not evict a new
+// tool or resurrect an old prompt. Never rewrite journal messages or turn IDs.
+function modelMessages(messages: AgentMessage[], prompt: string, tools: Tool[]): AgentMessage[] {
+  const system = createInitialSystemMessage(prompt, tools.map(toToolDeclaration));
+  const turns = messages.filter(message => message.role !== 'system');
+  return system ? [system, ...turns] : turns;
+}
+
 /** Pi owns the transcript, model/tool loop and tool execution; this class only speaks Workstation protocol. */
 export class BrowserPiAppServerSession {
   private internalAgent: Agent;
@@ -78,6 +122,7 @@ export class BrowserPiAppServerSession {
   private readonly maxTurns: number;
   private readonly timeoutMs: number;
   private activeTurn: string | null = null;
+  private checkPrompt?: (messages: AgentMessage[]) => void;
   private stoppedTurn: string | null = null;
   private cancelActiveTurn: (() => void) | null = null;
   private sentTurns = 0;
@@ -177,14 +222,16 @@ export class BrowserPiAppServerSession {
 
   private newAgent(): Agent {
     const options = this.agentOptions;
-    const agent = new Agent({
+    const agent: Agent = new Agent({
       initialState: { systemPrompt: options.systemPrompt, model: options.model, tools: options.tools },
       streamFn: options.streamFn,
       transformContext: async (messages, signal) => {
         if (signal?.aborted) throw new DOMException('Browser turn aborted', 'AbortError');
-        try { return boundBrowserModelContext(messages, { contextWindow: options.model.contextWindow,
-          maxTokens: options.model.maxTokens, systemPrompt: options.systemPrompt,
-          tools: options.tools }); }
+        this.checkPrompt?.(messages);
+        const tools = agent.state.tools;
+        try { return boundBrowserModelContext(modelMessages(messages, options.systemPrompt, tools), {
+          contextWindow: options.model.contextWindow,
+          maxTokens: options.model.maxTokens, systemPrompt: options.systemPrompt, tools }); }
         catch (error) {
           if (error instanceof BrowserContextOverflowError) this.contextOverflowReached = true;
           throw error;
@@ -256,7 +303,10 @@ export class BrowserPiAppServerSession {
     session.gatedStorageOps = gatedStorageOps;
     if (restored) {
       let transcript: BrowserPiTranscript;
-      try { transcript = validatePiTranscript(restored, openedOptions.projectId, openedOptions.threadId); }
+      try {
+        transcript = validatePiTranscript(restored, openedOptions.projectId, openedOptions.threadId);
+        checkDeclarations(transcript.messages);
+      }
       catch (error) {
         if (openedOptions.presentationValidator) throw new BrowserPresentationError('incomplete');
         throw error;
@@ -279,7 +329,8 @@ export class BrowserPiAppServerSession {
           if (message.role !== 'user') continue;
           if (transcript.failedTurns?.[`pi-turn-${start}`] === 'rejected') continue;
           const end = transcript.messages.findIndex((next, index) => index > start && next.role === 'user');
-          const stop = end < 0 ? transcript.messages.length : end;
+          const stop = end < 0 ? transcript.messages.length :
+            transcript.messages[end - 1]?.role === 'system' ? end - 1 : end;
           try {
             const runId = transcript.presentationRuns?.[`pi-turn-${start}`];
             if (!runId) {
@@ -496,12 +547,8 @@ export class BrowserPiAppServerSession {
       throw new BrowserPresentationError('storage-unavailable');
     if (++this.modelCalls > 8) throw new BrowserModelPassLimitError('Browser model pass budget reached');
     const instruction = `\nFinal-only correction category: ${category}. Use only verified tool results. Do not call tools. Make no unverified numeric or unit claims.`;
-    const original = journal[0];
-    if (original?.role !== 'system' || typeof original.content !== 'string')
-      throw new BrowserPresentationError('incomplete');
-    const prompt = original.content + instruction;
-    const contextMessages = journal.map((message, index) => index === 0 ?
-      { ...original, content: prompt, toolsAdded: [] } : message) as AgentMessage[];
+    const prompt = this.agentOptions.systemPrompt + instruction;
+    const contextMessages = modelMessages(journal, prompt, []);
     let bounded: AgentMessage[];
     try { bounded = boundBrowserModelContext(contextMessages, {
       contextWindow: this.agentOptions.model.contextWindow, maxTokens: this.agentOptions.model.maxTokens,
@@ -622,9 +669,24 @@ export class BrowserPiAppServerSession {
     if (this.activeTurn) throw new Error('Browser thread already has an active turn');
     // History reconstruction keys turns by the Pi user-message index. Use that
     // same stable ID on the live app-server wire, including after IDB restore.
-    const turnId = `pi-turn-${this.internalAgent.state.messages.length}`;
+    const agent = this.internalAgent;
+    const priorMessages = agent.state.messages.slice();
+    const startedAt = Date.now();
+    const update = declaration(getCurrentTools(priorMessages), agent.state.tools, startedAt);
+    const userIndex = priorMessages.length + (update ? 1 : 0);
+    const turnId = `pi-turn-${userIndex}`;
+    const expected = JSON.stringify(update);
+    const checkPrompt = (messages: AgentMessage[]) => {
+      const user = messages[userIndex];
+      if ((update && JSON.stringify(messages[userIndex - 1]) !== expected) ||
+          user?.role !== 'user' || (typeof user.content === 'string' ? user.content !== request.message :
+            user.content.length !== 1 || user.content[0].type !== 'text' || user.content[0].text !== request.message) ||
+          messages.slice(userIndex + 1).some(message => message.role === 'system' || message.role === 'user'))
+        throw new BrowserPresentationError('incomplete');
+    };
     const assistantId = crypto.randomUUID();
     this.activeTurn = turnId;
+    this.checkPrompt = checkPrompt;
     this.pendingOverflow = false;
     this.pendingBytes = 0;
     this.pendingItems = [];
@@ -637,7 +699,6 @@ export class BrowserPiAppServerSession {
     this.modelPassLimitReached = false;
     this.contextOverflowReached = false;
     this.toolCalls = 0;
-    const startedAt = Date.now();
     const turn: v2.Turn = { id: turnId, items: [], itemsView: 'full', status: 'inProgress',
       error: null, startedAt: startedAt / 1000, completedAt: null, durationMs: null };
     this.emit({ event: 'thread', payload: { threadId: this.threadId } });
@@ -653,8 +714,6 @@ export class BrowserPiAppServerSession {
     let saving = false;
     const writeAbort = new AbortController();
     if (this.agentOptions.presentationValidator) this.activeWriteAbort = writeAbort;
-    const agent = this.internalAgent;
-    const priorMessages = agent.state.messages.slice();
     const priorRevision = this.revision;
     const interruptedTurnIds = [...this.interruptedTurnIds, turnId];
     const completedTools: Array<{ item: Extract<v2.ThreadItem, { type: 'mcpToolCall' }>;
@@ -665,7 +724,7 @@ export class BrowserPiAppServerSession {
     let journalWrites: Promise<void> = Promise.resolve();
     const snapshot = (): AgentMessage[] => {
       const timestamp = startedAt;
-      const messages: AgentMessage[] = [...priorMessages,
+      const messages: AgentMessage[] = [...priorMessages, ...(update ? [update] : []),
         { role: 'user', content: request.message, timestamp }];
       for (const { item: tool, toolCallId } of completedTools) {
         messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: toolCallId,
@@ -732,7 +791,10 @@ export class BrowserPiAppServerSession {
     try {
       await Promise.race([queueJournal(), deadline, interrupted]);
       if (expired) throw new Error('Browser model did not settle before the finite deadline');
-      await Promise.race([agent.prompt(request.message), deadline, interrupted]);
+      const prompt = update ? agent.prompt([update,
+        { role: 'user', content: request.message, timestamp: startedAt }]) : agent.prompt(request.message);
+      await Promise.race([prompt, deadline, interrupted]);
+      checkPrompt(agent.state.messages);
       if (this.stoppedTurn === turnId) throw new DOMException('Browser turn aborted', 'AbortError');
       if (this.pendingOverflow) throw new BrowserPresentationError('buffer');
       if (this.agentOptions.presentationValidator && output.exceeded)
@@ -783,7 +845,7 @@ export class BrowserPiAppServerSession {
           projectedTurn = projected.turns.find(turn => turn.id === turnId);
         if (this.agentOptions.presentationValidator) {
           const validateNext = () => Promise.race([validatePresentation(this.agentOptions.presentationValidator!,
-            presentationCandidate(next, priorMessages.length, next.messages.length,
+            presentationCandidate(next, userIndex, next.messages.length,
               assistantId, priorRevision), writeAbort.signal), deadline, interrupted]);
           try { await validateNext(); }
           catch (error) {
@@ -801,7 +863,7 @@ export class BrowserPiAppServerSession {
             let secondReason = '';
             try {
               await Promise.race([validatePresentation(this.agentOptions.presentationValidator!,
-                presentationCandidate(next, priorMessages.length, next.messages.length,
+                presentationCandidate(next, userIndex, next.messages.length,
                   assistantId, priorRevision), writeAbort.signal,
                 reason => { secondReason = reason; }), deadline, interrupted]);
             } catch (secondFailure) {
@@ -1055,6 +1117,7 @@ export class BrowserPiAppServerSession {
       if (timer) clearTimeout(timer);
       unsubscribe();
       this.activeTurn = null;
+      this.checkPrompt = undefined;
       this.stoppedTurn = null;
       this.cancelActiveTurn = null;
       if (this.activeWriteAbort === writeAbort) this.activeWriteAbort = null;

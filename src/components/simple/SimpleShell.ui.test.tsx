@@ -16,6 +16,8 @@ const ipcMocks = vi.hoisted(() => ({
   })),
   setComposerState: vi.fn(async () => ({ success: true })),
   browserHost: false,
+  remote: false,
+  readOnly: false,
   channelSettingsMounted: vi.fn(),
   apiRequest: vi.fn(async (_request: { method: string; path: string }) => (
     { ok: true, status: 200, data: {} })),
@@ -69,13 +71,11 @@ vi.mock("../../../agent/components/ComposerArea", () => ({
     onAgentSend,
     onDraftChange,
     settingsContent,
-    voiceButtonOverride,
     modelConfig,
   }: {
     onAgentSend: (text: string) => void;
     onDraftChange?: (text: string) => void;
     settingsContent?: React.ReactNode;
-    voiceButtonOverride?: React.ReactNode;
     modelConfig?: { reasoningEffort?: string };
   }) => (
     <div>
@@ -91,7 +91,6 @@ vi.mock("../../../agent/components/ComposerArea", () => ({
       >
         Change draft
       </button>
-      {voiceButtonOverride}
       {settingsContent}
     </div>
   ),
@@ -120,8 +119,8 @@ vi.mock("../../api", () => ({
   setDefaultProfile: async () => ({ success: true }),
 }));
 vi.mock("../../remote/workstationConnection", () => ({
-  isRemoteWorkstationHost: () => false,
-  isWorkstationReadOnly: () => false,
+  isRemoteWorkstationHost: () => ipcMocks.remote,
+  isWorkstationReadOnly: () => ipcMocks.readOnly,
 }));
 vi.mock("@/ipc", () => ({
   getHostCapabilities: () => ({ onboardingSteps: { whatsapp: !ipcMocks.browserHost } }),
@@ -147,9 +146,12 @@ vi.mock("@/ipc", () => ({
       };
     },
   },
-  simpleLive: {
-    status: async () => ({ configured: false, source: "none" }),
-    createSession: async () => ({ answerSdp: "answer", sessionId: "session" }),
+  stt: {
+    getSettings: async () => ({ settings: (await import('../../../shared/types/stt')).DEFAULT_STT_SETTINGS }),
+    onSettingsChanged: () => () => {},
+    setSettings: async ({ settings }: { settings: object }) => ({
+      success: true, settings: { ...(await import('../../../shared/types/stt')).DEFAULT_STT_SETTINGS, ...settings },
+    }),
   },
 }));
 vi.mock("./simpleInterfaceClient", () => ({
@@ -180,9 +182,6 @@ vi.mock("../settings/ExperienceSection", () => ({
 vi.mock("../settings/ProfilesSection", () => ({
   ProfilesSectionContent: () => <div>Model management</div>,
 }));
-vi.mock("./SimpleConnectionsSettings", () => ({
-  SimpleConnectionsSettings: () => <div>Connections settings</div>,
-}));
 
 import {
   SIMPLE_PRIMARY_AGENT_ID,
@@ -204,6 +203,16 @@ const props = {
 };
 
 describe("Simple shell", () => {
+  test.each(['remote', 'readOnly'] as const)('hides organization setup in %s settings', restriction => {
+    ipcMocks[restriction] = true;
+    try {
+      render(<SimpleShell {...props} settingsOpen />);
+      expect(screen.getByRole('heading', { name: 'Model' })).toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: 'Organization' })).toBeNull();
+    } finally {
+      ipcMocks[restriction] = false;
+    }
+  });
   test('embedded shell without desktop voice adapter has no voice control', () => {
     render(<SimpleShell {...props} />);
     expect(screen.queryByRole('button', { name: 'Start GPT Live' })).toBeNull();
@@ -214,6 +223,7 @@ describe("Simple shell", () => {
     ipcMocks.apiRequest.mockClear();
     try {
       render(<SimpleShell {...props} settingsOpen />);
+      expect(screen.getByRole('region', { name: 'Organization' })).toBeInTheDocument();
       expect(screen.queryByRole('region', { name: 'Native channel settings' })).not.toBeInTheDocument();
       expect(ipcMocks.channelSettingsMounted).not.toHaveBeenCalled();
       expect(ipcMocks.apiRequest).not.toHaveBeenCalledWith(expect.objectContaining({
@@ -229,6 +239,7 @@ describe("Simple shell", () => {
     ipcMocks.channelSettingsMounted.mockClear();
     ipcMocks.apiRequest.mockClear();
     render(<SimpleShell {...props} settingsOpen />);
+    expect(screen.getByRole('region', { name: 'Organization' })).toBeInTheDocument();
     expect(await screen.findByRole('region', { name: 'Native channel settings' })).toBeInTheDocument();
     expect(ipcMocks.channelSettingsMounted).toHaveBeenCalled();
     await waitFor(() => expect(ipcMocks.apiRequest).toHaveBeenCalledWith({
@@ -465,18 +476,16 @@ describe("Simple shell", () => {
     ).not.toBeInTheDocument();
   });
 
-  test("keeps the GPT Live control icon-only and focuses model setup when no Realtime key is available", async () => {
+  test('desktop Voice settings offer three modes without requiring a Realtime key', async () => {
     const user = userEvent.setup();
-    render(<SimpleShell {...props} voiceAdapter={{} as ComposerVoiceAdapter} />);
-    const liveButton = await screen.findByRole("button", {
-      name: "Start GPT Live",
-    });
-    await waitFor(() => expect(liveButton).toBeEnabled());
-    await user.click(liveButton);
-    expect(await screen.findByLabelText('Models')).toBeInTheDocument();
-    expect(screen.getByText(/GPT Live needs an OpenAI API key with Realtime access/)).toBeInTheDocument();
-    expect(liveButton).toHaveClass('w-9');
-    expect(screen.queryByText("Live failed")).not.toBeInTheDocument();
+    render(<SimpleShell {...props} settingsOpen voiceAdapter={{} as ComposerVoiceAdapter} />);
+    const modes = (await screen.findAllByRole('radio')).filter(input => input.tagName === 'INPUT');
+    expect(modes.map(input => input.getAttribute('value'))).toEqual(['conversational', 'push-to-talk', 'ambient']);
+    await waitFor(() => expect(modes[0]).toBeChecked());
+    for (const radio of modes.slice(1)) {
+      await user.click(radio);
+      await waitFor(() => expect(radio).toBeChecked());
+    }
   });
 
   test('expands the durable conversation and reveals quiet activity detail on demand', async () => {
