@@ -16,12 +16,14 @@ type Closed = 'held' | 'cancelled' | 'revoked' | 'expired' | 'unavailable';
 type Input = { id: string; text: string };
 type Message = Input & { at: string };
 type Wake = { threadId: string; sourceId: string; eventId: string; human: { from: string; at: string; text: string } };
+type Receipt = Wake & { contentSha256: string };
+type Stored = { input: Message; contentSha256: string };
 type State =
   | { phase: 'confirm' | 'connected' }
   | { phase: 'offering'; input: Message }
-  | { phase: 'queued'; input: Message }
-  | { phase: 'consumed'; input: Message; turnId: string }
-  | { phase: 'answered'; input: Message; turnId: string; reply: string }
+  | (Stored & { phase: 'queued' })
+  | (Stored & { phase: 'consumed'; turnId: string })
+  | (Stored & { phase: 'answered'; turnId: string; reply: string })
   | { phase: Closed };
 type RecordState = { revision: number; binding: TextBinding; state: State };
 type Consumption = { kind: 'consumed'; threadId: string; clientId: string; turnId: string };
@@ -41,8 +43,8 @@ export interface TextQueuePorts {
   originalTimestamp(inputId: string): string;
   // Inject the native wakeClientId function, never an ID supplied by a client.
   wakeClientId(wake: Wake): string;
-  // Synthetic ingest returns the row actually stored, not an echoed request.
-  submit(wake: Wake): Promise<Wake>;
+  // Return the row actually stored, not an echoed request.
+  submit(wake: Wake): Promise<Receipt>;
 }
 
 const exact = (value: object, keys: string[]) =>
@@ -56,7 +58,7 @@ const same = (a: TextBinding, b: TextBinding) => a.exchange === b.exchange &&
   a.subject === b.subject && a.from === b.from && a.recipient === b.recipient &&
   a.threadId === b.threadId && a.expiresAt === b.expiresAt;
 
-function wakeFor(binding: TextBinding, input: Message): Wake {
+export function wakeFor(binding: TextBinding, input: Message): Wake {
   const eventId = createHash('sha256').update(JSON.stringify([binding.exchange, input.id])).digest('hex');
   return { threadId: binding.threadId, sourceId: 'addressed-text', eventId,
     human: { from: binding.from, at: input.at, text: input.text } };
@@ -124,7 +126,7 @@ export function openAddressedText(ports: TextQueuePorts) {
     save({ phase: 'offering', input });
     const blocked = check();
     if (blocked) return blocked;
-    let receipt: Wake;
+    let receipt: Receipt;
     try {
       receipt = await ports.submit(wake);
     } catch {
@@ -138,7 +140,8 @@ export function openAddressedText(ports: TextQueuePorts) {
         receipt.threadId !== expected.threadId || receipt.sourceId !== expected.sourceId ||
         receipt.eventId !== expected.eventId || actual.from !== bound.from || actual.at !== input.at ||
         actual.text !== input.text) return stop('held');
-    save({ phase: 'queued', input });
+    if (typeof receipt.contentSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.contentSha256)) return stop('held');
+    save({ phase: 'queued', input, contentSha256: receipt.contentSha256 });
     return view();
   }
 
@@ -154,6 +157,7 @@ export function openAddressedText(ports: TextQueuePorts) {
       cancel: () => check() ?? stop('cancelled'),
     },
     evidence: {
+      hold() { return check() ?? stop('held'); },
       // Only the observed native client ID on the *consuming* turn counts.
       consume(proof: Consumption) {
         if (check() || !('input' in state) || state.phase === 'offering' ||
@@ -165,7 +169,7 @@ export function openAddressedText(ports: TextQueuePorts) {
           stop('held');
           return false;
         }
-        save({ phase: 'consumed', input: state.input, turnId: proof.turnId });
+        save({ ...state, phase: 'consumed', turnId: proof.turnId });
         return true;
       },
       reply(event: Reply) {

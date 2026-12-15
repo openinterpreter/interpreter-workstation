@@ -45,7 +45,7 @@ function fixture() {
     async submit(wake) {
       calls.push(wake);
       // Mimic native same-key replay: return the original even on changed content.
-      return calls[0];
+      return { ...calls[0], contentSha256: 'a'.repeat(64) };
     },
   };
   function open() { return openAddressedText(ports)!; }
