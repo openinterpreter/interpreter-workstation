@@ -46,6 +46,7 @@ vi.mock('../contexts/CommandOverlayContext', () => ({
 
 vi.mock('../remote/workstationConnection', () => ({
   canUseHostNativeFileManager: () => true,
+  isRemoteWorkstationHost: () => false,
   isWorkstationReadOnly: () => false,
 }));
 
