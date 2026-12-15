@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync,
+import fs, { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync,
   renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { TextQueuePorts } from './addressedTextQueue';
@@ -9,7 +9,7 @@ const digest = (data: string) => createHash('sha256').update(data).digest('hex')
 
 function syncDirectory(root: string) {
   const fd = openSync(root, 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+  try { fs.fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 // One trusted, private local directory, one writer. A reply and its original
@@ -24,6 +24,9 @@ export function addressedTextStore(root: string, exchange: string, mode: 'create
   const file = join(root, digest(exchange) + '.json');
   const pending = file + '.pending';
   let initializing = mode === 'create';
+  // A prior writer may have renamed the file but failed its durability
+  // barrier. Never resume from that visible revision until the sync succeeds.
+  if (mode === 'reopen') syncDirectory(root);
 
   function committed(): Row | undefined {
     let fd: number;

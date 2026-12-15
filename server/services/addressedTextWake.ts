@@ -47,12 +47,19 @@ export function openTextWake(owner: Owner, mode: 'create' | 'reopen') {
     const row = store.read();
     if (!row || !('contentSha256' in row.state) || observed.threadId !== row.binding.threadId) return false;
     const wake = wakeFor(row.binding, row.state.input);
-    const event = wakes.storedInput(wake.threadId, wake.sourceId, wake.eventId, context);
-    if (!event || wakes.receiptFormat() !== 1) return false;
     const clientId = wakeClientId(wake);
     const matches = observed.clientTurns.filter(item => item.clientId === clientId);
+    // Positive contradictions invalidate even a saved reply. An unrelated
+    // in-flight ledger write must not hide them; absence alone proves nothing.
+    if (matches.length > 1 || (matches.length === 1 && 'turnId' in row.state &&
+        row.state.turnId !== matches[0].turnId)) {
+      evidence.hold();
+      return false;
+    }
+    const event = wakes.storedInput(wake.threadId, wake.sourceId, wake.eventId, context);
+    if (!event || wakes.receiptFormat() !== 1) return false;
     if (event.contentSha256 !== row.state.contentSha256 ||
-        event.status === 'held' || event.status === 'refused' || matches.length > 1) {
+        event.status === 'held' || event.status === 'refused') {
       evidence.hold();
       return false;
     }

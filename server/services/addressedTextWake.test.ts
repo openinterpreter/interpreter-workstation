@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
+import fs from 'node:fs';
 import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -159,6 +160,54 @@ test('conflicting native turn evidence holds across reopen', async () => {
   expect(session.owner.reconcile(f.observed)).toBeFalse();
   expect(f.open().client.view()).toEqual({ state: 'held' });
   expect(f.open().owner.reply(reply(clientId))).toBeFalse();
+});
+
+for (const phase of ['consumed', 'answered']) {
+  for (const proof of ['multiple', 'different', 'absent']) {
+    test(phase + ' with an unavailable ledger and ' + proof + ' turn evidence', async () => {
+      const f = await fixture();
+      const session = await f.enqueue();
+      await f.wakes.tick();
+      await f.consume();
+      const { clientId } = f.offers[0];
+      expect(session.owner.reconcile(f.observed)).toBeTrue();
+      if (phase === 'answered') expect(session.owner.reply(reply(clientId))).toBeTrue();
+      const before = session.client.view();
+      const unavailable = spyOn(f.wakes, 'storedInput').mockReturnValue(undefined);
+      try {
+        const clientTurns = proof === 'multiple' ? [...f.observed.clientTurns] : [];
+        if (proof !== 'absent') clientTurns.push({ clientId, turnId: 'another' });
+        expect(session.owner.reconcile({ threadId: binding.threadId, clientTurns })).toBeFalse();
+      } finally { unavailable.mockRestore(); }
+      await f.restart();
+      const reopened = f.open();
+      expect(reopened.client.view()).toEqual(proof === 'absent' ? before : { state: 'held' });
+      if (proof !== 'absent') expect(reopened.owner.reply(reply(clientId))).toBeFalse();
+      expect(f.offers).toHaveLength(1);
+    });
+  }
+}
+
+test('a visible rename cannot credit a reply until the directory sync succeeds', async () => {
+  const f = await fixture();
+  const session = await f.enqueue();
+  await f.wakes.tick();
+  await f.consume();
+  expect(session.owner.reconcile(f.observed)).toBeTrue();
+  const { clientId } = f.offers[0];
+  const sync = fs.fsyncSync;
+  const fault = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+    if (fs.fstatSync(fd).isDirectory()) throw new Error('directory not synced');
+    sync(fd);
+  });
+  try {
+    expect(() => session.owner.reply(reply(clientId))).toThrow('directory not synced');
+    expect(() => f.open().client.view()).toThrow('directory not synced');
+  } finally { fault.mockRestore(); }
+  await f.restart();
+  expect(f.open().client.view()).toEqual({ state: 'answered', reply: 'Reply A' });
+  expect(f.open().owner.reply(reply(clientId, 'Another'))).toBeFalse();
+  expect(f.offers).toHaveLength(1);
 });
 
 test('same native ID in a different ledger cannot confirm a changed human body after admission', async () => {
