@@ -41,7 +41,7 @@ function aborted(signal?: AbortSignal): void {
 export async function acquireGgufAsset(asset: BrowserModelAsset, origin: string,
   signal?: AbortSignal, onProgress?: (completed: number, total: number) => void,
   suppliedCache?: ModelCache, suppliedLock?: ModelLock,
-  authenticatedEndpoint?: AuthenticatedGgufEndpoint): Promise<Blob> {
+  authenticatedEndpoint?: AuthenticatedGgufEndpoint, mode: 'acquire' | 'cache-only' = 'acquire'): Promise<Blob> {
   const url = new URL(asset.url, origin);
   if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && url.origin === origin)) ||
       url.username || url.password || url.hash)
@@ -60,10 +60,11 @@ export async function acquireGgufAsset(asset: BrowserModelAsset, origin: string,
       onProgress?.(asset.bytes, asset.bytes);
       return cached;
     } catch (error) {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted || mode === 'cache-only') throw error;
       await cache.delete(url.href);
     }
   }
+  if (mode === 'cache-only') throw new Error('Verified cached GGUF required');
   // The browser cannot validate an external redirect target before Fetch
   // follows it. Only a trusted host-side resolver may acquire an uncached
   // external GGUF; a verified OPFS asset remains usable without network.

@@ -44,6 +44,26 @@ test('large pinned GGUF descriptor is admitted without allocating model bytes', 
     assets: [asset] }], origin)).toThrow('Invalid or duplicate browser model descriptor');
 });
 
+test('cache-only GGUF verifies the existing blob without resolving a download or mutating corrupt cache', async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; throw new Error('unexpected fetch'); };
+  let resolutions = 0;
+  const endpoint = () => { resolutions++; return '/authenticated'; };
+  try {
+    const good = new Blob([bytes]);
+    expect(await acquireGgufAsset(asset, origin, undefined, undefined, cache(good), lock, endpoint,
+      'cache-only')).toBe(good);
+    await expect(acquireGgufAsset(asset, origin, undefined, undefined, cache(), lock, endpoint,
+      'cache-only')).rejects.toThrow('Verified cached GGUF required');
+    const corrupt = cache(new Blob(['x'.repeat(bytes.length)]));
+    await expect(acquireGgufAsset(asset, origin, undefined, undefined, corrupt, lock, endpoint,
+      'cache-only')).rejects.toThrow();
+    expect(corrupt.deleted).toEqual([]);
+    expect([requests, resolutions]).toEqual([0, 0]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('verified OPFS Blob is reused; corrupt cache is deleted before a fresh download', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(bytes, { headers: { 'content-length': String(bytes.length) } });
