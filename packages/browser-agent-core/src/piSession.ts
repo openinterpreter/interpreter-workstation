@@ -87,14 +87,6 @@ function checkDeclarations(messages: AgentMessage[]): void {
   }
 }
 
-// Rebind only the model input. Trimming a prior group must not evict a new
-// tool or resurrect an old prompt. Never rewrite journal messages or turn IDs.
-function modelMessages(messages: AgentMessage[], prompt: string, tools: Tool[]): AgentMessage[] {
-  const system = createInitialSystemMessage(prompt, tools.map(toToolDeclaration));
-  const turns = messages.filter(message => message.role !== 'system');
-  return system ? [system, ...turns] : turns;
-}
-
 /** Pi owns the transcript, model/tool loop and tool execution; this class only speaks Workstation protocol. */
 export class BrowserPiAppServerSession {
   private internalAgent: Agent;
@@ -220,6 +212,24 @@ export class BrowserPiAppServerSession {
     this.appServer = new BrowserProjectAppServer(this);
   }
 
+  // Project model input only. Count raw user indices before stripping declarations:
+  // a failed/interrupted group's tool results still belong to the durable journal,
+  // not to a later answer. Keep the entire active attempt on every pass.
+  private modelMessages(messages: AgentMessage[], prompt: string, tools: Tool[]): AgentMessage[] {
+    const system = createInitialSystemMessage(prompt, tools.map(toToolDeclaration));
+    const gated = this.presentationGated;
+    let include = !gated;
+    const turns = messages.filter((message, index) => {
+      if (message.role === 'system') return false;
+      if (gated && message.role === 'user') {
+        const id = `pi-turn-${index}`;
+        include = id === this.activeTurn || this.validatedTurns.has(id);
+      }
+      return include;
+    });
+    return system ? [system, ...turns] : turns;
+  }
+
   private newAgent(): Agent {
     const options = this.agentOptions;
     const agent: Agent = new Agent({
@@ -229,7 +239,7 @@ export class BrowserPiAppServerSession {
         if (signal?.aborted) throw new DOMException('Browser turn aborted', 'AbortError');
         this.checkPrompt?.(messages);
         const tools = agent.state.tools;
-        try { return boundBrowserModelContext(modelMessages(messages, options.systemPrompt, tools), {
+        try { return boundBrowserModelContext(this.modelMessages(messages, options.systemPrompt, tools), {
           contextWindow: options.model.contextWindow,
           maxTokens: options.model.maxTokens, systemPrompt: options.systemPrompt, tools }); }
         catch (error) {
@@ -548,7 +558,7 @@ export class BrowserPiAppServerSession {
     if (++this.modelCalls > 8) throw new BrowserModelPassLimitError('Browser model pass budget reached');
     const instruction = `\nFinal-only correction category: ${category}. Use only verified tool results. Do not call tools. Make no unverified numeric or unit claims.`;
     const prompt = this.agentOptions.systemPrompt + instruction;
-    const contextMessages = modelMessages(journal, prompt, []);
+    const contextMessages = this.modelMessages(journal, prompt, []);
     let bounded: AgentMessage[];
     try { bounded = boundBrowserModelContext(contextMessages, {
       contextWindow: this.agentOptions.model.contextWindow, maxTokens: this.agentOptions.model.maxTokens,
