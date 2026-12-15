@@ -340,8 +340,9 @@ router.post('/threads/:threadId/wake-events', async (req: Request, res: Response
     return res.status(401).json({ error: 'Authentication required.' });
   }
   const { sourceId, eventId, message, human } = req.body ?? {};
-  // Programmatic task input has its own source; a producer cannot claim its IDs.
-  if (sourceId === THREAD_INPUT_SOURCE) return res.status(400).json({ error: 'Reserved source ID.' });
+  if (sourceId === THREAD_INPUT_SOURCE || wakeSources.reservedProjectWake(sourceId, eventId)) {
+    return res.status(400).json({ error: 'Reserved source ID.' });
+  }
   if (!isWakeId(req.params.threadId)) return res.status(400).json({ error: 'Invalid thread ID.' });
   try { await readyWakeSources(); }
   catch { return res.status(503).json({ error: 'Wake sources unavailable.' }); }

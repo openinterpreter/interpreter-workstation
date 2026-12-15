@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isProjectReport } from './wakeSources';
 import { getCodexService } from '../../src/lib/codex/service';
 import { GoalRevisionConflictError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import { outcomeReturns, readyOutcomeReturns } from './outcomeReturnsRuntime';
@@ -133,7 +134,7 @@ export async function resumeBlockedGoalOnInput(admission: GoalInputAdmission,
   // it resumed the Goal and told its assigner, that notice would be delivered
   // back and resume the other side's Goal in turn: two threads would answer
   // each other without end.
-  if (isOutcomeDelivery(admission.eventId)) return true;
+  if (isProjectReport(admission.eventId) || isOutcomeDelivery(admission.eventId)) return true;
   // A persisted pre-CAS intent is the recovery boundary. No retry may make a
   // second native mutation; an unconfirmed result is reported as such, never
   // inferred from a later Goal status that another actor could have changed.
