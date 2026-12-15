@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { ExternalLink, FileText, FolderOpen, Globe, LayoutGrid, Mail, Maximize2, Monitor, Plus, Terminal, X } from 'lucide-react';
 import { Explorer } from './Explorer';
-import { isMarketingDemoMode } from '../demo/marketingDemo';
+import { isLanternWorkspace, isMarketingDemoMode } from '../demo/marketingDemo';
 import { simpleInterfaceClient } from './simple/simpleInterfaceClient';
 import { useLayout } from '../hooks/useLayout';
 import { getRuntimeSystemInfo, openExternal, showContextMenu, showItemInFolder, type ContextMenuItem } from '@/ipc';
@@ -240,7 +240,7 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
     }
   }, [canUseNativeFileManager, closeTab, readOnlyWorkstation, runtimePlatform, sidebarTabIds]);
 
-  const handleTabDragStart = useCallback((event: DragEvent<HTMLDivElement>, tab: Tab) => {
+  const handleTabDragStart = useCallback((event: DragEvent<HTMLElement>, tab: Tab) => {
     event.dataTransfer.setData('text/right-sidebar-tab', tab.id);
     const dragData = createPaneTabDragData({
       tabId: tab.id,
@@ -259,7 +259,7 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
     event.dataTransfer.effectAllowed = 'copyMove';
   }, []);
 
-  const handleTabDrop = useCallback((event: DragEvent<HTMLDivElement>, targetTabId: string) => {
+  const handleTabDrop = useCallback((event: DragEvent<HTMLElement>, targetTabId: string) => {
     event.preventDefault();
     event.stopPropagation();
     setDragDropIndicator(null);
@@ -308,14 +308,16 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
           {sidebarTabIds.map((tabId, tabIndex) => {
             const tab = state.tabs[tabId];
             if (!tab) return null;
+            const TabContainer = isLanternWorkspace() ? 'button' : 'div';
             const isTabActive = effectiveMode === 'viewer' && activeSidebarTabId === tabId;
             const showDropLeft = dragDropIndicator?.tabId === tabId && dragDropIndicator.side === 'left';
             const showDropRight = dragDropIndicator?.tabId === tabId && dragDropIndicator.side === 'right';
             const tabShortcutLabel = tabIndex < 9 ? formatPrimaryShortcut(String(tabIndex + 1), runtimePlatform) : undefined;
 
             return (
-              <div
+              <TabContainer
                 key={tabId}
+                title={isLanternWorkspace() ? tab.label : undefined}
                 role="tab"
                 aria-selected={isTabActive}
                 data-testid={`right-panel-tab-${tabId}`}
@@ -360,7 +362,7 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
                 style={{
                   ...(isTabActive ? activePillStyle : undefined),
                   // The sample sidebar ignores clicks except for navigation.
-                  pointerEvents: marketingDemoMode && tab.type === 'agent' ? 'auto' : undefined,
+                  pointerEvents: marketingDemoMode && (tab.type === 'agent' || isLanternWorkspace()) ? 'auto' : undefined,
                 }}
               >
                 {showDropLeft ? (
@@ -423,7 +425,7 @@ export function RightPanel({ onFileOpen }: RightPanelProps) {
                     </button>
                   </TooltipWrapper>
                 ) : null}
-              </div>
+              </TabContainer>
             );
           })}
 

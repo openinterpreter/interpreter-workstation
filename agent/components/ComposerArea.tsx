@@ -46,6 +46,7 @@ import {
   getMarketingDemoAutoplayPromptId,
   getMarketingDemoPromptOptions,
   isMarketingDemoMode,
+  isLanternWorkspace,
   type MarketingDemoPromptOption,
 } from '../../src/demo/marketingDemo';
 import type { Profile } from '../../shared/types/profile';
@@ -333,6 +334,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   const { showToast } = useToast();
   const browserProjectHost = useBrowserProjectHost();
   const marketingDemoMode = !isTerminal && isMarketingDemoMode();
+  const localConversation = marketingDemoMode && isLanternWorkspace();
   const marketingDemoPromptOptions = marketingDemoMode ? getMarketingDemoPromptOptions() : [];
   const marketingDemoPromptOptionsById = useRef<Map<string, MarketingDemoPromptOption>>(new Map());
   marketingDemoPromptOptionsById.current = new Map(
@@ -3721,7 +3723,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       `}</style>
 
       {/* Suggestion Chips (agent mode only) */}
-      {!isTerminal && showSuggestionChips && !isVoiceModeActive && (
+      {!localConversation && !isTerminal && showSuggestionChips && !isVoiceModeActive && (
         <SuggestionChips
           messageCount={messageCount}
           hasQueuedMessages={hasQueue || isMarketingDemoPromptPlaying}
@@ -3846,7 +3848,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
         ref={composerRef}
         placeholder={composerPlaceholder ?? (isTerminal
           ? "Send to terminal..."
-          : (marketingDemoMode ? "Pick a demo prompt above" : undefined))}
+          : (localConversation ? "Message this sample conversation" : marketingDemoMode ? "Pick a demo prompt above" : undefined))}
         initialContent={initialDraft}
         onContentChange={onDraftChange}
         onSend={handleComposerSend}
@@ -3857,14 +3859,14 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
         showControls={true}
         hideControlsOnBlur={false}
         isMainComposer={true}
-        editable={!marketingDemoMode}
+        editable={!marketingDemoMode || localConversation}
         agentId={agentId}
         profileShortcutScope={isTerminal ? undefined : agentId}
-        leadingControl={voiceExitLeadingControl}
-        contextContent={isVoiceModeActive ? undefined : composerContextContent}
-        renderSendButton={renderSendButton}
+        leadingControl={localConversation ? false : voiceExitLeadingControl}
+        contextContent={localConversation || isVoiceModeActive ? undefined : composerContextContent}
+        renderSendButton={localConversation ? undefined : renderSendButton}
         onQueueShortcut={!isVoiceModeActive && dictationState === 'idle' && isStreaming && conciseStreamingActions ? () => { void handleQueue(); } : undefined}
-        settingsContent={settingsContent}
+        settingsContent={localConversation ? undefined : settingsContent}
         skillsWorkspacePath={effectiveWorkspacePath ?? null}
       />
     </div>

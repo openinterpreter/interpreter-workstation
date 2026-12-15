@@ -45,7 +45,8 @@ import { AgentEmptyState } from './AgentEmptyState';
 import { ApprovalsContainer } from './new-tab/ApprovalsContainer';
 import { ConversationHistoryPanel } from '../ConversationHistoryPanel';
 import { agentTabs as agentTabsIpc } from '@/ipc';
-import { isMarketingDemoMode } from '../../demo/marketingDemo';
+import { stripWorkstationContext } from '../../../shared/utils/formatWorkstationContext';
+import { getMarketingDemoTranscript, isLanternWorkspace, isMarketingDemoMode } from '../../demo/marketingDemo';
 import {
   getRemoteWorkstationEndpoint,
   isRemoteWorkstationMode,
@@ -127,6 +128,14 @@ function getStatefulTabPlacements(
 // the 4px resize handles between adjacent panes.
 const OVERLAY_INSET = 0;
 
+// Don't construct background editors, the game or the 3D scene on the
+// embed's critical path. Once opened, leave them mounted for draft/state retention.
+function LanternTab({ active, children }: { active: boolean; children: React.ReactNode }) {
+  const [opened, setOpened] = useState(active);
+  if (!opened && active) setOpened(true);
+  return opened || active ? children : null;
+}
+
 const RenderStatefulTab = React.memo(function RenderStatefulTab({ tab, isVisible, isSidebar }: { tab: Tab; paneId: string; isVisible: boolean; isSidebar: boolean }) {
   const { closeTab, updateSidebarTabLabel, updateTab } = useLayoutActions();
   const readOnlyWorkstation = isWorkstationReadOnly();
@@ -148,6 +157,21 @@ const RenderStatefulTab = React.memo(function RenderStatefulTab({ tab, isVisible
       if (!isAgentTab(previousTab)) return previousTab;
       if (previousTab.agent.session.conversationId === threadId) {
         return previousTab;
+      }
+      if (isLanternWorkspace()) {
+        // Name a new session from the visitor's first message, not the
+        // common local acknowledgement. No native thread registration.
+        const first = getMarketingDemoTranscript(threadId).find(message => message.role === 'user');
+        return {
+          ...previousTab,
+          label: stripWorkstationContext(first?.text ?? '').trim().slice(0, 80) || previousTab.label,
+          agent: {
+            ...previousTab.agent,
+            // conversationId is the runtime key. Changing it here unmounts
+            // the composer and cancels the first reply mid-send.
+            session: { ...previousTab.agent.session, codexThreadId: threadId },
+          },
+        };
       }
       void agentTabsIpc.registerThread({
         agentId,
@@ -1199,7 +1223,13 @@ export function PersistentLayer() {
                 overflowY: allowsVerticalOverflow ? 'visible' : 'hidden',
               }}
             >
-              <RenderStatefulTab tab={tab} paneId={paneId} isVisible={isVisible} isSidebar={isSidebar} />
+              {isLanternWorkspace() ? (
+                <LanternTab active={isActive}>
+                  <RenderStatefulTab tab={tab} paneId={paneId} isVisible={isVisible} isSidebar={isSidebar} />
+                </LanternTab>
+              ) : (
+                <RenderStatefulTab tab={tab} paneId={paneId} isVisible={isVisible} isSidebar={isSidebar} />
+              )}
             </div>
             {/* Snapshot overlay */}
             {(() => {
