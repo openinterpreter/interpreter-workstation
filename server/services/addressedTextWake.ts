@@ -32,7 +32,7 @@ export function openTextWake(owner: Owner, mode: 'create' | 'reopen') {
     },
     async submit(input) {
       if (wakes.receiptFormat() !== 1) throw new Error('Wake store unavailable');
-      const event = await wakes.ingest(input.threadId, input.sourceId, input.eventId, context, undefined, input.human);
+      const event = await wakes.ingestAddressedInput(input.threadId, input.eventId, input.human);
       // A source may return its old row on ID reuse. Require the actual
       // human record (also compared field-for-field by the queue).
       if (!event.human || event.sender || event.message !== context || !event.contentSha256 ||

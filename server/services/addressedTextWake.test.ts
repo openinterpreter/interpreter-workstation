@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WakeSources, wakeClientId, type WakeNative } from '../utils/wakeSources';
+import {
+  ADDRESSED_TEXT_CONTEXT, WakeSourceCancelledError, WakeSources, wakeClientId, type WakeNative,
+} from '../utils/wakeSources';
 import { wakeFor, type TextBinding } from './addressedTextQueue';
 import { openTextWake } from './addressedTextWake';
 import { createPhoneSlot } from './addressedTextPhone';
@@ -244,8 +246,8 @@ test('phone: conflicting receipt removes a previously visible reply even after r
 test('phone: lost acknowledgment never exposes the failure or retries after reopen', async () => {
   const { f, connect, attach } = await phoneFixture();
   const { phone } = connect();
-  const ingest = f.wakes.ingest.bind(f.wakes);
-  const fault = spyOn(f.wakes, 'ingest').mockImplementation(async (...args) => {
+  const ingest = f.wakes.ingestAddressedInput.bind(f.wakes);
+  const fault = spyOn(f.wakes, 'ingestAddressedInput').mockImplementation(async (...args) => {
     await ingest(...args);
     throw new Error('private error');
   });
@@ -397,6 +399,54 @@ for (const reason of ['cancelled', 'revoked', 'expired', 'recipient changed', 'd
 }
 
 const reminder = { kind: 'schedule' as const, id: 'addressed-text', threadId: binding.threadId, message: 'reminder' };
+
+for (const withdraw of [false, true]) {
+  test('cancelled reminder before a new exchange: ' + (withdraw ? 'withdrawn' : 'authorized'), async () => {
+    const f = await fixture();
+    await f.wakes.put({ ...reminder, at: new Date(Date.now() + 3600_000).toISOString() });
+    await f.wakes.cancel(binding.threadId, reminder.id);
+    await f.restart();
+    const wake = wakeFor(binding, { ...input, at });
+    // Even identical fields do not make generic ingestion an owner submission.
+    await expect(f.wakes.ingest(wake.threadId, reminder.id, 'ordinary', 'generic'))
+      .rejects.toThrow(WakeSourceCancelledError);
+    await expect(f.wakes.ingestBatch(wake.threadId, reminder.id, [
+      { id: wake.eventId, message: ADDRESSED_TEXT_CONTEXT, human: wake.human },
+    ])).rejects.toThrow(WakeSourceCancelledError);
+    expect(f.wakes.list(binding.threadId).events).toHaveLength(0);
+    await f.enqueue();
+    expect(f.wakes.list(binding.threadId).events).toHaveLength(1);
+    await f.restart();
+    f.env.revoked = withdraw;
+    const session = f.open();
+    expect(session.client.view().state).toBe(withdraw ? 'revoked' : 'queued');
+    await f.wakes.tick();
+    await f.consume();
+    expect(f.offers.map(o => o.clientId)).toEqual(withdraw ? [] : [wakeClientId(wake)]);
+    expect(f.wakes.list(binding.threadId).sources[0].status).toBe('cancelled');
+    await f.restart();
+    f.env.revoked = false;
+    expect(f.open().owner.reconcile(f.observed)).toBe(!withdraw);
+    expect(f.open().client.view().state).toBe(withdraw ? 'revoked' : 'consumed');
+    await f.wakes.tick();
+    expect(f.offers).toHaveLength(withdraw ? 0 : 1);
+  });
+}
+
+test('owner ingestion requires a human and exchange key and cannot dispatch on its own', async () => {
+  const f = await fixture();
+  const { threadId, eventId, human } = wakeFor(binding, { ...input, at });
+  await expect(f.wakes.ingestAddressedInput(threadId, 'ordinary', human)).rejects.toThrow('Invalid wake event');
+  await expect(f.wakes.ingestAddressedInput(threadId, eventId, { ...human, from: '' }))
+    .rejects.toThrow('Invalid wake event');
+  expect(f.wakes.list(threadId).events).toHaveLength(0);
+  await f.wakes.ingestAddressedInput(threadId, eventId, human);
+  await f.wakes.tick();
+  await f.restart();
+  await f.wakes.tick();
+  expect(f.offers).toHaveLength(0);
+  expect(f.wakes.list(threadId).events[0].status).toBe('pending');
+});
 
 test('restart: same-name schedule fires independently of withdrawn addressed input', async () => {
   const f = await fixture();
