@@ -99,6 +99,7 @@ function harness(options: { allowance?: () => Promise<NonNullable<Snapshot>>; st
   };
   return { resume, goals, resumes, released, logs, limit, failAgain,
     advance: (ms: number) => { now += ms; }, allowanceReads: () => allowanceReads,
+    setRead: (fn: UsageLimitResumeDeps['readRevision']) => { deps.readRevision = fn; },
     setResume: (fn: typeof resumeImpl) => { resumeImpl = fn; } };
 }
 
@@ -166,6 +167,58 @@ describe('usage-limited Goal resume loop', () => {
     h.advance(MINUTE);
     await h.resume.tick();
     expect(h.resumes.length).toBe(2);
+  });
+
+  test('failed revision reads back off even with credits and do not starve another waiting input', async () => {
+    const h = harness({ step: 1, pending: { [thread(1)]: 1, [thread(2)]: 1 } });
+    h.limit(thread(1));
+    h.limit(thread(2));
+    let minute = 0;
+    const failedAt: number[] = [];
+    h.setRead(async id => {
+      if (id === thread(1)) { failedAt.push(minute); throw Error('private detail'); }
+      return h.goals.get(id) ?? null;
+    });
+    for (; minute < 95; minute++) {
+      h.limit(thread(1)); // Repeated notifications must not erase the read deadline.
+      await h.resume.tick();
+      if (minute === 1) expect(h.released).toEqual([thread(2)]);
+      h.advance(MINUTE);
+    }
+    expect(failedAt).toEqual([0, 5, 15, 35, 65]);
+    expect(h.resume.tracked().get(thread(1))?.attempts).toBe(0);
+    expect(h.logs.join(' ')).not.toContain('private detail');
+    h.limit(thread(1), 42);
+    h.setRead(async id => h.goals.get(id) ?? null);
+    await h.resume.tick();
+    expect(h.resumes.map(([id, r]) => [id, r.lifecycleRevision])).toEqual([[thread(2), 3], [thread(1), 42]]);
+    expect(h.released).toEqual([thread(2), thread(1)]);
+  });
+
+  test('revision backoff starts at failure, respects prior resumes and resets on progress', async () => {
+    const h = harness();
+    h.limit(thread(1));
+    await h.resume.tick();
+    h.failAgain(thread(1));
+    h.advance(10 * MINUTE);
+    let reads = 0;
+    h.setRead(async () => { reads++; h.advance(MINUTE); throw Error('unavailable'); });
+    await h.resume.tick();
+    h.advance(10 * MINUTE - 1);
+    await h.resume.tick();
+    expect(reads).toBe(1);
+    expect(h.resume.tracked().get(thread(1))?.attempts).toBe(1);
+    h.advance(1);
+    await h.resume.tick();
+    expect(reads).toBe(2);
+    h.resume.handleNotification({ method: 'turn/completed',
+      params: { threadId: thread(1), turn: { status: 'completed' } } } as never);
+    await h.resume.tick();
+    expect(reads).toBe(3);
+    h.advance(5 * MINUTE);
+    await h.resume.tick();
+    expect(reads).toBe(4);
+    expect(h.released).toEqual([thread(1)]);
   });
 
   test('a concurrent change between read and CAS is not overridden or retried at once', async () => {
