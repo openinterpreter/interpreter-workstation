@@ -181,18 +181,8 @@ export function useTabOpeners({
   }, [updateState]);
 
   const openFile = useCallback((path: string, paneId?: string, page?: number) => {
-    // The standalone sample preloads all three outputs in the main pane.
-    // A Files or mention click must not move them into the Agent sidebar.
-    if (isLanternPath(path)) {
-      updateState(prev => {
-        const tab = findTabByPath(prev.tabs, path);
-        const pane = tab && findPaneByTabId(prev.tree, tab.id);
-        return tab && pane ? openTabInMainPane(prev, tab.id, pane.id, prev.tabs) : prev;
-      });
-      return;
-    }
-    // Record the file open for the new-tab suggestion signals (best-effort, non-blocking).
-    void recordFileOpenActivity(path);
+    // The standalone sample has no desktop activity service.
+    if (!isLanternPath(path)) void recordFileOpenActivity(path);
 
     // Handle .webloc bookmark files
     if (path.endsWith('.webloc')) {

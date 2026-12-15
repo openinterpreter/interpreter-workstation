@@ -19,7 +19,8 @@ import {
   type RecentWorkspaceFolder,
 } from '../api';
 import { ACTIVE_APP_BRAND } from '../branding';
-import { isMarketingDemoMode } from '../demo/marketingDemo';
+import { useLanternNewSession } from '../hooks/useLanternWorkspace';
+import { isLanternWorkspace, isMarketingDemoMode } from '../demo/marketingDemo';
 import { useLayout } from '../hooks/useLayout';
 import {
   canUseHostNativeFileManager,
@@ -78,6 +79,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
   const runtimePlatform = getRuntimeSystemInfo().platform;
   const isMac = runtimePlatform === 'darwin';
   const marketingDemoMode = isMarketingDemoMode();
+  const singleWorkspace = isLanternWorkspace();
   const readOnlyWorkstation = isWorkstationReadOnly();
   const canUseNativeFileManager = canUseHostNativeFileManager();
   const activeTab = state.leftSidebar.activeTab;
@@ -226,6 +228,8 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
     }
     openNewTab();
   }, [activeTab, closeOpenUtilityViewsIfAny, findOpenBlankAgentTab, openNewTab, setActiveTab, setLeftSidebarTab]);
+
+  useLanternNewSession(singleWorkspace, handleNewSession);
 
   const handleToggleFilesPanel = useCallback(() => {
     // The sample opens with the Agent visible. Files must switch the panel,
@@ -402,9 +406,11 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
                   <SquarePen className="size-3.5 text-muted-foreground" />
                   <span>New Session</span>
                 </span>
-                <span className="font-mono text-ui-xs font-normal text-muted-foreground/65">
-                  {newSessionShortcutLabel}
-                </span>
+                {!singleWorkspace && (
+                  <span className="font-mono text-ui-xs font-normal text-muted-foreground/65">
+                    {newSessionShortcutLabel}
+                  </span>
+                )}
               </button>
             </TooltipWrapper>
           ) : null}
@@ -412,6 +418,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
           {/* Concise primary navigation */}
           {!readOnlyWorkstation ? (
             <nav className="flex shrink-0 flex-col gap-0.5 pb-2" aria-label="Primary navigation">
+              {!singleWorkspace && <>
               <button
                 type="button"
                 onClick={() => toggleScheduled()}
@@ -432,6 +439,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
                 <span className="flex-1 truncate">Plugins</span>
               </button>
 
+              </>}
               <TooltipWrapper
                 tooltip="Files"
                 helpDescription={t('help.sidebar.panel.description')}
@@ -452,7 +460,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
 
           {/* Workspaces & Sessions section */}
           <div className="mt-1 flex min-h-0 flex-1 flex-col pt-1">
-            <div className="mb-1 flex shrink-0 items-center justify-between px-2">
+            {!singleWorkspace && <div className="mb-1 flex shrink-0 items-center justify-between px-2">
               <span className="text-ui-xs font-medium text-muted-foreground/75">
                 Workspaces
               </span>
@@ -474,11 +482,16 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
                   </TooltipWrapper>
                 ) : null}
               </div>
-            </div>
+            </div>}
 
             {/* Active workspace row */}
             <div className="group mb-1 flex h-[var(--oa-control-h-sm)] shrink-0 items-center gap-1.5 rounded-[8px] px-2.5 text-ui-sm font-medium text-foreground/90 transition-colors hover:bg-foreground/[0.05]">
-              <TooltipWrapper
+              {singleWorkspace ? (
+                <span className="flex min-w-0 flex-1 items-center gap-2">
+                  <Folder className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">Field Lantern</span>
+                </span>
+              ) : <TooltipWrapper
                 tooltip={workspacePath ?? 'Default workspace'}
                 helpDescription="Click to switch workspace folder"
                 shortcut={openFolderShortcutLabel}
@@ -492,7 +505,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
                   <Folder className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="truncate">{workspaceLabel}</span>
                 </button>
-              </TooltipWrapper>
+              </TooltipWrapper>}
               {!readOnlyWorkstation ? (
                 <TooltipWrapper
                   tooltip={`New session in ${workspaceLabel}`}
@@ -533,7 +546,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
       )}
 
       {/* Minimal Settings footer */}
-      {!readOnlyWorkstation ? (
+      {!singleWorkspace && !readOnlyWorkstation ? (
         <div
           className="shrink-0 px-2.5 py-2"
           style={{

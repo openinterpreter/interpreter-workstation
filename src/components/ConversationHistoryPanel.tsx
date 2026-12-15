@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useDeferredValue, useMemo, useRef } f
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, PanelsTopLeft, X } from 'lucide-react';
 import { usePrimaryConversation } from '@/hooks/usePrimaryConversation';
-import { isMarketingDemoMode } from '../demo/marketingDemo';
+import { isLanternWorkspace, isMarketingDemoMode } from '../demo/marketingDemo';
 import { useLayout } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
 import { useConversationSearch } from '../hooks/useConversationSearch';
@@ -1232,6 +1232,11 @@ export function ConversationHistoryPanel({
       return;
     }
 
+    if (isLanternWorkspace()) {
+      updateTabLabel(conv.agentId, nextName);
+      clearRenameConversation();
+      return;
+    }
     setIsRenamingConversationId(conv.conversationId);
     setConversationList((current) => current.map((conversation) => (
       getConversationRemovalKey(conversation) === getConversationRemovalKey(conv)
@@ -1372,6 +1377,10 @@ export function ConversationHistoryPanel({
     event.stopPropagation();
     if (readOnly) return;
 
+    if (isLanternWorkspace()) {
+      if (conv) handleStartRenameConversation(conv);
+      return;
+    }
     const items = conv
       ? [
           {

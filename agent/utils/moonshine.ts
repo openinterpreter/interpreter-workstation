@@ -1,4 +1,3 @@
-import * as Moonshine from '@moonshine-ai/moonshine-js';
 import { getAppServerOrigin, getRuntimeSystemInfo } from '../../src/ipc';
 
 export interface MoonshineMicrophoneCallbacks {
@@ -44,7 +43,9 @@ async function getMoonshineAssetBaseUrl(): Promise<string> {
 }
 
 export async function loadMoonshineModule(): Promise<MoonshineModule> {
-  const moonshine = Moonshine as unknown as MoonshineModule;
+  // Keep the speech runtime and tokenizer off the initial renderer path.
+  // Installed voice backends still prewarm through this same loader.
+  const moonshine = await import('@moonshine-ai/moonshine-js') as unknown as MoonshineModule;
   if (getRuntimeSystemInfo().platform !== 'win32') {
     return moonshine;
   }
