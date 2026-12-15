@@ -39,6 +39,20 @@ test('bound ProjectFiles adapter performs real project listing and denies anothe
   await expect(resolveBrowserProjectWorkspace(host, host.workspacePath)).rejects.toThrow('storage unavailable');
 });
 
+test('a store without an ID can only be rebound to its original project', async () => {
+  const files = new MemoryProjectFiles();
+  const first = projectFilesWorkspaceCapability('a', files);
+  await files.write('plan.txt', 'only in A', null);
+  expect(() => projectFilesWorkspaceCapability('b', files)).toThrow('Invalid');
+  const reopened = projectFilesWorkspaceCapability('a', files);
+  for (const binding of [first, reopened]) {
+    const view = await binding.inspect!('browser-project:a');
+    expect(await view.readText('plan.txt')).toBe('only in A');
+  }
+  const separate = projectFilesWorkspaceCapability('b', new MemoryProjectFiles());
+  expect((await separate.inspect!('browser-project:b')).names).toEqual([]);
+});
+
 test('inspection is read-only and refuses foreign paths and unlisted names before reading', async () => {
   const files = new MemoryProjectFiles();
   const inspect = projectFilesWorkspaceCapability('project_a', files).inspect!;

@@ -10,11 +10,17 @@ export type BrowserProjectFiles = {
   }>;
 };
 
+// Some stores (notably in-memory sessions) carry no intrinsic ID. Bind by
+// identity before issuing any capability without keeping retired stores alive.
+const boundProjects = new WeakMap<ProjectFiles, string>();
+
 /** Adapt a bound OPFS/in-memory ProjectFiles instance without using desktop IPC. */
 export function projectFilesWorkspaceCapability(projectId: string, files: ProjectFiles): BrowserProjectFiles {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(projectId) || typeof files?.list !== 'function' ||
-      (files.projectId !== undefined && files.projectId !== projectId))
+      (files.projectId !== undefined && files.projectId !== projectId) ||
+      (boundProjects.has(files) && boundProjects.get(files) !== projectId))
     throw new Error('Invalid browser project files capability');
+  boundProjects.set(files, projectId);
   const boundPath = `browser-project:${projectId}`;
   return {
     isDirectory: async (path) => {
