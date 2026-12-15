@@ -85,6 +85,8 @@ vi.mock('../../../agent/hooks/useTtsPlayback', () => ({
 const demo = vi.hoisted(() => ({ active: false }));
 vi.mock('../../demo/marketingDemo', () => ({
   isMarketingDemoMode: () => demo.active,
+  isLanternWorkspace: () => demo.active,
+  getMarketingDemoTranscript: () => [],
 }));
 
 vi.mock('./useSettledReveal', () => ({

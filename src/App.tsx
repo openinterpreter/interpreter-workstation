@@ -66,7 +66,8 @@ import type {
   LocaleChangedEvent,
   ProfilesConfigRecoveredEvent,
 } from "../electron/ipc/registry";
-import { getMarketingDemoSurface, isMarketingDemoMode, isMarketingDemoWindowChromeEnabled } from "./demo/marketingDemo";
+import { observeLanternReady } from './hooks/useLanternWorkspace';
+import { getMarketingDemoSurface, isLanternWorkspace, isMarketingDemoMode, isMarketingDemoWindowChromeEnabled } from "./demo/marketingDemo";
 import { isWorkstationReadOnly } from "./remote/workstationConnection";
 import { WorkstationConnectionGate } from './components/WorkstationConnectionGate';
 import { SimpleShell, sendSimpleMessage } from './components/simple/SimpleShell';
@@ -246,6 +247,8 @@ function AppContent() {
       if (cancelled) return;
       window.parent.postMessage({ type: 'interpreter-marketing-demo-ready' }, '*');
     };
+
+    if (isLanternWorkspace()) return observeLanternReady(announceReady);
 
     firstFrameId = window.requestAnimationFrame(() => {
       secondFrameId = window.requestAnimationFrame(() => {

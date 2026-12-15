@@ -2113,30 +2113,48 @@ This Agreement remains in effect for five (5) years.
   };
 }
 
+export function isLanternWorkspace(): boolean {
+  return ACTIVE_MARKETING_DEMO_USE_CASE_ID === 'field-lantern' && isMarketingDemoMode() && !isRemoteWorkstationMode();
+}
+
+const lanternSessions = [
+  {
+    id: 'pilot', title: 'Retail pilot',
+    question: 'Where should we test the $45 lantern first?',
+    answer: 'Start near Yosemite. It saw 38% more visits than Joshua Tree, but visits aren’t sales.\n\nWith 40 units stocked, 30 sales cover costs. Selling 32 leaves **$54** before other expenses.',
+    file: 'study.html',
+  },
+  {
+    id: 'design', title: 'Handle design',
+    question: 'How does the handle fit in a pocket?',
+    answer: 'The dark handle pivots down alongside the orange shell. The warm diffuser stays uncovered, so the light still works with the handle folded.',
+    file: 'model.html',
+  },
+  {
+    id: 'game', title: 'Firefly valley',
+    question: 'What’s the goal of the lantern game?',
+    answer: 'Bring all six fireflies home before nightfall. The lantern guides them back to camp in the valley.',
+    file: 'play.html',
+  },
+];
+
 function buildFieldLantern(): MarketingDemoUseCaseOverride {
   const sample = createMarketingDemoUseCaseContext('field-lantern');
   const tabs = lanternFiles.map(relativePath => ({
     id: 'field-' + relativePath.split('.')[0], label: relativePath, relativePath,
   }));
-  const actions = [
-    ['Compare the parks', 'Open the pilot study', 'Move the sales slider to test the break-even point.'],
-    ['Inspect the lantern', 'Open the 3D model', 'Drag to turn the lantern or fold the handle.'],
-    ['Guide the fireflies', 'Open the firefly game', 'Collect all six lights and return to camp.'],
-  ];
-  const options = tabs.map(({ id }, i) => ({
-    id, label: actions[i][0], scenarioId: id, prompt: actions[i][1], composeFrames: [actions[i][1]],
-  }));
-  const guide = 'Field Lantern sample: ' + tabs.map(tab => sample.fileMention(tab.relativePath)).join(' · ');
+  const guide = 'This conversation stays in the sample workspace. No message was sent to a model.';
   return {
     seedFiles: lanternFiles.map(name => ({ filePath: sample.filePath(name), content: lanternDocument(name)! })),
-    promptOptions: options,
-    scenarios: Object.fromEntries(options.map(({ id, label, prompt }, i) => [id, {
-      id, label, prompt, introText: '', planningLabel: prompt, completionLabel: label,
-      replyText: sample.fileMention(tabs[i].relativePath) + ' — ' + actions[i][2],
-      toolCalls: [{ id: 'open-' + id, type: 'reasoning', label: prompt }],
-    }])),
-    scenarioOpenedRelativePaths: new Map(tabs.map(tab => [tab.id, tab.relativePath])),
-    seededThreads: new Map(),
+    promptOptions: [],
+    scenarios: {},
+    scenarioOpenedRelativePaths: new Map(),
+    seededThreads: new Map<string, MarketingDemoTranscriptMessage[]>(lanternSessions.map(({ id, question, answer, file }) => [
+      id, [
+        { id: id + '-question', role: 'user', text: question },
+        { id: id + '-answer', role: 'assistant', text: answer + '\n\n' + sample.fileMention(file) },
+      ],
+    ])),
     bundledFileUrls: new Map(),
     projectSkills: [],
     projectSkillTree: [],
@@ -2359,6 +2377,7 @@ export function buildMarketingDemoAssistantReply(params: {
   workspacePath?: string | null;
   attachmentCount?: number;
 }): string {
+  if (isLanternWorkspace()) return marketingDemoAssistantReplies.default;
   const normalized = params.message.trim().toLowerCase();
   const attachmentText = params.attachmentCount && params.attachmentCount > 0
     ? ` I can still acknowledge ${params.attachmentCount} attached image${params.attachmentCount === 1 ? '' : 's'}, but this browser workspace will not run a real analysis pipeline.`
@@ -2616,6 +2635,28 @@ export function getMarketingDemoLayoutState(): LayoutState {
     return accumulator;
   }, {});
 
+  if (lantern) {
+    const ids = lanternSessions.map(session => session.id);
+    for (const { id, title } of lanternSessions) {
+      tabs[id] = {
+        id, type: 'agent', label: title, createdAt: MARKETING_DEMO_VAULT_BUILT_AT,
+        agent: {
+          runtime: { modelConfig: sidebarAgentModelConfig, workspacePath: DEMO_WORKSPACE_ROOT },
+          session: { conversationId: id, codexThreadId: id, callerToken: 'agtok_marketing_demo_' + id },
+        },
+      };
+    }
+    return {
+      version: 6,
+      tree: { kind: 'pane', id: 'marketing-demo-pane', tabIds: ids, activeTabId: ids[0] },
+      tabs, activePaneId: 'marketing-demo-pane', activeTabRegion: 'main',
+      sidebarPane: { kind: 'pane', id: 'sidebar', tabIds, activeTabId: tabIds[0] },
+      sidebarWidth: 600, sidebarOpen: true,
+      leftSidebar: { isOpen: true, width: 210, activeTab: 'explorer' },
+      rightSidebar: { isOpen: true, width: 600 },
+    };
+  }
+
   return {
     version: 6,
     tree: {
@@ -2652,16 +2693,16 @@ export function getMarketingDemoLayoutState(): LayoutState {
       tabIds: [MARKETING_DEMO_SIDEBAR_AGENT_TAB_ID],
       activeTabId: MARKETING_DEMO_SIDEBAR_AGENT_TAB_ID,
     },
-    sidebarWidth: lantern ? 300 : 360,
+    sidebarWidth: 360,
     sidebarOpen: true,
     leftSidebar: {
       isOpen: true,
-      width: lantern ? 210 : 360,
+      width: 360,
       activeTab: 'explorer',
     },
     rightSidebar: {
       isOpen: true,
-      width: lantern ? 300 : 360,
+      width: 360,
     },
   };
 }
