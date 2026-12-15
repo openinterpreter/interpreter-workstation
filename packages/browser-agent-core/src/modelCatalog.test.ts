@@ -97,6 +97,44 @@ test('the public byte loader cannot allocate a giant model asset', async () => {
       bytes: 512 * 1024 * 1024, sha256: 'a'.repeat(64) }] }], origin))
     .toThrow('Invalid browser model asset');
 });
+test('implicit reopen of a selected experimental model fails before accessing cache or loader', async () => {
+  const descriptor = { id: 'experimental', name: 'Experimental', revision: 'a'.repeat(40),
+    assets: [{ path: 'weights.gguf', url: '/weights.gguf', bytes: 5, sha256: 'a'.repeat(64) }] };
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const originalLocks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  const originalFetch = globalThis.fetch;
+  const effects: string[] = [];
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+  } });
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    request() { effects.push('cache lock'); throw new Error('Unexpected cache access'); },
+  } });
+  globalThis.fetch = async () => { effects.push('fetch'); throw new Error('Unexpected fetch'); };
+  const projectId = 'implicit_experimental';
+  const catalog = new BrowserLocalModelCatalog([descriptor], origin, {
+    endpoint() { effects.push('resolve'); return '/api/model'; },
+  });
+  const options = { projectId, threadId: 'implicit_thread', systemPrompt: '', tools: [],
+    runtimeSelection: { kind: 'chained-functiongemma' as const, modelId: descriptor.id,
+      graph: { entry: ['terminal'], nodes: [{ tool: 'terminal', next: [] }] } } };
+  try {
+    catalog.select(projectId, descriptor.id);
+    await expect(catalog.openSession(options)).rejects.toThrow('requires an explicit model ID');
+    await expect(catalog.openSession({ ...options, load: async () => {
+      effects.push('load'); throw new Error('Unexpected loader');
+    } })).rejects.toThrow('requires an explicit model ID');
+    expect(effects).toEqual([]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
+    else Reflect.deleteProperty(navigator, 'locks');
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
 const digest = '9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4';
 const descriptor = { id: 'model_one', name: 'Local model', assets: [{
   path: 'weights.bin', url: '/weights.bin', bytes: 5, sha256: digest,
@@ -104,11 +142,13 @@ const descriptor = { id: 'model_one', name: 'Local model', assets: [{
 test('backend activates the experimental chain only for the explicitly named model', async () => {
   const originalCaches = Object.getOwnPropertyDescriptor(globalThis, 'caches');
   const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>();
   Object.defineProperty(globalThis, 'caches', { configurable: true, value: {
     open: async () => ({ match: async () => new Response('model') }),
   } });
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
-    getItem: () => null, setItem: () => {},
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
   } });
   const runtimeSelection = { kind: 'chained-functiongemma' as const, modelId: descriptor.id,
     graph: { entry: ['not_registered'], nodes: [{ tool: 'not_registered', next: [] }] } };
@@ -125,6 +165,10 @@ test('backend activates the experimental chain only for the explicitly named mod
     await expect(opted.openSession(descriptor.id)).rejects.toThrow('Invalid FunctionGemma tool graph');
     const unchanged = await opted.openSession('model_two');
     unchanged.dispose();
+    const resumed = await catalog.openSession({ ...options, projectId: 'experimental_project',
+      runtimeSelection });
+    expect(resumed.model.id).toBe('model_two');
+    resumed.dispose();
     const defaultBackend = new BrowserLocalProjectBackend('default_project', 'browser', catalog, options);
     const stock = await defaultBackend.openSession(descriptor.id);
     stock.dispose();

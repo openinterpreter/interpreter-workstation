@@ -138,7 +138,10 @@ export class BrowserProjectAppServer {
     }
     if (method === CLIENT_METHOD.turnInterrupt) {
       const input = params as RequestMap[typeof CLIENT_METHOD.turnInterrupt]['params'];
-      this.session.stop({ threadId: input.threadId });
+      if (typeof input.threadId !== 'string' || !input.threadId.trim() ||
+          typeof input.turnId !== 'string' || !input.turnId.trim())
+        throw new Error('Browser turn interrupt requires thread and turn IDs');
+      this.session.stop({ threadId: input.threadId, turnId: input.turnId });
       return {} as RequestMap[M]['result'];
     }
     throw new Error(`Browser app-server capability unavailable: ${method}`);

@@ -249,8 +249,10 @@ export class BrowserLocalModelCatalog {
   }): Promise<BrowserPiAppServerSession> {
     const descriptor = options.modelId ? this.entry(options.modelId) : this.selected(options.projectId);
     const chain = options.runtimeSelection?.kind === 'chained-functiongemma' &&
-      options.modelId === descriptor.id && options.runtimeSelection.modelId === descriptor.id
+      options.runtimeSelection.modelId === descriptor.id
       ? options.runtimeSelection : undefined;
+    if (chain && options.modelId !== descriptor.id)
+      throw new Error('FunctionGemma chaining requires an explicit model ID');
     if (chain && options.presentationCorrection)
       throw new Error('FunctionGemma chaining does not support final-only model correction');
     let runtime: BrowserModelRuntime;

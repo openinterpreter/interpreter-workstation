@@ -121,10 +121,21 @@ test('interrupt aborts an in-flight selector and discards its late tool call', a
     }, graph, f.tools) };
   const storage = new MemoryPiTranscriptStore();
   const session = await BrowserPiAppServerSession.open(options, storage);
+  let interruptedId: string;
   try {
     const done = terminal(session);
     const { turn } = await session.appServer.request('turn/start', start);
+    interruptedId = turn.id;
     await pending;
+    await expect(session.appServer.request('turn/interrupt', { threadId, turnId: 'pi-turn-stale' }))
+      .rejects.toThrow('Wrong browser turn');
+    await expect(session.appServer.request('turn/interrupt', { threadId, turnId: '' }))
+      .rejects.toThrow('requires thread and turn IDs');
+    await expect(session.appServer.request('turn/interrupt', { threadId: '', turnId: turn.id }))
+      .rejects.toThrow('requires thread and turn IDs');
+    expect(await session.appServer.handle({ jsonrpc: '2.0', id: 1, method: 'turn/interrupt',
+      params: { threadId } })).toMatchObject({ error: { message: 'Browser turn interrupt requires thread and turn IDs' } });
+    expect(signal?.aborted).toBe(false);
     await session.appServer.request('turn/interrupt', { threadId, turnId: turn.id });
     await done;
     late.push({ type: 'done', reason: 'toolUse', message: { role: 'assistant', model: model.id,
@@ -132,11 +143,11 @@ test('interrupt aborts an in-flight selector and discards its late tool call', a
       content: [{ type: 'toolCall', id: 'too-late', name: 'double', arguments: { value: 4 } }] } });
     expect(signal?.aborted).toBe(true);
     expect(f.executed).toEqual(['classify']);
-    expect(session.historyThread().turns[0].status).not.toBe('completed');
+    expect(session.historyThread().turns[0]).toMatchObject({ id: turn.id, status: 'interrupted' });
   } finally { session.dispose(); }
   const reopened = await BrowserPiAppServerSession.open(options, storage);
   try {
-    expect(reopened.historyThread().turns[0].status).not.toBe('completed');
+    expect(reopened.historyThread().turns[0]).toMatchObject({ id: interruptedId, status: 'interrupted' });
     expect(f.executed).toEqual(['classify']);
     expect(passes).toBe(2);
   } finally { reopened.dispose(); }
