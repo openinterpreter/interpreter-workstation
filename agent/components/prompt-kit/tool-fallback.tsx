@@ -24,6 +24,9 @@ import { useLiveToolCall } from '@/hooks/useLiveToolCall';
 import { getLiveToolCall, subscribeLiveToolCall } from '@/stores/liveItemsStore';
 import { buildCuaArtifactsForToolCalls, isCuaToolCall } from './cuaArtifact';
 import { CuaScreenArtifact } from './CuaScreenArtifact';
+import { buildInterfaceArtifactsForToolCalls, isInterfaceToolCall } from './interfaceArtifact';
+import { InterfaceArtifactCard } from './InterfaceArtifactCard';
+import { useLiveToolCallsSnapshot } from '../../../src/hooks/useLiveToolCallsSnapshot';
 import { TOOL_CALL_ID } from '../../../shared/element-ids';
 import { SUBAGENT_TOOLS } from '../../../shared/toolMetadata';
 import type { QuestionRequest } from '../../../shared/types/approval';
@@ -3240,6 +3243,32 @@ const CuaArtifactTray: FC<{ toolCalls: ToolCallInfo[] }> = ({ toolCalls }) => {
   );
 };
 
+const InterfaceArtifactTray: FC<{ toolCalls: ToolCallInfo[] }> = ({ toolCalls }) => {
+  const relevantToolCalls = useMemo(
+    () => toolCalls.filter(isInterfaceToolCall),
+    [toolCalls],
+  );
+  const hasInterfaceCall = relevantToolCalls.length > 0;
+  const resolvedToolCalls = useLiveToolCallsSnapshot(relevantToolCalls, hasInterfaceCall);
+
+  if (!hasInterfaceCall) {
+    return null;
+  }
+
+  const artifacts = buildInterfaceArtifactsForToolCalls(resolvedToolCalls);
+  if (artifacts.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="flex flex-wrap gap-2.5" data-testid="interface-artifact-tray">
+      {artifacts.map((artifact) => (
+        <InterfaceArtifactCard key={artifact.id} artifact={artifact} />
+      ))}
+    </div>
+  );
+};
+
 export const ToolCallGroup: FC<ToolCallGroupProps> = ({
   toolCalls,
   allowOrphanApprovals = false,
@@ -3374,6 +3403,10 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     () => visible.some(isCuaToolCall),
     [visible],
   );
+  const hasInterface = useMemo(
+    () => visible.some(isInterfaceToolCall),
+    [visible],
+  );
 
   if (visible.length === 0) {
     return null;
@@ -3382,10 +3415,11 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
   if (visible.length === 1 && !turnStreaming) {
     const first = visible[0];
     if (!first) return null;
-    if (hasCua) {
+    if (hasCua || hasInterface) {
       return (
         <div className="space-y-2">
-          <CuaArtifactTray toolCalls={visible} />
+          {hasCua ? <CuaArtifactTray toolCalls={visible} /> : null}
+          {hasInterface ? <InterfaceArtifactTray toolCalls={visible} /> : null}
           <ToolCallCard
             tc={first}
             activeDetachedToolCallIds={activeDetachedToolCallIds}
@@ -3493,14 +3527,15 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     </div>
   );
 
-  if (!hasCua) {
+  if (!hasCua && !hasInterface) {
     return activityGroupNode;
   }
 
   return (
     <div className="space-y-2">
       {activityGroupNode}
-      <CuaArtifactTray toolCalls={visible} />
+      {hasCua ? <CuaArtifactTray toolCalls={visible} /> : null}
+      {hasInterface ? <InterfaceArtifactTray toolCalls={visible} /> : null}
     </div>
   );
 };

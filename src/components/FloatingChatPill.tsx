@@ -1,6 +1,8 @@
 import React, { useCallback, useRef, useState } from 'react';
-import { ArrowUp, ChevronDown, ChevronUp, Settings, Square } from 'lucide-react';
+import { motion, useDragControls, useMotionValue } from 'motion/react';
+import { ArrowUp, ChevronDown, ChevronUp, GripHorizontal, Settings, Square } from 'lucide-react';
 import { useFloatingPillResize } from '../hooks/useFloatingPillResize';
+import { useResettableDragPosition } from '../hooks/useResettableDragPosition';
 
 export interface FloatingChatPillProps {
   placeholder?: string;
@@ -15,6 +17,9 @@ export interface FloatingChatPillProps {
   onStop?: () => void;
   showSettingsButton?: boolean;
   onOpenSettings?: () => void;
+  draggable?: boolean;
+  dragConstraintsRef?: React.RefObject<HTMLElement | null>;
+  resetDragKey?: string | null;
   className?: string;
   testId?: string;
 }
@@ -32,11 +37,19 @@ export function FloatingChatPill({
   onStop,
   showSettingsButton = false,
   onOpenSettings,
+  draggable = false,
+  dragConstraintsRef,
+  resetDragKey = null,
   className = '',
   testId = 'floating-chat-pill',
 }: FloatingChatPillProps) {
   const [draft, setDraft] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const dragControls = useDragControls();
+  const dragX = useMotionValue(0);
+  const dragY = useMotionValue(0);
+
+  useResettableDragPosition(dragX, dragY, resetDragKey);
 
   const resizeTextarea = useCallback(() => {
     const el = textareaRef.current;
@@ -64,13 +77,30 @@ export function FloatingChatPill({
     [handleSubmit],
   );
 
+  const handlePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (!draggable || event.button !== 0) return;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest('textarea, input, button, a, [role="button"], .no-drag') && !target.closest('[data-pill-drag-handle="true"]')) {
+        return;
+      }
+      dragControls.start(event);
+    },
+    [dragControls, draggable],
+  );
+
   const hasActivityBar = Boolean(onToggleDrawer && drawerContent && (isRunning || messageCount > 0 || statusLabel));
 
-  return (
-    <div
-      data-testid={testId}
-      className={`pointer-events-auto flex w-[calc(100%-2rem)] max-w-[560px] flex-col overflow-visible ${className}`.trim()}
-    >
+  const pillSurfaceStyle: React.CSSProperties = {
+    background: 'var(--oa-pill-surface, color-mix(in srgb, var(--background) 84%, transparent))',
+    backdropFilter: 'var(--oa-pill-backdrop, blur(28px) saturate(1.18))',
+    WebkitBackdropFilter: 'var(--oa-pill-backdrop, blur(28px) saturate(1.18))',
+    boxShadow: 'var(--oa-pill-shadow, 0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent), 0 14px 38px rgba(0,0,0,0.18))',
+  };
+
+  const innerContent = (
+    <>
       {drawerOpen && drawerContent ? (
         <div
           data-testid={`${testId}-drawer`}
@@ -88,14 +118,24 @@ export function FloatingChatPill({
 
       <div
         data-floating-pill-capsule="true"
-        className="relative flex min-h-[48px] items-center gap-2 rounded-full px-3.5 py-2 text-foreground"
-        style={{
-          background: 'var(--oa-pill-surface, color-mix(in srgb, var(--background) 84%, transparent))',
-          backdropFilter: 'var(--oa-pill-backdrop, blur(28px) saturate(1.18))',
-          WebkitBackdropFilter: 'var(--oa-pill-backdrop, blur(28px) saturate(1.18))',
-          boxShadow: 'var(--oa-pill-shadow, 0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent), 0 14px 38px rgba(0,0,0,0.18))',
-        }}
+        className={`relative flex min-h-[48px] items-center gap-2 rounded-full px-3.5 py-2 text-foreground ${draggable ? 'cursor-grab active:cursor-grabbing' : ''}`.trim()}
+        style={pillSurfaceStyle}
       >
+        {draggable ? (
+          <span
+            data-pill-drag-handle="true"
+            data-testid={`${testId}-drag-handle`}
+            title="Drag to move (double-click to reset)"
+            onDoubleClick={() => {
+              dragX.set(0);
+              dragY.set(0);
+            }}
+            className="flex size-5 shrink-0 cursor-grab items-center justify-center rounded-full text-muted-foreground/65 transition-colors hover:bg-foreground/[0.06] hover:text-foreground active:cursor-grabbing"
+          >
+            <GripHorizontal className="size-3.5" />
+          </span>
+        ) : null}
+
         {showSettingsButton ? (
           <button
             type="button"
@@ -161,6 +201,35 @@ export function FloatingChatPill({
           </button>
         )}
       </div>
+    </>
+  );
+
+  if (draggable) {
+    return (
+      <motion.div
+        data-testid={testId}
+        drag
+        dragListener={false}
+        dragControls={dragControls}
+        dragConstraints={dragConstraintsRef}
+        dragElastic={0.04}
+        dragMomentum={false}
+        onPointerDown={handlePointerDown}
+        style={{ x: dragX, y: dragY }}
+        whileDrag={{ scale: 0.992 }}
+        className={`pointer-events-auto flex w-[calc(100%-2rem)] max-w-[560px] flex-col overflow-visible ${className}`.trim()}
+      >
+        {innerContent}
+      </motion.div>
+    );
+  }
+
+  return (
+    <div
+      data-testid={testId}
+      className={`pointer-events-auto flex w-[calc(100%-2rem)] max-w-[560px] flex-col overflow-visible ${className}`.trim()}
+    >
+      {innerContent}
     </div>
   );
 }

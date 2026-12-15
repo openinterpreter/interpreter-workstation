@@ -2,7 +2,14 @@ import { SIMPLE_STATE_BRIDGE } from './simpleStateBridge';
 
 export const DESKTOP_BRIDGE = `(() => {
     const protocol = 'interpreter-interface-v1';
-    const windowSessionKey = new URLSearchParams(window.location.search).get('windowSessionKey');
+    const searchParams = new URLSearchParams(window.location.search);
+    const windowSessionKey = searchParams.get('windowSessionKey');
+    const applyHostTheme = (rawTheme) => {
+      if (rawTheme !== 'light' && rawTheme !== 'dark') return;
+      document.documentElement.dataset.ioTheme = rawTheme;
+      document.documentElement.style.colorScheme = rawTheme;
+    };
+    applyHostTheme(searchParams.get('theme'));
     const bindProjectAsset = (element) => {
       if (!windowSessionKey || !(element instanceof Element)) return;
       const candidates = element.matches('img[src], source[src], video[poster]')
@@ -93,6 +100,7 @@ export const DESKTOP_BRIDGE = `(() => {
     window.addEventListener('message', (event) => {
       const data = event.data;
       if (event.source !== window.parent || !data || data.protocol !== protocol) return;
+      if (data.type === 'host-theme-changed') { applyHostTheme(data.theme); return; }
       if (data.type === 'host-event') { emit(data.name, data.detail); return; }
       if (data.type !== 'response' || !pending.has(data.id)) return;
       const task = pending.get(data.id); pending.delete(data.id);

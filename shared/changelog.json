@@ -8,6 +8,13 @@
       "summary": "Up-to-date model discovery, seamless mid-chat provider switching, instant follow-up streaming and queueing, unified Settings navigation, and lighter runtime packaging.",
       "highlights": [
         {
+          "id": "fullscreen-interface-mode",
+          "category": "feature",
+          "icon": "sparkles",
+          "title": "Inline Interface Cards & Full-Bleed Fullscreen",
+          "description": "Click generated Interface cards inline to launch Fullscreen mode with a draggable bottom chat pill, full-bleed framing for single Interfaces, a subtle top-right + new tab control, and automatic light/dark Interface theme sync."
+        },
+        {
           "id": "fresh-models-and-midchat-switch",
           "category": "improvement",
           "icon": "sparkles",

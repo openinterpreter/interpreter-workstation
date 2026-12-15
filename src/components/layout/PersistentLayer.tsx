@@ -22,6 +22,7 @@
 
 import React, { useMemo, useEffect, useLayoutEffect, useRef, useCallback, useState } from 'react';
 import { useViewportSize } from '../../hooks/useViewportSize';
+import { FULLSCREEN_TAB_BAR_HEIGHT_PX, isFullBleedFullscreenInterface } from '../../utils/fullscreenArtifactLayout';
 import type { Tab, Pane, TreeNode } from '../../../shared/types/layout';
 import { isAgentTab, STATEFUL_TAB_TYPES } from '../../../shared/types/layout';
 import { getAllPanes } from '../../utils/treeOperations';
@@ -885,9 +886,10 @@ export function PersistentLayer() {
   // Track viewport bounds so fullscreen artifacts fill edge-to-edge on resize
   const viewportSize = useViewportSize();
 
-  const fullscreenArtifactTabId = state.fullscreenArtifactTabId && state.tabs[state.fullscreenArtifactTabId]
-    ? state.fullscreenArtifactTabId
-    : null;
+  const fullscreenTab = state.fullscreenArtifactTabId ? state.tabs[state.fullscreenArtifactTabId] : undefined;
+  const fullscreenArtifactTabId = fullscreenTab ? fullscreenTab.id : null;
+  const isFullBleedFullscreen = isFullBleedFullscreenInterface(fullscreenTab, sidebarPane?.tabIds ?? []);
+  const fullscreenTopInset = fullscreenArtifactTabId && !isFullBleedFullscreen ? FULLSCREEN_TAB_BAR_HEIGHT_PX : 0;
   const leftFullscreenInset = state.leftSidebar.isOpen ? state.leftSidebar.width : 0;
 
   // Store refs to each tab container div for imperative DOM updates
@@ -1076,10 +1078,10 @@ export function PersistentLayer() {
       if (fullscreenArtifactTabId) {
         const isFullscreenTarget = tab.id === fullscreenArtifactTabId;
         if (isFullscreenTarget) {
-          el.style.top = '0px';
+          el.style.top = `${fullscreenTopInset}px`;
           el.style.left = `${leftFullscreenInset}px`;
           el.style.width = `${Math.max(0, viewportSize.width - leftFullscreenInset)}px`;
-          el.style.height = `${viewportSize.height}px`;
+          el.style.height = `${Math.max(0, viewportSize.height - fullscreenTopInset)}px`;
           el.style.zIndex = '35';
           el.style.display = 'flex';
           el.style.visibility = 'visible';
@@ -1102,7 +1104,7 @@ export function PersistentLayer() {
       el.style.display = isVisible ? 'flex' : 'none';
       el.style.visibility = isVisible ? 'visible' : 'hidden';
     }
-  }, [fullscreenArtifactTabId, leftFullscreenInset, placements, viewportSize.height, viewportSize.width]);
+  }, [fullscreenArtifactTabId, fullscreenTopInset, leftFullscreenInset, placements, viewportSize.height, viewportSize.width]);
 
   useLayoutEffect(() => {
     rectsRef.current = paneRects;

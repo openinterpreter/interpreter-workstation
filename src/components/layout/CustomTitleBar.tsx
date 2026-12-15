@@ -7,7 +7,7 @@
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { LogOut, PanelLeft, PanelRight } from 'lucide-react';
+import { LogOut, PanelLeft, PanelRight, Plus } from 'lucide-react';
 import { useLayout } from '../../hooks/useLayout';
 import { getWorkspace, getRecentWorkspaces, type RecentWorkspaceFolder } from '../../api';
 import { TooltipButton } from '../ui/tooltip-button';
@@ -30,6 +30,7 @@ import { buildWorkspacePickerMenuItems, getRevealInFileManagerLabel } from '../.
 import { formatPrimaryShortcut, formatShortcut } from '../../utils/platformShortcuts';
 import { WORKSTATION_SHORTCUTS } from '../../../shared/shortcuts';
 import { dispatchRightPanelTab } from '../RightPanel';
+import { isFullBleedFullscreenInterface } from '../../utils/fullscreenArtifactLayout';
 import { getDragRegionStyle } from '../../utils/titlebarLayout';
 import { usePendingApprovalsByAgent } from '../../hooks/usePendingApprovalsByAgent';
 import { isMarketingDemoMode } from '../../demo/marketingDemo';
@@ -47,7 +48,7 @@ const WINDOWS_TITLE_MENU_ZOOM_STEP = 0.1;
 
 export function CustomTitleBar() {
   const { t } = useTranslation();
-  const { state, setLeftSidebarTab, setRightSidebarOpen, toggleLeftSidebar, toggleRightSidebar, setActiveTabRegion, openNewTab, openSettings } = useLayout();
+  const { state, setLeftSidebarTab, setRightSidebarOpen, toggleLeftSidebar, toggleRightSidebar, setActiveTabRegion, openNewTab, openSettings, setFullscreenArtifactTabId } = useLayout();
   const [workspacePath, setWorkspacePath] = useState<string | null>(null);
   const [workspaceMenuPos, setWorkspaceMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [recentFolders, setRecentFolders] = useState<RecentWorkspaceFolder[]>([]);
@@ -68,6 +69,11 @@ export function CustomTitleBar() {
   const leftActiveTab = state.leftSidebar.activeTab;
   const leftSidebarOpen = state.leftSidebar.isOpen;
   const rightSidebarOpen = state.rightSidebar.isOpen;
+  const fullscreenTab = state.fullscreenArtifactTabId ? state.tabs[state.fullscreenArtifactTabId] : undefined;
+  const isFullscreenArtifact = Boolean(fullscreenTab);
+  const isFullBleedInterface = isFullBleedFullscreenInterface(fullscreenTab, state.sidebarPane?.tabIds ?? []);
+  const showTitlebarNewTab = !readOnlyWorkstation && (isFullscreenArtifact || !rightSidebarOpen);
+  const newPanelTabShortcutLabel = formatShortcut(WORKSTATION_SHORTCUTS.newPanelTab.tokens, runtimePlatform);
   const sidebarApprovalCount = useMemo(
     () => (state.sidebarPane?.tabIds ?? []).reduce(
       (total, tabId) => total + (pendingApprovalsByAgent.get(tabId) ?? 0),
@@ -95,8 +101,14 @@ export function CustomTitleBar() {
     }
   };
 
-  // Handle right sidebar button click with toggle behavior
+  // Handle right sidebar button click with toggle behavior (exits fullscreen into split view if active)
   const handleRightSidebarClick = () => {
+    if (isFullscreenArtifact) {
+      setFullscreenArtifactTabId(null);
+      setRightSidebarOpen(true);
+      setActiveTabRegion('sidebar');
+      return;
+    }
     if (rightSidebarOpen) {
       toggleRightSidebar();
     } else {
@@ -105,6 +117,15 @@ export function CustomTitleBar() {
         setActiveTabRegion('sidebar');
       }
     }
+  };
+
+  const handleTitlebarNewTabClick = () => {
+    if (isFullscreenArtifact) {
+      setFullscreenArtifactTabId(null);
+    }
+    setRightSidebarOpen(true);
+    dispatchRightPanelTab('new-tab');
+    setActiveTabRegion('sidebar');
   };
 
   // Load initial workspace and listen for changes
@@ -373,6 +394,12 @@ export function CustomTitleBar() {
     'hover:text-foreground',
     'data-[active=true]:text-foreground',
   );
+  const overlaidButtonClassName = isFullBleedInterface
+    ? cn(
+        shellButtonClassName,
+        'border-foreground/[0.1] bg-[color-mix(in_srgb,var(--background)_72%,transparent)] text-foreground/80 backdrop-blur-md hover:bg-[color-mix(in_srgb,var(--background)_88%,transparent)] hover:text-foreground',
+      )
+    : shellButtonClassName;
 
   return (
     <div
@@ -437,8 +464,24 @@ export function CustomTitleBar() {
         onDoubleClick={handleDoubleClick}
       />
 
-      {/* Right sidebar button */}
+      {/* Right sidebar controls (subtle + new tab left of right sidebar toggle) */}
       {!readOnlyWorkstation || canSignOut ? <div ref={rightControlsRef} className="flex items-center pointer-events-auto" style={{ gap: 'var(--unit-padding-small)', WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
+        {showTitlebarNewTab ? (
+          <TooltipButton
+            variant="ghost"
+            size="icon-element"
+            onClick={handleTitlebarNewTabClick}
+            data-testid="titlebar-new-tab-btn"
+            aria-label="New tab"
+            tooltip={WORKSTATION_SHORTCUTS.newPanelTab.label}
+            helpDescription="Open a new right-panel tab"
+            shortcut={newPanelTabShortcutLabel}
+            tooltipSide="bottom"
+            className={cn('relative', overlaidButtonClassName)}
+          >
+            <Plus className="size-4" />
+          </TooltipButton>
+        ) : null}
         {!readOnlyWorkstation ? <div className="relative">
           <TooltipButton
             variant="ghost"
@@ -446,12 +489,18 @@ export function CustomTitleBar() {
             onClick={handleRightSidebarClick}
             onContextMenu={handleAgentContextMenu}
             data-testid={CHAT_BUTTON_ID}
-            tooltip={rightSidebarOpen ? t('help.sidebar.panel.closeTitle') : t('help.sidebar.panel.openTitle')}
+            tooltip={
+              isFullscreenArtifact
+                ? 'Exit fullscreen'
+                : rightSidebarOpen
+                  ? t('help.sidebar.panel.closeTitle')
+                  : t('help.sidebar.panel.openTitle')
+            }
             helpDescription={t('help.sidebar.panel.description')}
             shortcut={panelShortcutLabel}
             tooltipSide="bottom"
-            className={cn('relative', shellButtonClassName)}
-            data-active={rightSidebarOpen || undefined}
+            className={cn('relative', overlaidButtonClassName)}
+            data-active={(rightSidebarOpen && !isFullscreenArtifact) || undefined}
           >
             <span className="transition-opacity duration-150 ease-out" style={{ opacity: isCommandHeld ? 0 : 1 }}>
               <PanelRight />

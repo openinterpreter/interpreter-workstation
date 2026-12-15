@@ -783,6 +783,8 @@ function AppContent() {
         openFolder: layout.openFolder,
         openBrowser: layout.openBrowser,
         openComputerUse: layout.openComputerUse,
+        openInterface: layout.openInterface,
+        setFullscreenArtifactTabId: layout.setFullscreenArtifactTabId,
         openSettings: (section?: string) => openSettings(undefined, section),
         closeTab,
         setActiveTab: setActiveTabInLayout,

@@ -1,24 +1,55 @@
-import { useCallback, useMemo, useState } from 'react';
-import { Minimize2, ArrowLeft } from 'lucide-react';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, FileText, FolderOpen, Globe, LayoutGrid, Mail, MessageSquare, Minimize2, Monitor, X } from 'lucide-react';
 import { useFullscreenArtifactEffects } from '../hooks/useFullscreenArtifactEffects';
-import { isAgentTab } from '../../shared/types/layout';
+import { isAgentTab, type Tab } from '../../shared/types/layout';
 import { useLayout, useLayoutActions } from '../hooks/useLayout';
 import { useAgentActivityMap } from '../hooks/useAgentActivityMap';
 import { findPaneById, getAllPanes } from '../utils/treeOperations';
+import { FULLSCREEN_TAB_BAR_HEIGHT_PX, isFullBleedFullscreenInterface } from '../utils/fullscreenArtifactLayout';
 import { FloatingChatPill } from './FloatingChatPill';
 import { TooltipWrapper } from './ui/tooltip-wrapper';
 import { WORKSTATION_SHORTCUTS } from '../../shared/shortcuts';
 import { formatShortcut } from '../utils/platformShortcuts';
 import { getRuntimeSystemInfo } from '@/ipc';
 
+function renderFullscreenTabIcon(tab: Tab) {
+  if (tab.thumbnail) {
+    return <img src={tab.thumbnail} alt="" className="size-3.5 shrink-0 rounded-[2px] object-cover" />;
+  }
+  switch (tab.type) {
+    case 'folder':
+      return <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />;
+    case 'browser':
+      return <Globe className="size-3.5 shrink-0 text-muted-foreground" />;
+    case 'interface':
+      return <LayoutGrid className="size-3.5 shrink-0 text-muted-foreground" />;
+    case 'computer-use':
+      return <Monitor className="size-3.5 shrink-0 text-muted-foreground" />;
+    case 'email':
+      return <Mail className="size-3.5 shrink-0 text-muted-foreground" />;
+    case 'chat':
+      return <MessageSquare className="size-3.5 shrink-0 text-muted-foreground" />;
+    default:
+      return <FileText className="size-3.5 shrink-0 text-muted-foreground" />;
+  }
+}
+
 export function FullscreenArtifactOverlay() {
   const { state } = useLayout();
-  const { setFullscreenArtifactTabId, openSeededAgentTab } = useLayoutActions();
+  const {
+    setFullscreenArtifactTabId,
+    setSidebarActiveTab,
+    closeTab,
+    openSeededAgentTab,
+  } = useLayoutActions();
   const activityMap = useAgentActivityMap();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [recentPrompts, setRecentPrompts] = useState<Array<{ id: string; text: string }>>([]);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
 
   const fullscreenTab = state.fullscreenArtifactTabId ? state.tabs[state.fullscreenArtifactTabId] : undefined;
+  const sidebarTabIds = state.sidebarPane?.tabIds ?? [];
+  const isFullBleed = isFullBleedFullscreenInterface(fullscreenTab, sidebarTabIds);
 
   const activeAgentTab = useMemo(() => {
     const activePane = state.activePaneId ? findPaneById(state.tree, state.activePaneId) : null;
@@ -78,7 +109,15 @@ export function FullscreenArtifactOverlay() {
     return null;
   }
 
+  const runtimePlatform = getRuntimeSystemInfo().platform;
+  const isWindows = runtimePlatform === 'win32';
   const leftInset = state.leftSidebar.isOpen ? state.leftSidebar.width : 0;
+  const tabBarLeftPadding = !state.leftSidebar.isOpen
+    ? (isWindows ? 56 : 'calc(var(--titlebar-left-inset, 80px) + 44px)')
+    : 12;
+  const tabBarRightPadding = isWindows
+    ? 'var(--windows-titlebar-right-reserve, 224px)'
+    : '92px';
 
   const drawerContent = (
     <div className="px-4 py-3">
@@ -118,46 +157,101 @@ export function FullscreenArtifactOverlay() {
 
   return (
     <div
+      ref={overlayRef}
       data-testid="fullscreen-artifact-overlay"
+      data-full-bleed={isFullBleed ? 'true' : 'false'}
       className="pointer-events-none fixed bottom-0 right-0 top-0 z-40"
       style={{ left: leftInset }}
     >
-      {/* Top-right floating exit pill (offset left of titlebar toggle icon) */}
-      <div
-        className="pointer-events-auto absolute right-14 top-2.5 flex items-center gap-2 rounded-full px-3 py-1 text-foreground"
-        style={{
-          background: 'var(--oa-pill-surface, color-mix(in srgb, var(--background) 84%, transparent))',
-          backdropFilter: 'var(--oa-pill-backdrop, blur(28px) saturate(1.18))',
-          WebkitBackdropFilter: 'var(--oa-pill-backdrop, blur(28px) saturate(1.18))',
-          boxShadow: 'var(--oa-pill-shadow, 0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent), 0 10px 28px rgba(0,0,0,0.16))',
-        }}
-      >
-        <span className="max-w-[200px] truncate pl-1 text-[12px] font-medium text-foreground">
-          {fullscreenTab.label}
-        </span>
-        <TooltipWrapper
-          tooltip="Exit fullscreen"
-          shortcut={formatShortcut(WORKSTATION_SHORTCUTS.exitFullscreen.tokens, getRuntimeSystemInfo().platform)}
-          tooltipSide="bottom"
+      {/* Top tab strip (omitted when single interface tab is displayed full bleed) */}
+      {!isFullBleed ? (
+        <div
+          data-testid="fullscreen-artifact-tab-bar"
+          className="pointer-events-auto absolute left-0 right-0 top-0 flex items-center gap-1.5 bg-[var(--oa-surface-center,var(--background))]/95 backdrop-blur-md"
+          style={{
+            height: `${FULLSCREEN_TAB_BAR_HEIGHT_PX}px`,
+            paddingLeft: tabBarLeftPadding,
+            paddingRight: tabBarRightPadding,
+            borderBottom: 'var(--border-width) solid color-mix(in srgb, var(--border) 72%, transparent)',
+          }}
         >
-          <button
-            type="button"
-            onClick={() => setFullscreenArtifactTabId(null)}
-            data-testid="fullscreen-artifact-exit-btn"
-            aria-label="Exit fullscreen"
-            className="inline-flex items-center gap-1 rounded-full bg-foreground/[0.07] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-foreground/[0.12]"
-          >
-            <Minimize2 className="size-3" />
-            <span>Exit fullscreen</span>
-          </button>
-        </TooltipWrapper>
-      </div>
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto no-scrollbar" role="tablist">
+            {sidebarTabIds.map((tabId) => {
+              const tab = state.tabs[tabId];
+              if (!tab) return null;
+              const active = tabId === fullscreenTab.id;
+              return (
+                <div
+                  key={tabId}
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`fullscreen-tab-${tabId}`}
+                  onClick={() => {
+                    setSidebarActiveTab(tabId);
+                    setFullscreenArtifactTabId(tabId);
+                  }}
+                  className={`group flex h-7 max-w-[190px] shrink-0 cursor-default select-none items-center gap-1.5 rounded-[8px] pl-2 pr-1.5 text-ui-sm transition-colors ${
+                    active
+                      ? 'bg-foreground/[0.08] font-medium text-foreground'
+                      : 'text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground'
+                  }`}
+                >
+                  {renderFullscreenTabIcon(tab)}
+                  <span className="min-w-0 flex-1 truncate">{tab.label}</span>
+                  <button
+                    type="button"
+                    aria-label={`Close ${tab.label}`}
+                    data-testid={`fullscreen-tab-close-${tabId}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (active) {
+                        const remaining = sidebarTabIds.filter((id) => id !== tabId);
+                        if (remaining.length > 0) {
+                          setFullscreenArtifactTabId(remaining[0] ?? null);
+                        } else {
+                          setFullscreenArtifactTabId(null);
+                        }
+                      }
+                      closeTab(tabId);
+                    }}
+                    className={`size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-foreground/[0.08] hover:text-foreground ${
+                      active ? 'flex' : 'hidden group-hover:flex'
+                    }`}
+                  >
+                    <X className="size-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
 
-      {/* Bottom centered floating chat pill (no settings cog in Advanced Mode) */}
+          <TooltipWrapper
+            tooltip="Exit fullscreen"
+            shortcut={formatShortcut(WORKSTATION_SHORTCUTS.exitFullscreen.tokens, runtimePlatform)}
+            tooltipSide="bottom"
+          >
+            <button
+              type="button"
+              onClick={() => setFullscreenArtifactTabId(null)}
+              data-testid="fullscreen-artifact-exit-btn"
+              aria-label="Exit fullscreen"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-ui-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+            >
+              <Minimize2 className="size-3" />
+              <span>Split view</span>
+            </button>
+          </TooltipWrapper>
+        </div>
+      ) : null}
+
+      {/* Bottom centered draggable floating chat pill */}
       <div className="pointer-events-none absolute bottom-[18px] left-0 right-0 flex justify-center">
         <FloatingChatPill
           testId="fullscreen-artifact-chat-pill"
           showSettingsButton={false}
+          draggable
+          dragConstraintsRef={overlayRef}
+          resetDragKey={fullscreenTab.id}
           placeholder={`Message ${activeAgentTab?.label || 'Interpreter'}...`}
           isRunning={isRunning}
           messageCount={messageCount}

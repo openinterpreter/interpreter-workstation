@@ -20,6 +20,8 @@ interface LayoutContextGetter {
       openFolder: (path: string, paneId?: string) => string;
       openBrowser: (url: string, paneId?: string, browserId?: string) => void;
       openComputerUse: (artifact: ComputerUseArtifactData) => string;
+      openInterface?: (projectPath: string, label?: string) => string;
+      setFullscreenArtifactTabId?: (tabId: string | null) => void;
       openSettings?: (section?: string) => void;
       closeTab: (tabId: string) => void;
       setActiveTab: (tabId: string) => void;
@@ -157,6 +159,26 @@ export class WindowingAPI {
       return actions.openComputerUse(artifact);
     } catch (error) {
       console.error('Error opening computer use viewer:', error);
+      return '';
+    }
+  }
+
+  openInterface(
+    projectPath: string,
+    label?: string,
+    options?: { fullscreen?: boolean },
+  ): string {
+    if (!this.ensureInitialized()) return '';
+
+    try {
+      const { actions } = this.getContext!();
+      const tabId = actions.openInterface?.(projectPath, label) ?? '';
+      if (tabId && options?.fullscreen) {
+        actions.setFullscreenArtifactTabId?.(tabId);
+      }
+      return tabId;
+    } catch (error) {
+      console.error('Error opening workspace interface:', error);
       return '';
     }
   }
