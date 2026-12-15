@@ -1,7 +1,6 @@
 import { ImageViewer } from './ImageViewer';
 import { VideoViewer } from './VideoViewer';
 import { AudioViewer } from './AudioViewer';
-import { PDFViewer } from './PDFViewer';
 import { OfficeExtensionViewer } from './OfficeExtensionViewer';
 import { MarkdownViewer } from './MarkdownViewer';
 import { HtmlViewer } from './HtmlViewer';
@@ -28,6 +27,7 @@ const LazyRemotionViewer = DEV_VIDEO_TOOLING_BUILD_ENABLED
   ? lazy(async () => ({ default: (await import('./RemotionViewer')).RemotionViewer }))
   : null;
 
+const LazyPDFViewer = lazy(async () => ({ default: (await import('./PDFViewer')).PDFViewer }));
 const LazyMovieViewer = lazy(async () => ({ default: (await import('./MovieViewer')).MovieViewer }));
 
 interface EditorAreaProps {
@@ -103,7 +103,9 @@ export function EditorArea({ filePath, refreshKey, pdfPage }: EditorAreaProps) {
       ) : type === 'audio' ? (
         <AudioViewer filePath={filePath} />
       ) : type === 'pdf' ? (
-        <PDFViewer filePath={filePath} initialPage={pdfPage} />
+        <Suspense fallback={null}>
+          <LazyPDFViewer filePath={filePath} initialPage={pdfPage} />
+        </Suspense>
       ) : type === 'markdown' ? (
         <MarkdownViewer filePath={filePath} />
       ) : type === 'html' ? (

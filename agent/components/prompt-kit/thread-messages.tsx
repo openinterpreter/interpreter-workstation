@@ -39,6 +39,7 @@ import {
   ChatContainerScrollAnchor,
   ScrollToBottomButton,
 } from './chat-container';
+import { isLanternWorkspace } from '../../../src/demo/marketingDemo';
 import { stripWorkstationContext } from '../../../shared/utils/formatWorkstationContext';
 import {
   TYPING_INDICATOR_ID,
@@ -1739,6 +1740,9 @@ export const ThreadMessages: FC<ThreadMessagesProps> = ({
   // the virtualized block (they're either short-lived or singletons).
   const virtualizer = useVirtualizer({
     count: messages.length,
+    // Defer virtual row writes out of the resize delivery that reveals a
+    // previously hidden sample thread. Otherwise it resizes its own rows.
+    useAnimationFrameWithResizeObserver: isLanternWorkspace(),
     getScrollElement: () => scrollContainer,
     estimateSize: () => VIRTUAL_MESSAGE_ESTIMATE_SIZE,
     overscan: 4,
