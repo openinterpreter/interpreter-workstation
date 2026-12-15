@@ -1974,6 +1974,19 @@ export class WakeSources {
       [{ id: eventId, message, ...(sender && { sender }), ...(human !== undefined && { human }) }]))[0];
   }
 
+  /** A new exchange owns this input, not a schedule with the same name.
+   * Taking custody does not authorize dispatch: bindAddressedInput still
+   * requires the exact queued receipt and current exchange. */
+  async ingestAddressedInput(threadId: string, eventId: string, human: WakeHumanMessage): Promise<WakeEvent> {
+    const verified = parseWakeHumanMessage(human);
+    if (!verified || typeof eventId !== 'string' || !/^[a-f0-9]{64}$/.test(eventId)) {
+      throw new Error('Invalid wake event');
+    }
+    const batch = [{ id: eventId, message: ADDRESSED_TEXT_CONTEXT, human: verified }];
+    this.checkBatch(threadId, ADDRESSED_TEXT_SOURCE, batch);
+    return (await this.exclusive(() => this.saveBatch(threadId, ADDRESSED_TEXT_SOURCE, batch)))[0];
+  }
+
   /** Take custody of several inputs of one source, in order, with one atomic
    * save. An ID that already holds the same input is returned unchanged, so a
    * re-emitted batch is harmless; an ID holding other content rejects the
@@ -1986,11 +1999,16 @@ export class WakeSources {
       if (this.state.sources.some(s => s.threadId === threadId && s.id === sourceId && s.status === 'cancelled')) {
         throw new WakeSourceCancelledError();
       }
-      const { events, fresh } = this.addEvents(threadId, sourceId, batch);
-      // A known ID is answered without a write only when memory is on disk.
-      if (fresh.length || !this.durable()) await this.saveForAcknowledgement();
-      return events.map(event => this.copy(event));
+      return this.saveBatch(threadId, sourceId, batch);
     });
+  }
+
+  /** Caller validated the batch and holds the exclusive section. */
+  private async saveBatch(threadId: string, sourceId: string, batch: WakeBatchItem[]): Promise<WakeEvent[]> {
+    const { events, fresh } = this.addEvents(threadId, sourceId, batch);
+    // A known ID is answered without a write only when memory is on disk.
+    if (fresh.length || !this.durable()) await this.saveForAcknowledgement();
+    return events.map(event => this.copy(event));
   }
 
   /**
