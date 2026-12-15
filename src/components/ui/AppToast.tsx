@@ -90,6 +90,7 @@ export function AppToast({ message, variant, onDismiss, autoDismissMs, actions }
             )}
             {isError && (
               <button
+                type="button"
                 onClick={() => openFeedbackPopover()}
                 className="mt-1 block text-ui-xs text-[var(--oa-text-muted)] transition-colors hover:text-[var(--oa-text-strong)]"
               >
@@ -99,6 +100,7 @@ export function AppToast({ message, variant, onDismiss, autoDismissMs, actions }
           </div>
 
           <button
+            type="button"
             onClick={onDismiss}
             className="ml-auto shrink-0 text-[var(--oa-text-faint)] transition-colors hover:text-[var(--oa-text-strong)]"
           >

@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, useReducedMotion } from 'motion/react';
 import { Bug, Loader2, X, Paperclip } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -479,9 +480,9 @@ export function FeedbackPopover({ className, iconOnly = false, triggerless = fal
 
   if (triggerless) {
     if (!isOpen) return null;
-    return (
+    const dialogContent = (
       <div
-        className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+        className="fixed inset-0 z-[2147483100] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
         role="dialog"
         aria-modal="true"
         data-testid={FEEDBACK_POPOVER_ID}
@@ -501,6 +502,9 @@ export function FeedbackPopover({ className, iconOnly = false, triggerless = fal
         </div>
       </div>
     );
+    return typeof document !== 'undefined' && document.body
+      ? createPortal(dialogContent, document.body)
+      : dialogContent;
   }
 
   return (
@@ -549,7 +553,7 @@ export function FeedbackPopover({ className, iconOnly = false, triggerless = fal
         align="center"
         side="top"
         sideOffset={8}
-        className="z-50 w-[22rem] overflow-hidden rounded-[18px] p-0"
+        className="z-[2147483100] w-[22rem] overflow-hidden rounded-[18px] p-0"
         onCloseAutoFocus={(e) => e.preventDefault()}
       >
         {feedbackForm}

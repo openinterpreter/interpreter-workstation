@@ -22,6 +22,7 @@ import { ACTIVE_APP_BRAND } from '../branding';
 import { useLanternNewSession } from '../hooks/useLanternWorkspace';
 import { isLanternWorkspace, isMarketingDemoMode } from '../demo/marketingDemo';
 import { useLayout } from '../hooks/useLayout';
+import { useLeftSidebarFooterHeight } from '../hooks/useLeftSidebarFooterHeight';
 import {
   canUseHostNativeFileManager,
   isWorkstationReadOnly,
@@ -93,6 +94,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
   const [workspaceMenuPos, setWorkspaceMenuPos] = useState<{ x: number; y: number } | null>(null);
 
   const searchButtonRef = useRef<HTMLButtonElement>(null);
+  const settingsFooterRef = useRef<HTMLDivElement | null>(null);
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const { isCommandHeld, activatedKey } = useCommandOverlay();
 
@@ -127,6 +129,8 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
   const activePane = state.activePaneId ? findPaneById(state.tree, state.activePaneId) : null;
   const activeCenterTab = activePane?.activeTabId ? state.tabs[activePane.activeTabId] : null;
   const isSettingsActive = activeCenterTab?.type === 'settings';
+  const showSettingsFooter = !singleWorkspace && !readOnlyWorkstation && !isSettingsActive;
+  useLeftSidebarFooterHeight(settingsFooterRef, showSettingsFooter);
   const overlaySupported = isInterpreterOverlaySupportedPlatform(runtimePlatform);
   const activeSettingsTab = resolveSettingsTabId(
     activeCenterTab?.type === 'settings' ? activeCenterTab.settingsSection : undefined,
@@ -573,8 +577,9 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
       )}
 
       {/* Minimal Settings footer */}
-      {!singleWorkspace && !readOnlyWorkstation && !isSettingsActive ? (
+      {showSettingsFooter ? (
         <div
+          ref={settingsFooterRef}
           className="shrink-0 px-2.5 py-2"
           style={{
             borderTop: 'var(--border-width) solid color-mix(in srgb, var(--border) 60%, transparent)',

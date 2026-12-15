@@ -1138,7 +1138,7 @@ function AppContent() {
 
       {!marketingDemoMode ? <WorkspaceConfirmationModalHost /> : null}
       {!marketingDemoMode ? <AppUpdateDialog /> : null}
-      {!marketingDemoMode && (isOnboarding === true || advancedMode === true) ? (
+      {!marketingDemoMode && !(isOnboarding !== true && advancedMode === false && (showSimpleFeedback || feedbackRequested)) ? (
         <FeedbackPopover triggerless />
       ) : null}
       {!marketingDemoMode ? (
