@@ -16,6 +16,7 @@ async function digest(value: string): Promise<string> {
 }
 
 export interface ProjectFiles {
+  readonly projectId?: string;
   list(): Promise<string[]>;
   read(name: string): Promise<{ content: string; revision: string } | null>;
   write(name: string, content: string, expectedRevision: string | null): Promise<string>;
@@ -51,13 +52,13 @@ export class MemoryProjectFiles implements ProjectFiles {
 
 /** OPFS is origin-private and subject to browser eviction; users must export important work. */
 export class OpfsProjectFiles implements ProjectFiles {
-  private constructor(private readonly directory: FileSystemDirectoryHandle) {}
+  private constructor(readonly projectId: string, private readonly directory: FileSystemDirectoryHandle) {}
   static async open(projectId: string): Promise<OpfsProjectFiles> {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(projectId)) throw new Error('Invalid project ID');
     if (!navigator.storage?.getDirectory) throw new Error('Origin-private storage is unavailable');
     const root = await navigator.storage.getDirectory();
     const projects = await root.getDirectoryHandle('interpreter-projects', { create: true });
-    return new OpfsProjectFiles(await projects.getDirectoryHandle(projectId, { create: true }));
+    return new OpfsProjectFiles(projectId, await projects.getDirectoryHandle(projectId, { create: true }));
   }
   private async handle(name: string, create = false) {
     const parts = projectFileName(name).split('/');

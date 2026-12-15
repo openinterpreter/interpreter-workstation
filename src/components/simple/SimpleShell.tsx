@@ -35,6 +35,8 @@ import {
   windowIpc,
 } from "@/ipc";
 import { useSimpleStoredProfile } from "./useSimpleStoredProfile";
+import { useBrowserProjectHost } from "../../browser-project/host";
+import { BrowserProjectSettings } from "./BrowserProjectSettings";
 import { VoiceModePicker } from "../settings/VoiceModePicker";
 import { SimpleThemeSettings } from "./SimpleThemeSettings";
 import { OrganizationConnection } from "../settings/OrganizationConnection";
@@ -192,6 +194,7 @@ export function SimpleShell({
   const dragY = useMotionValue(0);
   const callerToken = useMemo(() => createAgentCallerToken(), []);
   const readOnly = isWorkstationReadOnly();
+  const browserHost = useBrowserProjectHost();
 
   useEffect(() => {
     setThreadId(initialThreadId);
@@ -277,14 +280,16 @@ export function SimpleShell({
   }, []);
 
   useEffect(() => {
+    if (browserHost) return;
     void loadProjects().catch((error) =>
       setProjectError(
         error instanceof Error ? error.message : "Could not load interfaces.",
       ),
     );
-  }, [loadProjects]);
+  }, [browserHost, loadProjects]);
 
   useEffect(() => {
+    if (browserHost) return;
     let stopped = false;
     const refreshPresentation = async () => {
       try {
@@ -310,7 +315,7 @@ export function SimpleShell({
       stopped = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [browserHost]);
 
   const chooseProjectFolder = useCallback(
     async (mode: "new" | "open") => {
@@ -431,7 +436,7 @@ export function SimpleShell({
 
   useEffect(
     () =>
-      quickActions.onSimpleProjectAction?.(
+      browserHost ? undefined : quickActions.onSimpleProjectAction?.(
         (event: { action: "new" | "open" | "recent"; path?: string }) => {
           if (event.action === "new" || event.action === "open") {
             void chooseProjectFolder(event.action);
@@ -442,7 +447,7 @@ export function SimpleShell({
           }
         },
       ),
-    [chooseProjectFolder, reopenProject],
+    [browserHost, chooseProjectFolder, reopenProject],
   );
 
   useEffect(() => {
@@ -964,6 +969,9 @@ export function SimpleShell({
                           Simple Workspace
                         </span>
                       </div>
+                      {browserHost ? (
+                        <BrowserProjectSettings key={workspacePath} host={browserHost} workspacePath={workspacePath} />
+                      ) : (
                       <section
                         className="mb-7"
                         aria-labelledby="simple-interface-heading"
@@ -1045,6 +1053,7 @@ export function SimpleShell({
                           </p>
                         )}
                       </section>
+                      )}
                       <section
                         className="mb-7"
                         aria-labelledby="simple-model-heading"
