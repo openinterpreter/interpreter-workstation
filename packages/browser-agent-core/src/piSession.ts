@@ -73,9 +73,16 @@ function checkDeclarations(messages: AgentMessage[]): void {
     if (message.role !== 'system') continue;
     const prior: SystemMessage = { role: 'system', content: '', timestamp: 0, toolsAdded: tools };
     const current = getCurrentTools([prior, message]);
-    if (index > 0 && (messages[index - 1]?.role === 'system' || messages[index + 1]?.role !== 'user' ||
-        JSON.stringify(message) !== JSON.stringify(declaration(tools, current, message.timestamp))))
+    // A pre-tool rollback can leave just Pi's initial timestamp-zero header
+    // (or no messages). It is not itself a pending tool change.
+    if (index === 0 && message.timestamp === 0) {
+      if (typeof message.content !== 'string' || JSON.stringify(message) !==
+          JSON.stringify(createInitialSystemMessage(message.content, current.map(toToolDeclaration))))
+        throw new BrowserPresentationError('incomplete');
+    } else if (message.timestamp <= 0 || messages[index + 1]?.role !== 'user' ||
+        JSON.stringify(message) !== JSON.stringify(declaration(tools, current, message.timestamp))) {
       throw new BrowserPresentationError('incomplete');
+    }
     tools = current;
   }
 }

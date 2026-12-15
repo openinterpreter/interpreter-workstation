@@ -86,7 +86,8 @@ export function presentationCandidate(transcript: BrowserPiTranscript, start: nu
   const { presentationCorrections: _privateCorrections, ...visibleTranscript } = transcript;
   // A verified tool update belongs to the incoming request, not its durable
   // pre-turn snapshot. The original leading prompt remains part of the prefix.
-  const priorEnd = start > 1 && transcript.messages[start - 1]?.role === 'system' ? start - 1 : start;
+  const previous = transcript.messages[start - 1];
+  const priorEnd = previous?.role === 'system' && previous.timestamp > 0 ? start - 1 : start;
   const priorTranscript: BrowserPiTranscript = { ...visibleTranscript,
     revision: priorRevision, messages: transcript.messages.slice(0, priorEnd),
     interruptedTurnIds: transcript.interruptedTurnIds?.filter(earlier),

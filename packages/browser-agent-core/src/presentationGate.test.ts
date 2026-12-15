@@ -192,6 +192,44 @@ test.each([false, true])('restored tool changes bind the actual user index (prio
   (await open(['measure'])).dispose();
 });
 
+test.each(['initial', 'empty'])('restored pre-tool rollback with %s prefix supports one declaration', async kind => {
+  let journal: BrowserPiTranscript | undefined;
+  class CaptureStore extends DurableTestStore {
+    override async compareAndSwapTerminal(value: BrowserPiTranscript, revision: number, signal?: AbortSignal) {
+      await super.compareAndSwapTerminal(value, revision, signal);
+      if (value.interruptedTurnIds?.length) journal = structuredClone(value);
+    }
+  }
+  const store = new CaptureStore();
+  const candidates: PresentationCandidate[] = [];
+  const settings = { ...options, systemPrompt: kind === 'initial' ? 'Original prompt' : '',
+    presentationValidator: (candidate: PresentationCandidate) => {
+      candidates.push(candidate); return { accept: true as const };
+    } };
+  const first = await BrowserPiAppServerSession.open(settings, store);
+  try { await first.send({ ...request, message: 'x'.repeat(4000) }); } finally { first.dispose(); }
+  const before = (await store.read(options.projectId, options.threadId))!;
+  expect(before.messages.map(m => m.role)).toEqual(kind === 'initial' ? ['system'] : []);
+  const updated = { ...settings, tools: [{ name: 'inspect', description: 'Inspect', label: 'Inspect',
+    parameters: { type: 'object', properties: {} }, execute: async () => { throw new Error('not called'); } }] };
+  const next = await BrowserPiAppServerSession.open(updated, store);
+  const id = kind === 'initial' ? 'pi-turn-2' : 'pi-turn-1';
+  try { expect(await next.send(request)).toBe(id); } finally { next.dispose(); }
+  expect(journal?.interruptedTurnIds).toEqual([id]);
+  class JournalStore extends DurableTestStore {
+    override async read() { return structuredClone(journal!); }
+  }
+  const recovered = await BrowserPiAppServerSession.open(updated, new JournalStore());
+  try { expect(recovered.historyThread().turns[0].id).toBe(id); } finally { recovered.dispose(); }
+  const reopened = await BrowserPiAppServerSession.open(updated, store);
+  try {
+    expect(reopened.historyThread().turns[0]).toMatchObject({ id, status: 'completed' });
+    expect(candidates).toHaveLength(2);
+    expect(candidates[1]).toEqual(candidates[0]);
+    expect(candidates[1].priorTranscript.messages).toEqual(before.messages);
+  } finally { reopened.dispose(); }
+});
+
 test.each(['instruction', 'empty', 'unknown-removal', 'stacked'] as const)(
   'a restored instruction or invalid delta is not a tool declaration: %s', async kind => {
   class ChangedStore extends DurableTestStore {
