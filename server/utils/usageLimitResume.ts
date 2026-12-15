@@ -105,6 +105,8 @@ type Entry = {
   since: number;
   /** Resume attempts in this episode. */
   attempts: number;
+  /** Consecutive unreadable revisions; these never count as resume attempts. */
+  readFailures: number;
   /** Earliest next attempt when the allowance is unknown, or after any attempt. */
   nextAttemptAt: number;
 };
@@ -157,7 +159,11 @@ export class UsageLimitResume {
         // On a still limited Goal it also shows the model runs again, so
         // that Goal is due on the next tick whatever the usage read says.
         const entry = this.entries.get(threadId);
-        if (entry?.limited) { entry.attempts = 0; entry.nextAttemptAt = this.deps.now(); }
+        if (entry?.limited) {
+          entry.attempts = 0;
+          entry.readFailures = 0;
+          entry.nextAttemptAt = this.deps.now();
+        }
         else this.drop(threadId, 'turn=completed');
       }
       // The Goal update normally follows; a thread without a Goal is dropped
@@ -174,7 +180,7 @@ export class UsageLimitResume {
       if (this.entries.size >= TRACKED_LIMIT) return;
     }
     const now = this.deps.now();
-    this.entries.set(threadId, { limited: true, goalLimited, since: now, attempts: 0,
+    this.entries.set(threadId, { limited: true, goalLimited, since: now, attempts: 0, readFailures: 0,
       nextAttemptAt: now + usageResumeBackoffMs(0) });
   }
 
@@ -228,7 +234,8 @@ export class UsageLimitResume {
         return;
       }
       const due = limited.filter(([, entry]) =>
-        (allowance === 'available' && entry.attempts === 0) || now >= entry.nextAttemptAt);
+        (allowance === 'available' && entry.attempts === 0 && entry.readFailures === 0) ||
+        now >= entry.nextAttemptAt);
       // Stable order: threads with inputs waiting, then the longest stopped.
       due.sort(([a, x], [b, y]) => Number(this.deps.pendingInputs(b) > 0) - Number(this.deps.pendingInputs(a) > 0) ||
         x.since - y.since || (a < b ? -1 : a > b ? 1 : 0));
@@ -246,12 +253,16 @@ export class UsageLimitResume {
     let revision: ThreadGoalRevision | null;
     try { revision = await this.deps.readRevision(threadId); }
     catch {
-      // Not an attempt, but never re-read on every tick either.
-      entry.nextAttemptAt = now + usageResumeBackoffMs(entry.attempts);
+      // A failed read must not take a poll slot every tick, even with credits.
+      // Preserve any longer delay earned by prior resumes in this episode.
+      const delay = usageResumeBackoffMs(Math.max(entry.attempts, entry.readFailures));
+      entry.readFailures += 1;
+      entry.nextAttemptAt = this.deps.now() + delay;
       this.deps.log(`[usage-resume] skipped threadId=${threadId} reason=goal-revision-unavailable`);
       return;
     }
     if (this.entries.get(threadId) !== entry) return;
+    entry.readFailures = 0;
     if (!revision) { this.drop(threadId, 'goal=none'); return; }
     if (revision.status !== 'usageLimited') {
       if (revision.status === 'active') entry.limited = false; else this.drop(threadId, `goal=${revision.status}`);
