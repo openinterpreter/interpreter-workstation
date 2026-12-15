@@ -494,7 +494,10 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
           : lastSavedContentRef.current;
       }
 
-      const decision = shouldShowDiff(newDiskMarkdown, lastSavedContentRef.current, baseMarkdown);
+      // During review, diskContent is the pending proposal. A duplicate must
+      // preserve partial decisions; the last saved version can be a real revert.
+      const knownDisk = showingDiff ? diskContent : lastSavedContentRef.current;
+      const decision = shouldShowDiff(newDiskMarkdown, knownDisk, baseMarkdown);
       if (!decision.shouldShowDiff) {
         if (decision.reason === 'content-match' && showingDiff) {
           lastSavedContentRef.current = newDiskMarkdown;
@@ -509,26 +512,13 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
 
       console.log('[MarkdownViewer] External change detected, calculating diff');
 
-      if (baseMarkdown === newDiskMarkdown) {
-        lastSavedContentRef.current = newDiskMarkdown;
-
-        if (showingDiff) {
-          applyMarkdownDocument(newDiskMarkdown);
-          setDiffSegments([]);
-          setShowingDiff(false);
-          setSaveStatus('saved');
-          resolvedDocumentRef.current = '';
-        }
-        return;
-      }
-
       const segments = calculateDiffSegments(baseMarkdown, newDiskMarkdown);
       const hasDiffs = segments.some(s => s.type === 'diff');
 
       if (hasDiffs) {
         if (shouldUseMarkdownDiffReview({
           hasDiffs,
-          reviewMarkdownEdits,
+          reviewMarkdownEdits: showingDiff || reviewMarkdownEdits,
           lastSavedContent: lastSavedContentRef.current,
           editorContent: baseMarkdown,
         })) {
@@ -565,7 +555,7 @@ export function MarkdownViewer({ filePath }: MarkdownViewerProps) {
     } catch (err) {
       console.error('[MarkdownViewer] Error during diff calculation:', err);
     }
-  }, [animating, applyMarkdownDocument, calculateDiffSegments, reviewMarkdownEdits, saveStatus, serializeEditorMarkdown, showingDiff]);
+  }, [animating, applyMarkdownDocument, calculateDiffSegments, diskContent, reviewMarkdownEdits, saveStatus, serializeEditorMarkdown, showingDiff]);
 
   const readSettledDiskMarkdown = useCallback(async (): Promise<string> => {
     let previous = (await readFile(filePath)).content || '';

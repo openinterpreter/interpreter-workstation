@@ -28,11 +28,24 @@ function buildInlineParagraphContent(text: string, baseDir?: string): TiptapNode
   return inlineContent.length > 0 ? inlineContent : [{ type: 'text', text: EMPTY_TASK_PLACEHOLDER }];
 }
 
+function tableCells(row: string): string[] {
+  return row.slice(1).replace(/\|$/, '').split('|').map(cell => cell.trim());
+}
+
+function isTableSeparator(row: string): boolean {
+  return tableCells(row).every(cell => /^:?-+:?$/.test(cell));
+}
+
+function hasTableHeader(first: string, second: string): boolean {
+  return !isTableSeparator(first) && isTableSeparator(second) &&
+    tableCells(first).length === tableCells(second).length;
+}
+
 // Each review side has its own line stream. Carry the header across hunk
 // boundaries for display only; never splice it into the source being resolved.
 export function createTablePreview() {
   let header = '';
-  let firstRow = '';
+  let firstRow: string | undefined;
   return (fragment: string) => {
     if (!fragment) return '';
     const prefix = /^[ \t]*\|/.test(fragment) ? header : '';
@@ -40,11 +53,13 @@ export function createTablePreview() {
     for (const line of fragment.replace(/\r?\n$/, '').split(/\r?\n/)) {
       const row = line.trim();
       if (!row.startsWith('|')) {
-        firstRow = header = '';
-      } else if (!firstRow) {
+        firstRow = undefined;
+        header = '';
+      } else if (firstRow === undefined) {
         firstRow = row;
-      } else if (!header && /^\|(?:\s*:?-+:?\s*\|)+$/.test(row)) {
-        header = firstRow + '\n' + row + '\n';
+      } else if (firstRow) {
+        if (hasTableHeader(firstRow, row)) header = firstRow + '\n' + row + '\n';
+        firstRow = ''; // Only the second row can delimit the header.
       }
     }
     return prefix + fragment;
@@ -192,30 +207,18 @@ export function markdownToTiptap(markdown: string, baseDir?: string, options?: {
     // Table (starts with |)
     if (line.trim().startsWith('|')) {
       const tableRows: string[] = [];
-      let headerSeparatorIndex = -1;
-
-      // Collect table rows
       while (i < lines.length && lines[i].trim().startsWith('|')) {
-        const trimmedLine = lines[i].trim();
-        tableRows.push(trimmedLine);
-
-        // Check if this is the header separator row (|---|---|)
-        if (trimmedLine.match(/^\|[\s:-]+\|/)) {
-          headerSeparatorIndex = tableRows.length - 1;
-        }
-        i++;
+        tableRows.push(lines[i++].trim());
       }
 
-      // A split header, missing separator or blank cell cannot safely go
-      // through parseTable (which drops empty cells). Keep the source visible.
-      if (options?.reviewFragment && (headerSeparatorIndex !== 1 ||
-          tableRows.some(row => /\|\s*\|/.test(row)))) {
+      if (tableRows.length >= 2 && hasTableHeader(tableRows[0], tableRows[1])) {
+        content.push(parseTable(tableRows, baseDir));
+      } else if (options?.reviewFragment) {
+        // Never infer a new header from a partial table or hide its data.
         content.push({ type: 'codeBlock', content: [{ type: 'text', text: tableRows.join('\n') }] });
-      } else if (tableRows.length > 0 && headerSeparatorIndex > 0) {
-        // Parse table
-        const tableNode = parseTable(tableRows, headerSeparatorIndex, baseDir);
-        if (tableNode) {
-          content.push(tableNode);
+      } else {
+        for (const row of tableRows) {
+          content.push({ type: 'paragraph', content: [{ type: 'text', text: row }] });
         }
       }
       continue;
@@ -253,47 +256,19 @@ export function markdownToTiptap(markdown: string, baseDir?: string, options?: {
   };
 }
 
-function parseTable(rows: string[], headerSeparatorIndex: number, baseDir?: string): TiptapNode | null {
-  const tableContent: TiptapNode[] = [];
-
-  // Parse header rows (rows before separator)
-  for (let i = 0; i < headerSeparatorIndex; i++) {
-    const cells = rows[i].split('|').filter(cell => cell.trim() !== '');
-    const rowContent: TiptapNode[] = cells.map(cell => ({
-      type: 'tableHeader',
-      content: [{
-        type: 'paragraph',
-        content: parseInlineContent(cell.trim(), baseDir)
-      }]
-    }));
-
-    tableContent.push({
+function parseTable(rows: string[], baseDir?: string): TiptapNode {
+  const content: TiptapNode[] = [];
+  for (const [index, row] of rows.entries()) {
+    if (index === 1) continue;
+    content.push({
       type: 'tableRow',
-      content: rowContent
+      content: tableCells(row).map(cell => ({
+        type: index === 0 ? 'tableHeader' : 'tableCell',
+        content: [{ type: 'paragraph', content: parseInlineContent(cell, baseDir) }],
+      })),
     });
   }
-
-  // Parse body rows (rows after separator)
-  for (let i = headerSeparatorIndex + 1; i < rows.length; i++) {
-    const cells = rows[i].split('|').filter(cell => cell.trim() !== '');
-    const rowContent: TiptapNode[] = cells.map(cell => ({
-      type: 'tableCell',
-      content: [{
-        type: 'paragraph',
-        content: parseInlineContent(cell.trim(), baseDir)
-      }]
-    }));
-
-    tableContent.push({
-      type: 'tableRow',
-      content: rowContent
-    });
-  }
-
-  return {
-    type: 'table',
-    content: tableContent
-  };
+  return { type: 'table', content };
 }
 
 function parseInlineContent(text: string, baseDir?: string): TiptapNode[] {

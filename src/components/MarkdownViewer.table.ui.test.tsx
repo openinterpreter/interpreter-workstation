@@ -1,15 +1,17 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import type { Editor } from '@tiptap/core';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expect, test, vi } from 'vitest';
 import { MarkdownViewer } from './MarkdownViewer';
 
 const disk = vi.hoisted(() => ({
   text: '',
+  reads: 0,
   refresh: () => {},
   writeFile: vi.fn(async (_path: string, text: string) => { disk.text = text; }),
 }));
 
 vi.mock('../api', () => ({
-  readFile: async () => ({ content: disk.text }),
+  readFile: async () => { disk.reads++; return { content: disk.text }; },
   writeFile: disk.writeFile,
 }));
 vi.mock('../hooks/useFileRefresh', () => ({
@@ -52,8 +54,8 @@ const original = [
 ].join('\r\n');
 const proposed = original.replace('02 | Low', '02 | Full');
 
-async function review(text: string) {
-  disk.text = original;
+async function review(text: string, base = original) {
+  disk.text = base;
   render(<MarkdownViewer filePath={file} />);
   await screen.findByText('Sage');
   disk.text = text;
@@ -121,5 +123,46 @@ test('a split header stays visible as literal text rather than a blank proposal'
   expect(await screen.findByText('| Item | Bin | Stock |')).toBeTruthy();
   expect(screen.getByText('| Item | Bin | Supply |')).toBeTruthy();
   expect(screen.getByText(/Sage/).textContent).toContain('04 | Low');
+  expect(disk.writeFile).not.toHaveBeenCalled();
+});
+
+test('a shared separator and dash data row survive a header edit and the next rich save', async () => {
+  const base = '| Item | Units |\n| --- | --- |\n| - | 10 |\n| Sage | 30 |\n\nNotes.';
+  const changed = base.replace('Units', 'Count');
+  await review(changed, base);
+  expect(screen.getByText(/Sage/).textContent).toContain('| - | 10 |');
+  fireEvent.click(screen.getByText('Keep'));
+  expect(screen.getByText('10').closest('tr')?.textContent).toBe('-10');
+  const root = screen.getByText('Notes.').closest<HTMLElement & { editor: Editor }>('.ProseMirror')!;
+  act(() => {
+    const editor = root.editor;
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, ' More.');
+  });
+  await waitFor(() => expect(disk.text).toBe(changed + ' More.'), { timeout: 3000 });
+});
+
+test('a settled external revert dismisses the stale proposal without writing', async () => {
+  await review(proposed);
+  disk.text = original;
+  disk.refresh();
+  await waitFor(() => expect(screen.queryByTestId('keep-all-button')).toBeNull());
+  expect(screen.getByText('Sage').closest('tr')?.textContent).toBe('Sage02Low');
+  expect(disk.writeFile).not.toHaveBeenCalled();
+});
+
+test('duplicate refresh keeps earlier Undo; a later revision replaces the remaining proposal', async () => {
+  await review(proposed.replace('04 | Low', '04 | Full'));
+  fireEvent.click(screen.getAllByText('Undo')[0]);
+  const reads = disk.reads;
+  disk.refresh();
+  await waitFor(() => expect(disk.reads).toBe(reads + 2));
+  expect(screen.getAllByText('Proposed')).toHaveLength(1);
+  expect(screen.getAllByText('Sage')).toHaveLength(1);
+  disk.text = original.replace('04 | Low', '04 | Empty');
+  disk.refresh();
+  await screen.findByText('Empty');
+  expect(screen.getAllByText('Proposed')).toHaveLength(1);
+  fireEvent.click(screen.getByText('Keep'));
+  expect(screen.getByText('Dill').closest('tr')?.textContent).toBe('Dill04Empty');
   expect(disk.writeFile).not.toHaveBeenCalled();
 });
