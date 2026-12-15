@@ -150,6 +150,8 @@ export type WakeEvent = {
   goalInputPending?: boolean;
   /** Digest of the authorized command and host incarnation at enqueue, not a reusable grant. */
   projectBinding?: string;
+  /** Written only at local command enqueue. Never infer from a matching source on restart. */
+  ordinaryFleetOrigin?: string;
   /** Bounded retry of that check while native custody of its turn is unknown. */
   goalInputCustodyRetry?: GoalInputCustodyRetry;
   goalInputRevisionRetry?: RevisionRetry;
@@ -449,6 +451,10 @@ export type ProjectRunner = (
 ) => Promise<string>;
 type ProjectPermit = { key: string; generation: string };
 class DestinationRefused extends Error {}
+
+const ordinaryFleetOrigin = (source: WakeSource, event: WakeEvent) =>
+  createHash('sha256').update(JSON.stringify([source.threadId, source.id, source.argv,
+    event.eventId, event.message])).digest('hex');
 
 export function isProjectReport(id: unknown): boolean {
   return typeof id === 'string' && /^projects-(due|unknown)-/.test(id);
@@ -2019,6 +2025,9 @@ export class WakeSources {
         ...(command?.permit && { projectBinding: command.permit.key }),
         ...(humans[index] && { human: humans[index] }), status: 'pending', createdAt,
         ...(item.sender && { sender: parseSubmissionSender(item.sender)! }), contentSha256: digests[index] };
+      if (command && !command.permit && sourceId === 'fleet-stalled') {
+        event.ordinaryFleetOrigin = ordinaryFleetOrigin(command.source, event);
+      }
       this.state.events.push(event);
       fresh.push(event);
       return event;
@@ -2456,11 +2465,14 @@ export class WakeSources {
       admissionPhase = 'persist';
       // Revalidate after queue residence, after saving intent and at native
       // dispatch. Never use a replacement host to deliver an older cut.
-      const checkOffer = event.projectBinding !== undefined || this.requiresProjectPermit(event.sourceId, event.eventId)
+      const checkOffer = event.projectBinding !== undefined || this.reservedProjectWake(event.sourceId, event.eventId)
         ? () => {
           const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
-          if (!event.projectBinding || !this.projectRunner || source?.kind !== 'command' ||
-              source.paused || source.status === 'cancelled' || source.stopped || !source.argv ||
+          if (source?.kind !== 'command' || source.paused || source.status === 'cancelled' ||
+              source.stopped || !source.argv) throw new DestinationRefused();
+          if (event.projectBinding === undefined && !this.requiresProjectPermit(event.sourceId, event.eventId) &&
+              !event.human && !event.sender && event.ordinaryFleetOrigin === ordinaryFleetOrigin(source, event)) return;
+          if (!event.projectBinding || !this.projectRunner ||
               projectPermit(source, this.projectDestination)?.key !== event.projectBinding) throw new DestinationRefused();
         } : undefined;
       const offering = await this.exclusive(async () => {
@@ -2522,7 +2534,9 @@ export class WakeSources {
           event.error = 'Project wake destination changed; review required';
           delete event.offeredAt; delete event.nextAttemptAt; delete event.exactStartReceiptPending;
           const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
-          if (source && source.status !== 'cancelled') {
+          // A pre-upgrade public row may coincide with an unrelated valid
+          // command. Hold the row, not the command it never belonged to.
+          if (source && source.status !== 'cancelled' && event.projectBinding !== undefined) {
             source.status = 'error'; source.stopped = 'operator_review'; source.error = event.error;
             delete source.nextAt;
           }

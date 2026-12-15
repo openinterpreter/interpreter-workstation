@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { projectWakeCommand, type Projector, type ProjectInputs } from './projectWakeCommand';
-import { WakeSources, type WakeNative } from './wakeSources';
+import { WakeSources, wakeInput, type WakeNative } from './wakeSources';
 
 const asOf = '2026-12-14T12:30Z';
 const now = Date.parse(asOf);
@@ -13,6 +13,46 @@ const binding = { host: 'host-1', owner: '00000000-0000-0000-0000-000000000001' 
 const due = 'projects-due-' + 'a'.repeat(64);
 const unknown = 'projects-unknown-2026121412';
 const other = { id: 'other', message: 'Independent fleet alert' };
+
+for (const mode of [undefined, 'isolated'] as const) {
+  test.skipIf(process.platform === 'win32')(`fleet upgrade ${mode ?? 'normal'}: only command-origin pending alerts may be offered`, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'fleet-upgrade-'));
+    const file = path.join(dir, 'wake-sources.json');
+    const sourceId = 'fleet-stalled';
+    const argv = ['/bin/echo', JSON.stringify(other)];
+    const legacy = (threadId: string) => ({ threadId, sourceId, eventId: 'old', message: 'legacy',
+      status: 'pending', createdAt: new Date().toISOString() });
+    const receipt = { ...legacy('settled'), status: 'offered', turnId: 'accepted' };
+    const offers: string[] = [];
+    const open = () => new WakeSources({
+      inspect: async id => ({ activeTurnId: id === 'absent' ? undefined : 'active',
+        messages: id === 'settled' ? [wakeInput(receipt)] : [] }),
+      start: async id => { offers.push(id); return 'started'; },
+      steer: async id => { offers.push(id); return 'active'; },
+    }, dir, 30_000, { intervalMs: 0, followUpMs: 0 });
+    let w = open();
+    try {
+      await w.initialize();
+      await w.put({ id: sourceId, threadId: 'valid', kind: 'command', argv });
+      await w.tick(); await Promise.all(w['commandTasks']);
+      expect(w.list('valid').events[0].status).toBe('pending');
+      await w.stop();
+      const disk = JSON.parse(await readFile(file, 'utf8'));
+      // Previous versions allowed inbound rows even alongside a real command.
+      disk.sources.push({ ...disk.sources[0], threadId: 'ambiguous' },
+        { kind: 'schedule', threadId: 'scheduled', id: sourceId, sequence: 1, status: 'delivered' });
+      disk.events.push(legacy('absent'), legacy('ambiguous'), legacy('scheduled'), receipt);
+      await writeFile(file, JSON.stringify(disk));
+      w = open(); await w.initialize(mode);
+      if (mode) { await w.tick(); expect(offers).toEqual([]); w.releaseIsolation(); }
+      await w.tick();
+      expect(offers).toEqual(['valid']);
+      for (const id of ['absent', 'ambiguous', 'scheduled']) expect(w.list(id).events[0].status).toBe('held');
+      expect(w.list('settled').events[0].status).toBe('admitted');
+      expect(w.list('ambiguous').sources[0].stopped).toBeUndefined();
+    } finally { await w.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 30000);
+}
 
 test('bound offers require the queued generation; reports never hand off a Goal even on deferred reopen', async () => {
   for (const mode of ['replaced', 'cold', 'after-save', 'ok']) {
