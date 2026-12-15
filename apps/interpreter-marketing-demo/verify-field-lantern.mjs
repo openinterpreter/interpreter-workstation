@@ -41,10 +41,35 @@ try {
   const sales = study.locator('#sales');
   await sales.waitFor();
   assert.equal(await p.locator('iframe[srcdoc]').count(), 3);
+  // The host leaves 24px on either side. At 820px tall the embed begins
+  // 418px down the page, so only the first 402px are initially visible.
+  const proceeds = study.getByRole('spinbutton', { name: 'Payout/sale ($)' });
+  const table = study.getByRole('table');
+  for (const [width, height] of [[976, 588], [1392, 588], [1392, 668]]) {
+    await p.setViewportSize({ width, height });
+    await p.evaluate(() => document.fonts.ready);
+    const frameBox = await p.locator('iframe[title="study.html"]').boundingBox();
+    assert.ok(frameBox.x + frameBox.width <= width - 300);
+    assert.equal(await study.locator('body').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(255, 255, 255)');
+    assert.ok(await study.locator('body').evaluate(el => el.scrollWidth <= innerWidth && scrollY === 0));
+    for (const item of [study.getByRole('heading', { level: 1 }), table, sales, proceeds, study.locator('#net')]) {
+      const box = await item.boundingBox();
+      assert.ok(box && box.y >= frameBox.y && box.y + box.height <= height - 186, 'study above host fold');
+    }
+  }
+  assert.match(await table.innerText(), /4,121,807[\s\S]+2,991,874/);
+  await p.setViewportSize({ width: 1170, height: 690 });
   assert.equal(await study.locator('#net').innerText(), '$54');
+  await proceeds.fill('20');
+  assert.equal(await study.locator('#net').innerText(), '−$170');
+  assert.match(await study.locator('#math').innerText(), /41 sales/);
+  await proceeds.fill('');
+  assert.equal(await study.locator('#net').innerText(), '—');
+  await proceeds.fill('27');
   await sales.press('ArrowLeft');
   await sales.press('ArrowLeft');
   assert.equal(await study.locator('#net').innerText(), '$0');
+  await proceeds.fill('26');
   await study.locator('summary').click();
   assert.equal(await study.locator('a[href^="https://irma.nps.gov/"]').count(), 2);
   await files();
@@ -75,6 +100,8 @@ try {
   assert.ok(!/NaN|Infinity/.test(mesh) && mesh.match(/^f /gm).length > 1000);
   await choose('Study');
   assert.equal(await sales.inputValue(), '30');
+  assert.equal(await proceeds.inputValue(), '26');
+  assert.equal(await study.locator('#net').innerText(), '−$30');
   await choose('Model');
   assert.equal(await model.locator('#fold').innerText(), 'Unfold handle');
   assert.equal(await model.locator('#lamp').innerText(), 'Light off');
