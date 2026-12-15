@@ -10,6 +10,8 @@ export type TextBinding = Readonly<{
   recipient: string;
   threadId: string;
   expiresAt: number;
+  // Optional presentation terms committed with the original exchange.
+  readonly consentSha256?: string;
 }>;
 
 type Closed = 'held' | 'cancelled' | 'revoked' | 'expired' | 'unavailable';
@@ -56,7 +58,7 @@ const timestamp = (value: string) => typeof value === 'string' && value.length =
   Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const same = (a: TextBinding, b: TextBinding) => a.exchange === b.exchange &&
   a.subject === b.subject && a.from === b.from && a.recipient === b.recipient &&
-  a.threadId === b.threadId && a.expiresAt === b.expiresAt;
+  a.threadId === b.threadId && a.expiresAt === b.expiresAt && a.consentSha256 === b.consentSha256;
 
 export function wakeFor(binding: TextBinding, input: Message): Wake {
   const eventId = createHash('sha256').update(JSON.stringify([binding.exchange, input.id])).digest('hex');

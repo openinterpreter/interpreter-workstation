@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { WakeSources, type WakeNative } from '../utils/wakeSources';
 import { wakeFor, type TextBinding } from './addressedTextQueue';
 import { openTextWake } from './addressedTextWake';
+import { createPhoneSlot } from './addressedTextPhone';
 
 const at = '2030-02-03T12:00:00.000Z';
 const binding = {
@@ -72,6 +73,199 @@ async function fixture() {
   }
   return { directory, open, restart, enqueue, consume, observed, offers, env, get wakes() { return wakes; } };
 }
+
+async function phoneFixture() {
+  const f = await fixture();
+  const slot = createPhoneSlot();
+  const consent = { publicLabel: 'Sample Desk', scope: 'one-text-exchange' as const };
+  const grant = { ...binding, ...consent };
+  function attach(mode: 'create' | 'reopen', selected = grant) {
+    return slot.open({
+      directory: f.directory, exchange: selected.exchange, wakes: f.wakes,
+      resolve: () => f.env.revoked ? 'revoked' : selected,
+      now: () => f.env.now, originalTimestamp: () => f.env.stamp,
+    }, mode);
+  }
+  function connect() {
+    const session = attach('create');
+    expect(session.phone.view()).toEqual({ state: 'confirm' });
+    expect(session.phone.consent()).toEqual(consent);
+    session.phone.confirm();
+    expect(session.phone.view()).toEqual({ state: 'connected' });
+    return session;
+  }
+  return { f, slot, grant, attach, connect };
+}
+
+test('phone: show scope, confirm, send once and project only the addressed reply across restart', async () => {
+  const { f, attach } = await phoneFixture();
+  const { phone, owner } = attach('create');
+  const inputId = owner!.inputId;
+  expect(Object.keys(phone).sort()).toEqual(['cancel', 'confirm', 'consent', 'send', 'view']);
+  phone.confirm(); // No destination has been displayed yet.
+  await phone.send(input.text);
+  phone.confirm(); // A premature Send is not a display action.
+  expect(phone.view()).toEqual({ state: 'confirm' });
+  expect(phone.consent()).toEqual({ publicLabel: 'Sample Desk', scope: 'one-text-exchange' });
+  await phone.send(input.text);
+  phone.confirm();
+  expect(phone.view()).toEqual({ state: 'connected' });
+  expect(f.wakes.list(binding.threadId).events).toHaveLength(0);
+  const pending = phone.send(input.text);
+  expect(phone.view()).toEqual({ state: 'sending' });
+  await phone.send('second tap');
+  expect(await pending).toBeUndefined();
+  expect(phone.view()).toEqual({ state: 'queued' });
+  await f.restart();
+  const next = attach('reopen');
+  expect(next.owner!.inputId).toBe(inputId);
+  await next.phone.send('not a second message');
+  await f.wakes.tick();
+  expect(f.offers).toHaveLength(1);
+  const [{ clientId, message }] = f.offers;
+  expect(message).toBe('Text from sample-reader\n' + at + '\n\n' + input.text);
+  const addressed = { ...reply(clientId), inputId };
+  expect(next.owner!.reply(addressed)).toBeFalse();
+  expect(next.phone.view()).toEqual({ state: 'queued' });
+  await f.consume();
+  expect(next.owner!.reconcile(f.observed)).toBeTrue();
+  expect(next.phone.view()).toEqual({ state: 'consumed' });
+  expect(next.owner!.reply({ ...addressed, to: 'someone-else' })).toBeFalse();
+  expect(next.owner!.reply(reply(clientId))).toBeFalse();
+  expect(next.owner!.reply(addressed)).toBeTrue();
+  await f.restart();
+  const last = attach('reopen');
+  expect(last.phone.view()).toEqual({ state: 'answered', reply: 'Reply A' });
+  f.env.revoked = true;
+  expect(last.phone.view()).toEqual({ state: 'revoked' });
+  expect(f.offers).toHaveLength(1);
+});
+
+test('phone: a screen switch drops stale actions and the pending completion carries no view', async () => {
+  const { f, slot, connect, attach, grant } = await phoneFixture();
+  const { phone } = connect();
+  const pending = phone.send(input.text);
+  const replacement = attach('create', { ...grant, exchange: second.exchange, publicLabel: 'Another Desk' });
+  phone.confirm();
+  phone.cancel();
+  expect(await pending).toBeUndefined();
+  expect(phone.view()).toEqual({ state: 'unavailable' });
+  expect(phone.consent()).toBeUndefined();
+  expect(replacement.phone.consent()).toEqual({ publicLabel: 'Another Desk', scope: grant.scope });
+  slot.clear();
+  replacement.phone.confirm();
+  await replacement.phone.send('stale');
+  expect(replacement.phone.view()).toEqual({ state: 'unavailable' });
+  expect(attach('reopen').phone.view()).toEqual({ state: 'queued' });
+  await f.wakes.tick();
+  expect(f.offers.map(item => item.message)).toEqual(['Text from sample-reader\n' + at + '\n\n' + input.text]);
+});
+
+for (const state of ['cancelled', 'expired', 'revoked'] as const) {
+  test('phone: ' + state + ' during send suppresses late receipts even on reopen', async () => {
+    const { f, connect, attach } = await phoneFixture();
+    const { phone, owner } = connect();
+    const inputId = owner!.inputId;
+    const pending = phone.send(input.text);
+    if (state === 'cancelled') phone.cancel();
+    if (state === 'expired') f.env.now = binding.expiresAt;
+    if (state === 'revoked') f.env.revoked = true;
+    await pending;
+    expect(phone.view()).toEqual({ state });
+    f.env.revoked = false;
+    f.env.now = Date.parse(at);
+    await f.restart();
+    await f.wakes.tick();
+    await f.consume();
+    const next = attach('reopen');
+    expect(next.owner!.reconcile(f.observed)).toBeFalse();
+    expect(next.owner!.reply({ ...reply(f.offers[0].clientId), inputId })).toBeFalse();
+    expect(next.phone.view()).toEqual({ state });
+  });
+}
+
+for (const key of ['publicLabel', 'recipient', 'subject'] as const) {
+  test('phone: changed ' + key + ' cannot inherit consent across reopen', async () => {
+    const { f, connect, attach, grant } = await phoneFixture();
+    connect();
+    await f.restart();
+    const rebound = attach('reopen', { ...grant, [key]: 'replacement' });
+    await rebound.phone.send(input.text);
+    expect(rebound.phone.view()).toEqual({ state: 'unavailable' });
+    expect(attach('reopen').phone.view()).toEqual({ state: 'unavailable' });
+    expect(f.wakes.list(binding.threadId).events).toHaveLength(0);
+  });
+}
+
+test('phone: changed terms before confirmation and invalid labels cannot be displayed as consent', async () => {
+  const { f, attach, grant } = await phoneFixture();
+  for (const publicLabel of ['', binding.recipient, 'Bad\nName', 'Other\u202eDesk']) {
+    expect(attach('create', { ...grant, publicLabel }).phone.view()).toEqual({ state: 'unavailable' });
+  }
+  const { phone } = attach('create');
+  expect(phone.consent()?.publicLabel).toBe('Sample Desk');
+  grant.publicLabel = 'Another Desk';
+  phone.confirm();
+  expect(phone.view()).toEqual({ state: 'unavailable' });
+  expect(f.offers).toHaveLength(0);
+});
+
+test('phone: no fallback to an exchange created without display consent', async () => {
+  const { f, attach } = await phoneFixture();
+  f.open(binding, 'create').client.confirm();
+  expect(attach('reopen').phone.view()).toEqual({ state: 'unavailable' });
+});
+
+test('phone: conflicting receipt removes a previously visible reply even after reopen', async () => {
+  const { f, connect, attach } = await phoneFixture();
+  const { phone, owner } = connect();
+  await phone.send('😀'.repeat(1000));
+  await f.wakes.tick();
+  await f.consume();
+  const { clientId } = f.offers[0];
+  expect(owner!.reconcile(f.observed)).toBeTrue();
+  expect(owner!.reply({ ...reply(clientId), inputId: owner!.inputId })).toBeTrue();
+  expect(phone.view()).toEqual({ state: 'answered', reply: 'Reply A' });
+  f.observed.clientTurns.push({ clientId, turnId: 'contradiction' });
+  expect(owner!.reconcile(f.observed)).toBeFalse();
+  expect(phone.view()).toEqual({ state: 'held' });
+  await f.restart();
+  expect(attach('reopen').phone.view()).toEqual({ state: 'held' });
+});
+
+test('phone: lost acknowledgment never exposes the failure or retries after reopen', async () => {
+  const { f, connect, attach } = await phoneFixture();
+  const { phone } = connect();
+  const ingest = f.wakes.ingest.bind(f.wakes);
+  const fault = spyOn(f.wakes, 'ingest').mockImplementation(async (...args) => {
+    await ingest(...args);
+    throw new Error('private error');
+  });
+  try {
+    await phone.send(input.text);
+    expect(phone.view()).toEqual({ state: 'held' });
+    await phone.send(input.text);
+    expect(fault).toHaveBeenCalledTimes(1);
+  } finally { fault.mockRestore(); }
+  await f.restart();
+  const reopened = attach('reopen');
+  await reopened.phone.send(input.text);
+  expect(reopened.phone.view()).toEqual({ state: 'held' });
+  await f.wakes.tick();
+  expect(f.offers).toHaveLength(1);
+});
+
+test('phone: over 2000 UTF-16 units holds without submission or automatic retry', async () => {
+  const { f, connect, attach } = await phoneFixture();
+  const { phone } = connect();
+  await phone.send('😀'.repeat(1000) + 'x');
+  expect(phone.view()).toEqual({ state: 'held' });
+  await f.restart();
+  const next = attach('reopen');
+  await next.phone.send(input.text);
+  expect(next.phone.view()).toEqual({ state: 'held' });
+  expect(f.wakes.list(binding.threadId).events).toHaveLength(0);
+});
 
 test('a queued human message survives restart; neither steer nor admission is a reply', async () => {
   const f = await fixture();
