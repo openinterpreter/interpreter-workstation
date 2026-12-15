@@ -5,6 +5,7 @@ import { createAssistantMessageEventStream, type Model } from '@earendil-works/p
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { AppServerNotification } from '../../../src/lib/codex/protocol';
 import { BrowserPiAppServerSession } from './piSession';
+import { createBrowserGgufStream } from './wllamaStream';
 import { brandPersistentStoreForTests, IndexedDbPiTranscriptStore, MemoryPiTranscriptStore, type BrowserPiTranscript,
   type BrowserPiTranscriptStore } from './piTranscript';
 import { BrowserPresentationError, presentationCandidate, validatePresentation,
@@ -114,6 +115,104 @@ test('an exact IndexedDB instance ignores volatile own-method shadows', async ()
 const options = { projectId: 'gate_project', threadId: 'gate_thread',
   model, systemPrompt: '', tools: [], streamFn };
 const request = { workspacePath: 'browser-project:gate_project', message: 'Explain' };
+
+test.each([false, true])('restored tool changes bind the actual user index (prior failure: %s)', async failed => {
+  const store = new DurableTestStore();
+  const read = () => store.read(options.projectId, options.threadId);
+  const executed: string[] = [];
+  const started: string[] = [];
+  const validated: PresentationCandidate[] = [];
+  const tool = (name: string) => ({ name, label: name, description: name,
+    parameters: { type: 'object', properties: {} }, execute: async () => {
+      executed.push(name);
+      return { content: [{ type: 'text' as const, text: '7' }], details: null };
+    } });
+  const contexts: { prompt: string; tools: string[]; users: number }[] = [];
+  const open = (names: string[], systemPrompt = 'Use measurements.') => BrowserPiAppServerSession.open({ ...options,
+    tools: names.map(tool), systemPrompt,
+    presentationValidator: candidate => { validated.push(candidate); return { accept: true }; },
+    onEvent: event => {
+      if (event.event === 'turn') started.push(event.payload.turnId);
+    },
+    streamFn: createBrowserGgufStream({ async complete(messages, tools, _signal, emit) {
+      contexts.push({ prompt: messages[0].content, tools: tools.map(t => t.function.name),
+        users: messages.filter(m => m.role === 'user').length });
+      if (messages.at(-1)?.role === 'user') {
+        emit({ choices: [{ delta: { tool_calls: [{ index: 0,
+          function: { name: tools.at(-1)!.function.name, arguments: '{}' } }] }, finish_reason: 'tool_calls' }] });
+      } else {
+        if (failed && executed.length === 2) throw new Error('synthetic failure after tool');
+        emit({ choices: [{ delta: { content: 'Measured 7' }, finish_reason: 'stop' }] });
+      }
+    } }),
+  }, store);
+  const first = await open(['measure']);
+  try {
+    expect(await first.send(request)).toBe('pi-turn-1');
+    if (failed) expect(await first.send({ ...request, message: 'Measure again' })).toBe('pi-turn-5');
+  } finally { first.dispose(); }
+  const before = (await read())!;
+  expect(before.failedTurns).toEqual(failed ? { 'pi-turn-5': 'failed' } : {});
+  const names = ['measure', 'inspect'];
+  const second = await open(names, 'Inspect now.');
+  const calls = failed ? ['measure', 'measure', 'inspect'] : ['measure', 'inspect'];
+  const id = `pi-turn-${before.messages.length + 1}`;
+  try {
+    const actual = await second.send({ ...request, message: 'Inspect ' + 'x'.repeat(1500) });
+    expect(executed).toEqual(calls);
+    expect(contexts.at(-1)).toEqual({ prompt: 'Inspect now.', tools: names, users: 1 });
+    expect(actual).toBe(id);
+    expect(started).toEqual(failed ? ['pi-turn-1', 'pi-turn-5', id] : ['pi-turn-1', id]);
+    expect(validated.at(-1)).toMatchObject({ turnId: id, tools: [{ name: 'inspect' }],
+      priorTranscript: { messages: before.messages, revision: before.revision } });
+  } finally { second.dispose(); }
+  const after = (await read())!;
+  expect(after.messages.slice(0, before.messages.length)).toEqual(before.messages);
+  expect(after.messages.slice(before.messages.length).map(message => message.role))
+    .toEqual(['system', 'user', 'assistant', 'toolResult', 'assistant']);
+  expect(after.failedTurns).toEqual(before.failedTurns);
+  expect(after.presentationRuns?.[id]).toBe(validated.at(-1)!.runId);
+  const accepted = validated.at(-1)!;
+  const reopened = await open(names, 'New prompt only.');
+  try {
+    expect(validated.at(-1)).toEqual(accepted);
+    expect(reopened.historyThread().turns.map(turn => [turn.id, turn.status, turn.items.length]))
+      .toEqual([['pi-turn-1', 'completed', 3], ...(failed ? [['pi-turn-5', 'failed', 1]] : []), [id, 'completed', 3]]);
+    expect(executed).toEqual(calls);
+    expect(await reopened.send({ ...request, message: 'Again' })).toBe(`pi-turn-${after.messages.length}`);
+    expect(executed).toEqual([...calls, 'inspect']);
+    expect(contexts.at(-1)).toEqual({ prompt: 'New prompt only.', tools: names, users: 1 });
+  } finally { reopened.dispose(); }
+  const removed = await open(['measure']);
+  try {
+    const prior = (await read())!;
+    expect(await removed.send(request)).toBe(`pi-turn-${prior.messages.length + 1}`);
+    expect(contexts.at(-1)?.tools).toEqual(['measure']);
+  } finally { removed.dispose(); }
+  (await open(['measure'])).dispose();
+});
+
+test.each(['instruction', 'empty', 'unknown-removal', 'stacked'] as const)(
+  'a restored instruction or invalid delta is not a tool declaration: %s', async kind => {
+  class ChangedStore extends DurableTestStore {
+    override async read(projectId: string, threadId: string) {
+      const stored = await super.read(projectId, threadId);
+      if (stored) {
+        if (kind === 'stacked') stored.messages.push({ role: 'system', content: '', timestamp: 1,
+          toolsAdded: [{ name: 'test', description: 'test', parameters: { type: 'object', properties: {} } }] });
+        stored.messages.push({ role: 'system', content: kind === 'instruction' ? 'Unrelated instruction' : '',
+          timestamp: 2, ...(kind === 'unknown-removal' || kind === 'stacked' ? { toolsRemoved: [{ name: 'test' }] } : {}) },
+        { role: 'user', content: 'Unverified', timestamp: Date.now() });
+      }
+      return stored;
+    }
+  }
+  const store = new ChangedStore();
+  const settings = { ...options, presentationValidator: () => ({ accept: true as const }) };
+  const first = await BrowserPiAppServerSession.open(settings, store);
+  try { await first.send(request); } finally { first.dispose(); }
+  await expect(BrowserPiAppServerSession.open(settings, store)).rejects.toMatchObject({ code: 'incomplete' });
+});
 
 test.each(['success', 'cancel', 'ambiguous-cas', 'mismatched-journal',
   'context-overflow'] as const)(
