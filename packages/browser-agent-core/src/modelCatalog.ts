@@ -5,6 +5,7 @@ import type { PresentationValidator } from './presentationGate';
 import type { BrowserPiTranscriptStore } from './piTranscript';
 import type { InputModality } from '../../../server/handlers/codex-generated-types/InputModality';
 import { acquireGgufAsset } from './ggufStore';
+import { createFunctionGemmaStream, type BrowserRuntimeSelection } from './functionGemma';
 
 export type BrowserInferenceEvent =
   | { type: 'ready'; backend: 'cpu' | 'webgpu'; loadMs: number; fallback: boolean;
@@ -146,21 +147,23 @@ export class BrowserLocalModelCatalog {
   }
 
   private acquireGguf(descriptor: BrowserModelDescriptor, signal?: AbortSignal,
-    onProgress?: (completed: number, total: number) => void): Promise<Blob> {
+    onProgress?: (completed: number, total: number) => void, cacheOnly = false): Promise<Blob> {
     const asset = descriptor.assets[0];
     const endpoint = this.authenticatedSource
       ? () => this.authenticatedSource!.endpoint(descriptor.id, asset.path) : undefined;
-    return acquireGgufAsset(asset, this.origin, signal, onProgress, undefined, undefined, endpoint);
+    return acquireGgufAsset(asset, this.origin, signal, onProgress, undefined, undefined,
+      cacheOnly ? undefined : endpoint, cacheOnly ? 'cache-only' : 'acquire');
   }
 
   /** No network request occurs until the caller explicitly requests acquisition. */
   async acquire(modelId: string, signal?: AbortSignal,
-    onProgress?: (completedBytes: number, totalBytes: number) => void): Promise<void> {
+    onProgress?: (completedBytes: number, totalBytes: number) => void, cacheOnly = false): Promise<void> {
     const descriptor = this.entry(modelId);
     if (gguf(descriptor)) {
-      await this.acquireGguf(descriptor, signal, onProgress);
+      await this.acquireGguf(descriptor, signal, onProgress, cacheOnly);
       return;
     }
+    if (cacheOnly) throw new Error('Verified cached GGUF required');
     const cache = await this.cache();
     const total = descriptor.assets.reduce((sum, asset) => sum + asset.bytes, 0);
     let completed = 0;
@@ -239,14 +242,21 @@ export class BrowserLocalModelCatalog {
     presentationValidator?: PresentationValidator;
     /** Explicit gated opt-in; omitted for every existing browser-local caller. */
     presentationCorrection?: { enabled: true };
+    /** Host-only named opt-in; never inferred from the descriptor or user text. */
+    runtimeSelection?: BrowserRuntimeSelection;
     /** Internal/test seam. The normal browser runtime uses the package's lazy GGUF engine. */
     load?: (model: BrowserModelDescriptor, asset: (path: string) => Promise<Uint8Array>) => Promise<BrowserModelRuntime>;
   }): Promise<BrowserPiAppServerSession> {
     const descriptor = options.modelId ? this.entry(options.modelId) : this.selected(options.projectId);
+    const chain = options.runtimeSelection?.kind === 'chained-functiongemma' &&
+      options.modelId === descriptor.id && options.runtimeSelection.modelId === descriptor.id
+      ? options.runtimeSelection : undefined;
+    if (chain && options.presentationCorrection)
+      throw new Error('FunctionGemma chaining does not support final-only model correction');
     let runtime: BrowserModelRuntime;
     if (!options.load) {
       if (!gguf(descriptor)) throw new Error('Browser model format has no registered engine');
-      const blob = await this.acquireGguf(descriptor, options.signal);
+      const blob = await this.acquireGguf(descriptor, options.signal, undefined, !!chain);
       const { createWllamaRuntime } = await import('./wllamaEngine');
       runtime = await createWllamaRuntime(descriptor, blob,
         options.providerId ?? 'browser-local', options.signal, undefined, options);
@@ -271,7 +281,9 @@ export class BrowserLocalModelCatalog {
     let session: BrowserPiAppServerSession;
     try { session = await BrowserPiAppServerSession.open({ projectId: options.projectId,
       threadId: options.threadId,
-      model: runtime.model, streamFn: runtime.streamFn, tools: options.tools,
+      model: runtime.model, streamFn: chain
+        ? createFunctionGemmaStream(runtime.streamFn, chain.graph, options.tools) : runtime.streamFn,
+      tools: options.tools,
       systemPrompt: options.systemPrompt, timeoutMs: options.timeoutMs,
       maxTurns: options.maxTurns, catalog: this, onDispose: runtime.dispose,
       presentationValidator: options.presentationValidator,
@@ -288,15 +300,17 @@ export class BrowserLocalModelCatalog {
 }
 
 /** Host acquisition is repeatable: verified cached assets finish without network traffic. */
-export function createBrowserModelDownload(catalog: BrowserLocalModelCatalog, providerId: string) {
+export function createBrowserModelDownload(catalog: BrowserLocalModelCatalog, providerId: string,
+  runtimeSelection?: BrowserRuntimeSelection) {
   return async (requestedProvider: string, modelId: string,
     onProgress: (progress: { total?: number; completed?: number; status?: string;
       done?: boolean; error?: string }) => void, signal?: AbortSignal): Promise<void> => {
     if (requestedProvider !== providerId) throw new Error('Browser model provider unavailable');
     try {
-      await catalog.acquire(modelId, signal, (completed, total) => {
-        onProgress({ completed, total });
-      });
+      const progress = (completed: number, total: number) => { onProgress({ completed, total }); };
+      if (runtimeSelection?.kind === 'chained-functiongemma' && runtimeSelection.modelId === modelId)
+        await catalog.acquire(modelId, signal, progress, true);
+      else await catalog.acquire(modelId, signal, progress);
       if (signal?.aborted) throw new DOMException('Browser model download aborted', 'AbortError');
       onProgress({ done: true });
     } catch (error) {

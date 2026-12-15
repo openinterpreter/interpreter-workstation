@@ -71,6 +71,34 @@ the model digest, both ready/generation events, completed answers and parity
 result. A failed turn, missing timings, lost device, or shader-only test is
 not a valid comparison. Time simulation separately from model inference.
 
+## Experimental chained FunctionGemma
+
+This is off by default. A trusted host with an already-cached, pinned and
+compatible FunctionGemma GGUF can register its descriptor and give
+`BrowserLocalProjectBackend` the session option
+`runtimeSelection: { kind: 'chained-functiongemma', modelId, graph }`.
+Only explicitly opening that exact model ID activates the chain, and model
+review/open verifies the local cache without downloading. There are no bundled
+FunctionGemma weights or default catalogue entries. Other model IDs are unchanged.
+
+The host supplies deterministic code tools with schemas and text results.
+The graph names the starting tools in `entry` and up to six registered tools
+in `nodes`. Each node has a `tool` and a `next` list. Lists have at most three
+choices, edges only point forward in the node list, and an empty `next` ends
+the turn. The selector sees only the current choices. It must return exactly
+one matching schema-valid tool call. Pi dispatches it and journals the
+call and result through the normal app-server session. A successful terminal
+tool's bounded text becomes the final without a second prose model. A failed,
+unpaired or oversized result does not advance the graph. The strict
+presentation validator may still be used; opt-in final-only model correction
+is incompatible with this deterministic final path.
+
+Tests use a synthetic selector with the actual Pi session and normal app-server
+to test tool execution, cancellation and reopen without replay. Their timings
+are not model benchmarks. Real FunctionGemma GGUF template compatibility,
+latency and throughput require a separately verified run with approved local
+weights and a successful completed turn.
+
 ## Repository coupling
 
 This package currently relies on source modules in this repository, so it must

@@ -6,6 +6,7 @@ export { BrowserLocalModelCatalog, DEFAULT_BROWSER_GGUF_MODEL, type BrowserModel
   createBrowserModelDownload } from './modelCatalog';
 export { BrowserProjectAppServer, BrowserModelCatalogAppServer } from './appServer';
 export { BrowserLocalProjectBackend } from './browserBackend';
+export type { BrowserRuntimeSelection, FunctionGemmaGraph } from './functionGemma';
 export { IndexedDbPiTranscriptStore, MemoryPiTranscriptStore,
   validatePiTranscript, type BrowserPiTranscriptStore } from './piTranscript';
 export { BrowserPresentationError, type PresentationValidator,

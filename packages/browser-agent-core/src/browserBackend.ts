@@ -12,7 +12,7 @@ export class BrowserLocalProjectBackend {
   constructor(readonly projectId: string, readonly providerId: string,
     readonly catalog: BrowserLocalModelCatalog, private readonly sessionOptions: SessionOptions) {
     this.lists = new BrowserModelCatalogAppServer(catalog, providerId);
-    this.downloadModel = createBrowserModelDownload(catalog, providerId);
+    this.downloadModel = createBrowserModelDownload(catalog, providerId, sessionOptions.runtimeSelection);
   }
 
   request<M extends keyof RequestMap>(method: M, params: RequestMap[M]['params']):

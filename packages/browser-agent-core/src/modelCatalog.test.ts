@@ -100,6 +100,46 @@ const digest = '9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4
 const descriptor = { id: 'model_one', name: 'Local model', assets: [{
   path: 'weights.bin', url: '/weights.bin', bytes: 5, sha256: digest,
 }] };
+test('backend activates the experimental chain only for the explicitly named model', async () => {
+  const originalCaches = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'caches', { configurable: true, value: {
+    open: async () => ({ match: async () => new Response('model') }),
+  } });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: () => null, setItem: () => {},
+  } });
+  const runtimeSelection = { kind: 'chained-functiongemma' as const, modelId: descriptor.id,
+    graph: { entry: ['not_registered'], nodes: [{ tool: 'not_registered', next: [] }] } };
+  const catalog = new BrowserLocalModelCatalog([descriptor, { ...descriptor, id: 'model_two' }], origin);
+  const options = { threadId: 'experimental_thread', tools: [], systemPrompt: '',
+    storage: new MemoryPiTranscriptStore(), load: async (entry: typeof descriptor) => ({
+      model: { id: entry.id, name: 'Local', provider: 'browser', api: 'browser-local',
+        input: ['text'], contextWindow: 4096, maxTokens: 384 } as Model<any>,
+      streamFn: () => createAssistantMessageEventStream(),
+    }) };
+  try {
+    const opted = new BrowserLocalProjectBackend('experimental_project', 'browser', catalog,
+      { ...options, runtimeSelection });
+    await expect(opted.openSession(descriptor.id)).rejects.toThrow('Invalid FunctionGemma tool graph');
+    const unchanged = await opted.openSession('model_two');
+    unchanged.dispose();
+    const defaultBackend = new BrowserLocalProjectBackend('default_project', 'browser', catalog, options);
+    const stock = await defaultBackend.openSession(descriptor.id);
+    stock.dispose();
+    await expect(opted.downloadModel('browser', descriptor.id, () => {}))
+      .rejects.toThrow('Verified cached GGUF required');
+    await expect(catalog.openSession({ ...options, projectId: 'experimental_project',
+      modelId: descriptor.id, runtimeSelection, presentationCorrection: { enabled: true } }))
+      .rejects.toThrow('does not support final-only model correction');
+  } finally {
+    if (originalCaches) Object.defineProperty(globalThis, 'caches', originalCaches);
+    else Reflect.deleteProperty(globalThis, 'caches');
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
+
 
 test('manifest rejects unpinned assets, off-origin HTTP and duplicate model identity', () => {
   expect(() => new BrowserLocalModelCatalog([{ ...descriptor,
