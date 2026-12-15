@@ -16,6 +16,7 @@ afterEach(() => {
 
 const hardware = { vendor: 'nvidia', isFallbackAdapter: false };
 const loaded = 'load_tensors: offloaded 28/29 layers to GPU';
+const nativeError = 'ggml_webgpu: Device error! Reason: private diagnostic';
 
 // Execute the actual dedicated-worker prelude, not an independent page probe.
 async function device(logger: WllamaLogger, info: object, limits = false) {
@@ -48,7 +49,8 @@ async function reply(runtime: BrowserModelRuntime) {
 }
 
 function fixture(config: { info?: object; native?: string; limits?: boolean;
-  unproven?: boolean; loss?: boolean; abort?: AbortController; failLoad?: boolean } = {}) {
+  unproven?: boolean; loss?: 'device' | 'native'; nativeLoadError?: boolean;
+  abort?: AbortController; failLoad?: boolean } = {}) {
   expose({});
   const events: BrowserInferenceEvent[] = [];
   const calls: string[] = [];
@@ -66,13 +68,15 @@ function fixture(config: { info?: object; native?: string; limits?: boolean;
         config.abort?.abort();
         if (config.failLoad) throw new Error('out of memory');
         logger.debug(config.native ?? loaded);
+        if (config.nativeLoadError) logger.error(nativeError);
       },
       async createChatCompletion({ onData }: { onData: (chunk: unknown) => void }) {
         calls.push('turn:' + backend);
         onData({ choices: [{ delta: { role: 'assistant' } }] });
         onData({ choices: [{ delta: { content: 'OK' } }] });
         if (config.loss) {
-          lose?.();
+          if (config.loss === 'native') logger!.error(nativeError);
+          else lose?.();
           await Promise.resolve();
           onData({ choices: [{ delta: { content: 'stale' }, finish_reason: 'stop' }] });
           return new Promise<void>(() => {});
@@ -126,6 +130,7 @@ for (const [reason, config] of Object.entries({
   anonymous: { info: { isFallbackAdapter: false } },
   limits: { limits: true },
   allocation: { failLoad: true },
+  nativeErrorAfterProof: { nativeLoadError: true },
   noDevice: { unproven: true },
   missing: { native: '' },
   unused: { native: 'load_tensors: offloaded 0/29 layers to GPU' },
@@ -169,13 +174,15 @@ test('abort while loading never retries on CPU', async () => {
   expect(f.events).toEqual([]);
 });
 
-for (const mode of ['auto', 'gpu-required'] as const) {
-  test(mode + ': device loss cuts off late chunks, fails stalled generation and never replays', async () => {
-    const f = fixture({ loss: true });
+for (const mode of ['auto', 'gpu-required'] as const) for (const loss of ['device', 'native'] as const) {
+  test(mode + ': ' + loss + ' loss cuts off late chunks, fails stalled generation and never replays', async () => {
+    const f = fixture({ loss });
     const runtime = await f.open(mode);
     const output = await reply(runtime);
     expect(output.filter(event => event.type === 'text_delta').map(event => event.delta)).toEqual(['OK']);
     expect(output.at(-1)?.type).toBe('error');
+    expect(output.filter(event => event.type === 'error')).toHaveLength(1);
+    expect(JSON.stringify([f.events, output])).not.toContain('private diagnostic');
     expect((await reply(runtime)).at(-1)?.type).toBe('error');
     runtime.dispose?.();
     expect(f.calls).toEqual(['load:gpu', 'turn:gpu', 'exit:gpu']);

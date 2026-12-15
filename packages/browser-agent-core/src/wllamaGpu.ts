@@ -76,7 +76,7 @@ export function observeGpu(fail: () => void) {
       else fail();
     }
     if (typeof value !== 'string') return;
-    if (/ggml_webgpu: Device lost/i.test(value)) return fail();
+    if (/ggml_webgpu: Device (?:lost|error!)/i.test(value)) return fail();
     const found = /^(?:llama_model_load_tensors|load_tensors): offloaded (\d+)\/(\d+) layers to GPU$/.exec(value.trim());
     if (!found) return;
     const offloadedLayers = Number(found[1]);
