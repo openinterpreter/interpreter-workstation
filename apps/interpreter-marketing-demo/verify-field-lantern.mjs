@@ -116,6 +116,9 @@ try {
   const rename = p.getByRole('textbox', { name: /Rename conversation/i });
   await rename.fill('Revised order');
   await rename.press('Enter');
+  // Renaming from the context menu doesn't switch the active session.
+  await session('Revised order').click();
+  await current.getByText('Plan orders', { exact: true }).waitFor();
   await send('Confirm March quantity');
   await session('Retail pilot').click();
   await session('Revised order').click();
