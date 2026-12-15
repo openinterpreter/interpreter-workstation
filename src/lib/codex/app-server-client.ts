@@ -2838,7 +2838,7 @@ export class CodexAppServerClient {
     effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
     summary?: "auto" | "concise" | "detailed" | "none" | null;
     additionalWritableRoots?: string[];
-  } & NativeInputOptions, expectedGeneration?: number, beforeBoundedDispatch?: () => void) {
+  } & NativeInputOptions, expectedGeneration?: number, beforeBoundedDispatch?: () => void, checkOffer?: () => void) {
     if (beforeBoundedDispatch && (expectedGeneration === undefined ||
         !/^[A-Za-z0-9_-]{1,160}$/.test(params.clientUserMessageId ?? ''))) {
       throw new Error('Bounded existing-thread start requires an exact native connection and input ID');
@@ -2898,6 +2898,7 @@ export class CodexAppServerClient {
       ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
       ...(params.additionalContext ? { additionalContext: params.additionalContext } : {}),
     };
+    checkOffer?.();
     if (expectedGeneration !== undefined && this.connectedRuntimeGeneration() !== expectedGeneration) {
       throw new Error('Existing-thread start requires the original native connection');
     }
@@ -2927,7 +2928,7 @@ export class CodexAppServerClient {
     clientUserMessageId?: string;
     attachments?: StreamImageAttachment[];
     skills?: StreamSkillReference[];
-  } & NativeInputOptions) {
+  } & NativeInputOptions, checkOffer?: () => void) {
     const input = buildUserInput(params);
     const request: v2.TurnSteerParams & Pick<ExperimentalTurnAccessFields, "additionalContext"> = {
       threadId: params.threadId,
@@ -2936,7 +2937,8 @@ export class CodexAppServerClient {
       ...(params.clientUserMessageId ? { clientUserMessageId: params.clientUserMessageId } : {}),
       ...(params.additionalContext ? { additionalContext: params.additionalContext } : {}),
     };
-    return this.rpcRequest(CLIENT_METHOD.turnSteer, request);
+    checkOffer?.();
+    return this.rpcRequest(CLIENT_METHOD.turnSteer, request, checkOffer ? { skipEnsureConnected: true } : undefined);
   }
 
   async interruptTurn(threadId: string, turnId: string) {

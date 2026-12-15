@@ -148,6 +148,10 @@ export type WakeEvent = {
   outcomeReturn?: 'turn_unknown';
   /** Durable handoff for the input-triggered Goal check, never inferred for older events. */
   goalInputPending?: boolean;
+  /** Digest of the authorized command and host incarnation at enqueue, not a reusable grant. */
+  projectBinding?: string;
+  /** Written only at local command enqueue. Never infer from a matching source on restart. */
+  ordinaryFleetOrigin?: string;
   /** Bounded retry of that check while native custody of its turn is unknown. */
   goalInputCustodyRetry?: GoalInputCustodyRetry;
   goalInputRevisionRetry?: RevisionRetry;
@@ -321,6 +325,7 @@ export function goalInputCustodyDue(retry: GoalInputCustodyRetry | undefined, no
 }
 type GoalResumeAttempt = { threadId: string; goalId: string; inputKey: string; at: number } & GoalInputIntent;
 type State = { sources: WakeSource[]; events: WakeEvent[]; goalResumeAttempts?: GoalResumeAttempt[];
+  projectReservation?: Pick<ProjectDestination, 'sourceId' | 'argvSha256'>;
   receipts?: { bytes: number; sha256: string } };
 const RETAIN_ADMISSIONS_MS = 7 * 86_400_000;
 type Receipt = Pick<WakeEvent, 'createdAt' | 'turnId' | 'contentSha256' | 'admittedAt' | 'outcomeReturn'>;
@@ -431,6 +436,52 @@ export function parseWakeHumanMessage(value: unknown): WakeHumanMessage | undefi
 export const humanMessageText = (human: WakeHumanMessage) => `Text from ${human.from}\n${human.at}\n\n${human.text}`;
 type WakeBatchItem = { id: string; message: string; sender?: SubmissionSender; human?: WakeHumanMessage };
 type CommandOutput = { waiting: true } | { waiting: false; events: WakeBatchItem[]; more: boolean };
+
+/** Host-only policy. Never populated from a wake registration, child output
+ * or inherited environment. current() must attest the local host and return
+ * a new generation after any loss or replacement of that authority. */
+export type ProjectDestination = Readonly<{
+  computer: string; threadId: string; sourceId: string; argvSha256: string;
+  idleMinutes: 30;
+  current: () => { computer: string; generation: string } | null;
+}>;
+export type ProjectRunner = (
+  source: Readonly<{ id: string; threadId: string; argv: readonly string[]; generation: string }>,
+  destination: ProjectDestination, signal: AbortSignal,
+) => Promise<string>;
+type ProjectPermit = { key: string; generation: string };
+class DestinationRefused extends Error {}
+
+const ordinaryFleetOrigin = (source: WakeSource, event: WakeEvent) =>
+  createHash('sha256').update(JSON.stringify([source.threadId, source.id, source.argv,
+    event.eventId, event.message])).digest('hex');
+
+export function isProjectReport(id: unknown): boolean {
+  return typeof id === 'string' && /^projects-(due|unknown)-/.test(id);
+}
+
+function projectPermit(source: WakeSource, destination?: ProjectDestination): ProjectPermit | undefined {
+  if (!destination) return;
+  const { sourceId, threadId, computer, argvSha256 } = destination;
+  const digest = createHash('sha256').update(JSON.stringify(source.argv)).digest('hex');
+  // Neither moving the pinned command under a different ID nor replacing
+  // the command at its original ID is a new authorization.
+  if (source.id !== sourceId && digest !== argvSha256) return;
+  const argv = source.argv!;
+  const idle = argv.indexOf('--idle-minutes');
+  if (source.id !== sourceId || source.threadId !== threadId || digest !== argvSha256 ||
+      destination.idleMinutes !== 30 || idle < 1 || argv[idle + 1] !== '30' ||
+      argv.some((arg, i) => i !== idle && /^--idle-minutes(=|$)/.test(arg)) ||
+      typeof computer !== 'string' || !ID.test(computer)) throw new DestinationRefused();
+  try {
+    const host = destination.current();
+    if (host && host.computer === computer && typeof host.generation === 'string' && ID.test(host.generation)) {
+      const key = createHash('sha256').update(JSON.stringify([computer, threadId, sourceId, digest, host.generation])).digest('hex');
+      return { key, generation: host.generation };
+    }
+  } catch { /* Never copy provider diagnostics into the wake store. */ }
+  throw new DestinationRefused();
+}
 /** Newline-delimited JSON: one `{"status":"waiting"}` line, or 1-16 event
  * lines optionally followed by one `{"status":"more"}` line. Every line is
  * validated before anything is ingested; any violation rejects the run. */
@@ -567,8 +618,10 @@ export interface WakeNative {
   }>;
   /** `message` is the user-role text; `context`, when given, is application
    * context the runtime places beside it outside the user turn. */
-  steer(threadId: string, turnId: string, message: string, clientId?: string, context?: string): Promise<string>;
-  start(threadId: string, message: string, clientId?: string, context?: string): Promise<string>;
+  steer(threadId: string, turnId: string, message: string, clientId?: string, context?: string,
+    checkOffer?: () => void): Promise<string>;
+  start(threadId: string, message: string, clientId?: string, context?: string,
+    checkOffer?: () => void): Promise<string>;
   /** Opt-in for a bounded start. Returns only a verified terminal turn for
    * this exact client ID, or null when custody remains unresolved. */
   readBoundedStartReceipt?(threadId: string, clientId: string): Promise<string | null>;
@@ -588,7 +641,7 @@ export class WakeSources {
   private chain = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
   private inFlight = new Set<string>();
-  private commands = new Map<string, ReturnType<typeof spawn>>();
+  private commands = new Map<string, { kill(signal: 'SIGKILL'): void }>();
   private commandTasks = new Set<Promise<void>>();
   private commandTasksBySource = new Map<string, Promise<void>>();
   /** A failed fsync may have followed rename. Do not claim either durable argv
@@ -662,7 +715,9 @@ export class WakeSources {
      * `retryMs` (default one minute; 0 disables) re-offers admission hand-overs
      * whose outcome watch is not yet recorded. */
     private readonly timing: { intervalMs: number; followUpMs: number; retryMs?: number } =
-      { intervalMs: 2000, followUpMs: FOLLOW_UP_MS }) {
+      { intervalMs: 2000, followUpMs: FOLLOW_UP_MS },
+    private projectDestination?: ProjectDestination,
+    private projectRunner?: ProjectRunner) {
     if (!Number.isInteger(inspectTimeoutMs) || inspectTimeoutMs < 1 || inspectTimeoutMs > 120_000) {
       throw new Error('Invalid native inspection timeout');
     }
@@ -675,8 +730,12 @@ export class WakeSources {
     this.lock = `${this.file}.owner`;
   }
 
-  async initialize(mode?: 'isolated'): Promise<void> {
+  async initialize(mode?: 'isolated', host?: { destination: ProjectDestination; run: ProjectRunner }): Promise<void> {
     if (this.stopping || this.started) throw Error('Wake owner already initialized');
+    if (host) {
+      this.projectDestination = host.destination;
+      this.projectRunner = host.run;
+    }
     this.isolated = mode === 'isolated';
     await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
     await this.claimOwner();
@@ -722,6 +781,20 @@ export class WakeSources {
       });
       if (indexFile) throw Error('Missing wake source state for existing receipts');
     }
+    // A reservation only denies downgrade. Never use the ledger to grant
+    // access. Commit it with the initial save before either startup releases.
+    const reserved = this.state.projectReservation;
+    if (reserved !== undefined && (!reserved || !isWakeId(reserved.sourceId) ||
+        typeof reserved.argvSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(reserved.argvSha256))) {
+      throw Error('Invalid project reservation');
+    }
+    if (this.projectDestination) {
+      const { sourceId, argvSha256 } = this.projectDestination;
+      if (reserved && (reserved.sourceId !== sourceId || reserved.argvSha256 !== argvSha256)) {
+        throw Error('Project reservation changed');
+      }
+      this.state.projectReservation = { sourceId, argvSha256 };
+    }
     // The state file commits a prefix. A crash between replacing the index
     // and saving state leaves a longer, uncommitted suffix, never a gap.
     const index = this.state.receipts;
@@ -751,6 +824,12 @@ export class WakeSources {
     for (const event of this.state.events) {
       if (event.status === 'admitted') {
         event.message = ''; delete event.human;
+        // Retire legacy deferred work, not the native receipt or any CAS intent.
+        if (isProjectReport(event.eventId)) {
+          delete event.goalInputPending;
+          delete event.goalInputRevisionRetry;
+          delete event.goalInputCustodyRetry;
+        }
         delete event.error;
         delete event.failure;
         delete event.offeredAt;
@@ -793,9 +872,9 @@ export class WakeSources {
     }
     // A reserved mutation owns recovery, even in a snapshot that also
     // retained a stale pre-custody retry. Never suppress its frozen notice.
-    const reserved = new Set(this.state.goalResumeAttempts?.map(item => item.inputKey));
+    const reservedInputs = new Set(this.state.goalResumeAttempts?.map(item => item.inputKey));
     for (const event of this.state.events) {
-      if (event.goalInputRevisionRetry && reserved.has(eventKey(event.threadId, event.sourceId, event.eventId))) {
+      if (event.goalInputRevisionRetry && reservedInputs.has(eventKey(event.threadId, event.sourceId, event.eventId))) {
         delete event.goalInputRevisionRetry;
       }
     }
@@ -1388,7 +1467,7 @@ export class WakeSources {
 
   private handOverGoalInput(event: WakeEvent): void {
     const hook = this.native.onGoalInput;
-    if (!hook || this.stopping || event.status !== 'admitted' || !event.turnId ||
+    if (!hook || isProjectReport(event.eventId) || this.stopping || event.status !== 'admitted' || !event.turnId ||
         !event.goalInputPending || this.exactAdmissionsUnsaved.has(event)) return;
     // A custody retry waits for its backoff; after its terminal notice the
     // admission stays as it is and its Goal is never checked again.
@@ -1535,7 +1614,7 @@ export class WakeSources {
   private admitObserved(event: WakeEvent, now: number): void {
     this.forgetEvent(event);
     event.status = 'admitted'; event.message = ''; delete event.human; event.admittedAt = new Date().toISOString();
-    if (event.turnId) event.goalInputPending = true;
+    if (event.turnId && !isProjectReport(event.eventId)) event.goalInputPending = true;
     delete event.exactStartReceiptPending;
     delete event.error; delete event.failure; delete event.offeredAt; delete event.nextAttemptAt;
     // Without its turn no outcome can be watched: say so instead of staying silent.
@@ -1688,7 +1767,7 @@ export class WakeSources {
 
   async put(source: Omit<WakeSource, 'status' | 'sequence' | 'nextAt' | 'error' | 'paused' | 'moreAvailable' | 'stopped'>): Promise<WakeSource> {
     if (this.stopping) throw new Error('Wake admission is draining for restart');
-    if (!ID.test(source.threadId) || !ID.test(source.id)) throw new Error('Invalid thread or source ID');
+    if (!isWakeId(source.threadId) || !isWakeId(source.id)) throw new Error('Invalid thread or source ID');
     if (source.id === THREAD_INPUT_SOURCE) throw new Error('Reserved wake source ID');
     if (source.kind !== 'schedule' && source.kind !== 'command') throw new Error('Unknown wake source kind');
     if (Object.keys(source).some(key => !['id', 'threadId', 'kind', 'message', 'at', 'everyMs', 'dailyAt', 'timeZone', 'argv', 'rearmMs'].includes(key))) {
@@ -1696,6 +1775,7 @@ export class WakeSources {
     }
     const civil = source.kind === 'schedule' && (source.dailyAt !== undefined || source.timeZone !== undefined);
     if (source.kind === 'schedule') {
+      if (this.reservedProjectWake(source.id, `${source.id}-1`)) throw new Error('Reserved wake source ID');
       if (source.rearmMs !== undefined) throw new Error('Only a command may set rearmMs');
       if (source.id.length > MAX_SCHEDULE_ID) throw new Error('Schedule ID is too long');
       if (!source.message?.trim() || source.message.length > MAX_MESSAGE ||
@@ -1817,6 +1897,19 @@ export class WakeSources {
     });
   }
 
+  /** Only an independently authorized command may write under its source or
+   * either notice prefix. This does not depend on an active host lease. */
+  reservedProjectWake(sourceId: unknown, eventId: unknown): boolean {
+    return sourceId === 'fleet-stalled' || this.requiresProjectPermit(sourceId, eventId);
+  }
+
+  // A never-enrolled local command can still emit ordinary fleet alerts.
+  // Public producers cannot preempt its IDs, even before first enrollment.
+  private requiresProjectPermit(sourceId: unknown, eventId: unknown): boolean {
+    const policy = this.projectDestination ?? this.state.projectReservation;
+    return (policy !== undefined && sourceId === policy.sourceId) || isProjectReport(eventId);
+  }
+
   async ingest(threadId: string, sourceId: string, eventId: string, message: string,
     sender?: SubmissionSender, human?: WakeHumanMessage): Promise<WakeEvent> {
     return (await this.ingestBatch(threadId, sourceId,
@@ -1851,6 +1944,7 @@ export class WakeSources {
    */
   storedInput(threadId: string, sourceId: string, eventId: string, message: string,
     sender?: SubmissionSender): WakeEvent | undefined {
+    if (this.reservedProjectWake(sourceId, eventId)) throw new Error('Invalid wake event');
     const event = this.eventOrReceipt(threadId, sourceId, eventId);
     if (!event) return undefined;
     const parsed = sender === undefined ? undefined : parseSubmissionSender(sender);
@@ -1890,7 +1984,17 @@ export class WakeSources {
   }
 
   /** Caller holds the exclusive section and saves. Throws before any change. */
-  private addEvents(threadId: string, sourceId: string, batch: WakeBatchItem[]): { events: WakeEvent[]; fresh: WakeEvent[] } {
+  private addEvents(threadId: string, sourceId: string, batch: WakeBatchItem[],
+    command?: { source: WakeSource; permit: ProjectPermit | undefined }): { events: WakeEvent[]; fresh: WakeEvent[] } {
+    // Check the entire batch before even looking up hot or compacted IDs.
+    // Never accept a permit from an input row or the public ingestion API.
+    if (command?.permit !== undefined || batch.some(item => command
+      ? this.requiresProjectPermit(sourceId, item.id) : this.reservedProjectWake(sourceId, item.id))) {
+      if (!command) throw new Error('Invalid wake event');
+      const { source, permit } = command;
+      if (!permit || source.threadId !== threadId || source.id !== sourceId ||
+          !this.validProjectRun(source, permit)) throw new DestinationRefused();
+    }
     const existing = batch.map(item => this.eventOrReceipt(threadId, sourceId, item.id));
     const humans = batch.map(item => item.human === undefined ? undefined : parseWakeHumanMessage(item.human)!);
     const digests = batch.map((item, index) => contentDigest(item.message,
@@ -1918,8 +2022,12 @@ export class WakeSources {
       const prior = existing[index];
       if (prior) return prior;
       const event: WakeEvent = { threadId, sourceId, eventId: item.id, message: item.message,
+        ...(command?.permit && { projectBinding: command.permit.key }),
         ...(humans[index] && { human: humans[index] }), status: 'pending', createdAt,
         ...(item.sender && { sender: parseSubmissionSender(item.sender)! }), contentSha256: digests[index] };
+      if (command && !command.permit && sourceId === 'fleet-stalled') {
+        event.ordinaryFleetOrigin = ordinaryFleetOrigin(command.source, event);
+      }
       this.state.events.push(event);
       fresh.push(event);
       return event;
@@ -2104,6 +2212,11 @@ export class WakeSources {
           if (!Number.isSafeInteger(source.sequence + 1)) throw new Error('Schedule sequence limit reached');
           const sequence = source.sequence + 1;
           const eventId = `${source.id}-${sequence}`;
+          // A schedule may predate the host binding. It writes outside addEvents.
+          if (this.reservedProjectWake(source.id, eventId)) {
+            source.status = 'error'; source.error = 'Reserved wake source ID';
+            await this.save(); return;
+          }
           if (!ID.test(eventId)) {
             source.status = 'error'; source.error = 'Schedule ID is too long';
             await this.save(); return;
@@ -2350,12 +2463,25 @@ export class WakeSources {
       // Mark intent before the RPC: a crash between RPC and response must be
       // reconciled against native history, rather than immediately retried.
       admissionPhase = 'persist';
+      // Revalidate after queue residence, after saving intent and at native
+      // dispatch. Never use a replacement host to deliver an older cut.
+      const checkOffer = event.projectBinding !== undefined || this.reservedProjectWake(event.sourceId, event.eventId)
+        ? () => {
+          const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+          if (source?.kind !== 'command' || source.paused || source.status === 'cancelled' ||
+              source.stopped || !source.argv) throw new DestinationRefused();
+          if (event.projectBinding === undefined && !this.requiresProjectPermit(event.sourceId, event.eventId) &&
+              !event.human && !event.sender && event.ordinaryFleetOrigin === ordinaryFleetOrigin(source, event)) return;
+          if (!event.projectBinding || !this.projectRunner ||
+              projectPermit(source, this.projectDestination)?.key !== event.projectBinding) throw new DestinationRefused();
+        } : undefined;
       const offering = await this.exclusive(async () => {
         // Removed by cancel, its source paused or cancelled, or settled while
         // the history was read: it is not offered, and holds nothing back.
         const current = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
         if (!this.state.events.includes(event) || event.status !== 'pending' ||
             current?.status === 'cancelled' || current?.paused) return false;
+        checkOffer?.();
         event.status = 'offered'; event.offeredAt = new Date(now).toISOString();
         if (!target && this.native.readBoundedStartReceipt) event.exactStartReceiptPending = true;
         try { await this.saveTransition(); }
@@ -2369,9 +2495,10 @@ export class WakeSources {
       });
       if (!offering) return 'ok';
       admissionPhase = target ? 'steer' : 'start';
+      checkOffer?.();
       const turnId = target
-        ? await this.native.steer(event.threadId, target, wakeInput(event), wakeClientId(event), wakeContext(event))
-        : await this.native.start(event.threadId, wakeInput(event), wakeClientId(event), wakeContext(event));
+        ? await this.native.steer(event.threadId, target, wakeInput(event), wakeClientId(event), wakeContext(event), checkOffer)
+        : await this.native.start(event.threadId, wakeInput(event), wakeClientId(event), wakeContext(event), checkOffer);
       admissionPhase = 'persist';
       this.steerRefusals.delete(`${event.threadId}:${event.sourceId}:${event.eventId}`);
       // A turn that just took an input is running, whatever was believed.
@@ -2397,6 +2524,26 @@ export class WakeSources {
       // before admission. Not ambiguous and never accepted on a retry: settle
       // the input as refused, so it neither replays nor fences later inputs.
       const original = error instanceof WakeAdmissionFailure ? error.original : error;
+      if (original instanceof DestinationRefused) {
+        // Only the synchronous pre-send guard throws this private error.
+        // A transport failure remains an uncertain offer, never a refusal.
+        await this.exclusive(async () => {
+          if (!this.state.events.includes(event) || (event.status !== 'pending' && event.status !== 'offered')) return;
+          this.forgetEvent(event);
+          event.status = 'held';
+          event.error = 'Project wake destination changed; review required';
+          delete event.offeredAt; delete event.nextAttemptAt; delete event.exactStartReceiptPending;
+          const source = this.state.sources.find(s => s.id === event.sourceId && s.threadId === event.threadId);
+          // A pre-upgrade public row may coincide with an unrelated valid
+          // command. Hold the row, not the command it never belonged to.
+          if (source && source.status !== 'cancelled' && event.projectBinding !== undefined) {
+            source.status = 'error'; source.stopped = 'operator_review'; source.error = event.error;
+            delete source.nextAt;
+          }
+          await this.saveTransition();
+        });
+        return 'ok';
+      }
       if (event.status === 'offered' && isSubagentDirectInputRefusal(original)) {
         await this.exclusive(async () => {
           this.forgetEvent(event);
@@ -2665,6 +2812,45 @@ export class WakeSources {
     }
   }
 
+  private validProjectRun(source: WakeSource, permit: ProjectPermit) {
+    return !this.stopping && source.status === 'running' && this.state.sources.includes(source) &&
+      projectPermit(source, this.projectDestination)?.key === permit.key;
+  }
+
+  /** Host injection only. A matching registration never grants a subprocess
+   * access to the project projection, even if the runner is unavailable. */
+  private async runProject(key: string, source: WakeSource, permit: ProjectPermit): Promise<string> {
+    const runner = this.projectRunner;
+    const policy = this.projectDestination;
+    if (!runner || !policy || source.status !== 'running') throw new DestinationRefused();
+    if (this.stopping) throw new WakeCommandExit('exit');
+    const input = Object.freeze({ id: source.id, threadId: source.threadId,
+      argv: Object.freeze([...source.argv!]), generation: permit.generation });
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stopped = new Promise<never>((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    this.commands.set(key, { kill: () => controller.abort(new WakeCommandExit('exit')) });
+    const timeout = setTimeout(() => controller.abort(new WakeCommandExit('timeout')), 200_000);
+    try {
+      let stdout: string;
+      try {
+        // Attach the abort handler even if the injected operation throws synchronously.
+        const invoke = async () => runner(input, policy, signal);
+        stdout = await Promise.race([stopped, invoke()]);
+      } catch {
+        if (signal.aborted) throw signal.reason;
+        throw new DestinationRefused();
+      }
+      if (signal.aborted) throw signal.reason;
+      if (typeof stdout !== 'string' || Buffer.byteLength(stdout) > MAX_STDOUT) throw new WakeCommandExit('output');
+      return stdout;
+    } finally {
+      clearTimeout(timeout);
+      this.commands.delete(key);
+    }
+  }
+
   private async runCommand(source: WakeSource): Promise<void> {
     const key = `${source.threadId}:${source.id}`;
     const inFlightKey = sourceKey(source.threadId, source.id);
@@ -2682,7 +2868,13 @@ export class WakeSources {
         return true;
       });
       if (!shouldRun) return;
-      const stdout = await new Promise<string>((resolve, reject) => {
+      const reservation = this.state.projectReservation;
+      if (!this.projectDestination && reservation && (source.id === reservation.sourceId ||
+          createHash('sha256').update(JSON.stringify(source.argv)).digest('hex') === reservation.argvSha256)) {
+        throw new DestinationRefused();
+      }
+      const permit = projectPermit(source, this.projectDestination);
+      const stdout = permit ? await this.runProject(key, source, permit) : await new Promise<string>((resolve, reject) => {
         const child = spawn(source.argv![0], source.argv!.slice(1), { shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
         this.commands.set(key, child);
         const chunks: Buffer[] = [];
@@ -2707,6 +2899,7 @@ export class WakeSources {
       if (output.waiting) {
         await this.exclusive(async () => {
           if (source.status === 'running') {
+            if (permit && !this.validProjectRun(source, permit)) throw new DestinationRefused();
             source.status = 'waiting';
             transitioned = true;
             delete source.error;
@@ -2724,7 +2917,7 @@ export class WakeSources {
       // so an admission can never observe the batch before its source re-arm.
       const added = await this.exclusive(async () => {
         if (source.status === 'cancelled') return 0;
-        const { fresh } = this.addEvents(source.threadId, source.id, output.events);
+        const { fresh } = this.addEvents(source.threadId, source.id, output.events, { source, permit });
         if (source.status === 'running') {
           source.status = 'waiting';
           transitioned = true;
@@ -2748,6 +2941,13 @@ export class WakeSources {
         if (source.status !== 'running' &&
             !(transitioned && source.status === 'waiting' && !source.stopped)) return;
         source.status = 'error';
+        if (error instanceof DestinationRefused) {
+          source.error = 'Command destination unverified; operator review required';
+          source.stopped = 'operator_review';
+          delete source.nextAt;
+          await this.save();
+          return;
+        }
         source.error = safeError(error);
         source.nextAt = new Date(Date.now() + (/operator action/.test(source.error) ? 300_000 : 60_000)).toISOString();
         await this.save();

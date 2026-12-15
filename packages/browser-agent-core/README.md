@@ -38,6 +38,39 @@ this opt-in, uncached external models stay unavailable; direct same-origin
 assets and other external fetches still omit credentials. This transport does
 not supply viewer authentication or a host-side resolver by itself.
 
+## Local acceleration
+
+Pass `acceleration` and `onInference` in the backend's session options or
+directly to `BrowserLocalModelCatalog.openSession`. The default, `auto`,
+tries hardware WebGPU in the inference worker. It requires a recognized
+non-fallback adapter, a device on that adapter, and a positive native layer
+offload count. If these cannot be established or the model exceeds device
+limits at load, the worker is closed and the **same verified Blob** is
+loaded on CPU. `cpu` skips WebGPU; `gpu-required` rejects instead of falling
+back. Both paths use the bundled WASM, never the library's CDN compatibility
+bundle or a hosted inference service. Browsers unable to run the bundled
+WASM must report local inference unavailable.
+
+Use the events, not the requested preference, to label the session:
+
+- `ready`: show `backend` and `fallback` (for example, “CPU · GPU unavailable”).
+  `loadMs` starts after asset verification and includes an unsuccessful GPU
+  attempt, if any. Layer counts are zero on CPU.
+- `generation`: one sample per model call, not per multi-step tool turn.
+  `firstTokenMs` measures time to first nonempty text from the start of that
+  call. `tokensPerSecond` is the native predicted-token rate, not a count
+  of streaming callbacks. Missing measurements are null.
+- `lost`: stop showing the session as usable. Reopen explicitly; a lost
+  device never causes a prompt or tool call to be replayed on CPU.
+
+For a hardware comparison, use one secure, cross-origin isolated browser
+and a verified pre-cached model. Run the same fixed prompt with identical
+context, no tools and fresh in-memory transcripts, first with `cpu` and then
+with `gpu-required`. Dispose each session before opening the next. Retain
+the model digest, both ready/generation events, completed answers and parity
+result. A failed turn, missing timings, lost device, or shader-only test is
+not a valid comparison. Time simulation separately from model inference.
+
 ## Repository coupling
 
 This package currently relies on source modules in this repository, so it must

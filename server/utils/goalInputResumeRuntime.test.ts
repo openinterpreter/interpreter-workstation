@@ -79,6 +79,14 @@ function fixture(status: 'blocked' | 'paused' | 'usageLimited' | 'budgetLimited'
 }
 
 describe('blocked Goal resume on a native input receipt', () => {
+  test('project reports cannot resume a Goal, even on direct deferred handoff', async () => {
+    for (const eventId of ['projects-unknown-2026121412', 'projects-due-' + 'd'.repeat(64)]) {
+      const f = fixture();
+      expect(await resumeBlockedGoalOnInput({ ...f.admission, eventId }, f.ledger, f.deps)).toBe(true);
+      expect([f.reads(), f.custodyReads(), f.resumes()]).toEqual([0, 0, 0]);
+      expect(f.intent()).toBeUndefined();
+    }
+  });
   test.each(['confirmed', 'reserved'])('recover %s intent, not expired revision retry', async phase => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'goal-input-revision-'));
     const f = fixture();
