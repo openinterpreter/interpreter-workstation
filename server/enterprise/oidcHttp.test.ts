@@ -20,7 +20,7 @@ const binding = 'a'.repeat(43);
 const session = 'b'.repeat(43);
 const state = 'c'.repeat(43);
 
-function fixture() {
+function fixture(callbackDeniedDocument?: string) {
   let completed = 0;
   const integration = {
     begin: async () => ({ authorizationUrl: `${config.authorizationEndpoint}?state=${state}`, state, browserBinding: binding }),
@@ -31,11 +31,42 @@ function fixture() {
     },
   } as OidcIntegration;
   const app = express();
-  app.use(createOidcHttpRouter({ config, integration, applicationOrigin: origin, successPath: '/settings' }));
+  app.use(createOidcHttpRouter({ config, integration, applicationOrigin: origin, successPath: '/settings', callbackDeniedDocument }));
   return { app, completed: () => completed };
 }
 
 describe('unmounted HTTP boundary, deterministic local callback fixture', () => {
+  test('only an opted-in denied document navigation gets a fixed return page, never a session or redirect', async () => {
+    const document = '<main>Sign-in unsuccessful</main>';
+    const { app } = fixture(document);
+    const callback = (target: typeof app, code = 'denied') => request(target)
+      .get(`/enterprise/callback?code=${code}&state=${state}`).set('Host', host)
+      .set('Cookie', `interpreter-oidc-binding=${binding}`);
+    const navigate = { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' };
+    const denied = await callback(app).set(navigate);
+    expect(denied.status).toBe(401);
+    expect(denied.text).toBe(document);
+    expect(denied.headers['content-type']).toContain('text/html');
+    expect(denied.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(denied.headers['referrer-policy']).toBe('no-referrer');
+    expect(denied.headers['cache-control']).toBe('no-store');
+    expect(denied.headers.location).toBeUndefined();
+    expect(denied.headers['set-cookie']).toHaveLength(1);
+    expect(denied.headers['set-cookie'][0]).toStartWith('interpreter-oidc-binding=;');
+    for (const response of [await callback(fixture().app).set(navigate), await callback(app),
+      await callback(app).set({ ...navigate, 'Sec-Fetch-Dest': 'iframe' }),
+      await callback(app).set({ ...navigate, 'Sec-Fetch-Mode': 'cors' })]) {
+      expect(response.status).toBe(401);
+      expect(response.text).toBe('');
+    }
+    const malformed = await callback(app, 'bad&extra=1').set(navigate);
+    expect(malformed.status).toBe(400);
+    expect(malformed.text).toBe('');
+    const success = await callback(app, 'fixture-code').set(navigate);
+    expect(success.status).toBe(303);
+    expect(success.headers.location).toBe('/settings');
+  });
+
   test('anonymous ingress rejects starts and callbacks before IdP or tenant work, and fails closed on outage', async () => {
     const calls: string[] = [];
     const admissions: Array<[string, string, string]> = [];
