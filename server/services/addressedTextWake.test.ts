@@ -15,6 +15,9 @@ const binding = {
 };
 const second = { ...binding, exchange: 'exchange-b' };
 const input = { id: 'same-id', text: '  First line\nsecond line  ' };
+const recipientTurn = () => ({ recipient: binding.recipient, threadId: binding.threadId, turnId: 'later' });
+const commandFor = (clientId: string, inputId = input.id, text = 'Reply A') =>
+  ({ kind: 'addressed-reply' as const, clientId, inputId, text });
 const reply = (clientId: string, text = 'Reply A') => ({
   kind: 'addressed-reply' as const, threadId: binding.threadId, inputId: input.id,
   turnId: 'later', clientId, from: binding.recipient, to: binding.subject, text,
@@ -71,7 +74,7 @@ async function fixture() {
     for (const { clientId } of offers) observed.clientTurns.push({ clientId, turnId: 'later' });
     await wakes.tick();
   }
-  return { directory, open, restart, enqueue, consume, observed, offers, env, get wakes() { return wakes; } };
+  return { directory, open, restart, enqueue, consume, observed, offers, env, native, get wakes() { return wakes; } };
 }
 
 async function phoneFixture() {
@@ -124,15 +127,17 @@ test('phone: show scope, confirm, send once and project only the addressed reply
   expect(f.offers).toHaveLength(1);
   const [{ clientId, message }] = f.offers;
   expect(message).toBe('Text from sample-reader\n' + at + '\n\n' + input.text);
-  const addressed = { ...reply(clientId), inputId };
-  expect(next.owner!.reply(addressed)).toBeFalse();
+  const addressed = commandFor(clientId, inputId);
+  expect(await next.owner!.publish(recipientTurn, addressed)).toBeFalse();
+  expect(await next.owner!.observe()).toBeFalse();
   expect(next.phone.view()).toEqual({ state: 'queued' });
   await f.consume();
-  expect(next.owner!.reconcile(f.observed)).toBeTrue();
+  expect(await next.owner!.observe()).toBeTrue();
   expect(next.phone.view()).toEqual({ state: 'consumed' });
-  expect(next.owner!.reply({ ...addressed, to: 'someone-else' })).toBeFalse();
-  expect(next.owner!.reply(reply(clientId))).toBeFalse();
-  expect(next.owner!.reply(addressed)).toBeTrue();
+  const redirected = { ...addressed, to: 'someone-else' };
+  expect(await next.owner!.publish(recipientTurn, redirected)).toBeFalse();
+  expect(await next.owner!.publish(recipientTurn, commandFor(clientId))).toBeFalse();
+  expect(await next.owner!.publish(recipientTurn, addressed)).toBeTrue();
   await f.restart();
   const last = attach('reopen');
   expect(last.phone.view()).toEqual({ state: 'answered', reply: 'Reply A' });
@@ -178,8 +183,8 @@ for (const state of ['cancelled', 'expired', 'revoked'] as const) {
     await f.wakes.tick();
     await f.consume();
     const next = attach('reopen');
-    expect(next.owner!.reconcile(f.observed)).toBeFalse();
-    expect(next.owner!.reply({ ...reply(f.offers[0].clientId), inputId })).toBeFalse();
+    expect(await next.owner!.observe()).toBeFalse();
+    expect(await next.owner!.publish(recipientTurn, commandFor(f.offers[0].clientId, inputId))).toBeFalse();
     expect(next.phone.view()).toEqual({ state });
   });
 }
@@ -223,11 +228,11 @@ test('phone: conflicting receipt removes a previously visible reply even after r
   await f.wakes.tick();
   await f.consume();
   const { clientId } = f.offers[0];
-  expect(owner!.reconcile(f.observed)).toBeTrue();
-  expect(owner!.reply({ ...reply(clientId), inputId: owner!.inputId })).toBeTrue();
+  expect(await owner!.observe()).toBeTrue();
+  expect(await owner!.publish(recipientTurn, commandFor(clientId, owner!.inputId))).toBeTrue();
   expect(phone.view()).toEqual({ state: 'answered', reply: 'Reply A' });
   f.observed.clientTurns.push({ clientId, turnId: 'contradiction' });
-  expect(owner!.reconcile(f.observed)).toBeFalse();
+  expect(await owner!.observe()).toBeFalse();
   expect(phone.view()).toEqual({ state: 'held' });
   await f.restart();
   expect(attach('reopen').phone.view()).toEqual({ state: 'held' });
@@ -294,6 +299,99 @@ test('phone: valid untrimmed text at the limit shows sending then queues exactly
   await f.wakes.tick();
   expect(f.offers.map(item => item.message)).toEqual(['Text from sample-reader\n' + at + '\n\n' + draft]);
 });
+
+test('bridge: only the exchange-specific native ID can address two inputs consumed together', async () => {
+  const f = await fixture();
+  const a = await f.enqueue();
+  const b = await f.enqueue(second);
+  await f.wakes.tick();
+  await f.consume();
+  const [left, right] = f.offers;
+  expect(left.clientId).not.toBe(right.clientId);
+  expect(await a.bridge.observe()).toBeTrue();
+  expect(await b.bridge.observe()).toBeTrue();
+  await f.restart();
+  const reopened = f.open(second);
+  const own = commandFor(right.clientId, input.id, '  Reply B\n');
+  expect(await reopened.bridge.publish(recipientTurn, commandFor(left.clientId))).toBeFalse();
+  for (const changed of [{ threadId: 'another' }, { recipient: 'another' }, { turnId: 'offered' }]) {
+    expect(await reopened.bridge.publish(() => ({ ...recipientTurn(), ...changed }), own)).toBeFalse();
+  }
+  expect(reopened.client.view()).toEqual({ state: 'consumed' });
+  const pending = reopened.bridge.publish(recipientTurn, own);
+  own.text = 'Changed after dispatch';
+  expect(await pending).toBeTrue();
+  expect(await reopened.bridge.publish(recipientTurn, own)).toBeFalse();
+  await f.restart();
+  expect(f.open().client.view()).toEqual({ state: 'consumed' });
+  expect(f.open(second).client.view()).toEqual({ state: 'answered', reply: '  Reply B\n' });
+  expect(f.offers).toHaveLength(2);
+});
+
+test('bridge: no stale proof on reopen, busy inspection, missing exact match or failed read', async () => {
+  const f = await fixture();
+  const session = await f.enqueue();
+  await f.wakes.tick();
+  await f.consume();
+  const { clientId, message } = f.offers[0];
+  const command = commandFor(clientId);
+  const notProof = { activeTurnId: 'later', messages: [message], messageTurnIds: ['later'], clientIds: [clientId] };
+  const inspect = spyOn(f.native, 'inspect');
+  try {
+    inspect.mockResolvedValueOnce(notProof);
+    expect(await session.bridge.observe()).toBeFalse();
+    expect(session.client.view()).toEqual({ state: 'queued' });
+    expect(await session.bridge.observe()).toBeTrue();
+    await f.restart();
+    const { bridge, client } = f.open();
+    inspect.mockResolvedValueOnce(notProof);
+    expect(await bridge.publish(recipientTurn, command)).toBeFalse();
+    inspect.mockRejectedValueOnce(new Error('inspection unavailable'));
+    expect(await bridge.publish(recipientTurn, command)).toBeFalse();
+    const prior = bridge.observe();
+    const concurrent = bridge.publish(recipientTurn, command);
+    expect(await prior).toBeTrue();
+    expect(await concurrent).toBeFalse();
+    expect(client.view()).toEqual({ state: 'consumed' });
+    expect(await bridge.publish(recipientTurn, command)).toBeTrue();
+  } finally { inspect.mockRestore(); }
+});
+
+for (const reason of ['cancelled', 'revoked', 'expired', 'recipient changed', 'duplicate receipt']) {
+  test('bridge: ' + reason + ' during inspection prevents a late reply across restart', async () => {
+    const { f, connect, attach } = await phoneFixture();
+    const { phone, owner } = connect();
+    await phone.send(input.text);
+    await f.wakes.tick();
+    await f.consume();
+    expect(await owner!.observe()).toBeTrue();
+    const actor = recipientTurn();
+    const { clientId } = f.offers[0];
+    let finish!: () => void;
+    const delayed = new Promise<void>(resolve => { finish = resolve; });
+    const inspect = spyOn(f.native, 'inspect').mockImplementationOnce(async () => {
+      await delayed;
+      return { messages: [], clientTurns: f.observed.clientTurns };
+    });
+    try {
+      const pending = owner!.publish(() => actor, commandFor(clientId, owner!.inputId));
+      expect(inspect).toHaveBeenCalledTimes(1);
+      if (reason === 'cancelled') phone.cancel();
+      if (reason === 'revoked') f.env.revoked = true;
+      if (reason === 'expired') f.env.now = binding.expiresAt;
+      if (reason === 'recipient changed') actor.recipient = 'replacement';
+      if (reason === 'duplicate receipt') f.observed.clientTurns.push({ clientId, turnId: 'later' });
+      finish();
+      expect(await pending).toBeFalse();
+    } finally { finish(); inspect.mockRestore(); }
+    f.env.revoked = false;
+    f.env.now = Date.parse(at);
+    await f.restart();
+    const state = reason === 'recipient changed' ? 'consumed' : reason === 'duplicate receipt' ? 'held' : reason;
+    expect(attach('reopen').phone.view()).toEqual({ state });
+    expect(f.offers).toHaveLength(1);
+  });
+}
 
 test('a queued human message survives restart; neither steer nor admission is a reply', async () => {
   const f = await fixture();
