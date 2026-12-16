@@ -214,10 +214,14 @@ describe('native custody metadata', () => {
       assert.equal('commandSessionSnapshot' in result, false);
       assert.doesNotMatch(JSON.stringify(result), /PRIVATE|cmd_/);
       assert.equal((await service.readNativeCustody('thr_new', undefined, undefined, undefined, true)).lastTurnId, 'latest');
-      // A diagnostic that actually requested the bounded projection must
-      // still fail, not present a truncated or empty list of sessions.
-      await assert.rejects(service.readNativeCustody('thr_new', undefined, undefined, undefined, false, 'command-sessions'),
-        /Invalid native command turn|Native command session bound exceeded/);
+      const inspect = () => service.readNativeCustody('thr_new', undefined, undefined, undefined, false, 'command-sessions');
+      const diagnostic = await inspect();
+      assert.deepEqual(diagnostic.commandSessionSnapshot, {
+        scope: 'native-thread-read-not-os-process-custody', observation: 'unavailable-over-limit',
+        observationTurnId: 'latest', observationTurnStatus: 'completed', sessions: null,
+        commandCount: commands, inProgressCommandCount: 0,
+      });
+      assert.doesNotMatch(JSON.stringify(diagnostic), /PRIVATE|cmd_/);
       const tail = items[count - 1]!;
       tail.status = 'inProgress';
       for (const quiescent of [true, false]) {
@@ -227,6 +231,7 @@ describe('native custody metadata', () => {
       tail.status = 'completed';
       tail.id = 'malformed id';
       await assert.rejects(service.readNativeCustody('thr_new'), { phase: 'thread_read', category: 'native_unavailable' });
+      await assert.rejects(inspect(), { phase: 'thread_read', category: 'native_unavailable' });
     });
   }
 
@@ -255,26 +260,29 @@ describe('native custody metadata', () => {
     await assert.rejects(service.readNativeCustody('thr_new'), { phase: 'thread_read', category: 'native_unavailable' });
   });
 
-  test('a late oversized verification page cannot authorize another queue read', async () => {
-    const client = createFakeClient({}).client;
-    const items = Array.from({ length: 221 }, (_, i) => ({ type: 'agentMessage', id: 'item_' + i, text: '' }));
-    const turn = { ...createTurn('latest', 'completed'), itemsView: 'full', items } as v2.Turn;
-    let pages = 0;
-    let queues = 0;
-    let release!: () => void;
-    client.threadTurnsList = async () => {
-      if (++pages === 2) await new Promise<void>(resolve => { release = resolve; });
-      return { data: [turn], nextCursor: null, backwardsCursor: null };
-    };
-    client.threadQueueList = async () => { queues++; return { data: [], nextCursor: null }; };
-    const phases: string[] = [];
-    await assert.rejects(new CodexService(client).readNativeCustody('thr_new', 30,
-      (phase, status) => phases.push(phase + ':' + status)), { phase: 'thread_read', category: 'deadline' });
-    release();
-    await new Promise(resolve => setTimeout(resolve, 0));
-    assert.equal(phases.at(-1), 'thread_read:late_completed');
-    assert.equal(queues, 1);
-  });
+  for (const projection of [undefined, 'command-sessions'] as const) {
+    test(`a late oversized verification page cannot authorize another queue read (${projection ?? 'metadata'})`, async () => {
+      const client = createFakeClient({}).client;
+      const items = Array.from({ length: 221 }, (_, i) => ({ type: 'agentMessage', id: 'item_' + i, text: '' }));
+      const turn = { ...createTurn('latest', 'completed'), itemsView: 'full', items } as v2.Turn;
+      let pages = 0;
+      let queues = 0;
+      let release!: () => void;
+      client.threadTurnsList = async () => {
+        if (++pages === 2) await new Promise<void>(resolve => { release = resolve; });
+        return { data: [turn], nextCursor: null, backwardsCursor: null };
+      };
+      client.threadQueueList = async () => { queues++; return { data: [], nextCursor: null }; };
+      const phases: string[] = [];
+      await assert.rejects(new CodexService(client).readNativeCustody('thr_new', 30,
+        (phase, status) => phases.push(phase + ':' + status), undefined, false, projection),
+        { phase: 'thread_read', category: 'deadline' });
+      release();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.equal(phases.at(-1), 'thread_read:late_completed');
+      assert.equal(queues, 1);
+    });
+  }
 
   test('inspects only metadata and the latest full turn, never hydrated history', async () => {
     const client = createFakeClient({}).client;
@@ -341,7 +349,7 @@ describe('native custody metadata', () => {
     client.threadQueueList = async () => ({ data: [], nextCursor: null });
     const result = await new CodexService(client).readNativeCustody(id, undefined, undefined, undefined,
       false, 'command-sessions');
-    assert.ok(result.commandSessionSnapshot);
+    assert.ok(result.commandSessionSnapshot?.sessions);
     assert.deepEqual(result.commandSessionSnapshot.sessions.map(({ itemId, processId, nativeTurnActiveAtRead }) =>
       ({ itemId, processId, nativeTurnActiveAtRead })),
     [{ itemId: 'cmd_1', processId: 'native_process_1', nativeTurnActiveAtRead: true }]);

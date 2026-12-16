@@ -12,6 +12,8 @@ const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').dig
 
 // Bound hashing across the whole turn, not just a single command's output.
 const MAX_TURN_COMMAND_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_ITEMS = 200;
+const MAX_SNAPSHOT_COMMANDS = 32;
 
 function commandOutputProjector() {
   let remainingBytes = MAX_TURN_COMMAND_OUTPUT_BYTES;
@@ -61,19 +63,37 @@ function checkedCommand(item: TurnItem, seenItemIds: Set<string>) {
   return custody;
 }
 
-/** Validate the entire latest turn, including the tail beyond the diagnostic
- * projection limits. No output hashing, session list or process-liveness claim. */
-export function validateNativeCustodyTurn(input: unknown, threadActive: boolean) {
+/** Both reads must validate the whole latest turn. Only the operator's
+ * verification read needs output sizes, and only an in-budget snapshot
+ * needs hashing. A size limit cannot suppress a malformed tail. */
+export function inspectNativeCustodyTurn(input: unknown, threadActive: boolean, includeSessions: boolean) {
+  if (input == null) return includeSessions ? nativeCommandSessionSnapshot(null, threadActive) : undefined;
   const turn = checkedCommandTurn(input);
   const seenItemIds = new Set<string>();
+  let inProgressCommandCount = 0;
+  let overLimit = turn.items.length > MAX_SNAPSHOT_ITEMS;
+  let remainingBytes = MAX_TURN_COMMAND_OUTPUT_BYTES;
   for (const item of turn.items) {
     if (!item || typeof item.type !== 'string') throw new Error('Invalid native turn item');
     if (item.type !== 'commandExecution') continue;
     checkedCommand(item, seenItemIds);
-    if (item.status === 'inProgress' && (!threadActive || turn.status !== 'inProgress')) {
-      throw new Error('Inconsistent native command custody');
+    if (item.status === 'inProgress') {
+      if (!threadActive || turn.status !== 'inProgress') throw new Error('Inconsistent native command custody');
+      inProgressCommandCount++;
+    }
+    if (includeSessions && !overLimit) {
+      if (typeof item.aggregatedOutput === 'string') remainingBytes -= Buffer.byteLength(item.aggregatedOutput, 'utf8');
+      overLimit = seenItemIds.size > MAX_SNAPSHOT_COMMANDS || remainingBytes < 0;
     }
   }
+  if (!includeSessions) return undefined;
+  if (overLimit) return {
+    scope: 'native-thread-read-not-os-process-custody' as const,
+    observation: 'unavailable-over-limit' as const,
+    observationTurnId: turn.id, observationTurnStatus: turn.status,
+    sessions: null, commandCount: seenItemIds.size, inProgressCommandCount,
+  };
+  return nativeCommandSessionSnapshot(turn, threadActive);
 }
 
 /** A current native thread-read observation, not an OS process-liveness probe.
@@ -87,9 +107,9 @@ export function nativeCommandSessionSnapshot(input: unknown, threadActive: boole
     sessions: [],
   };
   const turn = checkedCommandTurn(input);
-  if (turn.items.length > 200) throw new Error('Invalid native command turn');
+  if (turn.items.length > MAX_SNAPSHOT_ITEMS) throw new Error('Invalid native command turn');
   const commands = turn.items.filter((item) => item?.type === 'commandExecution');
-  if (commands.length > 32) throw new Error('Native command session bound exceeded');
+  if (commands.length > MAX_SNAPSHOT_COMMANDS) throw new Error('Native command session bound exceeded');
   const seenItemIds = new Set<string>();
   const projectOutput = commandOutputProjector();
   const sessions = commands.map((item) => {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { nativeCommandSessionSnapshot, nativeTurnReceipt } from './native-turn-receipt';
+import { inspectNativeCustodyTurn, nativeCommandSessionSnapshot, nativeTurnReceipt } from './native-turn-receipt';
 
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -28,6 +28,24 @@ describe('current native command observation', () => {
       observationTurnStatus: null, sessions: [],
     });
   });
+  test('operator session bounds are inclusive; overflow validates the tail and never returns a prefix', () => {
+    const commands = Array.from({ length: 32 }, (_, i) => ({ ...turn.items[0], id: 'cmd_' + i }));
+    const messages = Array.from({ length: 168 }, (_, i) => ({ type: 'agentMessage', id: 'msg_' + i }));
+    const items = [...messages, ...commands];
+    const project = (items: unknown[]) => inspectNativeCustodyTurn({ ...turn, items }, true, true);
+    expect(project(items)?.sessions).toHaveLength(32);
+    expect(project([...items, { type: 'agentMessage', id: 'last' }])).toMatchObject({
+      observation: 'unavailable-over-limit', sessions: null, commandCount: 32, inProgressCommandCount: 32,
+    });
+    const tooMany = [...commands, { ...commands[0], id: 'last' }];
+    expect(project(tooMany)).toMatchObject({
+      observation: 'unavailable-over-limit', sessions: null, commandCount: 33, inProgressCommandCount: 33,
+    });
+    for (const tail of [null, {}, commands[0], { ...commands[0], id: 'tail', aggregatedOutput: 0 },
+      { ...commands[0], id: 'tail', exitCode: '0' }, { ...commands[0], id: 'tail', status: 'unknown' }]) {
+      expect(() => project([...tooMany, tail])).toThrow();
+    }
+  });
   test('fails closed on malformed identifiers, excessive output and unbounded items', () => {
     expect(() => nativeCommandSessionSnapshot({ ...turn, items: [{ ...turn.items[0], processId: 'private process' }] }, true)).toThrow();
     expect(() => nativeCommandSessionSnapshot({ ...turn, items: [{ ...turn.items[0], aggregatedOutput: 'x'.repeat(16_777_217) }] }, true)).toThrow();
@@ -51,6 +69,12 @@ describe('exact native turn receipt', () => {
     const overBound = { ...turn, items: [...items, { ...items[0], id: 'cmd_3', aggregatedOutput: 'x' }] };
     expect(() => nativeTurnReceipt(overBound)).toThrow('Native command output bound exceeded');
     expect(() => nativeCommandSessionSnapshot(overBound, false)).toThrow('Native command output bound exceeded');
+    expect(inspectNativeCustodyTurn(turn, false, true)?.sessions).toHaveLength(2);
+    expect(inspectNativeCustodyTurn(overBound, false, true)).toMatchObject({
+      observation: 'unavailable-over-limit', sessions: null, commandCount: 3, inProgressCommandCount: 0,
+    });
+    expect(() => inspectNativeCustodyTurn({ ...overBound, items: [...overBound.items, items[0]] }, false, true))
+      .toThrow('Ambiguous native command item identifier');
   });
 
   test('rejects corrupt native process and exit fields in both receipt projections', () => {
