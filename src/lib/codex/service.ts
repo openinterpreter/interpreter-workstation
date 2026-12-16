@@ -2,7 +2,7 @@ import { match } from "ts-pattern";
 import { createHash, randomUUID } from 'node:crypto';
 import { nativeTerminalOwnerObserved } from '../../../server/utils/nativeTurnOwnership';
 import { HOST_ONLY_SHELL_EXCLUDES } from '../../../server/utils/hostOnlyEnvironment';
-import { nativeCommandSessionSnapshot, nativeTurnReceipt } from './native-turn-receipt';
+import { nativeCommandSessionSnapshot, nativeTurnReceipt, validateNativeCustodyTurn } from './native-turn-receipt';
 import { boundNativeTerminalStatus, validateNativeTerminalRequest, type NativeTerminalStatusRequest,
   type NativeTerminalStatusResponse } from './native-terminal-status';
 import { ManagedGoalDocumentError, validateGoalDocumentInput, verifyGoalDocument, type ThreadGoalDocumentGetResponse,
@@ -2293,6 +2293,7 @@ export class CodexService {
     onPhase?: (phase: NativeCustodyPhase, status: 'started' | 'completed' | 'late_completed' | 'late_failed') => void,
     generation?: number,
     requireQuiescent = false,
+    projection?: 'command-sessions',
   ) {
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > NATIVE_CUSTODY_PHASE_DEADLINE_MS) {
       throw new Error('Invalid native custody deadline.');
@@ -2314,6 +2315,9 @@ export class CodexService {
       if (page.data.length === 0 && page.nextCursor !== null) throw new Error('Incomplete native turn page');
       if (page.data.length === 0 && thread.status.type === 'active') {
         throw new Error('Active native thread without a saved turn');
+      }
+      if (projection !== 'command-sessions' && page.data.length) {
+        validateNativeCustodyTurn(page.data[0], thread.status.type === 'active');
       }
       if (requireQuiescent && page.data.some(turn =>
         !['completed', 'failed', 'interrupted'].includes(turn.status) || turn.items.some(item =>
@@ -2355,7 +2359,9 @@ export class CodexService {
       activeFlags: status.type === 'active' ? status.activeFlags : [],
       lastTurnId: lastTurn?.id ?? null,
       lastTurnStatus: lastTurn?.status ?? null,
-      commandSessionSnapshot: nativeCommandSessionSnapshot(lastTurn, status.type === 'active'),
+      // A missing projection is never an observation of zero sessions.
+      ...(projection === 'command-sessions'
+        ? { commandSessionSnapshot: nativeCommandSessionSnapshot(lastTurn, status.type === 'active') } : {}),
       queuedSubmissionCount: submissions.length,
       queuedSubmissions: submissions,
     };

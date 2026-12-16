@@ -36,6 +36,46 @@ function commandCustodyFields(item: TurnItem) {
   return { processId: processId ?? null, exitCode: exitCode ?? null };
 }
 
+function checkedCommandTurn(input: unknown) {
+  if (!input || typeof input !== 'object') throw new Error('Invalid native command turn');
+  const turn = input as Turn;
+  if (typeof turn.id !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(turn.id) ||
+      !Array.isArray(turn.items) ||
+      !['inProgress', 'completed', 'failed', 'interrupted'].includes(turn.status)) {
+    throw new Error('Invalid native command turn');
+  }
+  return turn;
+}
+
+function checkedCommand(item: TurnItem, seenItemIds: Set<string>) {
+  if (typeof item.id !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(item.id) ||
+      !['inProgress', 'completed', 'failed', 'declined'].includes(item.status as string)) {
+    throw new Error('Invalid native command session');
+  }
+  if (item.aggregatedOutput != null && typeof item.aggregatedOutput !== 'string') {
+    throw new Error('Invalid native command output');
+  }
+  const custody = commandCustodyFields(item);
+  if (seenItemIds.has(item.id)) throw new Error('Ambiguous native command item identifier');
+  seenItemIds.add(item.id);
+  return custody;
+}
+
+/** Validate the entire latest turn, including the tail beyond the diagnostic
+ * projection limits. No output hashing, session list or process-liveness claim. */
+export function validateNativeCustodyTurn(input: unknown, threadActive: boolean) {
+  const turn = checkedCommandTurn(input);
+  const seenItemIds = new Set<string>();
+  for (const item of turn.items) {
+    if (!item || typeof item.type !== 'string') throw new Error('Invalid native turn item');
+    if (item.type !== 'commandExecution') continue;
+    checkedCommand(item, seenItemIds);
+    if (item.status === 'inProgress' && (!threadActive || turn.status !== 'inProgress')) {
+      throw new Error('Inconsistent native command custody');
+    }
+  }
+}
+
 /** A current native thread-read observation, not an OS process-liveness probe.
  * Never return command text, cwd, output, or private native error prose. */
 export function nativeCommandSessionSnapshot(input: unknown, threadActive: boolean) {
@@ -46,25 +86,14 @@ export function nativeCommandSessionSnapshot(input: unknown, threadActive: boole
     observationTurnStatus: null,
     sessions: [],
   };
-  if (!input || typeof input !== 'object') throw new Error('Invalid native command turn');
-  const turn = input as Turn;
-  if (typeof turn.id !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(turn.id) ||
-      !Array.isArray(turn.items) || turn.items.length > 200 ||
-      !['inProgress', 'completed', 'failed', 'interrupted'].includes(turn.status)) {
-    throw new Error('Invalid native command turn');
-  }
+  const turn = checkedCommandTurn(input);
+  if (turn.items.length > 200) throw new Error('Invalid native command turn');
   const commands = turn.items.filter((item) => item?.type === 'commandExecution');
   if (commands.length > 32) throw new Error('Native command session bound exceeded');
   const seenItemIds = new Set<string>();
   const projectOutput = commandOutputProjector();
   const sessions = commands.map((item) => {
-    if (typeof item.id !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(item.id) ||
-        !['inProgress', 'completed', 'failed', 'declined'].includes(item.status as string)) {
-      throw new Error('Invalid native command session');
-    }
-    const custody = commandCustodyFields(item);
-    if (seenItemIds.has(item.id)) throw new Error('Ambiguous native command item identifier');
-    seenItemIds.add(item.id);
+    const custody = checkedCommand(item, seenItemIds);
     return { itemId: item.id, ...custody, status: item.status,
       nativeTurnActiveAtRead: threadActive && turn.status === 'inProgress' && item.status === 'inProgress',
       ...projectOutput(item.aggregatedOutput) };

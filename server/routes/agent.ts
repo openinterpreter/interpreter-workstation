@@ -404,7 +404,7 @@ router.get('/threads/:threadId/native-custody', async (req: Request, res: Respon
   recordPhase('request', 'received');
   try {
     const custody = await getCodexService().readNativeCustody(req.params.threadId,
-      NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS, recordPhase);
+      NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS, recordPhase, undefined, false, 'command-sessions');
     recordPhase('inspection', 'completed');
     res.json({ ...custody, inspectionId, ...workerProfileMetadata() });
   } catch (error) {

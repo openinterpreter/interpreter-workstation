@@ -197,6 +197,85 @@ describe('stream admission preflight', () => {
 });
 
 describe('native custody metadata', () => {
+  for (const [count, commands] of [[221, 88], [73, 39]] as const) {
+    test(`terminal custody with ${count} items and ${commands} commands does not require a command snapshot`, async () => {
+      const client = createFakeClient({}).client;
+      const items = Array.from({ length: count }, (_, i) => i < count - commands
+        ? { type: 'agentMessage', id: 'msg_' + i, text: 'PRIVATE MESSAGE' }
+        : { type: 'commandExecution', id: 'cmd_' + i, status: 'completed', exitCode: 0,
+          aggregatedOutput: 'PRIVATE OUTPUT' });
+      const turn = { ...createTurn('latest', 'completed'), itemsView: 'full', items } as v2.Turn;
+      client.threadTurnsList = async () => ({ data: [turn], nextCursor: null, backwardsCursor: null });
+      const service = new CodexService(client);
+      const result = await service.readNativeCustody('thr_new');
+      assert.equal(result.lastTurnId, 'latest');
+      assert.equal(result.lastTurnStatus, 'completed');
+      assert.equal(result.queuedSubmissionCount, 0);
+      assert.equal('commandSessionSnapshot' in result, false);
+      assert.doesNotMatch(JSON.stringify(result), /PRIVATE|cmd_/);
+      assert.equal((await service.readNativeCustody('thr_new', undefined, undefined, undefined, true)).lastTurnId, 'latest');
+      // A diagnostic that actually requested the bounded projection must
+      // still fail, not present a truncated or empty list of sessions.
+      await assert.rejects(service.readNativeCustody('thr_new', undefined, undefined, undefined, false, 'command-sessions'),
+        /Invalid native command turn|Native command session bound exceeded/);
+      const tail = items[count - 1]!;
+      tail.status = 'inProgress';
+      for (const quiescent of [true, false]) {
+        await assert.rejects(service.readNativeCustody('thr_new', undefined, undefined, undefined, quiescent),
+          { phase: 'thread_read', category: 'native_unavailable' });
+      }
+      tail.status = 'completed';
+      tail.id = 'malformed id';
+      await assert.rejects(service.readNativeCustody('thr_new'), { phase: 'thread_read', category: 'native_unavailable' });
+    });
+  }
+
+  test('reports active custody and a queued submission with an active command beyond the snapshot bound', async () => {
+    const client = createFakeClient({}).client;
+    client.threadRead = async () => ({ thread: {
+      id: 'thr_new', status: { type: 'active', activeFlags: [] }, turns: [],
+    } as v2.Thread });
+    const items = Array.from({ length: 39 }, (_, i) => ({
+      type: 'commandExecution', id: 'cmd_' + i, status: i === 38 ? 'inProgress' : 'completed',
+    }));
+    const turn = { ...createTurn('active'), itemsView: 'full', items } as v2.Turn;
+    client.threadTurnsList = async () => ({ data: [turn], nextCursor: null, backwardsCursor: null });
+    client.threadQueueList = async () => ({ data: [
+      { id: 'pending', clientUserMessageId: 'original', input: [] },
+    ], nextCursor: null });
+    const service = new CodexService(client);
+    const result = await service.readNativeCustody('thr_new');
+    assert.equal(result.status, 'active');
+    assert.equal(result.lastTurnStatus, 'inProgress');
+    assert.deepEqual(result.queuedSubmissions, [{ id: 'pending', clientUserMessageId: 'original' }]);
+    assert.equal('commandSessionSnapshot' in result, false);
+    await assert.rejects(service.readNativeCustody('thr_new', undefined, undefined, undefined, true),
+      { phase: 'thread_read', category: 'native_unavailable' });
+    items[38]!.id = items[0]!.id;
+    await assert.rejects(service.readNativeCustody('thr_new'), { phase: 'thread_read', category: 'native_unavailable' });
+  });
+
+  test('a late oversized verification page cannot authorize another queue read', async () => {
+    const client = createFakeClient({}).client;
+    const items = Array.from({ length: 221 }, (_, i) => ({ type: 'agentMessage', id: 'item_' + i, text: '' }));
+    const turn = { ...createTurn('latest', 'completed'), itemsView: 'full', items } as v2.Turn;
+    let pages = 0;
+    let queues = 0;
+    let release!: () => void;
+    client.threadTurnsList = async () => {
+      if (++pages === 2) await new Promise<void>(resolve => { release = resolve; });
+      return { data: [turn], nextCursor: null, backwardsCursor: null };
+    };
+    client.threadQueueList = async () => { queues++; return { data: [], nextCursor: null }; };
+    const phases: string[] = [];
+    await assert.rejects(new CodexService(client).readNativeCustody('thr_new', 30,
+      (phase, status) => phases.push(phase + ':' + status)), { phase: 'thread_read', category: 'deadline' });
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(phases.at(-1), 'thread_read:late_completed');
+    assert.equal(queues, 1);
+  });
+
   test('inspects only metadata and the latest full turn, never hydrated history', async () => {
     const client = createFakeClient({}).client;
     const reads: Array<{ includeTurns?: boolean; itemsView?: string; limit?: number }> = [];
@@ -260,7 +339,9 @@ describe('native custody metadata', () => {
         status: 'inProgress', aggregatedOutput: 'PRIVATE OUTPUT', exitCode: null },
     ] } as v2.Turn], nextCursor: null, backwardsCursor: null });
     client.threadQueueList = async () => ({ data: [], nextCursor: null });
-    const result = await new CodexService(client).readNativeCustody(id);
+    const result = await new CodexService(client).readNativeCustody(id, undefined, undefined, undefined,
+      false, 'command-sessions');
+    assert.ok(result.commandSessionSnapshot);
     assert.deepEqual(result.commandSessionSnapshot.sessions.map(({ itemId, processId, nativeTurnActiveAtRead }) =>
       ({ itemId, processId, nativeTurnActiveAtRead })),
     [{ itemId: 'cmd_1', processId: 'native_process_1', nativeTurnActiveAtRead: true }]);

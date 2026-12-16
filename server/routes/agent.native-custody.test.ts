@@ -892,8 +892,10 @@ describe('native custody diagnostic authentication', () => {
     const originalInfo = console.info;
     const events: string[] = [];
     let observedDeadline: number | undefined;
-    service.readNativeCustody = async (_thread, deadline) => {
+    let observedProjection: string | undefined;
+    service.readNativeCustody = async (_thread, deadline, _phase, _generation, _quiescent, projection) => {
       observedDeadline = deadline;
+      observedProjection = projection;
       throw new NativeCustodyPhaseError('thread_read', 'deadline');
     };
     console.info = (value) => { events.push(String(value)); };
@@ -905,6 +907,7 @@ describe('native custody diagnostic authentication', () => {
         custodyVerified: false });
       expect(result.body.inspectionId).toMatch(/^[0-9a-f-]{36}$/);
       expect(observedDeadline).toBe(NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS);
+      expect(observedProjection).toBe('command-sessions');
       expect(events.map((event) => JSON.parse(event).phase)).toEqual(['request', 'thread_read']);
       expect(events.join(' ')).not.toContain('test-private-token');
     } finally {
