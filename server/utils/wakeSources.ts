@@ -121,6 +121,9 @@ export type WakeEvent = {
   /** A bounded native start may have been sent. Only its exact input receipt
    * can resolve this offer; ordinary history/empty-queue proof cannot replay it. */
   exactStartReceiptPending?: true;
+  /** Written with the intent, before native dispatch. While the call may
+   * still land, even two empty queue reads cannot authorize replay. */
+  admissionPending?: true;
   turnId?: string;
   nextAttemptAt?: string;
   error?: string;
@@ -464,6 +467,9 @@ export type ProjectRunner = (
 ) => Promise<string>;
 type ProjectPermit = { key: string; generation: string };
 class DestinationRefused extends Error {}
+class AdmissionTimeout extends Error {
+  constructor() { super('Native wake admission timeout'); }
+}
 
 const ordinaryFleetOrigin = (source: WakeSource, event: WakeEvent) =>
   createHash('sha256').update(JSON.stringify([source.threadId, source.id, source.argv,
@@ -654,6 +660,9 @@ export class WakeSources {
   private chain = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
   private inFlight = new Set<string>();
+  // A dispatch may outlive its tick. Keep operator exclusion and ownership
+  // until the underlying call settles, without blocking receipt reads.
+  private readonly nativeOffers = new Map<string, WakeEvent>();
   private commands = new Map<string, { kill(signal: 'SIGKILL'): void }>();
   private commandTasks = new Set<Promise<void>>();
   private commandTasksBySource = new Map<string, Promise<void>>();
@@ -776,6 +785,10 @@ export class WakeSources {
       if (raw.events.some(event => event?.exactStartReceiptPending !== undefined &&
           (event.exactStartReceiptPending !== true || event.status !== 'offered' || event.turnId))) {
         throw new Error('Invalid bounded wake start custody');
+      }
+      if (raw.events.some(event => event?.admissionPending !== undefined &&
+          (event.admissionPending !== true || event.status !== 'offered' || event.turnId))) {
+        throw new Error('Invalid native wake admission custody');
       }
       for (const event of raw.events) {
         const retry = event.goalInputRevisionRetry;
@@ -948,7 +961,7 @@ export class WakeSources {
     }
   }
 
-  /** Track an operation that reads the runtime outside the exclusive section, so stop() waits for it. */
+  /** Track a runtime operation outside the exclusive section, so stop() waits for it. */
   private track<T>(work: Promise<T>): Promise<T> {
     this.operations.add(work);
     void work.finally(() => { this.operations.delete(work); }).catch(() => undefined);
@@ -957,6 +970,7 @@ export class WakeSources {
 
   /** Forget the in-memory observations about one input once it leaves offered/pending custody. */
   private forgetEvent(event: WakeEvent): void {
+    delete event.admissionPending;
     this.addressedChecks.delete(event);
     this.steerRefusals.delete(`${event.threadId}:${event.sourceId}:${event.eventId}`);
     this.proofSeenAt.delete(eventKey(event.threadId, event.sourceId, event.eventId));
@@ -1157,7 +1171,8 @@ export class WakeSources {
           (event.sender && event.turnId && !event.outcomeWatched)) return true;
       const { threadId, sourceId, eventId, createdAt, admittedAt, contentSha256, outcomeReturn, turnId } = event;
       const key = eventKey(threadId, sourceId, eventId);
-      if (this.inFlight.has(key) || this.goalInputHandOvers.has(key) || this.exactAdmissionsUnsaved.has(event) ||
+      if (this.inFlight.has(key) || this.nativeOffers.get(threadId) === event ||
+          this.goalInputHandOvers.has(key) || this.exactAdmissionsUnsaved.has(event) ||
           this.admissionHandOvers.has(`${threadId}:${sourceId}:${eventId}`)) return true;
       if (next.has(key)) throw Error('Duplicate wake receipt');
       next.set(key, { createdAt, admittedAt, contentSha256, outcomeReturn, turnId });
@@ -1733,9 +1748,8 @@ export class WakeSources {
       current.paused = true;
       await this.save();
     });
-    // The tick waits for native offers, but launches command polls without
-    // awaiting them. A pause response is not a drain receipt until BOTH have
-    // settled. Never terminate a child or discard its durable event/output.
+    // Command polls and timed-out native offers can outlive the tick.
+    // Neither may still be running when we issue a drain receipt below.
     const key = `${threadId}:${id}`;
     const inFlightKey = sourceKey(threadId, id);
     const tick = this.tickFinished;
@@ -1758,7 +1772,7 @@ export class WakeSources {
       if (!source?.paused || source.status === 'cancelled' || this.commands.has(key) ||
           this.commandTasksBySource.has(key) || this.inFlight.has(inFlightKey) ||
           this.state.events.some(event => belongsToSource(event, threadId, id) &&
-            this.inFlight.has(eventKey(threadId, id, event.eventId)))) {
+            (this.nativeOffers.get(threadId) === event || this.inFlight.has(eventKey(threadId, id, event.eventId))))) {
         throw new Error('Wake source drain changed or remains in flight; source custody must be rechecked');
       }
       const events = this.state.events.filter(event => belongsToSource(event, threadId, id));
@@ -1917,7 +1931,7 @@ export class WakeSources {
           createHash('sha256').update(JSON.stringify(source.argv)).digest('hex') !== expectedArgvSha256 ||
           this.commands.has(key) || this.commandTasksBySource.has(key) || this.inFlight.has(sourceKey(threadId, id)) ||
           this.state.events.some(event => belongsToSource(event, threadId, id) &&
-            this.inFlight.has(eventKey(threadId, id, event.eventId)))) {
+            (this.nativeOffers.get(threadId) === event || this.inFlight.has(eventKey(threadId, id, event.eventId))))) {
         throw new PausedCommandConflictError();
       }
       const pathArgs = source.argv.map((value, index) => ({ value, index }))
@@ -2137,7 +2151,7 @@ export class WakeSources {
 
   private async holdOfferedOwned(threadId: string, sourceId: string, eventId: string, turnId: string): Promise<WakeEvent> {
     const found = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
-    if (!found || found.status !== 'offered' || found.exactStartReceiptPending ||
+    if (!found || found.status !== 'offered' || found.exactStartReceiptPending || this.nativeOffers.get(threadId) === found ||
         (found.turnId && found.turnId !== turnId)) {
       throw new Error('Offered event/turn mismatch');
     }
@@ -2208,7 +2222,8 @@ export class WakeSources {
     expectedClientId: string, expectedLatestTurnId: string, decisionRef: string): Promise<WakeEvent> {
     const found = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
     const custodyOf = this.native.custody;
-    if (!found || found.status !== 'offered' || found.exactStartReceiptPending || found.turnId || !found.offeredAt ||
+    if (!found || found.status !== 'offered' || found.exactStartReceiptPending || this.nativeOffers.get(threadId) === found ||
+        found.turnId || !found.offeredAt ||
         !Number.isFinite(Date.parse(found.offeredAt)) || Date.now() - Date.parse(found.offeredAt) < 60_000 ||
         wakeClientId(found) !== expectedClientId || !custodyOf)
       throw new HistoricalHoldConflict('CUSTODY_MISMATCH', 'Historical offer custody mismatch');
@@ -2354,7 +2369,10 @@ export class WakeSources {
       // input still awaiting admission, and that read serves every input.
       let oldest = queue[0]!.createdAt;
       for (const event of queue) if (event.createdAt < oldest) oldest = event.createdAt;
-      const pass: ThreadPass = { since: inspectSince(oldest), unknown: 0, accepted: new Map(), noOffers: false };
+      // A receipt can precede RPC settlement. Even if the input has already
+      // left this queue, only reconcile receipts until its dispatch drains.
+      const pass: ThreadPass = { since: inspectSince(oldest), unknown: 0, accepted: new Map(),
+        noOffers: this.nativeOffers.has(threadId) };
       // The start fence and the fallback steer target consider every offered
       // input of the thread, wherever it is in the queue.
       for (const event of queue) {
@@ -2456,6 +2474,33 @@ export class WakeSources {
     return typeof turnId === 'string' && ID.test(turnId) ? turnId : null;
   }
 
+  private async dispatchWithDeadline(event: WakeEvent, target: string | undefined, checkOffer?: () => void): Promise<string> {
+    const timeout = new AdmissionTimeout();
+    const deadline = performance.now() + this.inspectTimeoutMs;
+    let open = true;
+    const check = () => {
+      if (!open || performance.now() >= deadline) throw timeout;
+      checkOffer?.();
+    };
+    this.nativeOffers.set(event.threadId, event);
+    const work = this.track(Promise.resolve().then(() => {
+      check();
+      return target
+        ? this.native.steer(event.threadId, target, wakeInput(event), wakeClientId(event), wakeContext(event), check)
+        : this.native.start(event.threadId, wakeInput(event), wakeClientId(event), wakeContext(event), check);
+    }).finally(() => { this.nativeOffers.delete(event.threadId); }));
+    try {
+      const result = await this.withDeadline(work, timeout);
+      if (performance.now() >= deadline) throw timeout;
+      return result;
+    } catch (error) {
+      // A blocked event loop can deliver a refusal before the timer runs.
+      // Never interpret a late refusal as permission to retry the input.
+      if (performance.now() >= deadline) throw timeout;
+      throw error;
+    } finally { open = false; }
+  }
+
   /**
    * Reconcile or offer one input; see `Delivery` for what the result means
    * for the later inputs of its thread. The steer target of a new offer is
@@ -2515,6 +2560,9 @@ export class WakeSources {
         return 'ok';
       }
       if (event.status === 'offered') {
+        // Positive history above still resolves a lost reply. A timed-out
+        // dispatch, however, can arrive after any negative observation.
+        if (event.admissionPending) return 'fence';
         // An offered RPC is ambiguous even after a process crash: elapsed time
         // alone cannot prove the native service rejected it, and an accepted
         // steer may still be consumed. It is offered again only on positive
@@ -2538,8 +2586,8 @@ export class WakeSources {
       // outcome: a start could overlap a turn that offer began.
       if (!target && pass.unknown > 0) return 'fence';
       fallback = !!target && target !== state.activeTurnId;
-      // Mark intent before the RPC: a crash between RPC and response must be
-      // reconciled against native history, rather than immediately retried.
+      // Mark intent before the RPC: a crash between RPC and response must
+      // require a receipt even if the timeout itself cannot be saved.
       admissionPhase = 'persist';
       // Revalidate after queue residence, after saving intent and at native
       // dispatch. Never use a replacement host to deliver an older cut.
@@ -2563,11 +2611,13 @@ export class WakeSources {
             current?.status === 'cancelled' || current?.paused) return false;
         checkOffer?.();
         event.status = 'offered'; event.offeredAt = new Date(now).toISOString();
+        event.admissionPending = true;
         if (!target && this.native.readBoundedStartReceipt) event.exactStartReceiptPending = true;
         try { await this.saveTransition(); }
         catch (error) {
           // The RPC was never made: the input is still pending.
           event.status = 'pending'; delete event.offeredAt;
+          delete event.admissionPending;
           delete event.exactStartReceiptPending;
           throw error;
         }
@@ -2575,10 +2625,7 @@ export class WakeSources {
       });
       if (!offering) return 'ok';
       admissionPhase = target ? 'steer' : 'start';
-      checkOffer?.();
-      const turnId = target
-        ? await this.native.steer(event.threadId, target, wakeInput(event), wakeClientId(event), wakeContext(event), checkOffer)
-        : await this.native.start(event.threadId, wakeInput(event), wakeClientId(event), wakeContext(event), checkOffer);
+      const turnId = await this.dispatchWithDeadline(event, target, checkOffer);
       admissionPhase = 'persist';
       this.steerRefusals.delete(`${event.threadId}:${event.sourceId}:${event.eventId}`);
       // A turn that just took an input is running, whatever was believed.
@@ -2588,12 +2635,16 @@ export class WakeSources {
       // write succeeds the turn is not reported (see turnsUnsaved).
       await this.exclusive(async () => {
         delete event.exactStartReceiptPending;
+        delete event.admissionPending;
         event.turnId = turnId; this.turnsUnsaved.add(event);
         await this.saveTransition();
       });
       pass.accepted.set(turnId, now);
       return 'ok';
     } catch (error) {
+      if ((admissionPhase === 'start' || admissionPhase === 'steer') && !(error instanceof AdmissionTimeout)) {
+        delete event.admissionPending;
+      }
       // The native steer endpoint explicitly rejected this input before
       // admission: the inspected turn ended between inspect and steer. Unlike
       // a timeout/disconnect, this is not an ambiguous accepted RPC and not a
@@ -2836,11 +2887,11 @@ export class WakeSources {
     });
   }
 
-  private async withDeadline<T>(work: Promise<T>, message: string): Promise<T> {
+  private async withDeadline<T>(work: Promise<T>, message: string | Error): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([work, new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), this.inspectTimeoutMs);
+        timer = setTimeout(() => reject(typeof message === 'string' ? new Error(message) : message), this.inspectTimeoutMs);
       })]);
     } finally { if (timer) clearTimeout(timer); }
   }
