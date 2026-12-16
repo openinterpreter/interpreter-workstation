@@ -1,4 +1,3 @@
-/// <reference types="vite/client" />
 import { createRoot } from 'react-dom/client';
 import { BrowserLocalModelCatalog, BrowserLocalProjectBackend, DEFAULT_BROWSER_GGUF_MODEL,
   type BrowserModelAuthenticatedSource } from '../../packages/browser-agent-core/src/index';
@@ -22,8 +21,9 @@ export const authenticatedModels: BrowserModelAuthenticatedSource = {
 
 export async function mountSimpleWeb(root: HTMLElement, projectId: string) {
   const files = await OpfsProjectFiles.open(projectId);
+  const mode = (import.meta as ImportMeta & { readonly env: { readonly MODE: string } }).env.MODE;
   const catalog = new BrowserLocalModelCatalog(undefined, undefined,
-    import.meta.env.MODE === 'authenticated-models' ? authenticatedModels : undefined);
+    mode === 'authenticated-models' ? authenticatedModels : undefined);
   // ModelSetupScreen uses the local provider for both acquisition and profiles.
   const backend = new BrowserLocalProjectBackend(projectId, 'local', catalog, {
     threadId: 'simple_main',
