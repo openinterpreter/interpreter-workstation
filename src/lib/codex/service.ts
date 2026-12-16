@@ -3244,13 +3244,35 @@ let landing = false;
 
 /** Publish only to passive metadata until the supervisor commits. Nothing
  * may create a second owner, attach request handlers or start a mirror. */
-export async function prepareLandingOwner(signal: AbortSignal): Promise<() => void> {
+async function initializeLandingOwner(signal: AbortSignal, transport = new StdioJsonRpcTransport()) {
   if (landing || sharedClient || sharedMcpClient || service) throw Error('Expected fresh owner');
   landing = true;
-  const owner = new CodexAppServerClient();
+  const owner = new CodexAppServerClient(transport);
   const activate = await owner.initializeForLanding(signal);
   signal.throwIfAborted();
   sharedClient = owner;
+  return { owner, transport, activate };
+}
+
+/** Deliberately discard activation. This process stays isolated through exit. */
+export async function prepareClosingOwner(signal: AbortSignal): Promise<() => Promise<void>> {
+  const { owner, transport } = await initializeLandingOwner(signal, StdioJsonRpcTransport.forCloseOnlyLanding());
+  const generation = owner.connectedRuntimeGeneration();
+  if (generation === undefined) throw Error('Landing owner unavailable');
+  return async () => {
+    if (!landing || sharedClient !== owner || owner.connectedRuntimeGeneration() !== generation) {
+      throw Error('Landing owner changed');
+    }
+    await transport.closeLanding(signal);
+    signal.throwIfAborted();
+    if (!landing || sharedClient !== owner || owner.connectedRuntimeGeneration() !== undefined) {
+      throw Error('Landing owner not retired');
+    }
+  };
+}
+
+export async function prepareLandingOwner(signal: AbortSignal): Promise<() => void> {
+  const { owner, activate } = await initializeLandingOwner(signal);
   return () => {
     if (!landing || sharedClient !== owner || owner.connectedRuntimeGeneration() === undefined) {
       throw Error('Landing owner unavailable');

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { CodexAppServerClient, StdioJsonRpcTransport, type JsonRpcTransport } from '../../src/lib/codex/app-server-client';
@@ -20,6 +20,13 @@ test.skipIf(process.platform !== 'linux')('real fd 3; SIGKILL before release and
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toContain('interrupted + released');
 }, 35_000);
+
+test.skipIf(process.platform !== 'linux')('close-only socket, real stdio EOF, pending reopen and terminal refusals', () => {
+  const result = spawnSync('python3', ['-I', '-B', 'server/__tests__/landing_close.py', process.execPath],
+    { timeout: 60_000, encoding: 'utf8' });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain('closed + reopened + refused');
+}, 65_000);
 
 function supervisor(change = (line: string) => line) {
   const frames: string[] = [];
@@ -49,12 +56,137 @@ function supervisor(change = (line: string) => line) {
 test('landing is a single explicit persistent mode', () => {
   const args = ['--landing-fd', '3', '--worker-profile', '/fixture'];
   expect(parseCliOptions(args).landingFd).toBe(3);
+  expect(parseCliOptions(args).landingCloseOnly).toBeUndefined();
+  const close = [...args, '--landing-close-only'];
+  expect(parseCliOptions(close).landingCloseOnly).toBe(true);
+  expect(() => parseCliOptions(['--worker-profile', '/fixture', '--landing-close-only'])).toThrow();
+  expect(() => parseCliOptions([...close, '--landing-close-only'])).toThrow();
+  for (const extra of ['--skill', '--system', '--result-file', '--timeout-ms']) {
+    expect(() => parseCliOptions([...close, extra, '10'])).toThrow();
+  }
   for (const more of [['--message', 'test'], ['--home', '/tmp'], ['--landing-fd', '3'], ['--full-access']]) {
     expect(() => parseCliOptions([...args, ...more])).toThrow();
+    expect(() => parseCliOptions([...close, ...more])).toThrow();
   }
   expect(() => parseCliOptions(['--landing-fd', '3'])).toThrow();
   expect(() => parseCliOptions(['--landing-fd', '4', '--worker-profile', '/fixture'])).toThrow();
 });
+
+function closeSupervisor(change = (line: string) => line) {
+  const s = supervisor(line => change(line.replace('"RELEASE"', '"CLOSE"')));
+  let retired = false;
+  const io: Channel = {
+    closeOnly: true, read: s.io.read, write: s.io.write,
+    observe: () => retired ? { ...tuple, wakeReceiptFormat: null, initializedOwnerGeneration: null } : tuple,
+    prepareClose: async () => async () => { retired = true; },
+  };
+  return { ...s, io, retired: () => retired };
+}
+
+test('CLOSE requires one exact frame, matching live tuple and EOF; neither mode can switch', async () => {
+  let old = '';
+  const ok = closeSupervisor(line => { old = line; return line; });
+  await runLanding(ok.io, performance.now() + 1000);
+  expect(ok.frames).toEqual(['READY', 'CLOSED']);
+  expect(ok.commits()).toBe(0);
+  for (const change of [() => '', () => old, (s: string) => s + s, (s: string) => s + '\0',
+    (s: string) => s.replace('CLOSE', 'RELEASE'), (s: string) => s.trimEnd(),
+    (s: string) => s.replace('nonce":"', 'nonce":"x'), (s: string) => s.replace(':0}', ':1}'),
+    (s: string) => s.replace(tuple.runtimeInstanceId, 'replacement')]) {
+    const bad = closeSupervisor(change);
+    await expect(runLanding(bad.io, performance.now() + 1000)).rejects.toThrow();
+    expect(bad.frames).toEqual(['READY']);
+    expect(bad.retired()).toBe(false);
+    expect(bad.commits()).toBe(0);
+  }
+  const ordinary = supervisor(s => s.replace('RELEASE', 'CLOSE'));
+  await expect(runLanding(ordinary.io, performance.now() + 1000)).rejects.toThrow();
+  expect(ordinary.commits()).toBe(0);
+  const noEOF = closeSupervisor();
+  const read = noEOF.io.read;
+  noEOF.io.read = buf => read(buf) || undefined;
+  await expect(runLanding(noEOF.io, performance.now() + 80)).rejects.toThrow();
+  expect(noEOF.retired()).toBe(false);
+  const lost = closeSupervisor();
+  const write = lost.io.write;
+  lost.io.write = buf => {
+    if (lost.retired()) throw Error('Peer disconnected');
+    write(buf);
+  };
+  await expect(runLanding(lost.io, performance.now() + 1000)).rejects.toThrow();
+  expect(lost.retired()).toBe(true);
+  expect(lost.frames).toEqual(['READY']);
+  expect(lost.commits()).toBe(0);
+});
+
+test('drift during CLOSE, incomplete retirement and late completion cannot write CLOSED', async () => {
+  for (const when of ['before', 'after', 'partial', 'late']) {
+    const s = closeSupervisor();
+    const observe = s.io.observe;
+    let done = false;
+    let finish: (() => void) | undefined;
+    if (when === 'late') {
+      s.io.prepareClose = async () => async () => new Promise<void>(resolve => { finish = resolve; });
+      s.io.observe = () => s.frames.length && done ? { ...tuple, wakeReceiptFormat: null,
+        initializedOwnerGeneration: null } : tuple;
+    } else {
+      s.io.observe = () => {
+        if (when === 'before' && s.frames.length) return { ...tuple, initializedOwnerGeneration: 1 };
+        if (when === 'after' && s.retired()) return { ...observe(), profileVersion: '2.0.0' };
+        if (when === 'partial' && s.retired()) return { ...tuple, initializedOwnerGeneration: null };
+        return observe();
+      };
+    }
+    await expect(runLanding(s.io, performance.now() + (when === 'late' ? 100 : 1000))).rejects.toThrow();
+    done = true;
+    if (when === 'late') expect(finish).toBeDefined();
+    finish?.();
+    await Bun.sleep(5);
+    expect(s.frames).toEqual(['READY']);
+    expect(s.retired()).toBe(when === 'after' || when === 'partial');
+  }
+});
+
+test.skipIf(process.platform !== 'linux')('strict retirement refuses absent, replaced or disputed claims without ordinary cleanup', async () => {
+  for (const fault of ['missing', 'record', 'directory', 'foreign', 'extra', 'recovery', 'retired', 'ok']) {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'landing-claim-'));
+    const file = path.join(root, 'wake-sources.json');
+    const lock = file + '.owner';
+    const record = path.join(lock, 'owner.json');
+    const refuse = async (): Promise<never> => { throw Error('No dispatch'); };
+    const owner = new WakeSources({ inspect: refuse, start: refuse, steer: refuse }, root);
+    try {
+      await writeFile(file, JSON.stringify({ sources: [], events: [] }));
+      await owner.initialize('close-only');
+      expect(() => owner.releaseIsolation()).toThrow();
+      await expect(owner.stop()).rejects.toThrow();
+      const bytes = await readFile(record, 'utf8');
+      const retired = lock + '.' + JSON.parse(bytes).owner + '.retired';
+      if (fault === 'missing') await rm(record);
+      if (fault === 'record') { await rename(record, file + '.old'); await writeFile(record, bytes); }
+      if (fault === 'directory') {
+        await rename(lock, file + '.old');
+        await mkdir(lock);
+        await writeFile(record, bytes);
+      }
+      if (fault === 'foreign') await writeFile(record, JSON.stringify({ ...JSON.parse(bytes), pid: process.pid + 1 }));
+      if (fault === 'extra') await writeFile(path.join(lock, 'unknown'), '');
+      if (fault === 'recovery') await mkdir(lock + '.recovery');
+      if (fault === 'retired') await mkdir(retired);
+      if (fault === 'ok') {
+        await owner.retireIsolation(() => {});
+        expect(owner.receiptFormat()).toBeNull();
+        expect(await Bun.file(record).exists()).toBe(false);
+      } else {
+        const before = await readFile(record, 'utf8').catch(() => null);
+        await expect(owner.retireIsolation(() => {})).rejects.toThrow();
+        expect(await readFile(record, 'utf8').catch(() => null)).toBe(before);
+      }
+      await expect(owner.retireIsolation(() => {})).rejects.toThrow();
+      expect(() => owner.releaseIsolation()).toThrow();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }
+}, 15_000);
 
 test('one fragmented exact echo and EOF binds generation zero', async () => {
   const s = supervisor();
@@ -150,10 +282,11 @@ test('initialize-only owner validates response, retires late RPC and never logs 
   }
 });
 
-test('stdio loss before release refuses activation even when child close is withheld', async () => {
+test('stdio loss refuses activation or retirement even when child close is withheld', async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'landing-pipe-'));
   try {
-    for (const failure of ['write', 'stdin', 'stdout', 'exit', 'ok']) {
+    for (const failure of ['write', 'stdin', 'stdout', 'exit', 'ok', 'exit-only', 'stderr-lost']) {
+      const closeOnly = failure === 'exit-only' || failure === 'stderr-lost';
       const calls: string[] = [];
       const stdout = new PassThrough();
       const broken = Object.assign(Error('fixture pipe'), { code: 'EPIPE' });
@@ -176,8 +309,12 @@ test('stdio loss before release refuses activation even when child close is with
       });
       const child = Object.assign(new EventEmitter(), {
         stdin, stdout, stderr: new PassThrough(), kill() { stops++; return true; },
+        exitCode: null as number | null, signalCode: null, killed: false,
       });
-      const transport = new StdioJsonRpcTransport((_cmd, _args, env) => {
+      const create = closeOnly ? StdioJsonRpcTransport.forCloseOnlyLanding :
+        (spawn: Parameters<typeof StdioJsonRpcTransport.forCloseOnlyLanding>[0], dir?: string) =>
+          new StdioJsonRpcTransport(spawn, dir);
+      const transport = create((_cmd, _args, env) => {
         expect(env.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED).toBe('1');
         queueMicrotask(() => child.emit('spawn'));
         return child as unknown as ChildProcessWithoutNullStreams;
@@ -188,6 +325,29 @@ test('stdio loss before release refuses activation even when child close is with
         installBundledSkills: async () => {},
       });
       const owner = new CodexAppServerClient(transport);
+      if (closeOnly) {
+        const s = closeSupervisor(line => {
+          if (failure === 'stderr-lost') child.stderr.emit('end');
+          return line;
+        });
+        stdin.once('finish', () => {
+          child.exitCode = 0;
+          child.emit('exit', 0, null);
+        });
+        s.io.prepareClose = async signal => {
+          await owner.initializeForLanding(signal);
+          return () => transport.closeLanding(signal);
+        };
+        s.io.observe = () => ({ ...tuple, initializedOwnerGeneration: owner.connectedRuntimeGeneration() ?? null });
+        try {
+          await expect(runLanding(s.io, performance.now() + 500)).rejects.toThrow();
+          expect(s.frames).toEqual(['READY']);
+          expect(child.exitCode).toBe(failure === 'exit-only' ? 0 : null);
+          expect(stops).toBe(failure === 'exit-only' ? 0 : 1);
+          expect(calls).toEqual(['initialize', 'initialized']);
+        } finally { child.emit('close', 0, null); }
+        continue;
+      }
       const s = supervisor(line => {
         expect(written).toBe(true);
         if (failure === 'stdin') stdin.emit('error', broken);

@@ -182,6 +182,27 @@ Frames are under 4096 bytes including LF. The child rechecks the same tuple
 before release. ACK echoes those four fields with type ACK and means
 committed, not HTTP-ready. A lost ACK is ambiguous: never replay.
 
+For an isolated migration that must **never** serve, the pinned launcher
+selects `--landing-fd 3 --landing-close-only` with the same pinned
+`--worker-profile`. Both slots must support this mode. READY ends with
+`"isolated":true,"closeOnly":true`; ordinary READY omits the second field.
+Verify the mode as well as the full identity and profile. Do not negotiate
+or fall back between modes. In this mode the only valid reply is compact
+ASCII JSON in field order `type` (CLOSE), `nonce`, `runtimeInstanceId`,
+`initializedOwnerGeneration`, then exactly one LF and write-half shutdown.
+RELEASE, extra bytes, bare EOF and replay are refused.
+
+After rechecking the live tuple and receiving EOF, the child ends its
+initialized app-server's stdin and waits for a successful exit **and**
+stdio close. It then verifies and retires only its exact wake claim under
+the publisher lock. Only then does it echo the four fields with type CLOSED,
+LF and EOF and return before launcher creation, server import or dispatch.
+CLOSED is not permission to serve. Within the same 30-second supervisor
+deadline verify the exact frame and EOF, clean process exit, independent
+process and owner drain and the final ledger seal. An incomplete or
+ambiguous exchange is a stop, not evidence of retirement or permission
+to retry. Never replay an outstanding offer or remove an uncertain claim.
+
 Use a hard 30-second supervisor deadline including exec, setup and exchange
 and reap the whole process group on failure. The in-process deadline cannot
 interrupt a blocked filesystem or scheduler. On interruption keep the latest

@@ -18,6 +18,7 @@ export type CliOptions = {
   workspace?: string;
   workerProfile?: string;
   landingFd?: 3;
+  landingCloseOnly?: true;
   home?: string;
   port?: number | 'auto';
   host?: string;
@@ -112,6 +113,10 @@ export function parseCliOptions(argv: string[]): CliOptions {
         if (options.landingFd || nextValue(index, arg) !== '3') throw new Error('Expected one --landing-fd 3');
         options.landingFd = 3;
         index++;
+        break;
+      case '--landing-close-only':
+        if (options.landingCloseOnly) throw new Error('Duplicate --landing-close-only');
+        options.landingCloseOnly = true;
         break;
       case '--worker-profile':
         if (options.workerProfile !== undefined) throw new Error('Duplicate --worker-profile');
@@ -260,6 +265,10 @@ export function parseCliOptions(argv: string[]): CliOptions {
     throw new Error('--timeout-ms must be a positive number');
   }
 
+  if (options.landingCloseOnly && (!options.landingFd || options.system || options.systemFile ||
+      options.skills || options.streamJsonl || options.resultFile || options.timeoutMs !== undefined)) {
+    throw new Error('--landing-close-only requires --landing-fd 3 and no task options');
+  }
   if (options.landingFd && (!options.workerProfile || options.help || options.home ||
       options.message || options.messageFile || options.threadId || options.devAutoApproveTools ||
       options.shutdownAfterTask || shouldOverrideDefaultProfile(options) ||
