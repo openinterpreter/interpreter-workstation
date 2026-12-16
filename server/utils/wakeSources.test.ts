@@ -4715,6 +4715,152 @@ describe('in-memory and in-flight bounds', () => {
     finally { await wake.stop(); await rm(root, { recursive: true, force: true }); }
   };
 
+  for (const phase of ['start', 'steer'] as const) {
+    test(`a silent ${phase} fences only its thread; late settlement cannot authorize replay`, async () => {
+      const id = (eventId: string, threadId = 'thread-1') => wakeClientId({ threadId, sourceId: 'provider', eventId });
+      const first = id('first'), other = id('other', 'thread-2');
+      const sent: (string | undefined)[] = [];
+      const receipts: string[] = [];
+      let active = phase === 'steer';
+      let release!: (value: string) => void, rejectLate!: (error: Error) => void;
+      const silent = new Promise<string>((resolve, reject) => { release = resolve; rejectLate = reject; });
+      let beforeSend: (() => void) | undefined;
+      const send = (clientId?: string, check?: () => void) => {
+        sent.push(clientId);
+        if (clientId === first) { beforeSend = check; return silent; }
+        if (clientId) receipts.push(clientId);
+        return Promise.resolve('other-turn');
+      };
+      const native: WakeNative = {
+        inspect: async threadId => ({ messages: [], activeTurnId: threadId === 'thread-1' && active ? 'active' : undefined,
+          clientIds: receipts, clientTurns: receipts.map(clientId => ({ clientId, turnId: 'observed' })) }),
+        custody: async () => ({ queuedSubmissionCount: 0, lastTurnId: 'ended', turnStatus: 'completed' }),
+        start: async (_thread, _message, clientId, _context, check) => send(clientId, check),
+        steer: async (_thread, _turn, _message, clientId, _context, check) => send(clientId, check),
+      };
+      await withWake(native, async (wake, root) => {
+        let guard: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await wake.ingest('thread-1', 'provider', 'first', 'original input');
+          await wake.ingest('thread-1', 'provider', 'next', 'next input');
+          await wake.ingest('thread-2', 'provider', 'other', 'other input');
+          const now = Date.now();
+          await Promise.race([Promise.all([wake.tick(now), wake.tick(now + 1)]), new Promise<never>((_, reject) => {
+            guard = setTimeout(() => reject(Error('silent dispatch pinned both scheduler passes')), 1_200);
+          })]);
+          expect(sent).toEqual([first, other]);
+          expect(wake.find('thread-2', 'provider', 'other')?.status).toBe('admitted');
+          const offered = wake.find('thread-1', 'provider', 'first');
+          expect(offered).toMatchObject({ status: 'offered', message: 'original input', failure: { phase, category: 'timeout' } });
+          expect(offered?.turnId).toBeUndefined();
+          expect(beforeSend).toBeDefined();
+          expect(() => beforeSend!()).toThrow(/timeout/i);
+          active = false;
+          // Even repeated fresh empty queues and terminal history cannot
+          // rule out a delayed dispatch, including after a new owner opens.
+          for (const delta of [61_000, 81_000, 101_000]) await wake.tick(now + delta);
+          expect(sent).toEqual([first, other]);
+          expect(wake.find('thread-1', 'provider', 'next')?.status).toBe('pending');
+          let stopped = false;
+          const stopping = wake.stop().then(() => { stopped = true; });
+          await new Promise<void>(resolve => setImmediate(resolve));
+          expect(stopped).toBe(false);
+          if (phase === 'start') release('late-turn');
+          else rejectLate(Error('no active turn to steer'));
+          await stopping;
+          const reopened = new WakeSources(native, root, 30, MANUAL);
+          try {
+            await reopened.initialize();
+            for (const delta of [151_000, 181_000, 211_000]) await reopened.tick(now + delta);
+            expect(reopened.find('thread-1', 'provider', 'first')).toEqual(offered);
+            expect(sent).toEqual([first, other]);
+            receipts.push(first);
+            await reopened.tick(now + 241_000);
+            expect(reopened.find('thread-1', 'provider', 'first')).toMatchObject({ status: 'admitted', turnId: 'observed' });
+            expect(sent).toEqual([first, other, id('next')]);
+          } finally { await reopened.stop(); }
+        } finally {
+          if (guard) clearTimeout(guard);
+          release('cleanup');
+        }
+      }, 30);
+    });
+  }
+
+  test('a steer receipt before RPC settlement admits without overlapping dispatches', async () => {
+    let release!: (turn: string) => void;
+    const silent = new Promise<string>(resolve => { release = resolve; });
+    const sent: string[] = [];
+    const first = wakeClientId({ threadId: 'thread-1', sourceId: 'provider', eventId: 'first' });
+    const native: WakeNative = {
+      inspect: async () => ({ messages: [], activeTurnId: 'active', clientIds: sent.length ? [first] : [] }),
+      start: async () => { throw Error('unexpected start'); },
+      steer: async (thread, turn, _text, id) => {
+        sent.push(thread);
+        return id === first ? silent : turn;
+      },
+    };
+    await withWake(native, async wake => {
+      try {
+        await wake.ingest('thread-1', 'provider', 'first', 'original');
+        await wake.tick();
+        await wake.ingest('thread-1', 'provider', 'next', 'next');
+        await wake.ingest('thread-2', 'provider', 'other', 'other');
+        await wake.tick();
+        expect(wake.find('thread-1', 'provider', 'first')?.status).toBe('admitted');
+        await wake.tick();
+        expect(sent).toEqual(['thread-1', 'thread-2']);
+        release('late');
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await wake.tick();
+        expect(sent).toEqual(['thread-1', 'thread-2', 'thread-1']);
+        expect(wake.find('thread-1', 'provider', 'next')?.turnId).toBe('active');
+      } finally { release('cleanup'); }
+    }, 30);
+  });
+
+  test('a timed-out bounded start still needs its exact receipt and cannot claim a drained source', async () => {
+    let release!: (value: string) => void;
+    const silent = new Promise<string>(resolve => { release = resolve; });
+    const sends: (string | undefined)[] = [];
+    let receipt: string | null = null;
+    const expected = wakeClientId({ threadId: 'thread-1', sourceId: 'timer', eventId: 'first' });
+    const next = wakeClientId({ threadId: 'thread-1', sourceId: 'another', eventId: 'next' });
+    const other = wakeClientId({ threadId: 'thread-2', sourceId: 'another', eventId: 'other' });
+    const native: WakeNative = {
+      inspect: async () => ({ messages: [], clientIds: sends.length ? [expected] : [] }),
+      start: async (_thread, _message, id) => { sends.push(id); return id === expected ? silent : 'another-turn'; },
+      steer: async (_thread, _turn, _message, id) => { sends.push(id); return 'another-turn'; },
+      readBoundedStartReceipt: async (_thread, clientId) => clientId === expected ? receipt : null,
+    };
+    await withWake(native, async wake => {
+      try {
+        await wake.put({ id: 'timer', threadId: 'thread-1', kind: 'schedule', message: 'unused',
+          at: new Date(Date.now() + 10_000_000).toISOString() });
+        await wake.ingest('thread-1', 'timer', 'first', 'input');
+        await wake.tick();
+        await wake.tick();
+        expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'offered', exactStartReceiptPending: true });
+        await expect(wake.pause('thread-1', 'timer')).rejects.toThrow(/in flight/);
+        await wake.ingest('thread-1', 'another', 'next', 'next input');
+        await wake.ingest('thread-2', 'another', 'other', 'unrelated input');
+        receipt = 'exact-turn';
+        await wake.tick();
+        expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'admitted', turnId: 'exact-turn' });
+        await wake.tick();
+        expect(sends).toEqual([expected, other]);
+        expect(wake.find('thread-1', 'another', 'next')?.status).toBe('pending');
+        await expect(wake.pause('thread-1', 'timer')).rejects.toThrow(/in flight/);
+        release('late-turn');
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect((await wake.pause('thread-1', 'timer')).drain.drained).toBe(true);
+        expect(wake.find('thread-1', 'timer', 'first')?.turnId).toBe('exact-turn');
+        await wake.tick();
+        expect(sends).toEqual([expected, other, next]);
+      } finally { release('cleanup'); }
+    }, 30);
+  });
+
   test('a hung history read is shared per thread, whatever window a later pass asks for', async () => {
     let inspections = 0;
     const native: WakeNative = {
