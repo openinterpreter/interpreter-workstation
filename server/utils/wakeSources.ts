@@ -662,7 +662,7 @@ export class WakeSources {
   private inFlight = new Set<string>();
   // A dispatch may outlive its tick. Keep operator exclusion and ownership
   // until the underlying call settles, without blocking receipt reads.
-  private nativeOffers = new Set<WakeEvent>();
+  private readonly nativeOffers = new Map<string, WakeEvent>();
   private commands = new Map<string, { kill(signal: 'SIGKILL'): void }>();
   private commandTasks = new Set<Promise<void>>();
   private commandTasksBySource = new Map<string, Promise<void>>();
@@ -1171,7 +1171,7 @@ export class WakeSources {
           (event.sender && event.turnId && !event.outcomeWatched)) return true;
       const { threadId, sourceId, eventId, createdAt, admittedAt, contentSha256, outcomeReturn, turnId } = event;
       const key = eventKey(threadId, sourceId, eventId);
-      if (this.inFlight.has(key) || this.nativeOffers.has(event) ||
+      if (this.inFlight.has(key) || this.nativeOffers.get(threadId) === event ||
           this.goalInputHandOvers.has(key) || this.exactAdmissionsUnsaved.has(event) ||
           this.admissionHandOvers.has(`${threadId}:${sourceId}:${eventId}`)) return true;
       if (next.has(key)) throw Error('Duplicate wake receipt');
@@ -1772,7 +1772,7 @@ export class WakeSources {
       if (!source?.paused || source.status === 'cancelled' || this.commands.has(key) ||
           this.commandTasksBySource.has(key) || this.inFlight.has(inFlightKey) ||
           this.state.events.some(event => belongsToSource(event, threadId, id) &&
-            (this.nativeOffers.has(event) || this.inFlight.has(eventKey(threadId, id, event.eventId))))) {
+            (this.nativeOffers.get(threadId) === event || this.inFlight.has(eventKey(threadId, id, event.eventId))))) {
         throw new Error('Wake source drain changed or remains in flight; source custody must be rechecked');
       }
       const events = this.state.events.filter(event => belongsToSource(event, threadId, id));
@@ -1931,7 +1931,7 @@ export class WakeSources {
           createHash('sha256').update(JSON.stringify(source.argv)).digest('hex') !== expectedArgvSha256 ||
           this.commands.has(key) || this.commandTasksBySource.has(key) || this.inFlight.has(sourceKey(threadId, id)) ||
           this.state.events.some(event => belongsToSource(event, threadId, id) &&
-            (this.nativeOffers.has(event) || this.inFlight.has(eventKey(threadId, id, event.eventId))))) {
+            (this.nativeOffers.get(threadId) === event || this.inFlight.has(eventKey(threadId, id, event.eventId))))) {
         throw new PausedCommandConflictError();
       }
       const pathArgs = source.argv.map((value, index) => ({ value, index }))
@@ -2151,7 +2151,7 @@ export class WakeSources {
 
   private async holdOfferedOwned(threadId: string, sourceId: string, eventId: string, turnId: string): Promise<WakeEvent> {
     const found = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
-    if (!found || found.status !== 'offered' || found.exactStartReceiptPending || this.nativeOffers.has(found) ||
+    if (!found || found.status !== 'offered' || found.exactStartReceiptPending || this.nativeOffers.get(threadId) === found ||
         (found.turnId && found.turnId !== turnId)) {
       throw new Error('Offered event/turn mismatch');
     }
@@ -2222,7 +2222,7 @@ export class WakeSources {
     expectedClientId: string, expectedLatestTurnId: string, decisionRef: string): Promise<WakeEvent> {
     const found = this.state.events.find(e => e.threadId === threadId && e.sourceId === sourceId && e.eventId === eventId);
     const custodyOf = this.native.custody;
-    if (!found || found.status !== 'offered' || found.exactStartReceiptPending || this.nativeOffers.has(found) ||
+    if (!found || found.status !== 'offered' || found.exactStartReceiptPending || this.nativeOffers.get(threadId) === found ||
         found.turnId || !found.offeredAt ||
         !Number.isFinite(Date.parse(found.offeredAt)) || Date.now() - Date.parse(found.offeredAt) < 60_000 ||
         wakeClientId(found) !== expectedClientId || !custodyOf)
@@ -2369,7 +2369,10 @@ export class WakeSources {
       // input still awaiting admission, and that read serves every input.
       let oldest = queue[0]!.createdAt;
       for (const event of queue) if (event.createdAt < oldest) oldest = event.createdAt;
-      const pass: ThreadPass = { since: inspectSince(oldest), unknown: 0, accepted: new Map(), noOffers: false };
+      // A receipt can precede RPC settlement. Even if the input has already
+      // left this queue, only reconcile receipts until its dispatch drains.
+      const pass: ThreadPass = { since: inspectSince(oldest), unknown: 0, accepted: new Map(),
+        noOffers: this.nativeOffers.has(threadId) };
       // The start fence and the fallback steer target consider every offered
       // input of the thread, wherever it is in the queue.
       for (const event of queue) {
@@ -2479,13 +2482,13 @@ export class WakeSources {
       if (!open || performance.now() >= deadline) throw timeout;
       checkOffer?.();
     };
-    this.nativeOffers.add(event);
+    this.nativeOffers.set(event.threadId, event);
     const work = this.track(Promise.resolve().then(() => {
       check();
       return target
         ? this.native.steer(event.threadId, target, wakeInput(event), wakeClientId(event), wakeContext(event), check)
         : this.native.start(event.threadId, wakeInput(event), wakeClientId(event), wakeContext(event), check);
-    }).finally(() => { this.nativeOffers.delete(event); }));
+    }).finally(() => { this.nativeOffers.delete(event.threadId); }));
     try {
       const result = await this.withDeadline(work, timeout);
       if (performance.now() >= deadline) throw timeout;

@@ -4787,15 +4787,50 @@ describe('in-memory and in-flight bounds', () => {
     });
   }
 
+  test('a steer receipt before RPC settlement admits without overlapping dispatches', async () => {
+    let release!: (turn: string) => void;
+    const silent = new Promise<string>(resolve => { release = resolve; });
+    const sent: string[] = [];
+    const first = wakeClientId({ threadId: 'thread-1', sourceId: 'provider', eventId: 'first' });
+    const native: WakeNative = {
+      inspect: async () => ({ messages: [], activeTurnId: 'active', clientIds: sent.length ? [first] : [] }),
+      start: async () => { throw Error('unexpected start'); },
+      steer: async (thread, turn, _text, id) => {
+        sent.push(thread);
+        return id === first ? silent : turn;
+      },
+    };
+    await withWake(native, async wake => {
+      try {
+        await wake.ingest('thread-1', 'provider', 'first', 'original');
+        await wake.tick();
+        await wake.ingest('thread-1', 'provider', 'next', 'next');
+        await wake.ingest('thread-2', 'provider', 'other', 'other');
+        await wake.tick();
+        expect(wake.find('thread-1', 'provider', 'first')?.status).toBe('admitted');
+        await wake.tick();
+        expect(sent).toEqual(['thread-1', 'thread-2']);
+        release('late');
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await wake.tick();
+        expect(sent).toEqual(['thread-1', 'thread-2', 'thread-1']);
+        expect(wake.find('thread-1', 'provider', 'next')?.turnId).toBe('active');
+      } finally { release('cleanup'); }
+    }, 30);
+  });
+
   test('a timed-out bounded start still needs its exact receipt and cannot claim a drained source', async () => {
     let release!: (value: string) => void;
     const silent = new Promise<string>(resolve => { release = resolve; });
-    let sends = 0, receipt: string | null = null;
+    const sends: (string | undefined)[] = [];
+    let receipt: string | null = null;
     const expected = wakeClientId({ threadId: 'thread-1', sourceId: 'timer', eventId: 'first' });
+    const next = wakeClientId({ threadId: 'thread-1', sourceId: 'another', eventId: 'next' });
+    const other = wakeClientId({ threadId: 'thread-2', sourceId: 'another', eventId: 'other' });
     const native: WakeNative = {
-      inspect: async () => ({ messages: [], clientIds: sends ? [expected] : [] }),
-      start: async () => { sends++; return silent; },
-      steer: async () => { throw Error('unexpected steer'); },
+      inspect: async () => ({ messages: [], clientIds: sends.length ? [expected] : [] }),
+      start: async (_thread, _message, id) => { sends.push(id); return id === expected ? silent : 'another-turn'; },
+      steer: async (_thread, _turn, _message, id) => { sends.push(id); return 'another-turn'; },
       readBoundedStartReceipt: async (_thread, clientId) => clientId === expected ? receipt : null,
     };
     await withWake(native, async wake => {
@@ -4807,15 +4842,21 @@ describe('in-memory and in-flight bounds', () => {
         await wake.tick();
         expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'offered', exactStartReceiptPending: true });
         await expect(wake.pause('thread-1', 'timer')).rejects.toThrow(/in flight/);
+        await wake.ingest('thread-1', 'another', 'next', 'next input');
+        await wake.ingest('thread-2', 'another', 'other', 'unrelated input');
         receipt = 'exact-turn';
         await wake.tick();
         expect(wake.find('thread-1', 'timer', 'first')).toMatchObject({ status: 'admitted', turnId: 'exact-turn' });
+        await wake.tick();
+        expect(sends).toEqual([expected, other]);
+        expect(wake.find('thread-1', 'another', 'next')?.status).toBe('pending');
         await expect(wake.pause('thread-1', 'timer')).rejects.toThrow(/in flight/);
         release('late-turn');
         await new Promise<void>(resolve => setImmediate(resolve));
         expect((await wake.pause('thread-1', 'timer')).drain.drained).toBe(true);
         expect(wake.find('thread-1', 'timer', 'first')?.turnId).toBe('exact-turn');
-        expect(sends).toBe(1);
+        await wake.tick();
+        expect(sends).toEqual([expected, other, next]);
       } finally { release('cleanup'); }
     }, 30);
   });
