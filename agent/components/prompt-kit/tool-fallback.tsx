@@ -24,6 +24,9 @@ import { useLiveToolCall } from '@/hooks/useLiveToolCall';
 import { getLiveToolCall, subscribeLiveToolCall } from '@/stores/liveItemsStore';
 import { buildCuaArtifactsForToolCalls, isCuaToolCall } from './cuaArtifact';
 import { CuaScreenArtifact } from './CuaScreenArtifact';
+import { buildInterfaceArtifactsForToolCalls, isInterfaceToolCall } from './interfaceArtifact';
+import { InterfaceArtifactCard } from './InterfaceArtifactCard';
+import { useLiveToolCallsSnapshot } from '../../../src/hooks/useLiveToolCallsSnapshot';
 import { TOOL_CALL_ID } from '../../../shared/element-ids';
 import { SUBAGENT_TOOLS } from '../../../shared/toolMetadata';
 import type { QuestionRequest } from '../../../shared/types/approval';
@@ -520,9 +523,16 @@ function totalDurationText(toolCalls: ToolCallInfo[], now = Date.now()): string 
 function groupWorkedText(toolCalls: ToolCallInfo[], summary: { live: boolean; text: string }, now = Date.now()) {
   const startedAt = activeGroupStartedAt(toolCalls);
   const endedAt = summary.live ? now : completedGroupEndedAt(toolCalls);
-  const durationText = startedAt !== null && endedAt !== null && endedAt >= startedAt
-    ? naturalDurationText(endedAt - startedAt)
+  const spanMs = startedAt !== null && endedAt !== null && endedAt >= startedAt
+    ? endedAt - startedAt
     : null;
+  let durationText = spanMs !== null ? naturalDurationText(spanMs) : null;
+  if (!summary.live && (spanMs === null || spanMs < 50)) {
+    const itemTotalText = totalDurationText(toolCalls, now);
+    if (itemTotalText && toolCalls.some((tc) => (toolCallDurationMs(tc, now) ?? 0) > 0)) {
+      durationText = itemTotalText;
+    }
+  }
   if (summary.live) {
     return durationText ? `Working for ${durationText}` : 'Working';
   }
@@ -3171,6 +3181,7 @@ interface ToolCallGroupProps {
   threadId?: string;
   agentId?: string;
   activityLayoutId?: string;
+  turnStreaming?: boolean;
   knownToolCallIds?: Set<string>;
   activeDetachedToolCallIds?: Set<string>;
   hoveredDetachedToolCallId?: string | null;
@@ -3232,17 +3243,45 @@ const CuaArtifactTray: FC<{ toolCalls: ToolCallInfo[] }> = ({ toolCalls }) => {
   );
 };
 
+const InterfaceArtifactTray: FC<{ toolCalls: ToolCallInfo[] }> = ({ toolCalls }) => {
+  const relevantToolCalls = useMemo(
+    () => toolCalls.filter(isInterfaceToolCall),
+    [toolCalls],
+  );
+  const hasInterfaceCall = relevantToolCalls.length > 0;
+  const resolvedToolCalls = useLiveToolCallsSnapshot(relevantToolCalls, hasInterfaceCall);
+
+  if (!hasInterfaceCall) {
+    return null;
+  }
+
+  const artifacts = buildInterfaceArtifactsForToolCalls(resolvedToolCalls);
+  if (artifacts.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="flex flex-wrap gap-2.5" data-testid="interface-artifact-tray">
+      {artifacts.map((artifact) => (
+        <InterfaceArtifactCard key={artifact.id} artifact={artifact} />
+      ))}
+    </div>
+  );
+};
+
 export const ToolCallGroup: FC<ToolCallGroupProps> = ({
   toolCalls,
   allowOrphanApprovals = false,
   threadId,
   agentId,
+  turnStreaming = false,
   knownToolCallIds,
   activeDetachedToolCallIds,
   hoveredDetachedToolCallId,
   onHoverDetachedToolCallId,
 }) => {
   const ref = useRef<HTMLDivElement>(null);
+  const hasUserToggledRef = useRef(false);
   const visible = useMemo(
     () => toolCalls.filter((tc) => !shouldHideToolCall(tc)),
     [toolCalls],
@@ -3255,10 +3294,15 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     () => summarizeToolCalls(visible, activeDetachedToolCallIds),
     [activeDetachedToolCallIds, visible],
   );
-  const tickNow = useTicker(summary.live);
+  const isGroupLive = Boolean(summary.live || turnStreaming);
+  const effectiveSummary = useMemo(
+    () => (isGroupLive && !summary.live ? { ...summary, live: true, shimmer: true } : summary),
+    [isGroupLive, summary],
+  );
+  const tickNow = useTicker(isGroupLive);
   const headerText = useMemo(
-    () => groupHeaderText(visible, summary, tickNow),
-    [summary, tickNow, visible],
+    () => groupHeaderText(visible, effectiveSummary, tickNow),
+    [effectiveSummary, tickNow, visible],
   );
   const groupToolCallIds = useMemo(
     () => new Set(toolCalls.map((tc) => tc.id).filter(Boolean)),
@@ -3272,15 +3316,15 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     hoveredDetachedToolCallId
     && detachedGroupToolCallIds.includes(hoveredDetachedToolCallId),
   );
-  const [open, setOpen] = useState(() => defaultOpenGroup(visible));
+  const [open, setOpen] = useState(() => isGroupLive || defaultOpenGroup(visible));
   const [collapseSignal, setCollapseSignal] = useState(0);
   const [groupPendingApproval, setGroupPendingApproval] = useState<QuestionRequest | null>(null);
 
   const groupAggregateState = useMemo<ToolCallInfo['state']>(() => {
     if (visible.some((tc) => tc.state === 'error')) return 'error';
-    if (summary.live) return 'loading';
+    if (isGroupLive) return 'loading';
     return 'complete';
-  }, [summary.live, visible]);
+  }, [isGroupLive, visible]);
 
   const { onUserToggle: markGroupUserToggled } = useAutoCollapseAfterSuccess({
     open,
@@ -3288,6 +3332,12 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     state: groupAggregateState,
     defaultOpen: false,
   });
+
+  useEffect(() => {
+    if (isGroupLive && !hasUserToggledRef.current) {
+      setOpen(true);
+    }
+  }, [isGroupLive]);
 
   useEffect(() => {
     if (groupAggregateState === 'error' && !open) {
@@ -3353,18 +3403,23 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     () => visible.some(isCuaToolCall),
     [visible],
   );
+  const hasInterface = useMemo(
+    () => visible.some(isInterfaceToolCall),
+    [visible],
+  );
 
   if (visible.length === 0) {
     return null;
   }
 
-  if (visible.length === 1) {
+  if (visible.length === 1 && !turnStreaming) {
     const first = visible[0];
     if (!first) return null;
-    if (hasCua) {
+    if (hasCua || hasInterface) {
       return (
         <div className="space-y-2">
-          <CuaArtifactTray toolCalls={visible} />
+          {hasCua ? <CuaArtifactTray toolCalls={visible} /> : null}
+          {hasInterface ? <InterfaceArtifactTray toolCalls={visible} /> : null}
           <ToolCallCard
             tc={first}
             activeDetachedToolCallIds={activeDetachedToolCallIds}
@@ -3389,7 +3444,7 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
       ref={ref}
       className="oa-activity-group"
       data-open={open}
-      data-state={summary.live ? 'loading' : 'complete'}
+      data-state={isGroupLive ? 'loading' : 'complete'}
       data-background-active={detachedGroupToolCallIds.length > 0 ? 'true' : undefined}
       data-background-hovered={detachedHovered ? 'true' : undefined}
     >
@@ -3398,6 +3453,7 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
           type="button"
           className="oa-activity-trigger"
           onClick={() => {
+            hasUserToggledRef.current = true;
             markGroupUserToggled();
             setOpen((value) => {
               const next = !value;
@@ -3409,14 +3465,14 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
           }}
         >
           <ToolHeaderLayout
-            mentions={summary.mentions}
+            mentions={effectiveSummary.mentions}
             maxVisible={3}
             title={(
               <div className="oa-inline-disclosure-row min-w-0 flex flex-1 items-center">
                 <div className="min-w-0">
                   <TextShimmer
                     text={headerText}
-                    active={summary.shimmer}
+                    active={effectiveSummary.shimmer}
                     className="oa-activity-title"
                   />
                 </div>
@@ -3471,14 +3527,15 @@ export const ToolCallGroup: FC<ToolCallGroupProps> = ({
     </div>
   );
 
-  if (!hasCua) {
+  if (!hasCua && !hasInterface) {
     return activityGroupNode;
   }
 
   return (
     <div className="space-y-2">
       {activityGroupNode}
-      <CuaArtifactTray toolCalls={visible} />
+      {hasCua ? <CuaArtifactTray toolCalls={visible} /> : null}
+      {hasInterface ? <InterfaceArtifactTray toolCalls={visible} /> : null}
     </div>
   );
 };

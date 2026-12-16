@@ -344,10 +344,10 @@ describe('ProfileManager', () => {
     // Custom endpoint preset (openinterpreter_add_compatible_provider).
     expect(screen.getByText('Custom API')).toBeVisible();
 
-    // Documented gap presets stay present (hosted + terminals via synthetic entries).
-    expect(screen.getByText('Interpreter Models')).toBeVisible();
-    expect(screen.getByText('Claude Code (Terminal)')).toBeVisible();
-    expect(screen.getByText('Codex (Terminal)')).toBeVisible();
+    // Temporarily disabled hosted & removed terminal presets stay hidden.
+    expect(screen.queryByText('Interpreter Models')).not.toBeInTheDocument();
+    expect(screen.queryByText('Claude Code (Terminal)')).not.toBeInTheDocument();
+    expect(screen.queryByText('Codex (Terminal)')).not.toBeInTheDocument();
 
     expect(providersMocks.listInterpreterProviders).toHaveBeenCalledWith(true);
   });

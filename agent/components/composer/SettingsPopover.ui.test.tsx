@@ -209,7 +209,7 @@ describe('SettingsPopover', () => {
     expect(updateTabCallback().agentTabId).toMatch(/^terminal-/);
   });
 
-  test('opening a different provider during an active conversation creates a fresh tab and marks it as New Chat', async () => {
+  test('switching to a different provider during an active conversation updates the current tab in place', async () => {
     const user = userEvent.setup();
     layoutMocks.openAgentTab.mockClear();
     layoutMocks.updateTabModelConfig.mockClear();
@@ -234,28 +234,18 @@ describe('SettingsPopover', () => {
     await user.click(screen.getByTestId('agent-settings-button'));
 
     await screen.findByTestId('settings-popover');
-    expect(screen.getByTestId('profile-action-profile-regular')).toHaveTextContent('New Chat');
+    expect(screen.getByTestId('profile-action-profile-regular')).toBeEmptyDOMElement();
 
     await user.click(screen.getByRole('button', { name: 'Pick regular profile' }));
 
     await waitFor(() => {
-      expect(layoutMocks.openAgentTab).toHaveBeenCalledTimes(1);
-      expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
-      expect(apiMocks.setDefaultProfile).toHaveBeenCalledWith(regularProfile.id);
-    });
-
-    const [nextAgentId, nextLabel, nextOptions, nextPaneId] =
-      layoutMocks.openAgentTab.mock.calls[0] ?? [];
-    expect(nextAgentId).toEqual(expect.any(String));
-    expect(nextLabel).toBe(regularProfile.name);
-    expect(nextOptions).toEqual({
-      modelConfig: {
+      expect(layoutMocks.updateTabModelConfig).toHaveBeenCalledWith('agent-1', {
         ...profileToModelConfig(regularProfile),
         reasoningEffort: 'medium',
-      },
-      workspacePath: '/workspace/current',
+      });
+      expect(layoutMocks.openAgentTab).not.toHaveBeenCalled();
+      expect(apiMocks.setDefaultProfile).toHaveBeenCalledWith(regularProfile.id);
     });
-    expect(nextPaneId).toBeUndefined();
   });
 
   test('same-provider changes stay in the current tab during an active conversation', async () => {

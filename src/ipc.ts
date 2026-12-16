@@ -780,33 +780,38 @@ interface RuntimeIpc {
   onRestarted(callback: (event: { restartedAt: number; stoppedAgentCount?: number }) => void): () => void;
 }
 
+export interface OverlayPermissionDiagnostics {
+  bundleId: string;
+  appPath: string;
+  isPackaged: boolean;
+  duplicateCopyCount?: number;
+}
+
+export interface OverlayPermissionStatusPayload {
+  accessibilityGranted: boolean;
+  screenRecordingGranted: boolean;
+  screenRecordingStatus: 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown';
+  diagnostics?: OverlayPermissionDiagnostics;
+}
+
 interface OverlaySettingsIpc {
   get(): Promise<{ settings: InterpreterOverlaySettings }>;
   set(settings: InterpreterOverlaySettings): Promise<{ success: boolean; settings: InterpreterOverlaySettings }>;
   getAccessState(options?: { forceRefresh?: boolean }): Promise<{ state: InterpreterOverlayAccessState }>;
-  getPermissionStatus(): Promise<{
-    status: {
-      accessibilityGranted: boolean;
-      screenRecordingGranted: boolean;
-      screenRecordingStatus: 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown';
-    };
-  }>;
+  getPermissionStatus(): Promise<{ status: OverlayPermissionStatusPayload }>;
   requestAccessibilityPermission(): Promise<{
     success: boolean;
-    status: {
-      accessibilityGranted: boolean;
-      screenRecordingGranted: boolean;
-      screenRecordingStatus: 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown';
-    };
+    status: OverlayPermissionStatusPayload;
+    error?: string;
+  }>;
+  resetAccessibilityPermission(): Promise<{
+    success: boolean;
+    status: OverlayPermissionStatusPayload;
     error?: string;
   }>;
   requestScreenRecordingPermission(): Promise<{
     success: boolean;
-    status: {
-      accessibilityGranted: boolean;
-      screenRecordingGranted: boolean;
-      screenRecordingStatus: 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown';
-    };
+    status: OverlayPermissionStatusPayload;
     error?: string;
   }>;
   openAccessibilitySettings(): Promise<{ success: boolean; error?: string }>;
@@ -1119,7 +1124,20 @@ export const programmaticTasks = isMarketingDemoMode()
   : client.programmaticTasks;
 export const simpleInterfaceAgents = client.simpleInterfaceAgents;
 export const userName = isMarketingDemoMode() ? marketingDemoUserNameIpc : client.userName;
-export const whatsNew = client.whatsNew;
+export const whatsNew: {
+  getDismissed(): Promise<{ dismissed: boolean }>;
+  setDismissed(dismissed: boolean): Promise<{ success: boolean }>;
+  getState?: () => Promise<{
+    currentVersion: string;
+    lastSeenVersion: string | null;
+    unseenReleases: import('../shared/changelog').ChangelogRelease[];
+    allReleases: import('../shared/changelog').ChangelogRelease[];
+  }>;
+  markSeen?: (version?: string) => Promise<{
+    success: boolean;
+    lastSeenAppVersion: string;
+  }>;
+} = client.whatsNew;
 export const topNotices = isMarketingDemoMode() ? marketingDemoTopNoticesIpc : client.topNotices;
 export const interviewInvite = isMarketingDemoMode() ? marketingDemoInterviewInviteIpc : client.interviewInvite;
 export const telemetry = isMarketingDemoMode() || isWorkstationReadOnly()

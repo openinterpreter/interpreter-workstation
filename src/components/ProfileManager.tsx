@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RotateCcw, Check, Key, Server } from 'lucide-react';
 import type { Profile } from '../../shared/types/profile';
+import { hasHostedInference } from '../../shared/productConfig';
 import type { v2 } from '../../server/handlers/codex-generated-types/index';
 import { OpenAIIcon, GroqIcon, OpenRouterIcon, ClaudeIcon, DeepSeekIcon } from './icons/BrandIcons';
 import { InterpreterLogoMark } from './InterpreterLogoMark';
@@ -167,7 +168,7 @@ function AgentHarnessEditor({
 // ============================================================================
 
 const MODEL_OVERRIDE_PROVIDERS: { value: ModelProvider; label: string }[] = [
-  { value: 'hosted', label: 'Hosted' },
+  ...(hasHostedInference() ? [{ value: 'hosted' as ModelProvider, label: 'Hosted' }] : []),
   { value: 'local', label: 'Local (Ollama)' },
   { value: 'api', label: 'API' },
   { value: 'openai-oauth', label: 'OpenAI' },
@@ -428,9 +429,8 @@ function buildVisibleProfilePresets(runtimeProviders: v2.InterpreterProvider[]):
       });
     }
     if (!key) continue;
-    // The single '__app:agent' fallback entry stands in for both CLI terminals;
-    // expand it so Claude Code and Codex terminal presets render together.
-    if (entry.appProviderType === 'agent') keys.add('codex-terminal');
+    if (key === 'hosted' && !hasHostedInference()) continue;
+    if (key === 'claude-code-terminal' || key === 'codex-terminal') continue;
   }
 
   /*
@@ -659,7 +659,11 @@ function ModelOverrideEditor({
           checked={enabled}
           onCheckedChange={(checked) => {
             if (checked) {
-              onChange({ provider: 'hosted', modelId: getDefaultHostedOverrideModelId(kind) });
+              const fallbackProvider: ModelProvider = hasHostedInference() ? 'hosted' : 'openai-oauth';
+              onChange({
+                provider: fallbackProvider,
+                modelId: fallbackProvider === 'hosted' ? getDefaultHostedOverrideModelId(kind) : '',
+              });
             } else {
               onChange(undefined);
             }

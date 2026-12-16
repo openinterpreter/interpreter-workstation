@@ -443,6 +443,7 @@ export type CodexClient = {
     additionalWritableRoots?: string[],
     coldDispatch?: { generation: number; beforeDispatch(): void },
   ): Promise<string>;
+  unsubscribeThread?(threadId: string): Promise<unknown>;
   forkThread(
     threadId: string,
     lastTurnId: string,
@@ -855,6 +856,11 @@ export class CodexService {
   /** Threads whose resume was skipped because the runtime reported them
    * loaded; their next turn/start must find them still loaded. */
   private readonly loadedWithoutResume = new Set<string>();
+  /** Tracks the last known modelProvider for each loaded thread so cross-provider
+   * switches mid-conversation cleanly unsubscribe and cold-resume. */
+  private readonly loadedThreadProvider = new Map<string, string>();
+  /** Threads whose last observed loaded status was 'idle' (so cross-provider switches can unsubscribe them). */
+  private readonly lastObservedIdleThreads = new Set<string>();
   private readonly provisionedProviders = new Set<string>();
   private reservedLocalOverridesCleared = false;
   private reservedLocalOverrideCleanup: Promise<void> | null = null;
@@ -1111,7 +1117,26 @@ export class CodexService {
       config = { ...config, shell_environment_policy:
         scopedShellPolicyFor(options.threadId, options.cwd ?? null) };
       scopedWithoutCarrier = true;
+      const priorProvider = this.loadedThreadProvider.get(options.threadId);
+      const wantsProviderSwitch = Boolean(
+        options.modelProvider
+        && priorProvider
+        && priorProvider !== options.modelProvider,
+      );
+      const isIdleForProviderSwitch = status === 'idle' || this.lastObservedIdleThreads.delete(options.threadId);
+      if (wantsProviderSwitch && isIdleForProviderSwitch) {
+        await this.client.unsubscribeThread?.(options.threadId).catch(() => {});
+        this.loadedThreadProvider.delete(options.threadId);
+        this.loadedWithoutResume.delete(options.threadId);
+        status = 'notLoaded';
+      }
       if (status !== 'notLoaded') {
+        if (this.loadedWithoutResume.has(options.threadId) && !wantsProviderSwitch) {
+          if (options.modelProvider && !priorProvider) {
+            this.loadedThreadProvider.set(options.threadId, options.modelProvider);
+          }
+          return options.threadId;
+        }
         let resumedId: string;
         try {
           resumedId = await this.client.resumeThread(
@@ -1131,10 +1156,16 @@ export class CodexService {
           console.info('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
             carrier: 'not_given', check: 'loaded', custodyStatus: status, next: 'live_environment_kept' }));
           this.loadedWithoutResume.add(options.threadId);
+          if (options.modelProvider && !this.loadedThreadProvider.has(options.threadId)) {
+            this.loadedThreadProvider.set(options.threadId, options.modelProvider);
+          }
           return options.threadId;
         }
         if (resumedId !== options.threadId) throw new Error('Existing thread identity changed');
         this.scopedWithoutCarrier.set(options.threadId, options.cwd ?? null);
+        if (options.modelProvider) {
+          this.loadedThreadProvider.set(resumedId, options.modelProvider);
+        }
         return resumedId;
       }
     }
@@ -1146,6 +1177,9 @@ export class CodexService {
     if (resumedId !== options.threadId) throw new Error('Existing thread identity changed');
     if (scopedWithoutCarrier) this.scopedWithoutCarrier.set(options.threadId, options.cwd ?? null);
     else if (options.coldShellPolicy || options.unloadedShellPolicy) this.scopedWithoutCarrier.delete(options.threadId);
+    if (options.modelProvider) {
+      this.loadedThreadProvider.set(resumedId, options.modelProvider);
+    }
     return resumedId;
   }
 
@@ -1327,7 +1361,16 @@ export class CodexService {
     try {
       const { thread } = await this.client.threadRead({ threadId, includeTurns: false }, generation);
       if (thread.id !== threadId) return null;
-      return thread.status.type === 'notLoaded' ? { cwd: thread.cwd } : 'loaded';
+      if (thread.status.type === 'notLoaded') {
+        this.lastObservedIdleThreads.delete(threadId);
+        return { cwd: thread.cwd };
+      }
+      if (thread.status.type === 'idle') {
+        this.lastObservedIdleThreads.add(threadId);
+      } else {
+        this.lastObservedIdleThreads.delete(threadId);
+      }
+      return 'loaded';
     } catch {
       return null;
     }
@@ -3194,11 +3237,15 @@ export class CodexService {
     dynamicTools?: v2.DynamicToolSpec[] | null,
     additionalWritableRoots?: string[],
   ) {
-    return this.client.startThreadWithConfig(
+    const threadId = await this.client.startThreadWithConfig(
       model, modelProvider, baseInstructions, cwd,
       withElectronRunAsNodeConfig(config), developerInstructions,
       dynamicTools, additionalWritableRoots,
     );
+    if (modelProvider) {
+      this.loadedThreadProvider.set(threadId, modelProvider);
+    }
+    return threadId;
   }
 }
 

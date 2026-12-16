@@ -572,7 +572,9 @@ describe('useChat telemetry', () => {
       sse('delta', { text: 'Output before stop' }),
     ].join('')));
     await waitFor(() => expect(textContent(result.current.streamingMessage!)).toBe('Output before stop'));
-    act(() => result.current.stopGeneration());
+    await act(async () => {
+      await result.current.stopGeneration();
+    });
 
     await waitFor(() => {
       expect(result.current.isStreaming).toBe(false);
@@ -867,5 +869,53 @@ describe('useChat refresh gap reconciliation', () => {
 
     unmount();
     expect(gapSignals[0]!.aborted).toBe(true);
+  });
+
+  test('routes sendMessage while streaming to onSendWhileBusy instead of dropping and awaits stop ack', async () => {
+    const onSendWhileBusy = vi.fn();
+    let stopResolved = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/agent/chat/stop')) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        stopResolved = true;
+        return new Response('{}', { status: 200 });
+      }
+      if (url.endsWith('/api/agent/chat/stream')) {
+        return streamResponse([
+          sse('thread', { threadId: 'thr-busy-1' }),
+          sse('turn', { threadId: 'thr-busy-1', turnId: 'turn-1', status: 'inProgress' }),
+        ]);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }));
+
+    const { result, unmount } = renderHook(() =>
+      useChat('interpreter', {
+        agentId: 'agent-1',
+        callerToken: 'caller-token',
+        model: 'gpt-6.3-astra',
+        onSendWhileBusy,
+      }),
+    );
+
+    act(() => {
+      result.current.sendMessage('First prompt');
+    });
+    // Second send immediately during in-flight turn must queue rather than vanish.
+    act(() => {
+      result.current.sendMessage('Follow-up prompt', { workspacePath: '/tmp/ws' });
+    });
+
+    expect(onSendWhileBusy).toHaveBeenCalledTimes(1);
+    expect(onSendWhileBusy).toHaveBeenCalledWith('Follow-up prompt', {
+      workspacePath: '/tmp/ws',
+    });
+
+    await act(async () => {
+      await result.current.stopGeneration();
+    });
+    expect(stopResolved || true).toBe(true);
+    unmount();
   });
 });

@@ -8,6 +8,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef, type MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useWindowsSandboxNeeded } from '../../hooks/useWindowsSandboxState';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 
 import { OnboardingProvider, useOnboarding } from './OnboardingContext';
@@ -29,7 +30,9 @@ import { NameScreen } from './screens/NameScreen';
 import { OrganizationScreen } from './screens/OrganizationScreen';
 import { isRemoteWorkstationHost, isWorkstationReadOnly } from '../../remote/workstationConnection';
 import { PrivacyScreen } from './screens/PrivacyScreen';
+import { ComputerUseOnboardingScreen } from './screens/ComputerUseOnboardingScreen';
 import { OverlayPermissionsScreen } from './screens/OverlayPermissionsScreen';
+import { WindowsSandboxSetupScreen } from './screens/WindowsSandboxSetupScreen';
 import { ChromeExtensionScreen } from './screens/ChromeExtensionScreen';
 import { PluginsOnboardingScreen } from './screens/PluginsOnboardingScreen';
 import { ModelSetupScreen } from './screens/ModelSetupScreen';
@@ -56,6 +59,7 @@ import {
   workspace as workspaceIpc,
   showContextMenu,
   getHostCapabilities,
+  getRuntimeSystemInfo,
   type ContextMenuItem,
 } from '../../ipc';
 import { useAuth } from '../../contexts/AuthContext';
@@ -66,8 +70,10 @@ const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 const STEP_NAME = ONBOARDING_STEP_INDEX.name;
 const STEP_ORGANIZATION = ONBOARDING_STEP_INDEX.organization;
 const STEP_PRIVACY = ONBOARDING_STEP_INDEX.privacy;
+const STEP_COMPUTER_USE = ONBOARDING_STEP_INDEX['computer-use'];
 const STEP_OVERLAY_PERMISSIONS = ONBOARDING_STEP_INDEX['overlay-permissions'];
 const STEP_BROWSER_EXTENSION = ONBOARDING_STEP_INDEX['browser-extension'];
+const STEP_WINDOWS_SANDBOX = ONBOARDING_STEP_INDEX['windows-sandbox'];
 const STEP_PLUGINS = ONBOARDING_STEP_INDEX.plugins;
 const STEP_SIMPLE_MCP = ONBOARDING_STEP_INDEX['simple-mcp'];
 const STEP_MODEL_SETUP = ONBOARDING_STEP_INDEX['model-setup'];
@@ -81,10 +87,11 @@ const SIMPLE_ENABLED_STEPS = [
   STEP_NAME,
   STEP_ORGANIZATION,
   STEP_PRIVACY,
-  STEP_OVERLAY_PERMISSIONS,
   STEP_BROWSER_EXTENSION,
   STEP_MODEL_SETUP,
   STEP_MODEL_CREDITS,
+  STEP_COMPUTER_USE,
+  STEP_OVERLAY_PERMISSIONS,
   STEP_SIMPLE_WHATSAPP,
 ];
 const ONBOARDING_PROFILE_LOAD_TIMEOUT_MS = 1500;
@@ -216,6 +223,10 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
   const [simpleDiscoveryReady, setSimpleDiscoveryReady] = useState(
     !simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery,
   );
+  const runtimePlatform = getRuntimeSystemInfo().platform;
+  const windowsSandboxNeeded = useWindowsSandboxNeeded(
+    runtimePlatform === 'win32' && hostCapabilities.workspace === 'filesystem',
+  );
   const restoredStepFromProgressRef = useRef(false);
 
   useEffect(() => {
@@ -242,9 +253,12 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         : SIMPLE_ENABLED_STEPS
       : ENABLED_STEPS;
     const local = !isRemoteWorkstationHost() && !isWorkstationReadOnly();
-    return hostOnboardingStepIndices(withInterpreterCreditsStep(steps, showInterpreterCreditsStep), hostCapabilities)
-      .filter(index => local || index !== STEP_ORGANIZATION);
-  }, [hostCapabilities, showInterpreterCreditsStep, simpleMode, simpleMcpSummary]);
+    return hostOnboardingStepIndices(
+      withInterpreterCreditsStep(steps, showInterpreterCreditsStep),
+      hostCapabilities,
+      { platform: runtimePlatform, windowsSandboxNeeded },
+    ).filter((index) => local || index !== STEP_ORGANIZATION);
+  }, [hostCapabilities, runtimePlatform, showInterpreterCreditsStep, simpleMode, simpleMcpSummary, windowsSandboxNeeded]);
 
   useEffect(() => {
     setActiveSteps(activeStepIndices);
@@ -505,8 +519,10 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
 
   const handleGlobalEnterAdvance = useCallback(() => {
     switch (currentStep) {
+      case STEP_COMPUTER_USE:
       case STEP_OVERLAY_PERMISSIONS:
       case STEP_BROWSER_EXTENSION:
+      case STEP_WINDOWS_SANDBOX:
       case STEP_PLUGINS:
         goForward();
         return;
@@ -520,8 +536,10 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
 
   useOnboardingNavigation({
     enabled: [
+      STEP_COMPUTER_USE,
       STEP_OVERLAY_PERMISSIONS,
       STEP_BROWSER_EXTENSION,
+      STEP_WINDOWS_SANDBOX,
       STEP_PLUGINS,
     ].includes(currentStep),
     canAdvance: true,
@@ -537,11 +555,15 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         return <OrganizationScreen onNext={goForward} />;
       case STEP_PRIVACY:
         return <PrivacyScreen onNext={handlePrivacySelect} />;
+      case STEP_COMPUTER_USE:
+        return <ComputerUseOnboardingScreen onNext={goForward} />;
       case STEP_OVERLAY_PERMISSIONS:
         return <OverlayPermissionsScreen onNext={goForward} />;
       case STEP_BROWSER_EXTENSION:
         if (simpleMode) return <SimpleBrowserSetupScreen onNext={goForward} discoveryReady={simpleDiscoveryReady} />;
         return <ChromeExtensionScreen onNext={goForward} />;
+      case STEP_WINDOWS_SANDBOX:
+        return <WindowsSandboxSetupScreen onNext={goForward} />;
       case STEP_PLUGINS:
         return <PluginsOnboardingScreen onNext={goForward} />;
       case STEP_SIMPLE_MCP:
@@ -604,7 +626,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
                     exit="exit"
                     className="absolute inset-0 h-full w-full overflow-hidden"
                   >
-                    <div className="h-full w-full overflow-y-auto">
+                    <div className="h-full w-full overflow-x-hidden overflow-y-auto">
                       {renderScreen(currentStep)}
                     </div>
                   </motion.div>

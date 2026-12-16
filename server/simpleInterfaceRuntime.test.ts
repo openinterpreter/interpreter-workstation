@@ -15,4 +15,16 @@ describe('simpleInterfaceRuntime WebClip SDK', () => {
     expect(SIMPLE_INTERFACE_DESIGN_SKILL).toContain('<WebClip');
     expect(SIMPLE_INTERFACE_DESIGN_SKILL).toContain('src/App.jsx');
   });
+
+  test('syncs light and dark themes cleanly with neutral backgrounds and clears top controls', () => {
+    expect(SIMPLE_INTERFACE_COMPONENT_CSS).toContain('html[data-io-theme="light"]');
+    expect(SIMPLE_INTERFACE_COMPONENT_CSS).toContain('html[data-io-theme="dark"]');
+    expect(SIMPLE_INTERFACE_COMPONENT_CSS).toContain('--io-canvas: #141414');
+    expect(SIMPLE_INTERFACE_COMPONENT_CSS).toContain('--io-canvas: #f7f7f6');
+    expect(SIMPLE_INTERFACE_COMPONENT_CSS).toContain('html:not([data-io-theme="light"])');
+    expect(SIMPLE_INTERFACE_COMPONENT_CSS).toContain('clamp(48px, 5vw, 76px)');
+    expect(SIMPLE_INTERFACE_DESIGN_SKILL).toContain('public/images/');
+    expect(SIMPLE_INTERFACE_DESIGN_SKILL).toContain('<ImageGrid');
+    expect(SIMPLE_INTERFACE_DESIGN_SKILL).toContain('<WebClip');
+  });
 });

@@ -387,16 +387,18 @@ export function applyChatEvent(
 
     .with({ event: "delta" }, (c) => {
       let s: ChatState = { ...state, retrying: null };
+      const hasTrimmedText = c.payload.text.trim().length > 0;
+      const draftHasToolCalls = hasToolCalls(s.draft ?? { parts: [] });
 
-      if (c.payload.text && hasToolCalls(s.draft ?? { parts: [] })) {
+      if (hasTrimmedText && draftHasToolCalls) {
         s = commitDraft(s, generateId);
       }
 
-      if (c.payload.itemId) {
+      if (c.payload.itemId && (hasTrimmedText || !draftHasToolCalls)) {
         s = { ...s, draftAgentMessageId: c.payload.itemId };
       }
 
-      if (c.payload.text) {
+      if (c.payload.text && (hasTrimmedText || !draftHasToolCalls)) {
         s = ensureDraft(
           s,
           (d) => {
@@ -436,9 +438,10 @@ export function applyChatEvent(
         && state.draftAgentMessageId === c.payload.itemId
         && textContent(state.draft).trim().length > 0;
 
-      const next = hasToolCalls(state.draft ?? { parts: [] })
-        ? commitDraft(state, generateId)
-        : state;
+      const next =
+        hasToolCalls(state.draft ?? { parts: [] }) && c.payload.text.trim().length > 0
+          ? commitDraft(state, generateId)
+          : state;
 
       if (deltasAlreadyDeliveredFinal) {
         return next;

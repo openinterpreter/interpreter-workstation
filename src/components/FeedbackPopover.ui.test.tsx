@@ -3,7 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { LowerLeftNoticeProvider, useLowerLeftNotices } from '../contexts/LowerLeftNoticesContext';
-import { ToastProvider } from '../contexts/ToastContext';
+import { ToastProvider, useToast } from '../contexts/ToastContext';
+import { LowerLeftNoticeViewport } from './LowerLeftNoticeViewport';
 import { FeedbackPopover } from './FeedbackPopover';
 import { useState } from 'react';
 import { openFeedbackPopover } from '../utils/feedback';
@@ -254,5 +255,36 @@ describe('FeedbackPopover', () => {
     } finally {
       errorLog.mockRestore();
     }
+  });
+
+  test('clicking Report bug on an error toast opens triggerless FeedbackPopover above toasts in document.body', async () => {
+    const user = userEvent.setup();
+    function ErrorToastTrigger() {
+      const { showToast } = useToast();
+      return (
+        <button type="button" onClick={() => showToast('Something failed', 'error')}>
+          Trigger error toast
+        </button>
+      );
+    }
+
+    render(
+      <LowerLeftNoticeProvider>
+        <ToastProvider>
+          <ErrorToastTrigger />
+          <LowerLeftNoticeViewport leftSidebarOpen={true} leftSidebarWidth={260} />
+          <FeedbackPopover triggerless />
+        </ToastProvider>
+      </LowerLeftNoticeProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Trigger error toast' }));
+    const reportBugButton = await screen.findByRole('button', { name: 'Report bug' });
+    await user.click(reportBugButton);
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.parentElement).toBe(document.body);
+    expect(dialog.className).toContain('z-[2147483100]');
+    expect(await screen.findByLabelText('Message')).toBeVisible();
   });
 });

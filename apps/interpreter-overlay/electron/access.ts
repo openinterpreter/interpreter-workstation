@@ -18,23 +18,8 @@ export function resolveEffectiveOverlaySettings(
 
 export function resolveOverlaySettingsForCurrentAccount(
   settings: InterpreterOverlaySettings,
-  currentUserId: string | null,
+  _currentUserId: string | null,
 ): InterpreterOverlaySettings {
-  if (process.env.FORM_TESTS_MODE === 'true') {
-    return settings;
-  }
-
-  if (!settings.enabled) {
-    return settings;
-  }
-
-  if (settings.accountUserId !== currentUserId) {
-    return {
-      ...settings,
-      enabled: false,
-    };
-  }
-
   return settings;
 }
 
@@ -47,22 +32,14 @@ export function getOverlayUnavailableDialog(
         message: 'Interpreter Overlay is unavailable on this platform.',
         detail: accessState.detail ?? 'This feature is currently unavailable on this platform.',
       };
-    case 'signed-out':
-      return {
-        message: 'Please sign in to use Interpreter Overlay.',
-        detail: 'Sign in to a paid account to access the overlay.',
-      };
-    case 'unpaid':
-      return {
-        message: 'Interpreter Overlay is available on paid plans.',
-        detail: 'Upgrade your plan to use the overlay.',
-      };
     case 'error':
       return {
         message: 'Interpreter Overlay is unavailable right now.',
-        detail: accessState.detail ?? 'Unable to verify your subscription status.',
+        detail: accessState.detail ?? 'Please try again.',
       };
     case 'allowed':
+    case 'signed-out':
+    case 'unpaid':
       return {
         message: 'Interpreter Overlay is available.',
         detail: '',

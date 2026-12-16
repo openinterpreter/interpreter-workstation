@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 
-import { isInterpreterOverlayAllowedProductId } from '../../shared/constants/interpreter-overlay-entitlement';
 import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../utils/supabase/client';
 import { isMarketingDemoMode } from '../demo/marketingDemo';
@@ -22,25 +21,12 @@ export interface ActiveSubscription {
     | null;
 }
 
-function getSubscriptionProductId(
-  subscription: ActiveSubscription | null | undefined,
-): string | null | undefined {
-  const prices = subscription?.prices;
-  if (Array.isArray(prices)) {
-    return prices[0]?.product_id;
-  }
-
-  return prices?.product_id;
-}
-
 const paidPlanCache: {
   loaded: boolean;
-  overlayEligible: boolean;
   subscription: ActiveSubscription | null;
   userId: string | null;
 } = {
   loaded: false,
-  overlayEligible: false,
   subscription: null,
   userId: null,
 };
@@ -53,16 +39,14 @@ export function isActivePaidSubscription(
 
 export function clearPaidPlanCache(): void {
   paidPlanCache.loaded = false;
-  paidPlanCache.overlayEligible = false;
   paidPlanCache.subscription = null;
   paidPlanCache.userId = null;
 }
 
 export function hasInterpreterOverlayEntitlement(
-  subscription: ActiveSubscription | null | undefined,
+  _subscription?: ActiveSubscription | null | undefined,
 ): boolean {
-  return isActivePaidSubscription(subscription)
-    && isInterpreterOverlayAllowedProductId(getSubscriptionProductId(subscription));
+  return true;
 }
 
 export function usePaidPlanStatus(): {
@@ -121,15 +105,11 @@ export function usePaidPlanStatus(): {
         if (error) {
           console.error('[usePaidPlanStatus] Failed to load subscription', error);
           paidPlanCache.subscription = null;
-          paidPlanCache.overlayEligible = false;
         } else {
           const subscriptions = Array.isArray(data)
             ? (data as unknown as ActiveSubscription[])
             : [];
           paidPlanCache.subscription = subscriptions[0] ?? null;
-          paidPlanCache.overlayEligible = subscriptions.some((subscription) =>
-            hasInterpreterOverlayEntitlement(subscription),
-          );
         }
 
         paidPlanCache.loaded = true;
@@ -139,7 +119,6 @@ export function usePaidPlanStatus(): {
         if (cancelled) return;
         console.error('[usePaidPlanStatus] Failed to load subscription', error);
         paidPlanCache.loaded = true;
-        paidPlanCache.overlayEligible = false;
         paidPlanCache.subscription = null;
         paidPlanCache.userId = user.id;
         setSubscription(null);
@@ -190,7 +169,7 @@ export function usePaidPlanStatus(): {
 
   return {
     isPaid: isActivePaidSubscription(subscription),
-    isOverlayEligible: paidPlanCache.overlayEligible,
+    isOverlayEligible: true,
     loading,
     subscription,
   };

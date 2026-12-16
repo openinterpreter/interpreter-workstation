@@ -81,7 +81,7 @@ export function OnboardingScreenShell({
         className,
       )}
     >
-      <div className={cn('w-full', SHELL_WIDTHS[size], contentClassName)}>
+      <div className={cn('w-full min-w-0', SHELL_WIDTHS[size], contentClassName)}>
         {children}
       </div>
     </div>

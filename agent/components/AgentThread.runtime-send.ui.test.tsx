@@ -8,6 +8,7 @@ import {
   INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
 } from '../../src/lib/codex/errors';
 import {
+  addAgentPendingInput,
   clearAgentPendingInputs,
   findAgentPendingInputBySubmittedText,
   getAgentPendingInputs,
@@ -469,4 +470,43 @@ describe('AgentThread runtime sends', () => {
     }
   });
 
+  test('unlocks a stale submitted steer input when streaming stops without committing it and drains it as a follow-up', async () => {
+    clearAgentPendingInputs('agent-1');
+    addAgentPendingInput({
+      id: 'pending-stale-steer',
+      agentId: 'agent-1',
+      draftText: 'Queued follow-up after steer',
+      previewText: 'Queued follow-up after steer',
+      messageText: 'Queued follow-up after steer',
+      stage: 'afterNextTool',
+      afterNextToolState: 'submitted',
+      submittedText: 'queued follow-up after steer',
+      contextSnapshot: null,
+      createdAt: Date.now(),
+    });
+    useChatState.current = {
+      ...useChatState.current,
+      isStreaming: false,
+      streamingMessage: null,
+      messages: [],
+    };
+
+    render(
+      <AgentThread
+        agentId="agent-1"
+        callerToken="caller-token"
+        workspacePath="/workspace"
+        isVisible={true}
+        modelConfig={modelConfig}
+        onModelConfigUpdate={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(rawSendMessage).toHaveBeenCalledWith(
+        expect.stringContaining('Queued follow-up after steer'),
+        expect.any(Object),
+      );
+    });
+  });
 });

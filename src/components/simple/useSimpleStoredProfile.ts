@@ -1,8 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentModelConfig } from '../../../shared/types/model';
 import { profileToModelConfig, type Profile } from '../../../shared/types/profile';
+import { hasHostedInference } from '../../../shared/productConfig';
 import { getProfiles, setDefaultProfile } from '../../api';
-import { profiles as profilesIpc } from '@/ipc';
+import * as ipc from '@/ipc';
+
+function loadProfileStatusesSafe(): Promise<Record<string, { ready?: boolean }>> {
+  try {
+    const fn = ipc.providers?.getAllProfileStatuses;
+    if (typeof fn === 'function') {
+      return fn().catch(() => ({}));
+    }
+  } catch {
+    // Partial test mocks may omit the providers namespace export.
+  }
+  return Promise.resolve({});
+}
 
 export interface SimpleStoredProfileOption {
   id: string;
@@ -48,12 +61,24 @@ export function useSimpleStoredProfile(): SimpleStoredProfile {
       setSelectionError(null);
       setState(INITIAL_STATE);
 
-      void getProfiles().then(({ profiles, defaultProfileId }) => {
+      void Promise.all([
+        getProfiles(),
+        loadProfileStatusesSafe(),
+      ]).then(([{ profiles, defaultProfileId }, statuses]) => {
         if (!live.current || generation.current !== request) return;
-        const eligible = profiles.filter((profile) => profile.provider !== 'terminal');
-        storedProfiles.current = eligible;
-        const availableProfiles = eligible.map(({ id, name, modelId }) => ({ id, name, modelId }));
-        const selected = eligible.find((profile) => profile.id === defaultProfileId) ?? eligible[0];
+        const eligible = profiles.filter((profile) => {
+          if (profile.provider === 'terminal') return false;
+          if (!hasHostedInference() && profile.provider === 'hosted') return false;
+          return true;
+        });
+        const readyProfiles = eligible.filter((profile) => {
+          const status = statuses[profile.id];
+          return !status || status.ready !== false;
+        });
+        const selectable = readyProfiles.length > 0 ? readyProfiles : eligible;
+        storedProfiles.current = selectable;
+        const availableProfiles = selectable.map(({ id, name, modelId }) => ({ id, name, modelId }));
+        const selected = selectable.find((profile) => profile.id === defaultProfileId) ?? selectable[0];
         setState(selected
           ? { status: 'ready', profileId: selected.id, modelConfig: profileToModelConfig(selected, { reasoningEffort: selected.reasoningEffort }), availableProfiles }
           : { status: 'missing', profileId: null, modelConfig: null, availableProfiles });
@@ -65,10 +90,10 @@ export function useSimpleStoredProfile(): SimpleStoredProfile {
     };
 
     refreshRef.current = refresh;
-    const unsubscribe = typeof profilesIpc.onChanged === 'function'
-      ? profilesIpc.onChanged(refresh)
+    const unsubscribe = typeof ipc.profiles?.onChanged === 'function'
+      ? ipc.profiles.onChanged(refresh)
       : undefined;
-    const unsubscribeDefault = profilesIpc.onDefaultChanged?.(refresh);
+    const unsubscribeDefault = ipc.profiles?.onDefaultChanged?.(refresh);
     refresh();
     return () => {
       live.current = false;

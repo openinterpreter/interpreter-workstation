@@ -1033,4 +1033,21 @@ describe('detached tool call uniqueness', () => {
 
     assert.equal(toolCalls.length, 0);
   });
+
+  test('groupMessageParts keeps consecutive tool calls in one group across whitespace-only text parts', () => {
+    const groups = groupMessageParts([
+      { kind: 'tool-call', toolCall: { id: 'cmd-1', type: 'commandExecution', label: 'ls', state: 'complete' } },
+      { kind: 'text', content: ' \n\t ' },
+      { kind: 'tool-call', toolCall: { id: 'cmd-2', type: 'commandExecution', label: 'pwd', state: 'complete' } },
+      { kind: 'text', content: 'Done.' },
+    ]);
+
+    assert.equal(groups.length, 2);
+    assert.equal(groups[0]?.type, 'activity-group');
+    assert.deepEqual(
+      groups[0]?.type === 'activity-group' ? groups[0].toolCalls.map((t) => t.id) : [],
+      ['cmd-1', 'cmd-2'],
+    );
+    assert.deepEqual(groups[1], { type: 'text', content: 'Done.' });
+  });
 });

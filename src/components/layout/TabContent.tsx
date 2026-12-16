@@ -18,7 +18,8 @@ import { ChatView } from '../ChatView';
 import { FolderTabView } from '../FolderTabView';
 import { ComputerUseViewer } from '../ComputerUseViewer';
 import { SimpleInterface } from '../simple/SimpleInterface';
-import { useLayoutActions } from '../../hooks/useLayout';
+import { useLayout, useLayoutActions } from '../../hooks/useLayout';
+import type { SettingsTabId } from '../../../shared/settingsCatalog';
 import { findPaneById } from '../../utils/treeOperations';
 import { GlobalSettings } from '../GlobalSettings';
 import { ScheduledTasksView } from '../ScheduledTasksView';
@@ -313,7 +314,8 @@ function CenterUtilityTabSurface({
   testId: string;
   children: React.ReactNode;
 }) {
-  const { closeTab } = useLayoutActions();
+  const { state, closeTab } = useLayout();
+  const isSinglePane = 'tabIds' in state.tree && state.tree.tabIds.length <= 1;
 
   const handleClose = useCallback(() => {
     closeTab(tabId);
@@ -322,12 +324,15 @@ function CenterUtilityTabSurface({
   useEscapeCloseTab(handleClose);
 
   return (
-    <div className="flex h-full flex-col bg-[var(--oa-surface-center)]">
+    <div
+      className="flex h-full flex-col bg-[var(--oa-surface-center)]"
+      style={isSinglePane ? { paddingTop: 'var(--unit-height)' } : undefined}
+    >
       <div
         className="flex shrink-0 items-center justify-between px-4"
         style={{
           height: 'var(--unit-height)',
-          paddingLeft: 'calc(var(--tab-bar-left-spacer, 0px) + 12px)',
+          paddingLeft: isSinglePane ? '12px' : 'calc(var(--tab-bar-left-spacer, 0px) + 12px)',
           borderBottom: 'var(--border-width) solid color-mix(in srgb, var(--border) 65%, transparent)',
         }}
       >
@@ -355,9 +360,28 @@ function SettingsTabSurface({
   tabId: string;
   settingsSection?: string;
 }) {
+  const { closeTab, updateTab } = useLayoutActions();
+
+  const handleClose = useCallback(() => {
+    closeTab(tabId);
+  }, [closeTab, tabId]);
+
+  const handleTabChange = useCallback(
+    (nextTab: SettingsTabId) => {
+      updateTab(tabId, { settingsSection: nextTab });
+    },
+    [tabId, updateTab],
+  );
+
+  useEscapeCloseTab(handleClose);
+
   return (
-    <CenterUtilityTabSurface tabId={tabId} testId="settings-back-to-chat">
-      <GlobalSettings initialSection={settingsSection} />
-    </CenterUtilityTabSurface>
+    <div className="h-full bg-[var(--oa-surface-center)]">
+      <GlobalSettings
+        initialSection={settingsSection}
+        hideSidebarNav
+        onTabChange={handleTabChange}
+      />
+    </div>
   );
 }

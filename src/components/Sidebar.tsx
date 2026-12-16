@@ -22,6 +22,7 @@ import { ACTIVE_APP_BRAND } from '../branding';
 import { useLanternNewSession } from '../hooks/useLanternWorkspace';
 import { isLanternWorkspace, isMarketingDemoMode } from '../demo/marketingDemo';
 import { useLayout } from '../hooks/useLayout';
+import { useLeftSidebarFooterHeight } from '../hooks/useLeftSidebarFooterHeight';
 import {
   canUseHostNativeFileManager,
   isWorkstationReadOnly,
@@ -30,6 +31,9 @@ import { ConversationHistoryPanel, type ConversationPreview } from './Conversati
 import { ContextMenu } from './ContextMenu';
 import { InboxSidebar } from './InboxSidebar';
 import { dispatchRightPanelTab } from './RightPanel';
+import { SettingsNavList } from './settings/SettingsNavList';
+import { isInterpreterOverlaySupportedPlatform } from '../../shared/constants/interpreter-overlay-platform';
+import { resolveSettingsTabId } from '../../shared/settingsCatalog';
 import { KeyboardShortcutHint } from './ui/keyboard-shortcut-hint';
 import { TooltipButton } from './ui/tooltip-button';
 import { TooltipWrapper } from './ui/tooltip-wrapper';
@@ -90,6 +94,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
   const [workspaceMenuPos, setWorkspaceMenuPos] = useState<{ x: number; y: number } | null>(null);
 
   const searchButtonRef = useRef<HTMLButtonElement>(null);
+  const settingsFooterRef = useRef<HTMLDivElement | null>(null);
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const { isCommandHeld, activatedKey } = useCommandOverlay();
 
@@ -123,6 +128,14 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
 
   const activePane = state.activePaneId ? findPaneById(state.tree, state.activePaneId) : null;
   const activeCenterTab = activePane?.activeTabId ? state.tabs[activePane.activeTabId] : null;
+  const isSettingsActive = activeCenterTab?.type === 'settings';
+  const showSettingsFooter = !singleWorkspace && !readOnlyWorkstation && !isSettingsActive;
+  useLeftSidebarFooterHeight(settingsFooterRef, showSettingsFooter);
+  const overlaySupported = isInterpreterOverlaySupportedPlatform(runtimePlatform);
+  const activeSettingsTab = resolveSettingsTabId(
+    activeCenterTab?.type === 'settings' ? activeCenterTab.settingsSection : undefined,
+    overlaySupported,
+  );
   const activeThreadId = activeCenterTab && isAgentTab(activeCenterTab)
     ? (activeCenterTab.agent.session.codexThreadId ?? null)
     : null;
@@ -312,64 +325,82 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
         style={{
           height: 'var(--unit-height)',
           paddingLeft: isMac
-            ? 'max(14px, calc(var(--traffic-lights-width, 80px) + 2px))'
+            ? 'max(14px, calc(var(--traffic-lights-width, 80px) + 14px))'
             : '14px',
-          paddingBottom: isMac ? '4px' : undefined,
           WebkitAppRegion: 'drag',
         } as CSSProperties}
       >
         {shouldShowSidebarBrandLabel(runtimePlatform) ? (
-          <span className="min-w-0 truncate select-none text-[12px] font-medium leading-none tracking-[-0.01em] text-foreground/80">
+          <span className="min-w-0 truncate select-none text-[13px] font-medium leading-none tracking-[-0.015em] text-foreground/85">
             {ACTIVE_APP_BRAND.appName}
           </span>
         ) : (
           <span className="min-w-0 flex-1" aria-hidden="true" />
         )}
 
-        <div className="flex shrink-0 items-center gap-0.5" style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}>
-          <TooltipWrapper tooltip={t('help.history.search.title')} tooltipSide="bottom">
-            <button
-              type="button"
-              ref={searchButtonRef}
-              aria-label={t('help.history.search.title')}
-              aria-expanded={sessionSearchOpen && activeTab !== 'inbox'}
-              onClick={() => {
-                if (activeTab === 'inbox') setLeftSidebarTab('explorer');
-                setSessionSearchOpen(activeTab === 'inbox' || !sessionSearchOpen);
-              }}
-              className="oa-hover-chip titlebar-button flex size-7 items-center justify-center rounded-md text-muted-foreground/80 hover:text-foreground aria-expanded:bg-foreground/[0.08]"
+        {!isSettingsActive ? (
+          <div className="flex shrink-0 items-center gap-0.5" style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}>
+            <TooltipWrapper tooltip={t('help.history.search.title')} tooltipSide="bottom">
+              <button
+                type="button"
+                ref={searchButtonRef}
+                aria-label={t('help.history.search.title')}
+                aria-expanded={sessionSearchOpen && activeTab !== 'inbox'}
+                onClick={() => {
+                  if (activeTab === 'inbox') setLeftSidebarTab('explorer');
+                  setSessionSearchOpen(activeTab === 'inbox' || !sessionSearchOpen);
+                }}
+                className="oa-hover-chip titlebar-button flex size-7 items-center justify-center rounded-md text-muted-foreground/80 hover:text-foreground aria-expanded:bg-foreground/[0.08]"
+              >
+                <Search className="size-[15px]" />
+              </button>
+            </TooltipWrapper>
+            <TooltipButton
+              variant="ghost"
+              size="icon-element"
+              onClick={toggleLeftSidebar}
+              data-testid={EXPLORER_BUTTON_ID}
+              tooltip={t('help.sidebar.explorer.closeTitle')}
+              helpDescription={t('help.sidebar.explorer.description')}
+              shortcut={sidebarShortcutLabel}
+              tooltipSide="bottom"
+              className="oa-hover-chip titlebar-button relative size-7 min-w-0 border border-transparent bg-transparent text-muted-foreground/80 shadow-none hover:text-foreground"
             >
-              <Search className="size-[15px]" />
-            </button>
-          </TooltipWrapper>
-          <TooltipButton
-            variant="ghost"
-            size="icon-element"
-            onClick={toggleLeftSidebar}
-            data-testid={EXPLORER_BUTTON_ID}
-            tooltip={t('help.sidebar.explorer.closeTitle')}
-            helpDescription={t('help.sidebar.explorer.description')}
-            shortcut={sidebarShortcutLabel}
-            tooltipSide="bottom"
-            className="oa-hover-chip titlebar-button relative size-7 min-w-0 border border-transparent bg-transparent text-muted-foreground/80 shadow-none hover:text-foreground"
-          >
-            <span className="transition-opacity duration-150 ease-out" style={{ opacity: isCommandHeld ? 0 : 1 }}>
-              <PanelLeft className="size-[15px]" />
-            </span>
-            <KeyboardShortcutHint
-              shortcut={WORKSTATION_SHORTCUTS.toggleSidebar.hintKey ?? '\\'}
-              isCommandHeld={isCommandHeld}
-              activatedKey={activatedKey}
-              className="absolute inset-0 justify-center text-[10px]"
-              activeClassName="text-foreground/60"
-              inactiveClassName="text-muted-foreground/50"
-              heldClassName="text-muted-foreground/50"
-            />
-          </TooltipButton>
-        </div>
+              <span className="transition-opacity duration-150 ease-out" style={{ opacity: isCommandHeld ? 0 : 1 }}>
+                <PanelLeft className="size-[15px]" />
+              </span>
+              <KeyboardShortcutHint
+                shortcut={WORKSTATION_SHORTCUTS.toggleSidebar.hintKey ?? '\\'}
+                isCommandHeld={isCommandHeld}
+                activatedKey={activatedKey}
+                className="absolute inset-0 justify-center text-[10px]"
+                activeClassName="text-foreground/60"
+                inactiveClassName="text-muted-foreground/50"
+                heldClassName="text-muted-foreground/50"
+              />
+            </TooltipButton>
+          </div>
+        ) : null}
       </div>
 
-      {activeTab === 'inbox' && !marketingDemoMode ? (
+      {isSettingsActive && activeCenterTab ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2.5 pt-1 pb-3">
+          <button
+            type="button"
+            onClick={() => closeTab(activeCenterTab.id)}
+            data-testid="settings-back-to-chat"
+            className="mb-3 flex h-8 shrink-0 items-center gap-2 rounded-[8px] px-2.5 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground"
+          >
+            <ArrowLeft className="size-3.5" />
+            <span>Back to chat</span>
+          </button>
+          <SettingsNavList
+            activeTab={activeSettingsTab}
+            onSelectTab={(tabId) => updateTab(activeCenterTab.id, { settingsSection: tabId })}
+            overlayVisible={overlaySupported}
+          />
+        </div>
+      ) : activeTab === 'inbox' && !marketingDemoMode ? (
         <div className="flex min-h-0 flex-1 flex-col px-2.5 pb-2">
           <button
             type="button"
@@ -546,8 +577,9 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
       )}
 
       {/* Minimal Settings footer */}
-      {!singleWorkspace && !readOnlyWorkstation ? (
+      {showSettingsFooter ? (
         <div
+          ref={settingsFooterRef}
           className="shrink-0 px-2.5 py-2"
           style={{
             borderTop: 'var(--border-width) solid color-mix(in srgb, var(--border) 60%, transparent)',

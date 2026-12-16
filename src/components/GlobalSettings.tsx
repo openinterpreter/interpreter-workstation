@@ -1,16 +1,11 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Footprints, MessageSquare, Settings, Palette, AudioLines, Volume2, Monitor, Globe, Shield } from 'lucide-react';
 import { getRuntimeSystemInfo } from '@/ipc';
 import { resetOnboardingState } from '../api';
 import { isInterpreterOverlaySupportedPlatform } from '../../shared/constants/interpreter-overlay-platform';
 import type { Profile } from '../../shared/types/profile';
 import { APP_VERSION } from '../../shared/version';
-import {
-  GLOBAL_SETTINGS_VIEW_ID,
-  SETTINGS_ERROR_CONTAINER_ID,
-  SETTINGS_TAB_ID,
-} from '../../shared/element-ids';
+import { GLOBAL_SETTINGS_VIEW_ID, SETTINGS_ERROR_CONTAINER_ID } from '../../shared/element-ids';
 import { useSpatialNavigation } from '../hooks/useSpatialNavigation';
 
 // Section content components
@@ -38,7 +33,9 @@ import { CustomInstructionsSectionContent } from './settings/CustomInstructionsS
 import { ShortcutsSectionContent } from './settings/ShortcutsSection';
 import { OverlaySectionContent, OverlaySectionIntroContent } from './settings/OverlaySection';
 import { BrowserSectionContent } from './settings/BrowserSection';
+import { SettingsNavList } from './settings/SettingsNavList';
 import {
+  resolveSettingsTabId,
   SETTINGS_SECTION_TO_TAB,
   SETTINGS_TABS,
   type SettingsTabId,
@@ -51,6 +48,8 @@ import {
 interface GlobalSettingsProps {
   onProfileUpdate?: (profile: Profile) => void;
   initialSection?: string;
+  hideSidebarNav?: boolean;
+  onTabChange?: (tabId: SettingsTabId) => void;
 }
 
 interface SettingsFocusSectionDetail {
@@ -58,20 +57,6 @@ interface SettingsFocusSectionDetail {
   blink?: boolean;
 }
 
-const TAB_INFO: Record<SettingsTabId, { icon: any }> = {
-  general: { icon: Settings },
-  models: { icon: MessageSquare },
-  permissions: { icon: Shield },
-  browser: { icon: Globe },
-  textToSpeech: { icon: AudioLines },
-  sounds: { icon: Volume2 },
-  overlay: { icon: Monitor },
-  inbox: { icon: Footprints },
-  style: { icon: Palette },
-};
-
-const TAB_KEYS = SETTINGS_TABS.map((tab) => tab.id);
-const WORKSPACE_TAB_IDS = new Set<SettingsTabId>(['general', 'models', 'permissions', 'style']);
 const SETTINGS_CONTENT_WIDTH = "720px";
 const SETTINGS_HEADER_INSET = "3.75rem";
 const SETTINGS_HEADER_FADE_TAIL = "32px";
@@ -81,24 +66,25 @@ const SETTINGS_SECTION_BLINK_MS = 1500;
 export function GlobalSettings({
   onProfileUpdate,
   initialSection,
+  hideSidebarNav = false,
+  onTabChange,
 }: GlobalSettingsProps) {
   "use no memo";
 
   const { t } = useTranslation();
   const overlaySupported = isInterpreterOverlaySupportedPlatform(getRuntimeSystemInfo().platform);
   const overlayVisible = overlaySupported;
-  const getInitialTab = (): SettingsTabId => {
-    if (initialSection && SETTINGS_SECTION_TO_TAB[initialSection]) {
-      if (SETTINGS_SECTION_TO_TAB[initialSection] === 'overlay' && !overlayVisible) {
-        return 'general';
-      }
-      return SETTINGS_SECTION_TO_TAB[initialSection];
-    }
-    return "general";
-  };
+  const getInitialTab = (): SettingsTabId => resolveSettingsTabId(initialSection, overlayVisible);
 
-  const [activeTab, setActiveTab] =
+  const [activeTab, setActiveTabState] =
     useState<SettingsTabId>(getInitialTab);
+  const setActiveTab = useCallback(
+    (nextTab: SettingsTabId) => {
+      setActiveTabState(nextTab);
+      onTabChange?.(nextTab);
+    },
+    [onTabChange],
+  );
 
   // Track time-spent per settings tab: emit opened on enter, closed with
   // duration on tab switch or unmount.
@@ -130,9 +116,8 @@ export function GlobalSettings({
   const [openProfileId, setOpenProfileId] = useState<string | null>(null);
   const { containerRef } = useSpatialNavigation();
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
-  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const tabRefs = useRef<Partial<Record<SettingsTabId, HTMLButtonElement | null>>>({});
   const blinkSectionTimeoutRef = useRef<number | null>(null);
-  const visibleTabKeys = TAB_KEYS.filter((key) => overlayVisible || key !== 'overlay');
 
   const scrollToSection = useCallback((sectionId: string) => {
     const container = contentScrollRef.current;
@@ -276,41 +261,6 @@ export function GlobalSettings({
     topFade: SETTINGS_HEADER_FADE_TAIL,
     bottomFade: "0px",
   });
-  const navButtonBaseClassName =
-    "relative flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-ui-sm leading-5 transition-[background-color,color,opacity] duration-150";
-  const workspaceTabKeys = visibleTabKeys.filter((key) => WORKSPACE_TAB_IDS.has(key));
-  const capabilityTabKeys = visibleTabKeys.filter((key) => !WORKSPACE_TAB_IDS.has(key));
-
-  const renderNavTab = (key: SettingsTabId) => {
-    const { icon: Icon } = TAB_INFO[key];
-    const isActive = activeTab === key;
-    const tabCatalog = tabCatalogById[key];
-
-    return (
-      <button
-        key={key}
-        ref={(el) => {
-          tabRefs.current[key] = el;
-        }}
-        type="button"
-        onClick={() => setActiveTab(key)}
-        data-testid={SETTINGS_TAB_ID(key)}
-        data-help-title={t(tabCatalog.titleKey, { defaultValue: tabCatalog.defaultLabel })}
-        data-help-description={t(tabCatalog.descriptionKey, { defaultValue: tabCatalog.defaultLabel })}
-        className={[
-          navButtonBaseClassName,
-          isActive
-            ? "bg-foreground/[0.07] font-medium text-foreground"
-            : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-        ].join(" ")}
-      >
-        <Icon className="size-3.5 shrink-0" />
-        <span className="min-w-0 truncate">
-          {t(tabCatalog.titleKey, { defaultValue: tabCatalog.defaultLabel })}
-        </span>
-      </button>
-    );
-  };
 
   return (
     <div
@@ -323,29 +273,22 @@ export function GlobalSettings({
     >
       <div className="hidden" data-testid={SETTINGS_ERROR_CONTAINER_ID} />
 
-      <div className="mx-auto flex h-full min-h-0 w-full max-w-[1020px] gap-6 px-5 pt-5 max-[1100px]:gap-5 max-[1100px]:px-4 max-[900px]:gap-3.5 max-[900px]:px-3">
-        <aside className="sticky top-0 self-start w-[var(--oa-settings-nav-w)] shrink-0 pt-1 max-[1100px]:w-[168px] max-[900px]:w-[152px]">
-          <nav className="space-y-4">
-            <div>
-              <div className="mb-1 px-2.5 text-ui-xs font-medium text-muted-foreground/70">
-                Workspace
-              </div>
-              <div className="space-y-0.5">
-                {workspaceTabKeys.map(renderNavTab)}
-              </div>
-            </div>
-            {capabilityTabKeys.length > 0 ? (
-              <div>
-                <div className="mb-1 px-2.5 text-ui-xs font-medium text-muted-foreground/70">
-                  Capabilities
-                </div>
-                <div className="space-y-0.5">
-                  {capabilityTabKeys.map(renderNavTab)}
-                </div>
-              </div>
-            ) : null}
-          </nav>
-        </aside>
+      <div
+        className={[
+          "mx-auto flex h-full min-h-0 w-full max-w-[1020px] gap-6 px-5 max-[1100px]:gap-5 max-[1100px]:px-4 max-[900px]:gap-3.5 max-[900px]:px-3",
+          hideSidebarNav ? "pt-[var(--unit-height)]" : "pt-5",
+        ].join(" ")}
+      >
+        {!hideSidebarNav ? (
+          <aside className="sticky top-0 self-start w-[var(--oa-settings-nav-w)] shrink-0 pt-1 max-[1100px]:w-[168px] max-[900px]:w-[152px]">
+            <SettingsNavList
+              activeTab={activeTab}
+              onSelectTab={setActiveTab}
+              overlayVisible={overlayVisible}
+              tabRefs={tabRefs}
+            />
+          </aside>
+        ) : null}
 
         <section className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <header

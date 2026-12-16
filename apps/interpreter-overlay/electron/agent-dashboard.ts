@@ -15,6 +15,16 @@ export function sanitizeOverlayDashboardText(raw: string | null | undefined): st
     .trim();
 }
 
+const GENERIC_AGENT_LABEL_RE = /^(?:new agent|new thread|agent|chat|untitled)$/i;
+
+function normalizeOverlayAgentLabel(raw: string): string {
+  const cleaned = sanitizeOverlayDashboardText(raw);
+  if (!cleaned || GENERIC_AGENT_LABEL_RE.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
 export function buildOverlayRunningAgents(
   bindings: AgentWindowBindingSnapshot[],
 ): OverlayRunningAgent[] {
@@ -29,8 +39,15 @@ export function buildOverlayRunningAgents(
       const activity = binding.activity;
       const rawLabel = activity?.label.trim() ?? '';
       const rawPreview = activity?.lastMessagePreview.trim() ?? '';
-      const cleanedLabel = sanitizeOverlayDashboardText(rawLabel);
+      const cleanedLabel = normalizeOverlayAgentLabel(rawLabel);
+      const isGenericPlaceholder =
+        rawLabel.length > 0 &&
+        cleanedLabel.length === 0 &&
+        GENERIC_AGENT_LABEL_RE.test(sanitizeOverlayDashboardText(rawLabel));
       const cleanedLatest = sanitizeOverlayDashboardText(rawPreview);
+      if (isGenericPlaceholder && !cleanedLatest && (activity?.unreadCount ?? 0) === 0) {
+        return null;
+      }
       const label = cleanedLabel || (rawLabel ? (cleanedLatest || 'Overlay task') : binding.agentId);
       const latestAction = cleanedLatest || null;
       return {
@@ -43,5 +60,6 @@ export function buildOverlayRunningAgents(
         unreadCount: activity?.unreadCount ?? 0,
         updatedAt: activity?.updatedAt ?? null,
       };
-    });
+    })
+    .filter((agent): agent is OverlayRunningAgent => agent !== null);
 }

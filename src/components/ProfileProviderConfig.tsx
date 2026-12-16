@@ -42,6 +42,7 @@ import {
   PROVIDER_MODEL_DEFAULTS,
 } from '../../shared/types/modelDefaults';
 import { pullOllamaModel, downloadLmStudioModel } from '../api';
+import { hasHostedInference } from '../../shared/productConfig';
 import { useAuth } from '../contexts/AuthContext';
 import { AuthSignIn } from './auth/AuthSignIn';
 import { providers as providersIpc, openExternal } from '@/ipc';
@@ -121,12 +122,14 @@ const DEFAULT_API_BASE_URL = getDefaultResponsesApiBaseURL();
 // (see localModelOptions below).
 // ACP is intentionally hidden from creation UI.
 const SELECTABLE_PROVIDER_TABS: ProviderTab[] = [
-  {
-    id: 'hosted',
-    label: 'Hosted',
-    icon: <ACTIVE_APP_BRAND.SymbolMark aria-hidden="true" className="size-4" />,
-    description: 'Use our hosted AI service. Sign in with your account to access Claude, GPT, and other models without managing API keys.',
-  },
+  ...(hasHostedInference()
+    ? [{
+        id: 'hosted' as const,
+        label: 'Hosted',
+        icon: <ACTIVE_APP_BRAND.SymbolMark aria-hidden="true" className="size-4" />,
+        description: 'Use our hosted AI service. Sign in with your account to access Claude, GPT, and other models without managing API keys.',
+      }]
+    : []),
   {
     id: 'openai-oauth',
     label: 'OpenAI',
@@ -144,12 +147,6 @@ const SELECTABLE_PROVIDER_TABS: ProviderTab[] = [
     label: 'API',
     icon: <Key className="size-4" />,
     description: 'Connect using an API key from a supported Chat Completions or Responses API endpoint.',
-  },
-  {
-    id: 'terminal',
-    label: 'Terminal',
-    icon: <Terminal className="size-4" />,
-    description: 'Run a terminal-based coding agent like Claude Code or Interpreter in an embedded terminal with MCP tools.',
   },
   // Pre-launch hardening: hide legacy CLI Agent provider from new profile selection.
   // {

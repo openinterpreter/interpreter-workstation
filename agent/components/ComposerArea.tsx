@@ -852,6 +852,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     return nextWorkspacePath;
   }, [browserProjectHost, findExistingWorkspacePickerPath, onWorkspacePathChange, refocusComposer]);
 
+  const verifiedWorkspaceDirCacheRef = useRef<Map<string, number>>(new Map());
   const ensureAgentWorkspaceReady = useCallback(async (): Promise<{
     ok: true;
     workspacePath: string;
@@ -874,23 +875,32 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
         if (!selectedWorkspacePath) {
           return { ok: false };
         }
+        verifiedWorkspaceDirCacheRef.current.set(selectedWorkspacePath, Date.now() + 60_000);
         return { ok: true, workspacePath: selectedWorkspacePath };
+      }
+
+      const cachedUntil = verifiedWorkspaceDirCacheRef.current.get(nextWorkspacePath) ?? 0;
+      if (cachedUntil > Date.now()) {
+        return { ok: true, workspacePath: nextWorkspacePath };
       }
 
       try {
         const result = await files.isDirectory(nextWorkspacePath);
         if (result.isDirectory) {
+          verifiedWorkspaceDirCacheRef.current.set(nextWorkspacePath, Date.now() + 60_000);
           return { ok: true, workspacePath: nextWorkspacePath };
         }
       } catch {
         // Fall through to the same recovery flow as a missing directory.
       }
+      verifiedWorkspaceDirCacheRef.current.delete(nextWorkspacePath);
 
       showToast('The selected folder no longer exists. Pick a new folder to continue.', 'error', 7000);
       const selectedWorkspacePath = await promptForWorkspacePath('Select agent folder', nextWorkspacePath);
       if (!selectedWorkspacePath) {
         return { ok: false };
       }
+      verifiedWorkspaceDirCacheRef.current.set(selectedWorkspacePath, Date.now() + 60_000);
       return { ok: true, workspacePath: selectedWorkspacePath };
     } catch (error) {
       if (browserProjectHost) {
@@ -1434,11 +1444,11 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   ) => {
     if (dictationRef.current || isVoiceModeActiveRef.current) return false;
     if (isStreaming && !isTerminal && !isThreadGoalCommand(text)) {
-      return handleSteer(text, submission);
+      return handleQueue(text, submission);
     }
 
     return handleSend(text, submission);
-  }, [handleSend, handleSteer, isStreaming, isTerminal]);
+  }, [handleQueue, handleSend, isStreaming, isTerminal]);
 
   // Stop current stream
   const handleStop = useCallback(async () => {

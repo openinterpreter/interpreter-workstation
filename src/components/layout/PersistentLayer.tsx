@@ -22,12 +22,12 @@
 
 import React, { useMemo, useEffect, useLayoutEffect, useRef, useCallback, useState } from 'react';
 import { useViewportSize } from '../../hooks/useViewportSize';
+import { FULLSCREEN_TAB_BAR_HEIGHT_PX, isFullBleedFullscreenInterface } from '../../utils/fullscreenArtifactLayout';
 import type { Tab, Pane, TreeNode } from '../../../shared/types/layout';
 import { isAgentTab, STATEFUL_TAB_TYPES } from '../../../shared/types/layout';
 import { getAllPanes } from '../../utils/treeOperations';
 import { useLayout, useLayoutActions } from '../../hooks/useLayout';
 import { BrowserView } from '../BrowserView';
-import { TerminalView } from '../../../agent/components/TerminalView';
 import { AgentThread } from '../../../agent/components/AgentThread';
 import { RemoteThreadViewer } from '../../../agent/components/RemoteThreadViewer';
 import { ThreadAccessoryStack } from '../../../agent/components/ThreadAccessoryStack';
@@ -137,7 +137,7 @@ function LanternTab({ active, children }: { active: boolean; children: React.Rea
 }
 
 const RenderStatefulTab = React.memo(function RenderStatefulTab({ tab, isVisible, isSidebar }: { tab: Tab; paneId: string; isVisible: boolean; isSidebar: boolean }) {
-  const { closeTab, updateSidebarTabLabel, updateTab } = useLayoutActions();
+  const { closeTab, updateTab } = useLayoutActions();
   const readOnlyWorkstation = isWorkstationReadOnly();
 
   // Stable callbacks for agent event dispatching — must be declared before early returns
@@ -237,22 +237,25 @@ const RenderStatefulTab = React.memo(function RenderStatefulTab({ tab, isVisible
   }
 
   if (tab.type === 'terminal') {
-    const tc = tab.modelConfig?.provider === 'terminal' ? tab.modelConfig.providerConfig as import('../../../shared/types/model').TerminalConfig | undefined : undefined;
     return (
-      <TerminalView
-        tabId={tab.id}
-        isVisible={isVisible}
-        cwd={tab.cwd}
-        terminalAgent={tab.terminalAgent}
-        command={tc?.command}
-        profileId={tab.modelConfig?.profileId}
-        richInput={tc?.richInput}
-        hideInput={tc?.hideInput}
-        inputMarker={tc?.inputMarker}
-        titleMarker={tc?.titleMarker}
-        onClose={() => closeTab(tab.id)}
-        onTitleChange={(title) => updateSidebarTabLabel(tab.id, title)}
-      />
+      <div
+        className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-muted-foreground"
+        style={{ display: isVisible ? 'flex' : 'none' }}
+      >
+        <p className="text-ui-sm font-medium text-foreground">
+          Embedded terminal tabs are no longer available
+        </p>
+        <p className="max-w-sm text-ui-xs">
+          Use an agent chat directly or close this restored legacy tab.
+        </p>
+        <button
+          type="button"
+          onClick={() => closeTab(tab.id)}
+          className="rounded-md border border-border px-3 py-1.5 text-ui-xs text-foreground hover:bg-accent"
+        >
+          Close tab
+        </button>
+      </div>
     );
   }
 
@@ -883,9 +886,10 @@ export function PersistentLayer() {
   // Track viewport bounds so fullscreen artifacts fill edge-to-edge on resize
   const viewportSize = useViewportSize();
 
-  const fullscreenArtifactTabId = state.fullscreenArtifactTabId && state.tabs[state.fullscreenArtifactTabId]
-    ? state.fullscreenArtifactTabId
-    : null;
+  const fullscreenTab = state.fullscreenArtifactTabId ? state.tabs[state.fullscreenArtifactTabId] : undefined;
+  const fullscreenArtifactTabId = fullscreenTab ? fullscreenTab.id : null;
+  const isFullBleedFullscreen = isFullBleedFullscreenInterface(fullscreenTab, sidebarPane?.tabIds ?? []);
+  const fullscreenTopInset = fullscreenArtifactTabId && !isFullBleedFullscreen ? FULLSCREEN_TAB_BAR_HEIGHT_PX : 0;
   const leftFullscreenInset = state.leftSidebar.isOpen ? state.leftSidebar.width : 0;
 
   // Store refs to each tab container div for imperative DOM updates
@@ -1074,10 +1078,10 @@ export function PersistentLayer() {
       if (fullscreenArtifactTabId) {
         const isFullscreenTarget = tab.id === fullscreenArtifactTabId;
         if (isFullscreenTarget) {
-          el.style.top = '0px';
+          el.style.top = `${fullscreenTopInset}px`;
           el.style.left = `${leftFullscreenInset}px`;
           el.style.width = `${Math.max(0, viewportSize.width - leftFullscreenInset)}px`;
-          el.style.height = `${viewportSize.height}px`;
+          el.style.height = `${Math.max(0, viewportSize.height - fullscreenTopInset)}px`;
           el.style.zIndex = '35';
           el.style.display = 'flex';
           el.style.visibility = 'visible';
@@ -1100,7 +1104,7 @@ export function PersistentLayer() {
       el.style.display = isVisible ? 'flex' : 'none';
       el.style.visibility = isVisible ? 'visible' : 'hidden';
     }
-  }, [fullscreenArtifactTabId, leftFullscreenInset, placements, viewportSize.height, viewportSize.width]);
+  }, [fullscreenArtifactTabId, fullscreenTopInset, leftFullscreenInset, placements, viewportSize.height, viewportSize.width]);
 
   useLayoutEffect(() => {
     rectsRef.current = paneRects;

@@ -22,6 +22,7 @@ import {
   isExpensiveModelId,
 } from '../utils/modelCostSignals';
 import { ACTIVE_APP_BRAND } from '@/branding';
+import { hasHostedInference } from '../../shared/productConfig';
 
 interface ProfileCardGridProps {
   mode: 'onboarding' | 'settings';
@@ -158,12 +159,15 @@ export function ProfileCardGrid({
     return () => { cancelled = true; };
   }, [isAuthenticated, user?.id]);
 
-  // Show all profiles - no advanced-mode gating.
-  const allProfiles = profiles;
+  // Show all non-terminal, non-disabled hosted profiles.
+  const allProfiles = profiles.filter((p) => {
+    if (p.provider === 'terminal') return false;
+    if (p.provider === 'hosted' && !hasHostedInference()) return false;
+    return true;
+  });
 
-  // In onboarding mode, split into ready/not-ready
-  // Profiles in ALWAYS_SHOW_AS_CARD always appear in the main grid
-  const readyProfiles = mode === 'onboarding'
+  // In onboarding and compact chat picker modes, hide profiles whose provider isn't ready.
+  const readyProfiles = mode === 'onboarding' || compact
     ? allProfiles.filter(p => {
         const s = statuses[p.id];
         return !s || s.ready; // Show if no status yet (loading) or ready

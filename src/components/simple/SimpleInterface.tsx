@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useSyncedProjectPathRef } from "../../hooks/useSyncedProjectPathRef";
+import { useDocumentTheme, useInterfaceThemeSync } from "../../hooks/useDocumentTheme";
 import { motion } from "motion/react";
 import { isWorkstationReadOnly } from "../../remote/workstationConnection";
 import { getPathForFile, showItemInFolder, simpleInterfaceAgents } from "../../ipc";
@@ -107,7 +108,20 @@ export function SimpleInterface(props: Props) {
   return <Canvas key={JSON.stringify([props.primaryKey, props.projectPath])} {...props} />;
 }
 
+function withThemeQuery(url: string, theme: "light" | "dark"): string {
+  try {
+    const parsed = new URL(url, window.location.origin);
+    parsed.searchParams.set("theme", theme);
+    return parsed.toString();
+  } catch {
+    const sep = url.includes("?") ? "&" : "?";
+    return `${url}${sep}theme=${theme}`;
+  }
+}
+
 function Canvas({ onMessage, projectPath, primaryKey }: Props) {
+  const hostTheme = useDocumentTheme();
+  const initialThemeRef = useRef(hostTheme);
   const [status, setStatus] = useState<SimpleAppStatus | null>(null);
   const [runtimeUrl, setRuntimeUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -128,6 +142,7 @@ function Canvas({ onMessage, projectPath, primaryKey }: Props) {
   const frameReadyRef = useRef(false);
 
   useSyncedProjectPathRef(projectPath, projectPathRef);
+  useInterfaceThemeSync(iframeRef, hostTheme);
 
   const postHostEvent = useCallback((name: string, detail: unknown) => {
     iframeRef.current?.contentWindow?.postMessage({ protocol: PROTOCOL, type: "host-event", name, detail }, "*");
@@ -624,13 +639,17 @@ function Canvas({ onMessage, projectPath, primaryKey }: Props) {
           <iframe
             ref={rememberIframe}
             onLoad={() => {
+              iframeRef.current?.contentWindow?.postMessage(
+                { protocol: PROTOCOL, type: "host-theme-changed", theme: hostTheme },
+                "*",
+              );
               if (typeof assetRevisionRef.current === "number") {
                 postHostEvent("project-assets-changed", { revision: assetRevisionRef.current });
               }
             }}
             data-simple-interface-frame
             title="Interpreter interface"
-            src={runtimeUrl}
+            src={withThemeQuery(runtimeUrl, initialThemeRef.current)}
             // React onSubmit requires allow-forms. The runtime document CSP
             // confines native form navigation to its GET-only app document.
             sandbox="allow-scripts allow-forms allow-same-origin allow-downloads allow-modals"

@@ -202,6 +202,7 @@ export interface AppConfig {
   launchAtLogin?: boolean; // Launch the app when user logs into the OS (default: false)
   advancedMode?: boolean; // Explicit opt-in to the existing multi-pane Advanced experience
   whatsNewDismissed?: boolean; // Whether the "What's new" video has been dismissed
+  lastSeenAppVersion?: string; // Last publicVersion the user has seen in What's New
   dismissedTopNoticeVersions?: Record<string, string>; // Per-notice dismissed versions for top-of-page notices
   lastDismissedReleaseNotesVersion?: number | string; // RELEASE_NOTES_VERSION string the user last dismissed (legacy: number)
   lastDismissedInterviewInviteVersion?: string; // INTERVIEW_INVITE_VERSION string the user last dismissed
@@ -2492,6 +2493,18 @@ export async function getWhatsNewDismissed(): Promise<boolean> {
 export async function setWhatsNewDismissed(dismissed: boolean): Promise<void> {
   const config = await loadConfig();
   config.whatsNewDismissed = dismissed;
+  await saveConfig(config);
+}
+
+export async function getLastSeenAppVersion(): Promise<string | null> {
+  const config = await loadConfig();
+  const value = config.lastSeenAppVersion?.trim();
+  return value ? value : null;
+}
+
+export async function setLastSeenAppVersion(version: string): Promise<void> {
+  const config = await loadConfig();
+  config.lastSeenAppVersion = version.trim();
   await saveConfig(config);
 }
 

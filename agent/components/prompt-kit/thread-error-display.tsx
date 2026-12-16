@@ -1274,7 +1274,7 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
       if (openSettings) actions.push({ label: tr('threadError.action.openSettings'), onClick: () => openSettings() });
       break;
     case 'local_runtime_outdated':
-      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'ollama_model_missing':
     case 'local_model_no_tools':
@@ -1282,45 +1282,45 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
     case 'model_no_tools':
     case 'lmstudio_backend_error':
     case 'responses_contract_incompatible':
-      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'lmstudio_no_models':
     case 'lmstudio_not_running':
-      if (openSettings) actions.push({ label: tr('threadError.action.openSettings'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.openSettings'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'claude_code_not_installed':
-      if (openSettings) actions.push({ label: tr('threadError.action.setupClaudeCode'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.setupClaudeCode'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'acp_not_available':
-      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'session_expired':
       if (openSettings) actions.push({ label: tr('threadError.action.signOutAndSignIn'), onClick: () => openSettings(undefined, 'account') });
       break;
     case 'auth':
       if (openSettings) actions.push({ label: tr('threadError.action.signIn'), onClick: () => openSettings(undefined, 'account') });
-      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'interpreter_credits_exhausted':
       if (openSettings) actions.push({ label: tr('threadError.action.upgradePlan'), onClick: () => openSettings(undefined, 'account') });
-      if (openSettings) actions.push({ label: tr('threadError.action.useCustomProvider'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.useCustomProvider'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'provider_stream_disconnected':
-      if (openSettings) actions.push({ label: tr('threadError.action.manageModel'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.manageModel'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'provider_usage_limit':
     case 'chatgpt_session_expired':
-      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'unsupported_responses_endpoint':
-      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'local_context_too_small':
-      if (openSettings) actions.push({ label: tr('threadError.action.modelSettings'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.modelSettings'), onClick: () => openSettings(undefined, 'models') });
       if (openSettings) actions.push({ label: tr('threadError.action.toolsSettings'), onClick: () => openSettings(undefined, 'tools') });
       break;
     case 'invalid_model':
-      if (openSettings) actions.push({ label: tr('threadError.action.manageModel'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.manageModel'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'service_unavailable':
     case 'context_overflow':

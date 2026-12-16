@@ -121,8 +121,17 @@ Choose the component from the object, not from habit:
 - a known file path: \`FileViewer\`;
 - a folder or search/browse task: \`FolderViewer\`;
 - prose generated only for this interface: \`Markdown\`;
-- a media collection: \`ImageGrid\` for the maintained responsive grid,
-  lightbox, keyboard dismissal, and optional show-in-folder action;
+- a media collection or local images (e.g. from the user's Desktop): copy the
+  selected image files into \`<project_path>/public/images/\` and pass items like
+  \`{ src: '/images/photo.png', alt: '...', title: '...', path: '/abs/path' }\` to
+  \`<ImageGrid items={...} />\` for the maintained responsive grid, lightbox,
+  keyboard dismissal, and show-in-folder action;
+- when composing images alongside a video or webpage URL (such as YouTube),
+  render \`<ImageGrid ... />\` directly above \`<WebClip url="..." interactive />\`
+  inside \`<Page>\` and \`<Stack>\`;
+- keep \`<Page>\` and default theme tokens (\`var(--io-canvas)\` / \`var(--io-ink)\`)
+  intact instead of hardcoding light/dark page backgrounds so Workstation's
+  top-right controls remain legible over full-bleed interfaces;
 - a file the user drops: place it into the visible composition using its drop
   point and intent, then use the canonical viewer when it should be editable.
 

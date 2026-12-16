@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { tr } from '../../src/i18n';
 import { AgentModelConfig } from '../../shared/types/model';
+import { hasHostedInference } from '../../shared/productConfig';
 import { ThreadWakeIndicator } from './ThreadWakeSources';
 import { isMarketingDemoMode } from '../../src/demo/marketingDemo';
 import { BUILTIN_PROVIDER_IDS, findSupportedResponsesApiBaseUrlOption } from '../../shared/types/provider';
@@ -241,6 +242,7 @@ interface AgentThreadProps {
   onSuggestionOverlayOpacityChange?: (opacity: number) => void;
   readOnly?: boolean;
   allowConversationRestart?: boolean;
+  onOpenSettings?: (workspace?: undefined, tab?: string) => void;
 }
 
 export function AgentThread({
@@ -267,6 +269,7 @@ export function AgentThread({
   onSuggestionOverlayOpacityChange,
   readOnly = false,
   allowConversationRestart = true,
+  onOpenSettings,
 }: AgentThreadProps) {
   const browserProjectHost = useBrowserProjectHost();
   const runtimeKey = useMemo(
@@ -300,6 +303,7 @@ export function AgentThread({
       onSuggestionOverlayOpacityChange={onSuggestionOverlayOpacityChange}
       readOnly={readOnly}
       allowConversationRestart={allowConversationRestart}
+      onOpenSettings={onOpenSettings}
     />
   );
 }
@@ -349,6 +353,28 @@ function DesktopChatBridge(props: AgentThreadRuntimeProps) {
     setLastSentContext(props.agentId, pendingInput.contextSnapshot);
     return true;
   }, [props.agentId]);
+  const handleSendWhileBusy = useCallback((text: string, overrides?: {
+    workspacePath?: string | null;
+    messageSource?: MessageSendSource | null;
+  }) => {
+    const cleanText = stripWorkstationContext(text);
+    const previewText = cleanText.trim() || text.trim();
+    if (!previewText) return;
+    addAgentPendingInput({
+      id: crypto.randomUUID(),
+      agentId: props.agentId,
+      draftText: cleanText || text,
+      previewText,
+      messageText: cleanText || text,
+      afterNextToolState: null,
+      submittedText: null,
+      workspacePath: overrides?.workspacePath,
+      contextSnapshot: null,
+      messageSource: overrides?.messageSource ?? null,
+      stage: 'endOfTurn',
+      createdAt: Date.now(),
+    });
+  }, [props.agentId]);
   const chat = useChat(props.modelConfig.profileId || '', {
     agentId: props.agentId,
     callerToken: props.callerToken,
@@ -361,6 +387,7 @@ function DesktopChatBridge(props: AgentThreadRuntimeProps) {
     workspacePath: props.workspacePath,
     system: props.systemPrompt,
     onCommittedUserMessage: handleCommittedUserMessage,
+    onSendWhileBusy: handleSendWhileBusy,
   });
   return <AgentThreadCreditsContext.Provider value={{
     isAuthenticated, userId: user?.id ?? null, cachedInterpreterCredits,
@@ -391,6 +418,7 @@ function AgentThreadWithRuntime({
   readOnly,
   allowConversationRestart,
   browserProject = false,
+  onOpenSettings,
 }: {
   agentId: string;
   isVisible: boolean;
@@ -415,6 +443,7 @@ function AgentThreadWithRuntime({
   readOnly: boolean;
   allowConversationRestart: boolean;
   browserProject?: boolean;
+  onOpenSettings?: (workspace?: undefined, tab?: string) => void;
 }) {
   const { showToast } = useToast();
   const {
@@ -622,7 +651,13 @@ function AgentThreadWithRuntime({
       return;
     }
 
-    if (browserProject || !isHostedInterpreterProfile || (typeof cachedInterpreterCredits === 'number' && cachedInterpreterCredits > 0)) {
+    if (
+      !hasHostedInference()
+      || browserProject
+      || !isHostedInterpreterProfile
+      || typeof cachedInterpreterCredits !== 'number'
+      || cachedInterpreterCredits > 0
+    ) {
       rawSendMessage(runtimeText, options);
       return;
     }
@@ -1152,6 +1187,30 @@ function AgentThreadWithRuntime({
     }
 
     if (hasLockedAfterNextToolPendingInput(pendingInputs)) {
+      const committedMessageTexts = new Set(
+        messages
+          .filter((message) => message.role === 'user')
+          .map((message) => normalizeAgentPendingInputSubmittedText(textContent(message))),
+      );
+      updateAgentPendingInputs(agentId, (inputs) =>
+        inputs.flatMap((input) => {
+          if (!isAgentPendingInputSteerLocked(input)) {
+            return [input];
+          }
+          const submittedKey = normalizeAgentPendingInputSubmittedText(
+            input.submittedText ?? input.messageText,
+          );
+          if (submittedKey && committedMessageTexts.has(submittedKey)) {
+            return [];
+          }
+          return [{
+            ...input,
+            stage: 'endOfTurn',
+            afterNextToolState: null,
+            submittedText: null,
+          }];
+        }),
+      );
       return;
     }
 
@@ -1178,6 +1237,7 @@ function AgentThreadWithRuntime({
     dispatchRuntimeMessage,
     enrichMessageWithRuntimeContext,
     isStreaming,
+    messages,
     pendingInputs,
   ]);
 
@@ -1348,7 +1408,7 @@ function AgentThreadWithRuntime({
     sendMessage(initialMessage!);
   }, [initialMessage, requestId, messages.length, isStreaming, historyLoaded, sendMessage]);
 
-  const openSettings = layout?.openSettings;
+  const openSettings = onOpenSettings ?? layout?.openSettings;
   const retryWithContinue = useCallback(() => {
     sendMessage('Continue');
   }, [sendMessage]);

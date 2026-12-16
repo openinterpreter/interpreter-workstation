@@ -1213,6 +1213,7 @@ function createFakeClient(overrides: {
   startTurn?: (params: Parameters<CodexClient["startTurn"]>[0]) => Promise<v2.Turn>;
   steerTurn?: (params: Parameters<CodexClient["steerTurn"]>[0]) => Promise<v2.TurnSteerResponse>;
   resumeThread?: (...args: Parameters<CodexClient["resumeThread"]>) => Promise<string>;
+  unsubscribeThread?: (threadId: string) => Promise<unknown>;
   beforeResumeDispatch?: () => void;
   forkThread?: (...args: Parameters<CodexClient["forkThread"]>) => Promise<string>;
   threadRead?: (params: Parameters<CodexClient["threadRead"]>[0]) => Promise<v2.ThreadReadResponse>;
@@ -1228,6 +1229,7 @@ function createFakeClient(overrides: {
     startThread: 0,
     startThreadWithConfig: 0,
     resumeThread: 0,
+    unsubscribeThread: [] as string[],
     forkThread: 0,
     startTurn: 0,
     steerTurn: [] as Array<Parameters<CodexClient["steerTurn"]>[0]>,
@@ -1345,6 +1347,13 @@ function createFakeClient(overrides: {
         throw new Error("missing thread");
       }
       return threadId;
+    },
+    async unsubscribeThread(threadId: string) {
+      calls.unsubscribeThread.push(threadId);
+      if (overrides.unsubscribeThread) {
+        return overrides.unsubscribeThread(threadId);
+      }
+      return { status: "unsubscribed" };
     },
     async forkThread(...args) {
       calls.forkThread += 1;
@@ -4288,5 +4297,107 @@ describe("CodexService", () => {
       cwds: ["/tmp/project"],
       forceReload: true,
     });
+  });
+
+  test("unsubscribes and cold-resumes when switching modelProvider mid-chat on an idle loaded thread, and skips redundant loaded resume on same provider", async () => {
+    let loadedStatus: "idle" | "notLoaded" = "notLoaded";
+    const fake = createFakeClient({
+      threadRead: async ({ threadId }) => ({
+        thread: {
+          id: threadId,
+          preview: "",
+          createdAt: 1,
+          updatedAt: 2,
+          path: null,
+          cwd: "/workspace",
+          status: { type: loadedStatus },
+          turns: [],
+        } as unknown as v2.Thread,
+      }),
+      resumeThread: async (threadId, _modelProvider, _model, _cwd, config) => {
+        if (loadedStatus === "idle" && config && "shell_environment_policy" in config) {
+          throw new JSONRPCErrorException(
+            "loaded thread may only rotate existing shell environment values",
+            JSONRPCErrorCode.InvalidRequest,
+          );
+        }
+        loadedStatus = "idle";
+        return threadId;
+      },
+      unsubscribeThread: async () => {
+        loadedStatus = "notLoaded";
+        return { status: "unsubscribed" };
+      },
+    });
+    const service = new CodexService(fake.client);
+
+    // First turn starts on openai and records provider
+    const t1 = service.runTurn({
+      message: "Hello",
+      model: "gpt-6.3-astra",
+      modelProvider: "openai",
+      cwd: "/workspace",
+      onEvent: () => {},
+    });
+    await waitFor(() => fake.calls.startTurn === 1);
+    loadedStatus = "idle";
+    fake.emit({
+      method: SERVER_METHOD.turnCompleted,
+      params: { threadId: "thr_new", turn: createTurn("turn_1", "completed") },
+    });
+    await t1;
+
+    // Second turn on same provider hits loaded policy refusal once -> cached in loadedWithoutResume
+    const t2 = service.runTurn({
+      threadId: "thr_new",
+      message: "Follow up",
+      model: "gpt-6.3-astra",
+      modelProvider: "openai",
+      cwd: "/workspace",
+      onEvent: () => {},
+    });
+    await waitFor(() => fake.calls.startTurn === 2);
+    fake.emit({
+      method: SERVER_METHOD.turnCompleted,
+      params: { threadId: "thr_new", turn: createTurn("turn_1", "completed") },
+    });
+    await t2;
+    assert.equal(fake.calls.resumeThread, 1);
+
+    // Third turn on same provider keeps provider intact (does not unsubscribe)
+    const t3 = service.runTurn({
+      threadId: "thr_new",
+      message: "Follow up 2",
+      model: "gpt-6.3-astra",
+      modelProvider: "openai",
+      cwd: "/workspace",
+      onEvent: () => {},
+    });
+    await waitFor(() => fake.calls.startTurn === 3);
+    fake.emit({
+      method: SERVER_METHOD.turnCompleted,
+      params: { threadId: "thr_new", turn: createTurn("turn_1", "completed") },
+    });
+    await t3;
+    assert.deepEqual(fake.calls.unsubscribeThread, []);
+
+    // Fourth turn switches modelProvider mid-chat -> must unsubscribe & cold resume with new provider!
+    const t4 = service.runTurn({
+      threadId: "thr_new",
+      message: "Switch to anthropic",
+      model: "claude-fable-5-2",
+      modelProvider: "anthropic",
+      cwd: "/workspace",
+      onEvent: () => {},
+    });
+    await waitFor(() => fake.calls.startTurn === 4);
+    fake.emit({
+      method: SERVER_METHOD.turnCompleted,
+      params: { threadId: "thr_new", turn: createTurn("turn_1", "completed") },
+    });
+    await t4;
+
+    assert.deepEqual(fake.calls.unsubscribeThread, ["thr_new"]);
+    assert.equal(fake.calls.resumeThreadModelProvider[fake.calls.resumeThreadModelProvider.length - 1], "anthropic");
   });
 });

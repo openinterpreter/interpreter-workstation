@@ -9,6 +9,7 @@ import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
 import { openExternal } from '../../../ipc';
 import { cn } from '../../../lib/utils';
 import { ChromeIcon } from '../../icons/BrandIcons';
+import { formatBrowserProfileName } from '../../../utils/browserProfileLabel';
 import { Button } from '../../ui/button';
 import { Switch } from '../../ui/switch';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
@@ -41,12 +42,14 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
 
   const profiles = status?.profiles ?? [];
   const connectedProfiles = profiles.filter((profile) => profile.connectionState === 'connected');
+  const detectedProfiles = profiles.filter((profile) => profile.connectionState !== 'connected');
   const isConnected = (status?.connectedBrowsers ?? 0) > 0 || connectedProfiles.length > 0;
-  const visibleProfiles = profiles.slice(0, 4);
+  const visibleProfiles = (isConnected ? connectedProfiles : profiles).slice(0, 4);
+  const connectedCount = Math.max(1, connectedProfiles.length);
 
   return (
-    <OnboardingScreenShell size="medium" align="top">
-      <div className="mx-auto w-full max-w-[560px] space-y-6">
+    <OnboardingScreenShell size="medium">
+      <div className="mx-auto w-full max-w-[540px] space-y-6">
         <OnboardingHeading
           title={t('onboarding.chromeExtension.title', 'Chrome Extension')}
           description={t(
@@ -96,13 +99,23 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
                   <p className="mt-1 text-ui-xs leading-5 text-[var(--oa-text-muted)]">
                     {isConnected
                       ? t(
-                          'onboarding.chromeExtension.connectedSummary',
-                          'Connected to {{count}} Chrome profile(s).',
-                          { count: Math.max(1, connectedProfiles.length) },
+                          connectedCount === 1
+                            ? 'onboarding.chromeExtension.connectedSummarySingle'
+                            : 'onboarding.chromeExtension.connectedSummaryPlural',
+                          {
+                            count: connectedCount,
+                            defaultValue:
+                              connectedCount === 1
+                                ? 'Connected to 1 Chrome profile.'
+                                : `Connected to ${connectedCount} Chrome profiles.`,
+                          },
                         )
                       : t(
                           'onboarding.chromeExtension.disconnectedSummary',
-                          'Install the Chrome extension and click the Interpreter icon in Chrome to connect your browser.',
+                          {
+                            defaultValue:
+                              'Install the Chrome extension and click the Interpreter icon in Chrome to connect your browser.',
+                          },
                         )}
                   </p>
                 </div>
@@ -113,12 +126,13 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
               <div className="divide-y divide-[var(--oa-border)] border-t border-[var(--oa-border)] pt-2">
                 {visibleProfiles.map((profile) => {
                   const key = profile.policyProfileId || profile.profileId || profile.profileName;
+                  const displayName = formatBrowserProfileName(profile, 'Google Chrome');
                   const allowed = !isChromeProfileBlocked(policy, key);
                   return (
                     <div key={key} className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
                         <p className="truncate text-ui-sm font-medium text-[var(--oa-text-strong)]">
-                          {profile.profileName || profile.browserName || 'Chrome'}
+                          {displayName}
                         </p>
                         <p className="text-ui-xs text-[var(--oa-text-muted)]">
                           {profile.connectionState === 'connected'
@@ -131,13 +145,21 @@ export function ChromeExtensionScreen({ onNext }: ChromeExtensionScreenProps) {
                         disabled={savingProfile}
                         onCheckedChange={(checked) => void toggleProfileAllowed(profile, checked)}
                         aria-label={t('onboarding.toolAddons.browserExtensionProfileToggle', {
-                          profile: profile.profileName || 'Chrome',
+                          profile: displayName,
                         })}
                       />
                     </div>
                   );
                 })}
               </div>
+            ) : null}
+
+            {isConnected && detectedProfiles.length > 0 ? (
+              <p className="text-ui-xs text-[var(--oa-text-muted)]" data-testid="chrome-extension-detected-note">
+                {detectedProfiles.length === 1
+                  ? '1 other local Chrome profile does not have the extension connected yet.'
+                  : `${detectedProfiles.length} other local Chrome profiles do not have the extension connected yet.`}
+              </p>
             ) : null}
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--oa-border)] pt-3">

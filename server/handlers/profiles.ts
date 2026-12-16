@@ -71,7 +71,6 @@ async function listProfilesInternal(): Promise<{
   // cold OIX config read. Load the merged model state once and derive the
   // complete response from that same snapshot.
   const config = await configStore.loadConfigWithModelState();
-  await ensureAutomaticClaudeCodeTerminalProfile(config);
   return {
     profiles: config.profiles ?? [],
     defaultProfileId: config.defaultProfileId ?? null,

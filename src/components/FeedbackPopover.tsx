@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, useReducedMotion } from 'motion/react';
 import { Bug, Loader2, X, Paperclip } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -7,6 +8,7 @@ import { Input } from './ui/input';
 import { Checkbox } from './ui/checkbox';
 import { Label } from './ui/label';
 import { useAuth } from '../contexts/AuthContext';
+import { useEscapeKeyClose } from '../hooks/useEscapeKeyClose';
 import { useToast } from '../contexts/ToastContext';
 import { isBrowserDevMode } from '@/ipc';
 import { FEEDBACK_BUTTON_ID, FEEDBACK_POPOVER_ID } from '../../shared/element-ids';
@@ -27,13 +29,14 @@ import { SIDEBAR_FOOTER_SECONDARY_BUTTON_CLASSNAME } from './sidebarFooterButton
 interface FeedbackPopoverProps {
   className?: string;
   iconOnly?: boolean;
+  triggerless?: boolean;
   onOpenChange?: (open: boolean) => void;
   openRequested?: boolean;
 }
 
 const DEFAULT_INCLUDE_LOGS = true;
 
-export function FeedbackPopover({ className, iconOnly = false, onOpenChange, openRequested = false }: FeedbackPopoverProps) {
+export function FeedbackPopover({ className, iconOnly = false, triggerless = false, onOpenChange, openRequested = false }: FeedbackPopoverProps) {
   const { session } = useAuth();
   const { dismissToast, showToast } = useToast();
   const { t } = useTranslation();
@@ -95,6 +98,12 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
   const [submitError, setSubmitError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const wasOpenRef = useRef(false);
+
+  useEscapeKeyClose(Boolean(triggerless && isOpen), () => {
+    setIsOpen(false);
+    setReportPasscode('');
+    onOpenChange?.(false);
+  });
   const feedbackMessagePlaceholder = t('feedback.messagePlaceholder', {
     shortcut: formatPrimaryShortcut('V'),
   });
@@ -261,55 +270,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
 
 
 
-  return (
-// we use the popover component here over dropdownmenu as it is makes we the form fields keyboard navigatable
-    <Popover open={isOpen} onOpenChange={(open) => {
-      setIsOpen(open);
-      if (!open) setReportPasscode('');
-      onOpenChange?.(open);
-    }}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span>
-            <PopoverTrigger asChild>
-              <Button
-                asChild
-                data-testid={FEEDBACK_BUTTON_ID}
-                variant="ghost"
-                size="sm"
-                className={cn(
-                  SIDEBAR_FOOTER_SECONDARY_BUTTON_CLASSNAME,
-                  className,
-                  showPulse && 'feedback-button-onboarding-pulse',
-                )}
-                onAnimationEnd={() => setShowPulse(false)}
-                aria-label={iconOnly ? t('feedback.button') : undefined}
-                data-help-title={t('feedback.helpTitle')}
-                data-help-description={t('feedback.helpDescription')}
-              >
-                <motion.button
-                  whileTap={reducedMotion ? undefined : { scale: 0.982 }}
-                  transition={reducedMotion ? { duration: 0.12 } : { duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                >
-                  <Bug aria-hidden="true" />
-                  {!iconOnly && t('feedback.button')}
-                </motion.button>
-              </Button>
-            </PopoverTrigger>
-          </span>
-        </TooltipTrigger>
-        {!isOpen && (
-          <TooltipContent side="top">{t('feedback.tooltip')}</TooltipContent>
-        )}
-      </Tooltip>
-      <PopoverContent
-        data-testid={FEEDBACK_POPOVER_ID}
-        align="center"
-        side="top"
-        sideOffset={8}
-        className="z-50 w-[22rem] overflow-hidden rounded-[18px] p-0"
-        onCloseAutoFocus={(e) => e.preventDefault()}
-      >
+  const feedbackForm = (
         <form onSubmit={handleSubmit} onDrop={handleDrop} onDragOver={handleDragOver}>
           <div
             className="flex items-start justify-between gap-3 px-4 pb-2.5 pt-4"
@@ -515,6 +476,87 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
             </Button>
           </div>
         </form>
+  );
+
+  if (triggerless) {
+    if (!isOpen) return null;
+    const dialogContent = (
+      <div
+        className="fixed inset-0 z-[2147483100] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+        role="dialog"
+        aria-modal="true"
+        data-testid={FEEDBACK_POPOVER_ID}
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            setIsOpen(false);
+            setReportPasscode('');
+            onOpenChange?.(false);
+          }
+        }}
+      >
+        <div
+          className="w-[22rem] max-w-full overflow-hidden rounded-[18px] bg-popover text-popover-foreground shadow-2xl"
+          style={{ border: 'var(--border-width) solid var(--border)' }}
+        >
+          {feedbackForm}
+        </div>
+      </div>
+    );
+    return typeof document !== 'undefined' && document.body
+      ? createPortal(dialogContent, document.body)
+      : dialogContent;
+  }
+
+  return (
+    // we use the popover component here over dropdownmenu as it is makes we the form fields keyboard navigatable
+    <Popover open={isOpen} onOpenChange={(open) => {
+      setIsOpen(open);
+      if (!open) setReportPasscode('');
+      onOpenChange?.(open);
+    }}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span>
+            <PopoverTrigger asChild>
+              <Button
+                asChild
+                data-testid={FEEDBACK_BUTTON_ID}
+                variant="ghost"
+                size="sm"
+                className={cn(
+                  SIDEBAR_FOOTER_SECONDARY_BUTTON_CLASSNAME,
+                  className,
+                  showPulse && 'feedback-button-onboarding-pulse',
+                )}
+                onAnimationEnd={() => setShowPulse(false)}
+                aria-label={iconOnly ? t('feedback.button') : undefined}
+                data-help-title={t('feedback.helpTitle')}
+                data-help-description={t('feedback.helpDescription')}
+              >
+                <motion.button
+                  whileTap={reducedMotion ? undefined : { scale: 0.982 }}
+                  transition={reducedMotion ? { duration: 0.12 } : { duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                >
+                  <Bug aria-hidden="true" />
+                  {!iconOnly && t('feedback.button')}
+                </motion.button>
+              </Button>
+            </PopoverTrigger>
+          </span>
+        </TooltipTrigger>
+        {!isOpen && (
+          <TooltipContent side="top">{t('feedback.tooltip')}</TooltipContent>
+        )}
+      </Tooltip>
+      <PopoverContent
+        data-testid={FEEDBACK_POPOVER_ID}
+        align="center"
+        side="top"
+        sideOffset={8}
+        className="z-[2147483100] w-[22rem] overflow-hidden rounded-[18px] p-0"
+        onCloseAutoFocus={(e) => e.preventDefault()}
+      >
+        {feedbackForm}
       </PopoverContent>
     </Popover>
   );

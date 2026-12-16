@@ -27,8 +27,8 @@ import { OnboardingFeedbackToast } from "./components/onboarding/OnboardingFeedb
 import { openFeedbackPopover } from "./utils/feedback";
 import { OnboardingOverlay } from "./components/onboarding/OnboardingOverlay";
 import { AppUpdateDialog } from "./components/AppUpdateDialog";
-import { ComputerUseSetupModalHost } from "./components/ComputerUseSetupModalHost";
-import { WindowsNativeToolsSetupNotice } from "./components/WindowsNativeToolsSetupNotice";
+import { FeedbackPopover } from "./components/FeedbackPopover";
+import { WhatsNewModal } from "./components/WhatsNewModal";
 import { BrowserSplitOfferNotice } from "./components/BrowserSplitOfferNotice";
 import { LowerLeftNoticeViewport } from "./components/LowerLeftNoticeViewport";
 import { WorkspaceConfirmationModalHost } from "./components/WorkspaceConfirmationModalHost";
@@ -279,8 +279,8 @@ function AppContent() {
 
       const actions: ToastAction[] = [
         {
-          label: 'Settings > Profiles',
-          onClick: () => openSettings(undefined, 'profiles'),
+          label: 'Settings > Models',
+          onClick: () => openSettings(undefined, 'models'),
         },
       ];
 
@@ -783,6 +783,9 @@ function AppContent() {
         openFolder: layout.openFolder,
         openBrowser: layout.openBrowser,
         openComputerUse: layout.openComputerUse,
+        openInterface: layout.openInterface,
+        setFullscreenArtifactTabId: layout.setFullscreenArtifactTabId,
+        openSettings: (section?: string) => openSettings(undefined, section),
         closeTab,
         setActiveTab: setActiveTabInLayout,
         moveTab,
@@ -816,6 +819,7 @@ function AppContent() {
     layout.openFolder,
     layout.openBrowser,
     layout.openComputerUse,
+    openSettings,
     closeTab,
     setActiveTabInLayout,
     moveTab,
@@ -1135,9 +1139,13 @@ function AppContent() {
       {!marketingDemoMode ? <UnboundCliApprovals /> : null}
 
       {!marketingDemoMode ? <WorkspaceConfirmationModalHost /> : null}
-      {!marketingDemoMode ? <ComputerUseSetupModalHost /> : null}
       {!marketingDemoMode ? <AppUpdateDialog /> : null}
-      {!marketingDemoMode ? <WindowsNativeToolsSetupNotice /> : null}
+      {!marketingDemoMode && !(isOnboarding !== true && advancedMode === false && (showSimpleFeedback || feedbackRequested)) ? (
+        <FeedbackPopover triggerless />
+      ) : null}
+      {!marketingDemoMode ? (
+        <WhatsNewModal firstRunSession={firstRunSession} isOnboarding={isOnboarding} />
+      ) : null}
     </>
   );
 }

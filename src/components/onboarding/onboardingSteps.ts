@@ -11,12 +11,14 @@ export const ONBOARDING_STEPS = [
   { id: 'name', telemetryName: 'name', enabled: true, includeWhenBucketDetected: true },
   { id: 'organization', telemetryName: 'organization', enabled: true, includeWhenBucketDetected: true },
   { id: 'privacy', telemetryName: 'privacy', enabled: true, includeWhenBucketDetected: true },
-  { id: 'overlay-permissions', telemetryName: 'overlay_permissions', enabled: true, includeWhenBucketDetected: true },
   { id: 'browser-extension', telemetryName: 'browser_extension', enabled: true, includeWhenBucketDetected: true },
+  { id: 'windows-sandbox', telemetryName: 'windows_sandbox', enabled: true, includeWhenBucketDetected: true },
   { id: 'plugins', telemetryName: 'plugins', enabled: true, includeWhenBucketDetected: true },
   { id: 'simple-mcp', telemetryName: 'simple_mcp', enabled: false, includeWhenBucketDetected: false },
   { id: 'model-setup', telemetryName: 'model_setup', enabled: true, includeWhenBucketDetected: true },
   { id: 'model-credits', telemetryName: 'model_credits', enabled: true, includeWhenBucketDetected: true },
+  { id: 'computer-use', telemetryName: 'computer_use', enabled: true, includeWhenBucketDetected: true },
+  { id: 'overlay-permissions', telemetryName: 'overlay_permissions', enabled: true, includeWhenBucketDetected: true },
   { id: 'stay-connected', telemetryName: 'stay_connected', enabled: true, includeWhenBucketDetected: true },
   { id: 'feedback', telemetryName: 'feedback', enabled: true, includeWhenBucketDetected: true },
   { id: 'simple-whatsapp', telemetryName: 'simple_whatsapp', enabled: false, includeWhenBucketDetected: false },
@@ -36,12 +38,27 @@ export const ENABLED_ONBOARDING_STEP_INDICES = ONBOARDING_STEPS
 
 export const ONBOARDING_STEPS_WITHOUT_BUCKET_INDICES = ENABLED_ONBOARDING_STEP_INDICES;
 
-/** Filter onboarding steps by host capabilities. */
-export function hostOnboardingStepIndices(steps: readonly number[], host: HostCapabilities): number[] {
+export interface HostOnboardingStepFilterOptions {
+  platform?: string;
+  windowsSandboxNeeded?: boolean;
+}
+
+/** Filter onboarding steps by host capabilities and runtime platform. */
+export function hostOnboardingStepIndices(
+  steps: readonly number[],
+  host: HostCapabilities,
+  options?: HostOnboardingStepFilterOptions,
+): number[] {
   return steps.filter((step) => {
     const id = getOnboardingStepId(step);
-    if (id === 'overlay-permissions') return host.workspace === 'filesystem';
+    if (id === 'computer-use' || id === 'overlay-permissions') return host.workspace === 'filesystem';
     if (id === 'browser-extension') return host.onboardingSteps.browserExtension;
+    if (id === 'windows-sandbox') {
+      if (host.workspace !== 'filesystem') return false;
+      if (options?.platform && options.platform !== 'win32') return false;
+      if (options?.windowsSandboxNeeded === false) return false;
+      return options?.platform === 'win32';
+    }
     if (id === 'plugins' || id === 'simple-mcp') return host.onboardingSteps.mcpDiscovery;
     if (id === 'simple-whatsapp') return host.onboardingSteps.whatsapp;
     if (id === 'model-credits') return host.modelSetup.hostedAccount;

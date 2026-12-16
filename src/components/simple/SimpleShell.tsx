@@ -934,6 +934,12 @@ export function SimpleShell({
                           isEditorPane={false}
                           readOnly={readOnly}
                           allowConversationRestart={false}
+                          onOpenSettings={(_workspace, tab) => {
+                            openSettings();
+                            if (tab === "models" || tab === "providers" || tab === "profiles") {
+                              setSettingsView("models");
+                            }
+                          }}
                           onModelConfigUpdate={() => { /* Settings owns persisted Simple model selection. */ }}
                           onCodexThreadIdAssigned={handleThreadAssigned}
                           onLabelUpdate={(_id, label, running) => {
@@ -1197,7 +1203,9 @@ export function SimpleShell({
 
                 <motion.div
                   data-simple-composer-capsule="true"
-                  className="simple-composer-capsule relative z-10 min-w-0 shrink-0 overflow-hidden rounded-full"
+                  className={`simple-composer-capsule relative z-10 min-w-0 shrink-0 ${
+                    isConversationOpen ? "rounded-[26px]" : "rounded-full"
+                  }`}
                   style={{
                     background: "var(--simple-surface-fill)",
                     backdropFilter: "var(--oa-pill-backdrop, blur(28px) saturate(1.18))",

@@ -36,10 +36,6 @@ import type { ProfileSetupStatus } from '../../shared/types/profile';
 import * as configStore from '../configStore';
 import { getCodexService, getCodexClient } from '../utils/codexServiceBridge';
 import { broadcastEvent } from './broadcast';
-import {
-  buildAutomaticClaudeCodeTerminalProfile,
-  shouldEnsureAutomaticClaudeCodeTerminalProfile,
-} from './automaticProfiles';
 
 type OAuthProviderType = 'openai' | 'claude';
 const OAUTH_FLOW_TIMEOUT_MS = 10 * 60 * 1000;
@@ -2474,7 +2470,7 @@ export async function getCodexStatus(): Promise<CodexStatus> {
  */
 export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<Record<string, ProfileSetupStatus>> {
   const config = await configStore.loadConfigWithModelState();
-  let profiles = config.profiles ?? [];
+  const profiles = (config.profiles ?? []).filter((profile) => profile.provider !== 'terminal');
   const localConfigs = Array.from(
     new Map(
       profiles
@@ -2494,10 +2490,6 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
     getOAuthStatus('openai').catch((): OAuthStatus => ({ isConnected: false })),
     Promise.resolve(getEnvApiKeys()),
   ]);
-
-  if (shouldEnsureAutomaticClaudeCodeTerminalProfile(config, claudeCodeResult.installed)) {
-    profiles = [...profiles, buildAutomaticClaudeCodeTerminalProfile()];
-  }
 
   const localStatusByConfig = new Map<string, LocalRuntimeStatus>();
   await Promise.all(
@@ -2525,15 +2517,13 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
           break;
         }
 
-        ready = true;
-
         const localBaseUrlKey = (profile.baseURL || '').trim();
         const localApiKey = (profile.apiKey || '').trim();
         const runtimeResult = localStatusByConfig.get(`${localBaseUrlKey}\n${localApiKey}`);
 
         if (!runtimeResult?.running) {
-          detail = 'Runtime check unavailable (will still try)';
-          badge = 'Check';
+          detail = 'Local runtime not running';
+          badge = 'Offline';
           break;
         }
 
@@ -2542,10 +2532,11 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
         );
 
         if (matchingLocalModel) {
+          ready = true;
           detail = 'Model detected';
           badge = 'Ready';
         } else {
-          detail = `${profile.modelId} not detected (will still try)`;
+          detail = `${profile.modelId} not installed`;
           badge = 'Install';
         }
         break;
@@ -2639,12 +2630,17 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
         break;
 
       case 'api': {
-        // Check if any env keys match
-        const hasKey = profile.apiKey ||
-          (profile.baseURL?.includes('openai') && envKeys.openai.found) ||
-          (profile.baseURL?.includes('anthropic') && envKeys.anthropic.found) ||
-          (profile.baseURL?.includes('openrouter') && envKeys.openrouter.found) ||
-          (profile.baseURL?.includes('groq') && envKeys.groq.found);
+        const envVarName = profile.environmentKey?.trim();
+        const hasConfiguredEnvKey = Boolean(envVarName && process.env[envVarName]?.trim());
+        const baseUrlLower = (profile.baseURL ?? '').toLowerCase();
+        const hasKey = Boolean(profile.apiKey?.trim())
+          || hasConfiguredEnvKey
+          || (baseUrlLower.includes('openai') && envKeys.openai.found)
+          || (baseUrlLower.includes('anthropic') && envKeys.anthropic.found)
+          || (baseUrlLower.includes('openrouter') && envKeys.openrouter.found)
+          || (baseUrlLower.includes('groq') && envKeys.groq.found)
+          || ((baseUrlLower.includes('generativelanguage') || baseUrlLower.includes('gemini')) && envKeys.gemini?.found)
+          || (baseUrlLower.includes('deepseek') && envKeys.deepseek.found);
         if (hasKey) {
           ready = true;
           detail = 'API key configured';

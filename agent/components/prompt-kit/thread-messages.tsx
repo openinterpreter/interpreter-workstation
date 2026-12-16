@@ -366,6 +366,9 @@ export function groupMessageParts(parts: ChatMessage['parts']): MessagePartGroup
 
   for (const part of parts) {
     if (part.kind === 'text') {
+      if (!part.content.trim()) {
+        continue;
+      }
       nextGroups.push({ type: 'text', content: part.content });
       continue;
     }
@@ -585,7 +588,7 @@ export function OptimisticThinkingLoader({
   textOverride?: string | null;
   showDisclosure?: boolean;
 }) {
-  const [cycleOffset, setCycleOffset] = useState(() => Math.floor(Math.random() * OPTIMISTIC_THINKING_MESSAGES.length));
+  const [cycleOffset, setCycleOffset] = useState(0);
   const [stepIndex, setStepIndex] = useState(0);
 
   useEffect(() => {
@@ -593,7 +596,7 @@ export function OptimisticThinkingLoader({
       setStepIndex((current) => {
         const next = (current + 1) % (OPTIMISTIC_THINKING_MESSAGES.length + 1);
         if (next === 0) {
-          setCycleOffset(Math.floor(Math.random() * OPTIMISTIC_THINKING_MESSAGES.length));
+          setCycleOffset((prev) => (prev + 1) % OPTIMISTIC_THINKING_MESSAGES.length);
         }
         return next;
       });
@@ -1513,6 +1516,7 @@ function MessageBubbleInner({
                   <ToolCallGroup
                     toolCalls={group.toolCalls}
                     knownToolCallIds={knownToolCallIds}
+                    turnStreaming={Boolean(!isUser && isStreaming && i === renderedGroups.length - 1)}
                     allowOrphanApprovals={
                       orphanApprovalAnchor?.kind === 'activity-group'
                       && orphanApprovalAnchor.messageId === msg.id

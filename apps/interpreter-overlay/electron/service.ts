@@ -598,7 +598,7 @@ export function getInterpreterOverlayAccessToken(): string {
 
   const accessToken = getCurrentServerAccessTokenSync();
   if (!accessToken) {
-    throw new Error('Please sign in to use Interpreter Overlay.');
+    throw new Error('Hosted voice features require signing in to an Interpreter account.');
   }
   return accessToken;
 }
@@ -1839,7 +1839,7 @@ export class InterpreterOverlayService {
   private experienceModeListenerCleanup: (() => void) | null = null;
   private currentSettings: InterpreterOverlaySettings = { ...DEFAULT_INTERPRETER_OVERLAY_SETTINGS };
   private effectiveSettings: InterpreterOverlaySettings = { ...DEFAULT_INTERPRETER_OVERLAY_SETTINGS };
-  private accessState: InterpreterOverlayAccessState = { allowed: false, reason: 'signed-out' };
+  private accessState: InterpreterOverlayAccessState = { allowed: true, reason: 'allowed' };
   private overlayHiddenForExecution = false;
   private tracePrimaryColor = chooseTracePrimaryColor();
   private activeOverlayDrawingIds = new Set<string>();
@@ -5855,23 +5855,7 @@ ${promptBody}
         }
       : settings;
     const currentAccountUserId = getCurrentOverlayAccountUserId();
-    const accountScopedSettings = resolveOverlaySettingsForCurrentAccount(
-      this.currentSettings,
-      currentAccountUserId,
-    );
     this.accessState = await getInterpreterOverlayAccessState();
-    if (
-      !this.benchmarkMode
-      && accountScopedSettings.enabled
-      && !this.accessState.allowed
-    ) {
-      const disabledSettings = await setInterpreterOverlaySettings({
-        ...this.currentSettings,
-        enabled: false,
-        permissionSetupPending: false,
-      });
-      this.currentSettings = disabledSettings;
-    }
 
     const effectiveAccountScopedSettings = resolveOverlaySettingsForCurrentAccount(
       this.currentSettings,

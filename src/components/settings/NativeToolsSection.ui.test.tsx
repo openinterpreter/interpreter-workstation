@@ -34,9 +34,46 @@ const runtimeSystemInfoMock = vi.hoisted(() => ({
   platform: 'linux',
 }));
 
+const overlaySettingsMocks = vi.hoisted(() => ({
+  getPermissionStatus: vi.fn(async () => ({
+    status: {
+      accessibilityGranted: false,
+      screenRecordingGranted: false,
+      screenRecordingStatus: 'not-determined' as const,
+    },
+  })),
+  requestAccessibilityPermission: vi.fn(async () => ({
+    success: true,
+    status: {
+      accessibilityGranted: true,
+      screenRecordingGranted: false,
+      screenRecordingStatus: 'not-determined' as const,
+    },
+  })),
+  resetAccessibilityPermission: vi.fn(async () => ({
+    success: true,
+    status: {
+      accessibilityGranted: false,
+      screenRecordingGranted: false,
+      screenRecordingStatus: 'not-determined' as const,
+    },
+  })),
+  requestScreenRecordingPermission: vi.fn(async () => ({
+    success: true,
+    status: {
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      screenRecordingStatus: 'granted' as const,
+    },
+  })),
+  openAccessibilitySettings: vi.fn(async () => ({ success: true })),
+  openScreenRecordingSettings: vi.fn(async () => ({ success: true })),
+}));
+
 vi.mock('@/ipc', () => ({
   getRuntimeSystemInfo: () => runtimeSystemInfoMock,
   nativeTools: nativeToolsMocks,
+  overlaySettings: overlaySettingsMocks,
 }));
 
 vi.mock('@/hooks/useAgentActivityMap', () => ({
@@ -224,5 +261,17 @@ describe('NativeToolsSection', () => {
       });
     });
     expect(await screen.findByText('TextEdit')).toBeVisible();
+  });
+
+  test('renders inline macOS Computer Use permissions in Settings > Permissions without a modal', async () => {
+    runtimeSystemInfoMock.platform = 'darwin';
+
+    render(<NativeToolsSection />);
+
+    expect(await screen.findByText('Computer Use permissions')).toBeVisible();
+    expect(screen.getByText('Accessibility')).toBeVisible();
+    expect(screen.getByText('Screen Recording')).toBeVisible();
+    expect(screen.getByTestId('computer-use-grant-accessibility')).toBeVisible();
+    expect(screen.getByTestId('computer-use-grant-screen-recording')).toBeVisible();
   });
 });

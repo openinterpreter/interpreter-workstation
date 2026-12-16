@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { approvalManager, type ApprovalWaitOptions } from '../../../approvalManager';
-import { waitForComputerUseSetupReady } from '../../../computerUseSetupGate';
 import { thumbnailService } from '../../../thumbnailService';
 import { autoApproveOrdinaryHeadlessToolsSync, failClosedOnHeadlessToolApprovalSync, getBrowserAccessPolicy, getCuaAccessPolicy, hasNativeCuaDiscoveryGrant } from '../../../configStore';
 import { getBrowserControlStatus } from '../../../utils/browserExtensionRelay';
@@ -3427,19 +3426,6 @@ async function getMacComputerUsePermissionStatus(): Promise<MacComputerUsePermis
   return response.status;
 }
 
-async function requestComputerUseSetupModal(): Promise<void> {
-  if (process.platform !== 'darwin') {
-    return;
-  }
-
-  const [{ emitEvent }, { IPC_CHANNELS }] = await Promise.all([
-    import('../../../utils/ipcBridge'),
-    import('../../../../electron/ipc/registry'),
-  ]);
-  console.log('[Computer Use Setup] requesting setup modal');
-  emitEvent(IPC_CHANNELS.COMPUTER_USE_SETUP_REQUESTED, { reason: 'desktop-tool' });
-}
-
 async function ensureMacComputerUsePermissionsBeforeDaemon(): Promise<void> {
   if (process.platform !== 'darwin') {
     return;
@@ -3451,23 +3437,17 @@ async function ensureMacComputerUsePermissionsBeforeDaemon(): Promise<void> {
     return;
   }
 
-  await requestComputerUseSetupModal();
-  await waitForComputerUseSetupReady(8 * 60 * 1000);
-  console.log('[Computer Use Setup] renderer reported permissions ready');
-
-  const deadline = Date.now() + 8 * 60 * 1000;
-  while (Date.now() < deadline) {
-    const status = await getMacComputerUsePermissionStatus();
-    if (hasMacComputerUsePermissions(status)) {
-      console.log('[Computer Use Setup] permissions granted');
-      return;
-    }
-    await wait(1000);
+  const missingPermissions: string[] = [];
+  if (!initialStatus?.accessibilityGranted) {
+    missingPermissions.push('Accessibility');
   }
+  if (!initialStatus?.screenRecordingGranted) {
+    missingPermissions.push('Screen Recording');
+  }
+  const missing = missingPermissions.join(' and ') || 'Accessibility and Screen Recording';
 
   throw new Error(
-    'Interpreter needs Accessibility and Screen Recording permission before Computer Use can start. '
-    + 'Open Computer Use Setup in Interpreter and grant both macOS permissions.',
+    `Computer Use needs macOS ${missing} permission before it can inspect or control other apps. Open Settings > Permissions to grant access, then try again.`,
   );
 }
 

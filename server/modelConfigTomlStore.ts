@@ -586,7 +586,17 @@ function repairProfile(profile: Profile, providers: Record<string, Provider>): P
         return null;
       }
 
-      const codexProfileId = inferProfileIdFromEndpoint(baseURL);
+      const codexProfileId = profile.codexProfileId === 'anthropic' || baseURL.toLowerCase().includes('anthropic.com')
+        ? 'anthropic'
+        : inferProfileIdFromEndpoint(baseURL);
+      const isAnthropic = codexProfileId === 'anthropic' || profile.apiFormat === 'anthropic' || profile.wireApi === 'messages';
+      const wireApi = isAnthropic
+        ? 'messages'
+        : profile.wireApi === 'chat'
+          ? 'chat'
+          : profile.wireApi === 'responses'
+            ? 'responses'
+            : codexProfileId === 'deepseek' ? 'chat' : 'responses';
 
       return {
         ...profile,
@@ -596,16 +606,11 @@ function repairProfile(profile: Profile, providers: Record<string, Provider>): P
         baseURL,
         apiKey,
         environmentKey,
-        apiFormat: 'openai',
+        apiFormat: isAnthropic ? 'anthropic' : 'openai',
         codexProfileId,
         providerConfig: undefined,
-        wireApi: profile.wireApi === 'chat'
-          ? 'chat'
-          : profile.wireApi === 'responses'
-            ? 'responses'
-            : codexProfileId === 'deepseek' ? 'chat' : 'responses',
-        useResponsesApi: profile.wireApi === 'responses'
-          || (profile.wireApi !== 'chat' && codexProfileId !== 'deepseek'),
+        wireApi,
+        useResponsesApi: wireApi === 'responses',
       };
     }
     case 'agent': {

@@ -168,7 +168,7 @@ const READ_ONLY_IPC_OPERATIONS = new Set([
   'vault.getSnapshot', 'vault.getNoteContext', 'vault.getTags', 'vault.searchNotes',
   'settings.get', 'settings.getBackgroundOpacity', 'profiles.list', 'profiles.get',
   'userName.get', 'userEmail.get', 'onboardingPersona.get', 'onboardingState.get',
-  'onboardingPermissions.get', 'locale.get', 'whatsNew.getDismissed',
+  'onboardingPermissions.get', 'locale.get', 'whatsNew.getDismissed', 'whatsNew.getState',
   'topNotices.list', 'interviewInvite.getStatus', 'telemetry.get', 'deviceConnections.list',
   'providers.list', 'providers.get', 'providers.getOAuthStatus',
   'providers.listOpenAIOAuthModels', 'providers.listOpenRouterModels',

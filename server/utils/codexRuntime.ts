@@ -27,7 +27,6 @@ import {
   type InterpreterCliRuntimeTransport,
 } from './interpreterCliRuntime';
 import { agentTabManager } from '../agentTabManager';
-import { listInterpreterCliServerTools, listInterpreterCliTools } from '../handlers/interpreterCli';
 import { getInterpreterUserDataDir } from './skillsPaths';
 import type { AgentModelConfig } from '../../shared/types/model';
 import type { ReasoningEffort } from '../../shared/types/reasoning';
@@ -531,8 +530,12 @@ function codexProfileFromStoredProfile(profile: AppProfile): CodexProfile {
   }
 
   if (profile.codexProfileId) {
+    const isAnthropic = profile.apiFormat === 'anthropic'
+      || profile.wireApi === 'messages'
+      || profile.codexProfileId === 'anthropic'
+      || (profile.baseURL ?? '').toLowerCase().includes('anthropic.com');
     const wireApi = profile.wireApi
-      ?? (profile.apiFormat === 'anthropic' ? 'messages' : 'responses');
+      ?? (isAnthropic ? 'messages' : 'responses');
     return {
       id: profile.codexProfileId,
       label: profile.name,
@@ -553,7 +556,7 @@ function codexProfileFromStoredProfile(profile: AppProfile): CodexProfile {
                     experimental_bearer_token: profile.apiKey,
                     http_headers: {
                       Authorization: `Bearer ${profile.apiKey}`,
-                      ...(wireApi === 'messages' ? { 'x-api-key': profile.apiKey } : {}),
+                      ...(wireApi === 'messages' || isAnthropic ? { 'x-api-key': profile.apiKey } : {}),
                     },
                   }
                 : {}),
@@ -754,8 +757,12 @@ export function resolveCodexProfileFromModelConfig(
   }
 
   if (modelConfig.codexProfileId) {
+    const isAnthropic = modelConfig.apiFormat === 'anthropic'
+      || modelConfig.wireApi === 'messages'
+      || modelConfig.codexProfileId === 'anthropic'
+      || (modelConfig.baseURL ?? '').toLowerCase().includes('anthropic.com');
     const wireApi = modelConfig.wireApi
-      ?? (modelConfig.apiFormat === 'anthropic' ? 'messages' : 'responses');
+      ?? (isAnthropic ? 'messages' : 'responses');
     return withModelConfigHarness({
       id: modelConfig.codexProfileId,
       label: modelConfig.codexProfileId,
@@ -778,7 +785,7 @@ export function resolveCodexProfileFromModelConfig(
                     experimental_bearer_token: modelConfig.apiKey,
                     http_headers: {
                       Authorization: `Bearer ${modelConfig.apiKey}`,
-                      ...(wireApi === 'messages' ? { 'x-api-key': modelConfig.apiKey } : {}),
+                      ...(wireApi === 'messages' || isAnthropic ? { 'x-api-key': modelConfig.apiKey } : {}),
                     },
                   }
                 : {}),
@@ -866,6 +873,25 @@ export async function buildCodexDeveloperInstructions(options: {
   return appendTaskSpecificInstructions(developerInstructions, options.system);
 }
 
+const RUNTIME_SKILL_METADATA_CACHE_TTL_MS = 30_000;
+const runtimeSkillMetadataCache = new WeakMap<
+  object,
+  Map<string, { expiresAt: number; skills: RuntimeSkillMetadata[] }>
+>();
+
+export function invalidateRuntimeSkillMetadataCache(workspacePath?: string): void {
+  const defaultService = getCodexService();
+  const byCwd = runtimeSkillMetadataCache.get(defaultService as object);
+  if (!byCwd) {
+    return;
+  }
+  if (!workspacePath) {
+    byCwd.clear();
+    return;
+  }
+  byCwd.delete(workspacePath);
+}
+
 async function loadRuntimeSkillMetadata(
   workspacePath: string | undefined,
   purpose: string,
@@ -877,12 +903,28 @@ async function loadRuntimeSkillMetadata(
     return [];
   }
 
+  const now = Date.now();
+  let byCwd = runtimeSkillMetadataCache.get(service as object);
+  const cached = byCwd?.get(cwd);
+  if (cached && cached.expiresAt > now) {
+    return cached.skills;
+  }
+
   try {
     const response = await service.listSkills({
       cwds: [cwd],
     });
     const entry = response.data.find((item) => item.cwd === cwd) ?? response.data[0];
-    return entry?.skills ?? [];
+    const skills = entry?.skills ?? [];
+    if (!byCwd) {
+      byCwd = new Map();
+      runtimeSkillMetadataCache.set(service as object, byCwd);
+    }
+    byCwd.set(cwd, {
+      expiresAt: Date.now() + RUNTIME_SKILL_METADATA_CACHE_TTL_MS,
+      skills,
+    });
+    return skills;
   } catch (error) {
     console.warn(
       `[Agent Runtime] Failed to inspect enabled bundled skills for ${purpose}.`,
@@ -1924,21 +1966,7 @@ async function logAgentTurnContext(options: {
   }
 
   try {
-    const toolListing = await listInterpreterCliTools(options.callerToken);
-    const toolGroups = await Promise.all(toolListing.servers.map(async (server) => {
-      return await listInterpreterCliServerTools(options.callerToken, server.id);
-    }));
-    const tools = toolGroups.flatMap((group) => (
-      group.tools.map((tool) => ({
-        name: `${group.server.id}__${tool.name}`,
-        description: tool.description ?? '',
-        inputSchema: tool.inputSchema ?? null,
-      }))
-    ));
-    agentLogging.logTools?.([
-      ...NATIVE_RUNTIME_TRANSCRIPT_TOOLS,
-      ...tools,
-    ]);
+    agentLogging.logTools?.([...NATIVE_RUNTIME_TRANSCRIPT_TOOLS]);
   } catch (error) {
     console.warn(
       '[Agent Runtime] Failed to log visible tools for transcript:',
@@ -2108,12 +2136,12 @@ export async function runCodexAgentTurn(
     developerInstructions,
   ].filter(Boolean).join('\n\n');
 
-  await logAgentTurnContext({
+  void logAgentTurnContext({
     callerToken,
     systemMessage,
     runtimeSkills,
     workspacePath: options.workspacePath,
-  });
+  }).catch(() => {});
 
   let completionStatus: string | null = null;
   const { overlaySessionManager } = await import('../overlaySessionManager');

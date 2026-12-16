@@ -46,6 +46,7 @@ export const CLIENT_METHOD = {
   agentCallerPolicyRepair: "agent/callerPolicy/repair",
   threadArchive: "thread/archive",
   threadUnarchive: "thread/unarchive",
+  threadUnsubscribe: "thread/unsubscribe",
   threadBackgroundTerminalsClean: "thread/backgroundTerminals/clean",
   threadBackgroundTerminalsStatus: "thread/backgroundTerminals/status",
   threadBackgroundTerminalsList: "thread/backgroundTerminals/list",
@@ -76,7 +77,6 @@ export const CLIENT_METHOD = {
   threadTurnsList: "thread/turns/list",
   threadQueueList: "thread/queue/list",
   threadLoadedList: "thread/loaded/list",
-  threadUnsubscribe: "thread/unsubscribe",
   modelList: "model/list",
   interpreterProviderList: "interpreter/provider/list",
   interpreterProviderSet: "interpreter/provider/set",
@@ -251,6 +251,10 @@ export type RequestMap = {
     params: v2.ThreadUnarchiveParams;
     result: v2.ThreadUnarchiveResponse;
   };
+  [CLIENT_METHOD.threadUnsubscribe]: {
+    params: v2.ThreadUnsubscribeParams;
+    result: v2.ThreadUnsubscribeResponse;
+  };
   [CLIENT_METHOD.threadBackgroundTerminalsClean]: {
     params: {
       threadId: string;
@@ -386,10 +390,6 @@ export type RequestMap = {
   [CLIENT_METHOD.threadLoadedList]: {
     params: v2.ThreadLoadedListParams;
     result: v2.ThreadLoadedListResponse;
-  };
-  [CLIENT_METHOD.threadUnsubscribe]: {
-    params: v2.ThreadUnsubscribeParams;
-    result: v2.ThreadUnsubscribeResponse;
   };
   [CLIENT_METHOD.modelList]: {
     params: v2.ModelListParams;

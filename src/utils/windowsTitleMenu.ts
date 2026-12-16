@@ -20,6 +20,8 @@ export type WindowsTitleMenuAction =
   | 'actual-size'
   | 'zoom-in'
   | 'zoom-out'
+  | 'leave-feedback'
+  | 'whats-new'
   | 'learn-more';
 
 export const WINDOWS_TITLE_MENUS: ReadonlyArray<{ id: WindowsTitleMenu; label: string }> = [
@@ -57,6 +59,9 @@ const MENU_ITEMS: Record<WindowsTitleMenu, ContextMenuItem[]> = {
     { label: WORKSTATION_SHORTCUTS.zoomOut.label, action: 'zoom-out', accelerator: 'Ctrl+-' },
   ],
   help: [
+    { label: 'Leave Feedback…', action: 'leave-feedback' },
+    { label: "What's New…", action: 'whats-new' },
+    { separator: true, label: '', action: '' },
     { label: 'Learn More', action: 'learn-more' },
   ],
 };

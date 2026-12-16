@@ -696,52 +696,72 @@ export const componentCatalog = Object.freeze({
 `;
 
 export const SIMPLE_INTERFACE_COMPONENT_CSS = `
-:root {
-  color-scheme: light dark;
-  --io-canvas: #f5f4f0;
-  --io-surface: rgba(255, 255, 255, .78);
-  --io-surface-raised: rgba(255, 255, 255, .94);
-  --io-inset: rgba(27, 25, 22, .055);
-  --io-ink: #1c1b19;
-  --io-ink-secondary: rgba(28, 27, 25, .68);
-  --io-ink-tertiary: rgba(28, 27, 25, .48);
-  --io-line: rgba(28, 27, 25, .12);
-  --io-line-soft: rgba(28, 27, 25, .075);
-  --io-accent: #2864dc;
+:root,
+html[data-io-theme="light"] {
+  color-scheme: light;
+  --io-canvas: #f7f7f6;
+  --io-surface: rgba(255, 255, 255, .82);
+  --io-surface-raised: rgba(255, 255, 255, .96);
+  --io-inset: rgba(23, 23, 23, .055);
+  --io-ink: #171717;
+  --io-ink-secondary: rgba(23, 23, 23, .68);
+  --io-ink-tertiary: rgba(23, 23, 23, .48);
+  --io-line: rgba(23, 23, 23, .12);
+  --io-line-soft: rgba(23, 23, 23, .075);
+  --io-accent: #2563eb;
   --io-accent-ink: #fff;
   --io-success: #177245;
   --io-warning: #a65d08;
   --io-danger: #b42318;
   --io-radius: 18px;
-  --io-shadow: 0 18px 50px rgba(45, 39, 28, .09), 0 2px 8px rgba(45, 39, 28, .05);
+  --io-shadow: 0 18px 50px rgba(0, 0, 0, .08), 0 2px 8px rgba(0, 0, 0, .05);
   font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-synthesis: none;
   text-rendering: geometricPrecision;
 }
+html[data-io-theme="dark"] {
+  color-scheme: dark;
+  --io-canvas: #141414;
+  --io-surface: rgba(31, 31, 31, .82);
+  --io-surface-raised: rgba(38, 38, 38, .94);
+  --io-inset: rgba(255, 255, 255, .06);
+  --io-ink: #f3f3f2;
+  --io-ink-secondary: rgba(243, 243, 242, .68);
+  --io-ink-tertiary: rgba(243, 243, 242, .45);
+  --io-line: rgba(243, 243, 242, .13);
+  --io-line-soft: rgba(243, 243, 242, .075);
+  --io-accent: #3b82f6;
+  --io-accent-ink: #fff;
+  --io-success: #55b986;
+  --io-warning: #e4a04f;
+  --io-danger: #ff8278;
+  --io-shadow: 0 22px 70px rgba(0, 0, 0, .32), 0 2px 8px rgba(0, 0, 0, .2);
+}
 @media (prefers-color-scheme: dark) {
-  :root {
-    --io-canvas: #151615;
-    --io-surface: rgba(36, 37, 35, .78);
-    --io-surface-raised: rgba(43, 44, 42, .94);
-    --io-inset: rgba(255, 255, 255, .055);
-    --io-ink: #f3f1eb;
-    --io-ink-secondary: rgba(243, 241, 235, .67);
-    --io-ink-tertiary: rgba(243, 241, 235, .45);
-    --io-line: rgba(243, 241, 235, .13);
-    --io-line-soft: rgba(243, 241, 235, .075);
-    --io-accent: #77a2ff;
-    --io-accent-ink: #101522;
+  html:not([data-io-theme="light"]) {
+    color-scheme: dark;
+    --io-canvas: #141414;
+    --io-surface: rgba(31, 31, 31, .82);
+    --io-surface-raised: rgba(38, 38, 38, .94);
+    --io-inset: rgba(255, 255, 255, .06);
+    --io-ink: #f3f3f2;
+    --io-ink-secondary: rgba(243, 243, 242, .68);
+    --io-ink-tertiary: rgba(243, 243, 242, .45);
+    --io-line: rgba(243, 243, 242, .13);
+    --io-line-soft: rgba(243, 243, 242, .075);
+    --io-accent: #3b82f6;
+    --io-accent-ink: #fff;
     --io-success: #55b986;
     --io-warning: #e4a04f;
     --io-danger: #ff8278;
-    --io-shadow: 0 22px 70px rgba(0, 0, 0, .28), 0 2px 8px rgba(0, 0, 0, .18);
+    --io-shadow: 0 22px 70px rgba(0, 0, 0, .32), 0 2px 8px rgba(0, 0, 0, .2);
   }
 }
 * { box-sizing: border-box; }
 html, body, #root { width: 100%; min-height: 100%; margin: 0; }
 body { background: var(--io-canvas); color: var(--io-ink); }
 button, input, textarea, select { font: inherit; }
-.io-page { min-height: 100vh; padding: clamp(28px, 5vw, 76px) clamp(22px, 5vw, 80px) 180px; background: var(--io-canvas); color: var(--io-ink); }
+.io-page { min-height: 100vh; padding: clamp(48px, 5vw, 76px) clamp(22px, 5vw, 80px) 180px; background: var(--io-canvas); color: var(--io-ink); }
 .io-stack { display: flex; flex-direction: column; }
 .io-row { display: flex; align-items: center; }
 .io-wrap { flex-wrap: wrap; }

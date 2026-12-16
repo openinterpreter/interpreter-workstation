@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { browserControl, openExternal } from '@/ipc';
+import { formatBrowserProfileName } from '@/utils/browserProfileLabel';
 import { trackSettingChanged } from '@/utils/telemetry';
 import { logUserVisibleError } from '@/utils/userVisibleErrorLog';
 import {
@@ -156,20 +157,25 @@ function getBrowserProfileDisplayLabel(
   t: ReturnType<typeof useTranslation>['t'],
 ): string {
   const browserName = formatBrowserName(profile.browserName, t('settings.browser.connection.fallbackName'));
-  return `${browserName} ${profile.profileName}`;
+  const friendlyName = formatBrowserProfileName(profile, browserName);
+  if (friendlyName.toLowerCase() === browserName.toLowerCase()) {
+    return browserName;
+  }
+  return `${browserName} ${friendlyName}`;
 }
 
 function browserProfilesFromConnections(
   connections: BrowserControlConnection[],
 ): BrowserControlProfile[] {
-  return connections.map((connection) => {
+  return connections.map((connection, index) => {
     const profileId = getBrowserProfileId(connection);
+    const baseName = connection.browserName?.trim() || 'Chrome';
     return {
       profileId,
       policyProfileId: profileId,
       browserName: connection.browserName,
       browserChannel: null,
-      profileName: connection.stableKey ?? connection.extensionId,
+      profileName: index === 0 ? baseName : `${baseName} (${index + 1})`,
       profilePath: '',
       userDataDir: '',
       extensionId: connection.extensionId,

@@ -101,4 +101,26 @@ describe('PluginsOnboardingScreen', () => {
     expect(apiMocks.addToolServer).toHaveBeenCalledWith(expect.objectContaining({ name: 'filesystem' }));
     expect(ipcMocks.mcpDiscovery.importSkill).toHaveBeenCalledWith('/home/user/.codex/skills/okr-writer', 'okr-writer');
   });
+
+  test('supports Deselect all and Select all bulk toggles', async () => {
+    const user = userEvent.setup();
+    render(
+      <OnboardingProvider totalSteps={5}>
+        <PluginsOnboardingScreen onNext={vi.fn()} />
+        <FooterButton />
+      </OnboardingProvider>,
+    );
+
+    expect(await screen.findByText('3 of 3 selected')).toBeVisible();
+    await user.click(screen.getByTestId('plugins-bulk-toggle'));
+
+    expect(screen.getByText('0 of 3 selected')).toBeVisible();
+    expect(screen.getByTestId('plugins-bulk-toggle')).toHaveTextContent('Select all');
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeVisible();
+
+    await user.click(screen.getByTestId('plugins-bulk-toggle'));
+    expect(screen.getByText('3 of 3 selected')).toBeVisible();
+    expect(screen.getByTestId('plugins-bulk-toggle')).toHaveTextContent('Deselect all');
+    expect(screen.getByRole('button', { name: /Import 3 plugins & Continue/i })).toBeVisible();
+  });
 });

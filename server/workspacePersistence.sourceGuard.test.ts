@@ -25,7 +25,7 @@ describe('workspace source protection', () => {
     const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'ws-guard-')));
     createdDirs.push(scratch);
     expect(isAppSourceOrBundlePath(scratch)).toBe(false);
-    expect(isAppSourceOrBundlePath(join(homedir(), 'Documents', 'My Workspace'))).toBe(false);
+    expect(isAppSourceOrBundlePath(join(homedir(), 'Documents', 'Interpreter'))).toBe(false);
   });
 
   test('redirects interface scaffolding away from Workstation app source root', async () => {
@@ -35,6 +35,6 @@ describe('workspace source protection', () => {
 
     expect(isAppSourceOrBundlePath(project.path)).toBe(false);
     expect(existsSync(join(appRoot, '.interpreter', 'interfaces', 'source-guard-test'))).toBe(false);
-    expect(project.path.startsWith(realpathSync(join(homedir(), 'Documents', 'My Workspace')))).toBe(true);
+    expect(project.path.startsWith(realpathSync(join(homedir(), 'Documents', 'Interpreter')))).toBe(true);
   });
 });

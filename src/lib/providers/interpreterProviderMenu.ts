@@ -29,6 +29,7 @@
 import type { ApiPreset, ProviderType } from '../../../shared/types/provider';
 import type { Profile } from '../../../shared/types/profile';
 import type { v2 } from '../../../server/handlers/codex-generated-types/index';
+import { hasHostedInference } from '../../../shared/productConfig';
 
 /**
  * Display icon key for a provider menu entry. These are data-only string keys
@@ -300,42 +301,24 @@ function mapOixProviderToMenuEntry(
  */
 function buildAppSpecialProviderEntries(): ProviderMenuEntry[] {
   return [
-    {
-      oixProviderId: APP_SPECIAL_PROVIDER_IDS.HOSTED,
-      appProviderType: 'hosted',
-      displayName: 'Hosted',
-      description: 'Use the Interpreter-hosted AI service.',
-      iconKey: 'interpreter',
-      // Placeholder runtime state: the real hosted readiness/config is resolved
-      // by the app's hosted account/session logic, not the app-server list.
-      isCurrent: false,
-      configured: true,
-      isDefault: false,
-      isDocumentedFallback: true,
-      fallbackReason:
-        'GAP-HOSTED: Interpreter-hosted provider and its models '
-        + '(interpreter-smart / interpreter-fast) are not returned by '
-        + 'listInterpreterProviders() / listInterpreterModels(). App-only entry; '
-        + 'remove once the app-server enumerates the hosted provider.',
-    },
-    {
-      oixProviderId: APP_SPECIAL_PROVIDER_IDS.AGENT,
-      appProviderType: 'agent',
-      displayName: 'CLI Agent',
-      description: 'Use a CLI coding agent (Claude Code or Codex CLI).',
-      iconKey: 'terminal',
-      // Placeholder runtime state: real install/login state comes from the app's
-      // CLI-agent detection (ClaudeCodeStatus / CodexStatus), not the list call.
-      isCurrent: false,
-      configured: false,
-      isDefault: false,
-      isDocumentedFallback: true,
-      fallbackReason:
-        'GAP-AGENTS: CLI agents are harnesses (interpreter/harness/list), not '
-        + 'providers, so they never appear in listInterpreterProviders(). '
-        + 'App-only entry; remove once the app-server bridges harnesses into the '
-        + 'provider list.',
-    },
+    ...(hasHostedInference()
+      ? [{
+          oixProviderId: APP_SPECIAL_PROVIDER_IDS.HOSTED,
+          appProviderType: 'hosted' as ProviderType,
+          displayName: 'Hosted',
+          description: 'Use the Interpreter-hosted AI service.',
+          iconKey: 'interpreter' as ProviderIconKey,
+          isCurrent: false,
+          configured: true,
+          isDefault: false,
+          isDocumentedFallback: true,
+          fallbackReason:
+            'GAP-HOSTED: Interpreter-hosted provider and its models '
+            + '(interpreter-smart / interpreter-fast) are not returned by '
+            + 'listInterpreterProviders() / listInterpreterModels(). App-only entry; '
+            + 'remove once the app-server enumerates the hosted provider.',
+        }]
+      : []),
     {
       oixProviderId: APP_SPECIAL_PROVIDER_IDS.CUSTOM,
       appProviderType: 'api',

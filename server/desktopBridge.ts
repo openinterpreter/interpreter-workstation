@@ -2,7 +2,26 @@ import { SIMPLE_STATE_BRIDGE } from './simpleStateBridge';
 
 export const DESKTOP_BRIDGE = `(() => {
     const protocol = 'interpreter-interface-v1';
-    const windowSessionKey = new URLSearchParams(window.location.search).get('windowSessionKey');
+    const searchParams = new URLSearchParams(window.location.search);
+    const windowSessionKey = searchParams.get('windowSessionKey');
+    const HOST_THEME_RULES = {
+      light: ':root:root { color-scheme: light; --io-canvas: #f7f7f6; --io-surface: rgba(255, 255, 255, .82); --io-surface-raised: rgba(255, 255, 255, .96); --io-inset: rgba(23, 23, 23, .055); --io-ink: #171717; --io-ink-secondary: rgba(23, 23, 23, .68); --io-ink-tertiary: rgba(23, 23, 23, .48); --io-line: rgba(23, 23, 23, .12); --io-line-soft: rgba(23, 23, 23, .075); --io-accent: #2563eb; --io-accent-ink: #fff; --io-shadow: 0 18px 50px rgba(0, 0, 0, .08), 0 2px 8px rgba(0, 0, 0, .05); }',
+      dark: ':root:root { color-scheme: dark; --io-canvas: #141414; --io-surface: rgba(31, 31, 31, .82); --io-surface-raised: rgba(38, 38, 38, .94); --io-inset: rgba(255, 255, 255, .06); --io-ink: #f3f3f2; --io-ink-secondary: rgba(243, 243, 242, .68); --io-ink-tertiary: rgba(243, 243, 242, .45); --io-line: rgba(243, 243, 242, .13); --io-line-soft: rgba(243, 243, 242, .075); --io-accent: #3b82f6; --io-accent-ink: #fff; --io-shadow: 0 22px 70px rgba(0, 0, 0, .32), 0 2px 8px rgba(0, 0, 0, .2); }',
+    };
+    let hostThemeSheet = null;
+    const applyHostTheme = (rawTheme) => {
+      if (rawTheme !== 'light' && rawTheme !== 'dark') return;
+      // Apply via CSSOM (adoptedStyleSheets) instead of mutating <html> attributes
+      // so Next.js RootLayout client hydration never hits an attribute mismatch.
+      if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in document) {
+        if (!hostThemeSheet) {
+          hostThemeSheet = new CSSStyleSheet();
+          document.adoptedStyleSheets = [...document.adoptedStyleSheets, hostThemeSheet];
+        }
+        hostThemeSheet.replaceSync(HOST_THEME_RULES[rawTheme]);
+      }
+    };
+    applyHostTheme(searchParams.get('theme'));
     const bindProjectAsset = (element) => {
       if (!windowSessionKey || !(element instanceof Element)) return;
       const candidates = element.matches('img[src], source[src], video[poster]')
@@ -93,6 +112,7 @@ export const DESKTOP_BRIDGE = `(() => {
     window.addEventListener('message', (event) => {
       const data = event.data;
       if (event.source !== window.parent || !data || data.protocol !== protocol) return;
+      if (data.type === 'host-theme-changed') { applyHostTheme(data.theme); return; }
       if (data.type === 'host-event') { emit(data.name, data.detail); return; }
       if (data.type !== 'response' || !pending.has(data.id)) return;
       const task = pending.get(data.id); pending.delete(data.id);
