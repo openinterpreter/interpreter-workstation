@@ -296,6 +296,13 @@ process ID, saved status, exit code, and bounded output digest/size from its
 `commandSessionSnapshot`. Its `observationTurnId` and
 `observationTurnStatus` identify the **last native turn actually read**;
 `unavailable-no-native-turn` means no command observation was available.
+If the latest turn exceeds 200 items, 32 commands or 16 MiB of aggregate
+UTF-8 command output, a validated read still reports the queue and returns
+`observation: "unavailable-over-limit"` with `sessions: null`, never a partial
+or empty session list. `commandCount` and `inProgressCommandCount` count
+saved command items in the entire turn. They do not establish quiescence.
+Malformed or inconsistent commands, changing reads and timeouts still fail
+the inspection; there is no retry with weaker checks.
 Neither a previous conversational message nor that saved snapshot is a live
 process observation. A consumer displaying a previous message must label it
 historical rather than presenting it as the result of a newer turn.

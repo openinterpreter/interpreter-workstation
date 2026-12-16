@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { getCodexService, NativeCustodyPhaseError, ThreadNotFoundError,
+import { type CodexClient, CodexService, getCodexService, NativeCustodyPhaseError, ThreadNotFoundError,
   NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS,
   NATIVE_CUSTODY_GLOBAL_OPERATOR_DEADLINE_MS } from '../../src/lib/codex/service';
 import { NativeSubmissionJournal, nativeSubmissionJournal, SubmissionClaimUnavailable,
@@ -885,6 +885,70 @@ describe('native custody diagnostic authentication', () => {
     expect(denied.status).toBe(401);
   });
 
+  for (const [size, commands] of [[221, 88], [73, 39]] as const) {
+    test(`native custody retains the queue but withholds over-limit command details (${size}/${commands})`, async () => {
+      process.env.WORKSTATION_WAKE_TOKEN = 'test-private-token';
+      const items = Array.from({ length: size }, (_, i) => i < size - commands
+        ? { type: 'agentMessage', id: 'msg_' + i, text: 'PRIVATE' }
+        : { type: 'commandExecution', id: 'cmd_' + i, status: 'completed',
+          aggregatedOutput: 'PRIVATE', processId: 'proc_' + i });
+      const tail = items[size - 1]!;
+      let active = false;
+      let queueReads = 0;
+      let turnReads = 0;
+      const isolated = new CodexService({
+        subscribe() {},
+        threadRead: async () => ({ thread: { id, turns: [],
+          status: active ? { type: 'active', activeFlags: [] } : { type: 'idle' } } }),
+        threadTurnsList: async () => {
+          turnReads++;
+          return { data: [{ id: 'latest', status: active ? 'inProgress' : 'completed',
+            itemsView: 'full', items }], nextCursor: null };
+        },
+        threadQueueList: async () => {
+          queueReads++;
+          return { data: [{ id: 'queued', clientUserMessageId: 'stable', input: 'PRIVATE' }], nextCursor: null };
+        },
+      } as unknown as CodexClient);
+      const service = getCodexService();
+      const original = service.readNativeCustody;
+      service.readNativeCustody = isolated.readNativeCustody.bind(isolated);
+      const inspect = () => request(app).get(`/api/agent/threads/${id}/native-custody`)
+        .set('Authorization', 'Bearer test-private-token');
+      try {
+        for (const running of [false, true]) {
+          active = running;
+          tail.status = active ? 'inProgress' : 'completed';
+          const result = await inspect();
+          expect(result.status).toBe(200);
+          expect(result.body).toMatchObject({ threadId: id, status: active ? 'active' : 'idle',
+            queuedSubmissionCount: 1, queuedSubmissions: [{ id: 'queued', clientUserMessageId: 'stable' }] });
+          expect(result.body.commandSessionSnapshot).toEqual({
+            scope: 'native-thread-read-not-os-process-custody', observation: 'unavailable-over-limit',
+            observationTurnId: 'latest', observationTurnStatus: active ? 'inProgress' : 'completed',
+            sessions: null, commandCount: commands, inProgressCommandCount: active ? 1 : 0,
+          });
+          expect(result.text).not.toMatch(/PRIVATE|cmd_|proc_/);
+        }
+        // One double read per request, never retry without the projection.
+        expect([turnReads, queueReads]).toEqual([4, 4]);
+        active = false;
+        for (const patch of [{ status: 'inProgress' }, { status: 'completed', id: 'cmd_' + (size - 2) },
+          { id: 'cmd_tail', processId: 'PRIVATE invalid' }]) {
+          Object.assign(tail, patch);
+          const refused = await inspect();
+          expect(refused.status).toBe(503);
+          expect(refused.body).toMatchObject({ phase: 'thread_read', category: 'native_unavailable',
+            custodyVerified: false });
+          expect(refused.text).not.toMatch(/PRIVATE|cmd_|proc_|commandSessionSnapshot/);
+        }
+        expect(queueReads).toBe(4);
+      } finally {
+        service.readNativeCustody = original;
+      }
+    });
+  }
+
   test('returns only fixed phase metadata on a bounded native failure', async () => {
     process.env.WORKSTATION_WAKE_TOKEN = 'test-private-token';
     const service = getCodexService();
@@ -892,8 +956,10 @@ describe('native custody diagnostic authentication', () => {
     const originalInfo = console.info;
     const events: string[] = [];
     let observedDeadline: number | undefined;
-    service.readNativeCustody = async (_thread, deadline) => {
+    let observedProjection: string | undefined;
+    service.readNativeCustody = async (_thread, deadline, _phase, _generation, _quiescent, projection) => {
       observedDeadline = deadline;
+      observedProjection = projection;
       throw new NativeCustodyPhaseError('thread_read', 'deadline');
     };
     console.info = (value) => { events.push(String(value)); };
@@ -905,6 +971,7 @@ describe('native custody diagnostic authentication', () => {
         custodyVerified: false });
       expect(result.body.inspectionId).toMatch(/^[0-9a-f-]{36}$/);
       expect(observedDeadline).toBe(NATIVE_CUSTODY_OPERATOR_PHASE_DEADLINE_MS);
+      expect(observedProjection).toBe('command-sessions');
       expect(events.map((event) => JSON.parse(event).phase)).toEqual(['request', 'thread_read']);
       expect(events.join(' ')).not.toContain('test-private-token');
     } finally {

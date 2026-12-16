@@ -2,7 +2,7 @@ import { match } from "ts-pattern";
 import { createHash, randomUUID } from 'node:crypto';
 import { nativeTerminalOwnerObserved } from '../../../server/utils/nativeTurnOwnership';
 import { HOST_ONLY_SHELL_EXCLUDES } from '../../../server/utils/hostOnlyEnvironment';
-import { nativeCommandSessionSnapshot, nativeTurnReceipt } from './native-turn-receipt';
+import { inspectNativeCustodyTurn, nativeTurnReceipt } from './native-turn-receipt';
 import { boundNativeTerminalStatus, validateNativeTerminalRequest, type NativeTerminalStatusRequest,
   type NativeTerminalStatusResponse } from './native-terminal-status';
 import { ManagedGoalDocumentError, validateGoalDocumentInput, verifyGoalDocument, type ThreadGoalDocumentGetResponse,
@@ -2293,6 +2293,7 @@ export class CodexService {
     onPhase?: (phase: NativeCustodyPhase, status: 'started' | 'completed' | 'late_completed' | 'late_failed') => void,
     generation?: number,
     requireQuiescent = false,
+    projection?: 'command-sessions',
   ) {
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > NATIVE_CUSTODY_PHASE_DEADLINE_MS) {
       throw new Error('Invalid native custody deadline.');
@@ -2302,26 +2303,28 @@ export class CodexService {
     // only its status and the latest full turn; never hydrate its history just
     // to inspect a current command. A missing/mismatched page is unknown, not
     // evidence that the thread has no active work.
-    const readLatest = async (beforeNextRequest: () => void) => {
+    const readLatest = async (beforeNextRequest: () => void, includeSessions = false) => {
       const { thread } = await this.client.threadRead({ threadId, includeTurns: false }, generation);
       if (thread.id !== threadId || thread.turns.length !== 0) throw new Error('Invalid native thread metadata');
       beforeNextRequest();
       const page = await this.client.threadTurnsList({ threadId, limit: 1,
         sortDirection: 'desc', itemsView: 'full' }, generation);
-      if (page.data.length > 1 || page.data.some(turn => turn.itemsView !== 'full')) {
+      if (!Array.isArray(page.data) || page.data.length > 1 ||
+          (page.data.length === 1 && page.data[0]?.itemsView !== 'full')) {
         throw new Error('Invalid latest native turn page');
       }
       if (page.data.length === 0 && page.nextCursor !== null) throw new Error('Incomplete native turn page');
       if (page.data.length === 0 && thread.status.type === 'active') {
         throw new Error('Active native thread without a saved turn');
       }
+      const commandSessionSnapshot = inspectNativeCustodyTurn(page.data[0], thread.status.type === 'active', includeSessions);
       if (requireQuiescent && page.data.some(turn =>
         !['completed', 'failed', 'interrupted'].includes(turn.status) || turn.items.some(item =>
           (item.type === 'commandExecution' || item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') &&
           item.status === 'inProgress'))) {
         throw new Error('Native thread has unfinished work');
       }
-      return { thread, lastTurn: page.data[0] };
+      return { thread, lastTurn: page.data[0], commandSessionSnapshot };
     };
     const initial = await nativeCustodyPhase('thread_read', readLatest, deadlineMs,
       (phase, status) => onPhase?.(phase, status === 'completed' ? 'late_completed' : 'late_failed'));
@@ -2333,7 +2336,8 @@ export class CodexService {
     onPhase?.('queue_read', 'completed');
     // A turn or queue may advance during observation. Do not turn a stale
     // idle/empty snapshot into an affirmative installation fence.
-    const checked = await nativeCustodyPhase('thread_read', readLatest, deadlineMs,
+    const checked = await nativeCustodyPhase('thread_read',
+      beforePage => readLatest(beforePage, projection === 'command-sessions'), deadlineMs,
       (phase, status) => onPhase?.(phase, status === 'completed' ? 'late_completed' : 'late_failed'));
     if (JSON.stringify(initial.thread.status) !== JSON.stringify(checked.thread.status) ||
         initial.lastTurn?.id !== checked.lastTurn?.id ||
@@ -2355,7 +2359,8 @@ export class CodexService {
       activeFlags: status.type === 'active' ? status.activeFlags : [],
       lastTurnId: lastTurn?.id ?? null,
       lastTurnStatus: lastTurn?.status ?? null,
-      commandSessionSnapshot: nativeCommandSessionSnapshot(lastTurn, status.type === 'active'),
+      // A missing projection is never an observation of zero sessions.
+      ...(checked.commandSessionSnapshot ? { commandSessionSnapshot: checked.commandSessionSnapshot } : {}),
       queuedSubmissionCount: submissions.length,
       queuedSubmissions: submissions,
     };
