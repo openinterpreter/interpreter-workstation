@@ -1539,6 +1539,15 @@ export function assessCloseStderr(
 export class StdioJsonRpcTransport implements JsonRpcTransport {
   private process: ChildProcessWithoutNullStreams | null = null;
   private landingPipeLost = false;
+  private landingSignal?: AbortSignal;
+  private landingExitObserved = false;
+  private closeOnly = false;
+
+  static forCloseOnlyLanding(spawnProcess?: SpawnProcess, codexHome?: string) {
+    const transport = new StdioJsonRpcTransport(spawnProcess, codexHome);
+    transport.closeOnly = true;
+    return transport;
+  }
 
   landingPipeIntact(): boolean {
     return !this.landingPipeLost;
@@ -1571,6 +1580,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
   ) {}
 
   async start(landing?: AbortSignal) {
+    if (this.closeOnly && !landing) throw Error('Close-only landing requires isolation');
     if (landing && (this.process || this.startPromise)) throw Error('Landing requires fresh stdio');
     if (this.process) {
       return;
@@ -1683,6 +1693,8 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
 
     this.process = child;
     this.landingPipeLost = false;
+    this.landingSignal = landing;
+    this.landingExitObserved = false;
     this.stderrBuffer = "";
     this.lastStderrAt = null;
     this.recentStdoutDiagnostics = [];
@@ -1715,6 +1727,13 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
         if (this.process === child) this.landingPipeLost = true;
       };
       for (const event of ['error', 'exit', 'close']) child.on(event, lost);
+      if (this.closeOnly) {
+        // After exit the PID can be reused, even if a descendant holds a pipe.
+        child.once('exit', () => {
+          if (this.process === child) this.landingExitObserved = true;
+        });
+        for (const event of ['error', 'end', 'close']) child.stderr.on(event, lost);
+      }
       for (const event of ['error', 'finish', 'close']) child.stdin.on(event, lost);
       for (const event of ['error', 'end', 'close']) child.stdout.on(event, lost);
       reader.on('error', lost);
@@ -1728,6 +1747,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
 
     child.on("close", (code) => {
       this.process = null;
+      this.landingSignal = undefined;
       const stderrDetail = this.stderrBuffer.trim();
       // Age of the newest stderr relative to this exit. A genuine crash logs its
       // error microseconds before dying; a line that is many seconds old almost
@@ -1811,9 +1831,39 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     this.events.on("close", handler);
   }
 
+  /** Send EOF to this exact initialized stdio child. Unlike stop(), neither
+   * an exit event alone nor a bounded wait is evidence of a clean close. */
+  async closeLanding(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    const child = this.process;
+    if (!this.closeOnly || !child || this.landingSignal !== signal || this.landingPipeLost ||
+        child.killed || child.exitCode !== null || child.signalCode !== null ||
+        !child.stdin.writable || child.stdin.destroyed || child.stdout.destroyed || child.stderr.destroyed ||
+        child.stdout.readableEnded || child.stderr.readableEnded) {
+      throw Error('Landing stdio unavailable');
+    }
+    await new Promise<void>((resolve, reject) => {
+      const fail = () => reject(Error('Landing stdio retirement failed'));
+      signal.addEventListener('abort', fail, { once: true });
+      child.once('error', fail);
+      child.stdin.once('error', fail);
+      child.stdout.once('error', fail);
+      child.stderr.once('error', fail);
+      child.once('close', (code, reason) => {
+        signal.removeEventListener('abort', fail);
+        if (signal.aborted || this.process !== null || !this.landingExitObserved ||
+            code !== 0 || reason !== null || child.exitCode !== 0 || child.signalCode !== null ||
+            child.killed || !child.stdin.writableFinished || !child.stdout.readableEnded || !child.stderr.readableEnded) {
+          fail();
+        } else resolve();
+      });
+      child.stdin.end();
+    });
+  }
+
   async stop(): Promise<void> {
     const child = this.process;
-    if (!child) {
+    if (!child || this.landingExitObserved) {
       return;
     }
 
@@ -1840,7 +1890,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       child.once("close", finish);
 
       killTimer = setTimeout(() => {
-        if (this.process === child) {
+        if (this.process === child && !this.landingExitObserved) {
           child.kill("SIGKILL");
         }
       }, 5_000);

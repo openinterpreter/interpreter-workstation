@@ -221,7 +221,7 @@ export function wakeReceiptFormat(): 1 | null {
   return stopping ? null : wakeSources.receiptFormat();
 }
 
-export function readyWakeSources(mode?: 'isolated'): Promise<void> {
+export function readyWakeSources(mode?: 'isolated' | 'close-only'): Promise<void> {
   if (stopping) return Promise.reject(new Error('Wake admission is draining for restart'));
   if (mode && initialization) return Promise.reject(new Error('Wake initialization already started'));
   const instance = wakeSources;

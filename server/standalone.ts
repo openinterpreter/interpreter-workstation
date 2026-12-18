@@ -197,7 +197,8 @@ export async function runStandaloneCli(argv: string[] = process.argv.slice(2)) {
     const policy = await import('./workstationConnection');
     policy.validateWorkstationHostPolicy(policy.getWorkstationHostPolicy());
     const { landWorker } = await import('./utils/landingRuntime');
-    await landWorker(cliOptions.landingFd, deadline);
+    await landWorker(cliOptions.landingFd, deadline, cliOptions.landingCloseOnly);
+    if (cliOptions.landingCloseOnly) return;
   }
   const interpreterCliPath = materializeInterpreterCliLauncher();
   const devCallerToken = "dev-tools-cli";
