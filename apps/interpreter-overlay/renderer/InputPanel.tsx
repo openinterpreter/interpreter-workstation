@@ -10,6 +10,8 @@ import {
   type PointerEvent,
 } from 'react';
 import { AudioLines, X } from 'lucide-react';
+import { isGoalClearCommand } from '../../../shared/goalClear.js';
+import { GoalClearNotice } from './GoalClearNotice.js';
 import { INTERPRETER_OVERLAY_STRIP_RATIO } from '../shared/layout.js';
 import { INTERPRETER_OVERLAY_FULLSCREEN_DIM_COLOR } from '../shared/design.js';
 import type { OverlayContextItem, OverlayRegionContextItem } from '../shared/ipc.js';
@@ -604,6 +606,7 @@ export function InputPanel({
   const submitIfFresh = useCallback(
     (submission: SerializedComposerSubmission | undefined) => {
       const trimmedText = submission?.text.trim() || inputValue.trim();
+      if (isGoalClearCommand(trimmedText)) return;
       const attachments = submission?.attachments ?? [];
       if (!trimmedText && attachments.length === 0) return;
 
@@ -846,6 +849,7 @@ export function InputPanel({
         onDragOver={handleNativeFileDragOver}
         onDrop={handleNativeFileDrop}
       >
+        <GoalClearNotice text={inputValue} pillTop={anchoredPillPosition?.top ?? null} />
         <div
           data-overlay-selection-tooltip-suppress="true"
           style={{

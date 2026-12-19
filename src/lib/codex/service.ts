@@ -568,7 +568,6 @@ export type CodexClient = {
   threadGoalDocumentCreate?(params: ThreadGoalDocumentCreateParams): Promise<ThreadGoalDocumentCreateResponse>;
   threadGoalDocumentSet?(params: ThreadGoalDocumentSetParams): Promise<ThreadGoalDocumentSetResponse>;
   threadGoalDocumentRevisionSet?(params: ThreadGoalDocumentSetParams): Promise<ThreadGoalDocumentSetResponse>;
-  threadGoalClear(params: v2.ThreadGoalClearParams): Promise<v2.ThreadGoalClearResponse>;
   threadArchive(params: v2.ThreadArchiveParams): Promise<v2.ThreadArchiveResponse>;
   threadUnarchive(params: v2.ThreadUnarchiveParams): Promise<v2.ThreadUnarchiveResponse>;
   onAuthInvalidated(handler: (reason: string) => void): () => void;
@@ -3016,11 +3015,6 @@ export class CodexService {
   ): Promise<v2.ThreadGoal> {
     const result = await this.client.threadGoalSet({ threadId, ...update });
     return result.goal;
-  }
-
-  async clearThreadGoal(threadId: string): Promise<boolean> {
-    const result = await this.client.threadGoalClear({ threadId });
-    return result.cleared;
   }
 
   async archiveThread(threadId: string): Promise<void> {

@@ -369,6 +369,17 @@ describe("Simple shell", () => {
     window.removeEventListener("agent-runtime:get-state", onState);
   });
 
+  test("rejects a raw clear before resolving the runtime or adding attribution", () => {
+    const inspect = vi.fn();
+    window.addEventListener("agent-runtime:get-state", inspect);
+    try {
+      expect(() => sendSimpleMessage(" /GOAL clear ", "/project", "desktop overlay")).toThrow(/newer goal/i);
+      expect(inspect).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("agent-runtime:get-state", inspect);
+    }
+  });
+
   test("interface actions fail visibly rather than disappearing when the runtime is absent", () => {
     expect(() =>
       sendSimpleMessage("Choose option", "/documents/Interpreter"),

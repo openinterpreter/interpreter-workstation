@@ -81,6 +81,7 @@ import {
 } from '../../../shared/types/onboardingState';
 import { resolveCuaAccessPolicyMode } from '../../../shared/cuaAccessPolicy.js';
 import { getInterpreterOverlayBaseUrl } from '../../../shared/hostedApi.js';
+import { GOAL_CLEAR_UNAVAILABLE, isGoalClearCommand } from '../../../shared/goalClear.js';
 import { RunEngine, type RunEngineDebugContext } from '../runtime/core/run-engine.js';
 import {
   filterOverlayScopeSheenElements,
@@ -7693,6 +7694,16 @@ ${promptBody}
   }
 
   private readonly handleOverlayAction = async (_event: Electron.IpcMainEvent, action: OverlayAction): Promise<void> => {
+    // Check the raw IPC payload before adding context, changing history or routing a prompt.
+    if (
+      (action.type === 'submit' && this.overlayState.mode === 'input' && isGoalClearCommand(action.text)) ||
+      ((action.type === 'send-sticky-chat-message' || action.type === 'send-agent-window-message') &&
+        isGoalClearCommand(action.message))
+    ) {
+      this.send({ pill: { kind: 'error', message: GOAL_CLEAR_UNAVAILABLE } });
+      return;
+    }
+
     switch (action.type) {
       case 'accept':
         for (const callback of this.acceptCallbacks) {

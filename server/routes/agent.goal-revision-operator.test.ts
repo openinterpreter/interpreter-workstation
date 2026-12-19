@@ -17,6 +17,28 @@ const expected = { goalId: '00000000-0000-4000-8000-000000000002',
 const url = `/api/agent/threads/${threadId}/goal`;
 
 describe('authenticated loopback Goal CAS bridge', () => {
+  test('refuses legacy and revision-bearing DELETE before touching the native client', async () => {
+    const service = getCodexService();
+    const client = Object.getOwnPropertyDescriptor(service, 'client')!;
+    let accesses = 0;
+    Object.defineProperty(service, 'client', {
+      configurable: true,
+      get() { accesses++; throw new Error('private upstream detail'); },
+    });
+    try {
+      for (const body of [undefined, { expected: {} },
+        { expected: { ...expected, missionRevision: 0, lifecycleRevision: 0 } }]) {
+        const response = await request(app).delete(url).send(body);
+        expect(response.status).toBe(503);
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.body).toEqual({ error: 'Clearing a goal is unavailable.' });
+      }
+      expect(accesses).toBe(0);
+    } finally {
+      Object.defineProperty(service, 'client', client);
+    }
+  });
+
   test('revision read rejects rebinding and cross-origin requests before native access', async () => {
     const service = getCodexService();
     const original = service.getThreadGoalWithRevision;

@@ -1,5 +1,7 @@
 import { useState, type CSSProperties } from 'react';
 import { Eye, MessageSquare, Square } from 'lucide-react';
+import { isGoalClearCommand } from '../../../shared/goalClear.js';
+import { GoalClearNotice } from './GoalClearNotice.js';
 import type { OverlayDashboardApproval, OverlayRunningAgent } from '../shared/ipc.js';
 
 interface AgentDashboardTrackProps {
@@ -161,7 +163,7 @@ export function AgentDashboardTrack({
           onSubmit={(event) => {
             event.preventDefault();
             const message = draft.trim();
-            if (!message) {
+            if (!message || isGoalClearCommand(message)) {
               return;
             }
             onSendMessage(activeMessageAgent.agentId, message);
@@ -187,6 +189,7 @@ export function AgentDashboardTrack({
           <button type="submit" className="agent-dashboard-message-send">
             Send
           </button>
+          <GoalClearNotice text={draft} />
         </form>
       ) : null}
     </section>

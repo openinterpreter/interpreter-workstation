@@ -1,6 +1,7 @@
 import React, { useCallback, useRef, useState } from 'react';
 import { ArrowUp, ChevronDown, ChevronUp, Settings, Square } from 'lucide-react';
 import { useFloatingPillResize } from '../hooks/useFloatingPillResize';
+import { GOAL_CLEAR_UNAVAILABLE, isGoalClearCommand } from '../../shared/goalClear';
 
 export interface FloatingChatPillProps {
   placeholder?: string;
@@ -49,7 +50,7 @@ export function FloatingChatPill({
 
   const handleSubmit = useCallback(() => {
     const trimmed = draft.trim();
-    if (!trimmed || disabled) return;
+    if (!trimmed || disabled || isGoalClearCommand(trimmed)) return;
     onSend(trimmed);
     setDraft('');
   }, [disabled, draft, onSend]);
@@ -86,6 +87,11 @@ export function FloatingChatPill({
         </div>
       ) : null}
 
+      {isGoalClearCommand(draft) && (
+        <div role="alert" className="mb-2 rounded-xl bg-background px-4 py-2 text-ui-sm text-foreground shadow-md">
+          {GOAL_CLEAR_UNAVAILABLE}
+        </div>
+      )}
       <div
         data-floating-pill-capsule="true"
         className="relative flex min-h-[48px] items-center gap-2 rounded-full px-3.5 py-2 text-foreground"
@@ -152,7 +158,7 @@ export function FloatingChatPill({
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={disabled || !draft.trim()}
+            disabled={disabled || !draft.trim() || isGoalClearCommand(draft)}
             data-testid={`${testId}-send-btn`}
             aria-label="Send message"
             className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--brand-accent)] text-[var(--brand-accent-foreground)] transition-opacity hover:opacity-90 disabled:opacity-35"

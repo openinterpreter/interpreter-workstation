@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { OverlayStickyChatState } from '../shared/ipc.js';
 import { getAnchoredInputPillBounds } from './InputPanel.js';
+import { isGoalClearCommand } from '../../../shared/goalClear.js';
+import { GoalClearNotice } from './GoalClearNotice.js';
 
 interface StickyOverlayPillProps {
   stickyChat: OverlayStickyChatState;
@@ -39,7 +41,7 @@ export function StickyOverlayPill({
   const handleSubmit = (event?: React.FormEvent) => {
     event?.preventDefault();
     const trimmed = draft.trim();
-    if (!trimmed) {
+    if (!trimmed || isGoalClearCommand(trimmed)) {
       return;
     }
     onSendMessage(stickyChat.agentId, trimmed);
@@ -179,6 +181,7 @@ export function StickyOverlayPill({
         )}
       </div>
 
+      <GoalClearNotice text={draft} />
       <form
         onSubmit={handleSubmit}
         data-interactive="true"

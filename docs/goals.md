@@ -17,9 +17,10 @@ still requires the OIX process and its persisted home to remain available.
    Goal as `active` and does not send the slash command to the model.
 3. The compact Goal card appears in the accessory stack immediately above the
    composer, alongside any active Plan card.
-4. Use `/goal pause`, `/goal resume`, or `/goal clear` for lifecycle changes.
-   The card also provides pause/resume, edit, and clear controls when the host
-   is read-write.
+4. Use `/goal pause` or `/goal resume` for lifecycle changes. On a read-write
+   host the card also lets you edit, pause, or resume the Goal. Clear is
+   disabled because it could remove a newer Goal. Workstation rejects
+   `/goal clear` locally without sending a request or a model message.
 
 The bare `/goal` command reports its usage locally. Goal commands are available
 after a thread id exists; read-only and public web surfaces show the same bottom
@@ -192,7 +193,7 @@ id restores its Goal after an app, renderer, or browser reconnect.
 An authenticated browser Workstation uses these same Goal controls when its
 host is read-write. A read-only host shows the objective and status but rejects
 Goal mutations. An anonymous public publication receives only the objective
-and status in its allowlisted snapshot. Create, edit, pause, resume, or clear a
+and status in its allowlisted snapshot. Create, edit, pause, or resume a
 Goal from a trusted read-write Workstation connection.
 
 ## HTTP API
@@ -207,8 +208,10 @@ DELETE /api/agent/threads/:threadId/goal
 
 `PUT` accepts `objective`, `status`, and optional `tokenBudget`. The read-only
 host policy rejects `PUT` and `DELETE`, and the public relay does not forward
-these routes at all. The OIX app-server methods underneath them are
-`thread/goal/get`, `thread/goal/set`, and `thread/goal/clear`.
+these routes at all. The OIX app-server methods for reading and updating a Goal
+are `thread/goal/get` and `thread/goal/set`. Even on a read-write host, an
+authorized `DELETE` returns HTTP 503 with `Cache-Control: no-store` without
+calling OIX, regardless of any supplied revision.
 
 ### Conditional same-thread control
 

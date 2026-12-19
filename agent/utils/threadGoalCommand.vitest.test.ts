@@ -6,7 +6,7 @@ const ipcMock = vi.hoisted(() => ({
 
 vi.mock('../../src/ipc', () => ipcMock);
 
-import { executeThreadGoalCommand, parseThreadGoalCommand } from './threadGoalCommand';
+import { executeThreadGoalCommand, isThreadGoalCommand, parseThreadGoalCommand } from './threadGoalCommand';
 
 describe('thread goal slash commands', () => {
   test('parses set, clear, pause, and resume commands without matching prose', () => {
@@ -25,7 +25,9 @@ describe('thread goal slash commands', () => {
   });
 
   test('returns a local usage error for a bare /goal command', () => {
-    expect(parseThreadGoalCommand('/goal')).toMatchObject({ kind: 'invalid' });
+    expect(parseThreadGoalCommand('/goal')).toMatchObject({
+      kind: 'invalid', message: expect.not.stringContaining('/goal clear'),
+    });
   });
 });
 
@@ -54,12 +56,22 @@ describe('executeThreadGoalCommand', () => {
     );
   });
 
-  test('uses the goal endpoint for lifecycle commands', async () => {
+  test('keeps CLEAR local even if the server would claim success', async () => {
+    fetchMock.mockResolvedValue(Response.json({ cleared: true }));
+    for (const text of ['/goal clear', '  /GOAL  Clear\n']) {
+      expect(isThreadGoalCommand(text)).toBe(true);
+      await expect(executeThreadGoalCommand('thread-one', text)).rejects.toThrow(/clearing a goal is unavailable/i);
+    }
+    expect(ipcMock.getApiUrl).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(parseThreadGoalCommand('/goal set clear')).toEqual({ kind: 'set', objective: 'clear' });
+  });
+
+  test('uses the goal endpoint for pause and resume', async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ goal: {} }), { status: 200 }));
 
     await executeThreadGoalCommand('thread-one', '/goal pause');
     await executeThreadGoalCommand('thread-one', '/goal resume');
-    await executeThreadGoalCommand('thread-one', '/goal clear');
 
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
@@ -77,10 +89,6 @@ describe('executeThreadGoalCommand', () => {
         body: JSON.stringify({ status: 'active' }),
       }),
     );
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      3,
-      '/api/agent/threads/thread-one/goal',
-      expect.objectContaining({ method: 'DELETE' }),
-    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

@@ -13,6 +13,8 @@ import { flushSync } from 'react-dom';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import { getAnchoredInputPillBounds, InputPanel } from './InputPanel.js';
 import { Pill } from './Pill.js';
+import { isGoalClearCommand } from '../../../shared/goalClear.js';
+import { GoalClearNotice } from './GoalClearNotice.js';
 import { ReviewPanel } from './ReviewPanel.js';
 import { ScopeSelectionSheen } from './ScopeSelectionSheen.js';
 import { TraceOverlay } from './TraceOverlay.js';
@@ -2335,7 +2337,12 @@ export function Overlay() {
   };
 
   const handleInputSubmit = () => {
-    const submittedValue = (state.transcript || inputValue).trim();
+    // Never submit a previous echo in place of a blocked draft, or a blocked
+    // echo in place of the user's correction.
+    if (isGoalClearCommand(inputValue)) return;
+    const blockedEcho = isGoalClearCommand(state.transcript);
+    if (blockedEcho && !pendingLocalDraftRef.current) return;
+    const submittedValue = (blockedEcho ? inputValue : state.transcript || inputValue).trim();
     if (!submittedValue) {
       return;
     }
@@ -3304,6 +3311,7 @@ export function Overlay() {
                 }}
                 onClick={(event) => event.stopPropagation()}
               >
+                {showPillInput && <GoalClearNotice text={inputValue} pillTop={pillAnchor.top} />}
                 <Pill
                   mode={state.pill}
                   reviewAction={reviewAction}

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Loader2, Trash2, X } from 'lucide-react';
 import { getApiUrl } from '../../src/ipc';
 import type { v2 } from '../../server/handlers/codex-generated-types';
-import { THREAD_GOAL_UPDATED_EVENT } from '../utils/threadGoalCommand';
+import { GOAL_CLEAR_UNAVAILABLE, THREAD_GOAL_UPDATED_EVENT } from '../utils/threadGoalCommand';
 import { ThreadGoalSummary } from './ThreadGoalSummary';
 
 type ThreadGoalBarProps = {
@@ -119,25 +119,6 @@ function ThreadGoalBarForThread({ threadId, readOnly = false }: ThreadGoalBarPro
     }
   }, [threadId]);
 
-  const clearGoal = useCallback(async () => {
-    setSaving(true);
-    setError(null);
-    try {
-      const response = await fetch(
-        await getApiUrl(`/api/agent/threads/${encodeURIComponent(threadId)}/goal`),
-        { method: 'DELETE', credentials: 'include' },
-      );
-      if (!response.ok) throw new Error(`Goal clear failed (${response.status})`);
-      setGoal(null);
-      setDraft('');
-      setEditing(false);
-    } catch (clearError) {
-      setError(clearError instanceof Error ? clearError.message : 'Could not clear goal');
-    } finally {
-      setSaving(false);
-    }
-  }, [threadId]);
-
   if (loading) {
     return (
       <div className="mx-auto w-full max-w-[48rem] px-2 sm:px-[var(--unit-padding-medium)]">
@@ -187,13 +168,18 @@ function ThreadGoalBarForThread({ threadId, readOnly = false }: ThreadGoalBarPro
               className="w-full resize-none rounded-[6.08px] border border-[var(--oa-border)] bg-[var(--oa-bg-input)] px-3 py-2 text-ui-sm leading-5 text-[var(--oa-text)] outline-none focus:border-[var(--oa-text-muted)]"
             />
             {error ? <p className="text-ui-xs text-destructive">{error}</p> : null}
+            {goal ? (
+              <p id={`thread-goal-clear-${threadId}`} className="text-ui-xs text-[var(--oa-text-muted)]">
+                {GOAL_CLEAR_UNAVAILABLE}
+              </p>
+            ) : null}
             <div className="flex items-center justify-end gap-2">
               {goal ? (
                 <button
                   type="button"
-                  onClick={() => void clearGoal()}
-                  disabled={saving}
-                  className="mr-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-ui-xs text-[var(--oa-text-muted)] hover:bg-[var(--oa-bg-hover)] disabled:opacity-50"
+                  disabled
+                  aria-describedby={`thread-goal-clear-${threadId}`}
+                  className="mr-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-ui-xs text-[var(--oa-text-muted)] disabled:opacity-50"
                 >
                   <Trash2 className="size-3.5" />
                   Clear

@@ -160,14 +160,10 @@ vi.mock('../../../agent/components/ThreadGoalBar', () => ({
   ThreadGoalBar: () => <div data-goal-card="true">Goal card</div>,
 }));
 
-vi.mock('../../../agent/utils/threadGoalCommand', () => ({
-  executeThreadGoalCommand: vi.fn(),
-  isThreadGoalCommand: () => false,
-  THREAD_GOAL_UPDATED_EVENT: 'thread-goal:updated',
-}));
+const showToast = vi.hoisted(() => vi.fn());
 
 vi.mock('../../contexts/ToastContext', () => ({
-  useToast: () => ({ showToast: vi.fn() }),
+  useToast: () => ({ showToast }),
 }));
 
 vi.mock('../../../agent/components/composer/SettingsPopover', () => ({
@@ -294,6 +290,24 @@ describe('PersistentLayer editor empty state layout', () => {
     expect(screen.getByTestId(TOP_NOTICE_DISMISS_BUTTON_ID('whats-new'))).toBeVisible();
     expect(scrollContainer.style.justifyContent).toBe('safe center');
     expect(scrollContainer).toHaveClass('overflow-auto');
+  });
+
+  test('rejects an overlay /goal clear locally instead of forwarding it as a message', async () => {
+    const tab = createAgentTab();
+    if (!tab.agent) throw new Error('Expected an agent tab');
+    tab.agent.session.codexThreadId = 'thread-one';
+    const sent = vi.fn();
+    window.addEventListener('agent-runtime:send', sent);
+    try {
+      renderPersistentLayer(tab);
+      await act(async () => {
+        agentTabsIpcMock.sendRequestedCallback?.({ agentId: 'agent-one', message: '/goal clear' });
+      });
+      expect(showToast).toHaveBeenCalledWith(expect.stringMatching(/clearing a goal is unavailable/i), 'error', 7000);
+      expect(sent).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('agent-runtime:send', sent);
+    }
   });
 
   test('forwards agent tab send requests to the mounted agent runtime', async () => {
