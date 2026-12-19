@@ -341,6 +341,57 @@ type NativeView = Awaited<ReturnType<WakeNative['inspect']>>;
  *   offered inputs are still reconciled;
  * - `failed`: the thread's history could not be read; the thread waits for a later pass. */
 type Delivery = 'ok' | 'fence' | 'failed';
+
+// One lane owns a whole thread, including native work that outlives a deadline.
+const DISPATCH_LANES = 4;
+// One queued pass per thread. A scan waits through its own FIFO prefix, not
+// through inputs appended by a later scan while this pass is still queued.
+class DispatchRequest {
+  private readonly cuts: { end: number; resolve: () => void; reject: (error: unknown) => void }[] = [];
+  private next = 0;
+  done: Promise<void>;
+  receiptOnly?: boolean;
+
+  constructor(public events: WakeEvent[], public now: number) {
+    this.done = this.addCut();
+  }
+
+  private addCut() {
+    return new Promise<void>((resolve, reject) => {
+      this.cuts.push({ end: this.events.length, resolve, reject });
+    });
+  }
+
+  refresh(events: WakeEvent[], now: number) {
+    this.now = now;
+    const samePrefix = this.events.every((event, i) => event === events[i]);
+    if (samePrefix && events.length === this.events.length) return;
+    // An earlier pass may have settled or removed inputs. Rebase each cut
+    // onto its last surviving event, never onto a replacement at the same index.
+    if (!samePrefix) {
+      const positions = new Map(events.map((event, i) => [event, i + 1]));
+      let i = 0, end = 0;
+      for (const cut of this.cuts) {
+        while (i < cut.end) end = Math.max(end, positions.get(this.events[i++]!) ?? 0);
+        cut.end = end;
+      }
+    }
+    this.events = events;
+    if (this.cuts.at(-1)!.end < events.length) this.done = this.addCut();
+  }
+
+  resolve(through = this.events.length) {
+    while (this.next < this.cuts.length && this.cuts[this.next]!.end <= through) {
+      this.cuts[this.next++]!.resolve();
+    }
+  }
+
+  reject(error: unknown) {
+    while (this.next < this.cuts.length) this.cuts[this.next++]!.reject(error);
+  }
+}
+type DispatchBatch = { work: Promise<void>[]; done: Promise<void> };
+
 /** Per-thread state of one pass, computed once from all of the thread's
  * inputs when the pass reaches the thread and kept current by its own steps. */
 type ThreadPass = {
@@ -674,7 +725,13 @@ export class WakeSources {
   /** A failed fsync may have followed rename. Do not claim either durable argv
    * version or allow resume until a controlled process reload reads the file. */
   private pausedRetargetUncertain = new Set<string>();
-  private ticking = false;
+  private scanning?: Promise<DispatchBatch | undefined>;
+  private readonly batches = new Set<DispatchBatch>();
+  private readonly dispatching = new Map<string, DispatchRequest>();
+  // Map order is the wait order. When only overdue native calls remain, keep
+  // the place, not stale work or a waiter: the next scan must supply fresh work.
+  private readonly waiting = new Map<string, DispatchRequest | undefined>();
+  private readonly custodyReads = new Set<string>();
   private draining = false;
   private isolated = false;
   private closeOnly = false;
@@ -682,11 +739,17 @@ export class WakeSources {
   // Landing and drain share the refusal boundary, including explicit ticks
   // and native custody reads outside the ledger's exclusive section.
   private get stopping() { return this.draining || this.isolated; }
-  private tickFinished?: Promise<void>;
-  private finishTick?: () => void;
   private queuedTick?: Promise<void>;
+  private get ticking() { return this.batches.size + Number(!!this.scanning); }
+
+  // Take a cut, not a subscription to global idleness. Include collection in
+  // progress and any already queued scan, not future passes on unrelated keys.
+  // stop() closes admission first, so its cut is also the full tick drain.
+  private precedingTicks() {
+    return Promise.allSettled([this.scanning?.then(batch => batch?.done), this.queuedTick,
+      ...Array.from(this.batches, batch => batch.done)]);
+  }
   private followUp?: ReturnType<typeof setTimeout>;
-  private followUpWanted = false;
   private started = false;
   /** How many follow-up passes have been asked for; observable in tests. */
   followUpsRequested = 0;
@@ -701,7 +764,7 @@ export class WakeSources {
    * "no active turn", or native custody reported them terminal. In memory
    * only and pruned once no offered input of the thread is bound to them. */
   private endedTurns = new Map<string, Set<string>>();
-  /** The running pass made a delivery transition of its own. */
+  /** Coalesced follow-up signal from delivery transitions only, not other saves. */
   private passChanged = false;
   private readonly file: string;
   private readonly receipts = new Map<string, Receipt>();
@@ -1158,7 +1221,7 @@ export class WakeSources {
     // Do not release the single-owner lock while an admission RPC, an
     // operator operation or a durable transition is still in flight. A
     // successor must never race this owner.
-    await this.tickFinished;
+    await this.precedingTicks();
     await Promise.allSettled([...this.operations]);
     await this.chain;
     await Promise.allSettled([...this.admissionHandOvers.values()]);
@@ -1792,7 +1855,7 @@ export class WakeSources {
     }
   }
 
-  /** Schedule one short follow-up pass; a running pass defers it to its end. */
+  /** Schedule one short follow-up pass, coalescing concurrent requests. */
   private requestTick(): void {
     this.followUpsRequested += 1;
     if (this.stopping || !this.started || !this.timing.intervalMs || this.followUp) return;
@@ -1802,7 +1865,6 @@ export class WakeSources {
 
   private backgroundTick(): void {
     if (this.stopping) return;
-    if (this.ticking) { this.followUpWanted = true; return; }
     void this.tick().catch(console.error);
   }
 
@@ -1823,7 +1885,7 @@ export class WakeSources {
     // Neither may still be running when we issue a drain receipt below.
     const key = `${threadId}:${id}`;
     const inFlightKey = sourceKey(threadId, id);
-    const tick = this.tickFinished;
+    const tick = this.precedingTicks();
     const command = this.commandTasksBySource.get(key);
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -2335,23 +2397,44 @@ export class WakeSources {
     });
   }
 
-  async tick(at?: number): Promise<void> {
-    // A caller arriving during a pass gets one shared pass after it, rather
-    // than a silent no-op; the interval and follow-up timers do not queue.
-    if (this.ticking && !this.stopping) {
-      return this.queuedTick ??= this.tickFinished!.then(() => { this.queuedTick = undefined; return this.tick(at); });
+  tick(at?: number): Promise<void> {
+    if (this.stopping) return Promise.resolve();
+    // Serialize source collection, not the network. A later scan can submit
+    // new threads and receipt checks while another lane still awaits its RPC.
+    if (this.queuedTick) return this.queuedTick;
+    if (this.scanning) {
+      const next = () => { this.queuedTick = undefined; return this.tick(at); };
+      return this.queuedTick = this.scanning.then(next, next);
     }
-    if (this.stopping) return;
     const now = at ?? Date.now();
-    this.ticking = true;
-    this.passChanged = false;
-    this.tickFinished = new Promise<void>(resolve => { this.finishTick = resolve; });
-    try {
+    // During contention a scan with no collection work can return the shared
+    // promise itself. Still rescan the ledger for arrivals and freed capacity.
+    if (this.waiting.size && !this.unsaved && Date.now() < this.compactAt &&
+        !this.state.sources.some(source => this.due(source, now))) {
+      return this.enqueueThreads(now).done;
+    }
+    this.scanning = this.collect(now).then(ready =>
+      ready && !this.stopping ? this.enqueueThreads(now) : undefined
+    ).finally(() => { this.scanning = undefined; });
+    return this.scanning.then(batch => batch?.done);
+  }
+
+  private due(source: WakeSource, now: number): boolean {
+    if (source.paused || !(source.status === 'waiting' || (source.kind === 'command' && source.status === 'error')) ||
+        !source.nextAt || Date.parse(source.nextAt) > now) return false;
+    // A waiting command may collect later input while an older event awaits
+    // admission. Schedules and errored commands retain their admission fence.
+    return (source.kind === 'command' && source.status === 'waiting') ||
+      !this.state.events.some(e => belongsToSource(e, source.threadId, source.id) &&
+        (e.status === 'pending' || e.status === 'offered'));
+  }
+
+  private async collect(now: number): Promise<boolean> {
     // Memory that is not on disk is never offered: make it durable first.
     if (this.unsaved) {
       const recoveringExactAdmission = this.exactAdmissionsUnsaved.size > 0;
       try { await this.exclusive(() => this.save()); }
-      catch { return; }
+      catch { return false; }
       if (recoveringExactAdmission) this.retryHandOvers();
     }
     if (Date.now() >= this.compactAt) {
@@ -2359,14 +2442,7 @@ export class WakeSources {
     }
     for (const source of this.state.sources) {
       if (this.stopping) break;
-      if (source.paused || !(source.status === 'waiting' || (source.kind === 'command' && source.status === 'error')) ||
-          !source.nextAt || Date.parse(source.nextAt) > now ||
-          // A waiting command may collect later input while an older event
-          // awaits admission. Schedules and errored commands retain their
-          // original admission fence (including operator-held errors).
-          ((source.kind === 'schedule' || source.status === 'error') &&
-            this.state.events.some(e => belongsToSource(e, source.threadId, source.id) &&
-              (e.status === 'pending' || e.status === 'offered')))) continue;
+      if (!this.due(source, now)) continue;
       if (source.kind === 'schedule') {
         await this.exclusive(async () => {
           // Commit event custody and its sequence in the same atomic replace.
@@ -2412,6 +2488,10 @@ export class WakeSources {
         }).catch(() => undefined);
       }
     }
+    return true;
+  }
+
+  private enqueueThreads(now: number): DispatchBatch {
     // An ambiguous RPC result is never automatically resubmitted while its
     // original turn is still running. The marker in native history is the receipt.
     const queues = new Map<string, WakeEvent[]>();
@@ -2421,100 +2501,167 @@ export class WakeSources {
       if (queue) queue.push(event); else queues.set(event.threadId, [event]);
     }
     for (const threadId of [...this.endedTurns.keys()]) if (!queues.has(threadId)) this.endedTurns.delete(threadId);
-    for (const [threadId, queue] of queues) {
-      if (this.stopping) break;
-      // Preserve durable per-thread input order. Inputs of one thread are
-      // offered strictly one after another, in queue order, never
-      // concurrently. An accepted offer (the runtime returned its turn and the
-      // turn is saved) does not hold back the next input: a burst is steered
-      // into the running turn in one pass. An offer whose outcome is unknown
-      // (no turn saved), an accepted offer whose turn is known to have ended,
-      // a pending input in backoff, an input returned to pending for a
-      // re-offer, or an offer under review fences the later inputs of the
-      // thread: nothing more is offered on it in this pass, though its later
-      // offered inputs are still reconciled. Other threads continue
-      // independently. Pending inputs of a paused or cancelled source, and
-      // unbound addressed inputs, are skipped without fencing. An offered
-      // input fences whatever its source.
-      // History is read once per thread per pass, back only to the oldest
-      // input still awaiting admission, and that read serves every input.
-      let oldest = queue[0]!.createdAt;
-      for (const event of queue) if (event.createdAt < oldest) oldest = event.createdAt;
-      // A receipt can precede RPC settlement. Even if the input has already
-      // left this queue, only reconcile receipts until its dispatch drains.
-      const pass: ThreadPass = { since: inspectSince(oldest), unknown: 0, accepted: new Map(),
-        noOffers: this.nativeOffers.has(threadId) };
-      // The start fence and the fallback steer target consider every offered
-      // input of the thread, wherever it is in the queue.
-      for (const event of queue) {
-        if (event.status !== 'offered') continue;
-        if (!event.turnId) pass.unknown += 1;
-        else if (event.error !== UNCONFIRMED_OFFER) {
-          const at = Date.parse(event.offeredAt ?? '');
-          const offeredAt = Number.isFinite(at) ? at : 0;
-          if (offeredAt >= (pass.accepted.get(event.turnId) ?? -Infinity)) pass.accepted.set(event.turnId, offeredAt);
-        }
+    for (const [id, job] of this.waiting) {
+      if (!queues.has(id)) { this.waiting.delete(id); job?.resolve(); }
+    }
+    for (const [id, events] of queues) {
+      const job = this.waiting.get(id);
+      if (job) job.refresh(events, now);
+      else this.waiting.set(id, new DispatchRequest(events, now));
+    }
+    this.dispatchReady();
+    // Join exactly this scan's jobs. An active key may have a distinct
+    // successor; a deferred position has no job and must not retain a caller.
+    const work: Promise<void>[] = [];
+    for (const id of queues.keys()) {
+      const job = this.waiting.has(id) ? this.waiting.get(id) : this.dispatching.get(id);
+      if (job) work.push(job.done);
+    }
+    for (const batch of this.batches) {
+      if (batch.work.length === work.length && work.every((job, i) => batch.work[i] === job)) return batch;
+    }
+    // A failed lane cannot release the owner or end the drain for its peers.
+    const done = Promise.allSettled(work).then(results => {
+      this.batches.delete(batch);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+    });
+    const batch = { work, done };
+    this.batches.add(batch);
+    return batch;
+  }
+
+  private dispatchReady(): void {
+    const owners = new Set([...this.dispatching.keys(), ...this.nativeOffers.keys(), ...this.nativeInspections.keys(),
+      ...this.exactStartReads, ...this.custodyReads]);
+    // A receipt pass on top of an overdue send cannot free that slot.
+    // Don't pin other callers behind an endless succession of these reads.
+    let overdue = 0;
+    for (const id of owners) {
+      const active = this.dispatching.get(id);
+      if (!active || (active.receiptOnly && this.nativeOffers.has(id))) overdue++;
+    }
+    for (const [id, job] of this.waiting) {
+      if (this.stopping || this.unsaved || (this.dispatching.size >= DISPATCH_LANES && overdue < DISPATCH_LANES)) break;
+      if (!job || this.dispatching.has(id)) continue;
+      if ((!owners.has(id) && overdue >= DISPATCH_LANES) ||
+          this.nativeInspections.has(id) || this.exactStartReads.has(id) || this.custodyReads.has(id)) {
+        // Retain the place, not callers or stale snapshots.
+        this.waiting.set(id, undefined);
+        job.resolve();
+        continue;
       }
-      for (const event of queue) {
-        if (this.stopping) break;
-        // Removed by cancel, or settled meanwhile by an operator decision.
-        if (!this.state.events.includes(event) || (event.status !== 'pending' && event.status !== 'offered')) continue;
-        const source = this.configuredSource(event);
-        const paused = source?.paused === true;
-        if (event.status === 'pending') {
-          // Never offered while paused; never offered at all for a cancelled
-          // source. Neither holds back the thread's other inputs.
-          if (paused || source?.status === 'cancelled') continue;
-          if (needsAddressedBinding(event) && !this.addressedCurrent(event)) continue;
-          // Backoff gates only the act of offering; it fences what follows.
-          // An input offered before may have landed late: deliver checks its
-          // receipt first and applies these gates only to offering it.
-          if (!event.offerAttempts) {
-            if (event.nextAttemptAt && Date.parse(event.nextAttemptAt) > now) { pass.noOffers = true; continue; }
-            if (pass.noOffers) continue;
-          }
+      // The same lane may still observe a receipt for an unresolved send.
+      // Its nativeOffers fence below forbids sending, even after admission.
+      if (this.dispatching.size >= DISPATCH_LANES || (!owners.has(id) && owners.size >= DISPATCH_LANES)) continue;
+      this.waiting.delete(id);
+      job.receiptOnly = this.nativeOffers.has(id);
+      this.dispatching.set(id, job);
+      owners.add(id);
+      // Publish the whole batch before entering a possibly reentrant adapter.
+      void Promise.resolve().then(() => this.dispatchThread(id, job)).finally(() => {
+        this.dispatching.delete(id);
+        // Accepted offers may need a fresh receipt read. An unchanged pass
+        // must not start a loop of short follow-ups.
+        if (this.passChanged) {
+          this.passChanged = false;
+          if (this.state.events.some(isAcceptedOffer)) this.requestTick();
         }
-        const key = eventKey(event.threadId, event.sourceId, event.eventId);
-        // An operator operation is deciding this input: offer nothing after it,
-        // and observe any proof about it again from the start afterwards.
-        if (this.inFlight.has(key)) { pass.noOffers = true; this.proofSeenAt.delete(key); continue; }
-        this.inFlight.add(key);
-        const unknownBefore = event.status === 'offered' && !event.turnId;
-        let result: Delivery = 'fence';
-        try { result = await this.deliver(event, now, pass, paused); }
-        finally { this.inFlight.delete(key); }
-        if (unknownBefore && !(this.state.events.includes(event) && event.status === 'offered' && !event.turnId)) {
-          pass.unknown -= 1;
-        }
-        if (result === 'failed') {
-          // Without history nothing on the thread was observed: a first
-          // complete proof must be observed again from the start.
-          for (const e of queue) this.proofSeenAt.delete(eventKey(e.threadId, e.sourceId, e.eventId));
-          break;
-        }
-        if (result === 'fence') pass.noOffers = true;
-      }
-      const ended = this.endedTurns.get(threadId);
-      if (ended) {
-        for (const turnId of ended) {
-          if (!this.state.events.some(e => e.threadId === threadId && e.status === 'offered' && e.turnId === turnId))
-            ended.delete(turnId);
-        }
-        if (!ended.size) this.endedTurns.delete(threadId);
+        this.dispatchReady();
+      }).then(() => job.resolve(), error => job.reject(error));
+    }
+    if (!this.dispatching.size) {
+      // Saturation is not an attempt. Do not await an overdue call forever,
+      // nor dispatch from its late callback outside the scheduler.
+      for (const [id, job] of this.waiting) {
+        this.waiting.set(id, undefined);
+        job?.resolve();
       }
     }
-    // Accepted inputs await receipts that appear only as their turn consumes
-    // them. After a pass whose own delivery steps changed state, look again
-    // shortly; after a pass that changed nothing itself, leave them to the
-    // ordinary interval, so waiting on an unchanging history never becomes a
-    // loop of quarter-second passes. Saves by other callers do not count.
-    if (this.passChanged && this.state.events.some(isAcceptedOffer)) this.requestTick();
-    } finally {
-      this.ticking = false;
-      this.finishTick?.();
-      this.finishTick = undefined;
-      this.tickFinished = undefined;
-      if (this.followUpWanted) { this.followUpWanted = false; this.requestTick(); }
+  }
+
+  private async dispatchThread(threadId: string, job: DispatchRequest): Promise<void> {
+    const { events: queue, now, receiptOnly } = job;
+    // Preserve durable per-thread input order. Inputs of one thread are
+    // offered strictly one after another, in queue order, never
+    // concurrently. An accepted offer (the runtime returned its turn and the
+    // turn is saved) does not hold back the next input: a burst is steered
+    // into the running turn in one pass. An offer whose outcome is unknown
+    // (no turn saved), an accepted offer whose turn is known to have ended,
+    // a pending input in backoff, an input returned to pending for a
+    // re-offer, or an offer under review fences the later inputs of the
+    // thread: nothing more is offered on it in this pass, though its later
+    // offered inputs are still reconciled. Other threads continue
+    // independently. Pending inputs of a paused or cancelled source, and
+    // unbound addressed inputs, are skipped without fencing. An offered
+    // input fences whatever its source.
+    // History is read once per thread per pass, back only to the oldest
+    // input still awaiting admission, and that read serves every input.
+    let oldest = queue[0]!.createdAt;
+    for (const event of queue) if (event.createdAt < oldest) oldest = event.createdAt;
+    // A receipt can precede RPC settlement. Even if the input has already
+    // left this queue, only reconcile receipts until its dispatch drains.
+    const pass: ThreadPass = { since: inspectSince(oldest), unknown: 0, accepted: new Map(),
+      noOffers: receiptOnly || this.nativeOffers.has(threadId) };
+    // The start fence and the fallback steer target consider every offered
+    // input of the thread, wherever it is in the queue.
+    for (const event of queue) {
+      if (event.status !== 'offered') continue;
+      if (!event.turnId) pass.unknown += 1;
+      else if (event.error !== UNCONFIRMED_OFFER) {
+        const at = Date.parse(event.offeredAt ?? '');
+        const offeredAt = Number.isFinite(at) ? at : 0;
+        if (offeredAt >= (pass.accepted.get(event.turnId) ?? -Infinity)) pass.accepted.set(event.turnId, offeredAt);
+      }
+    }
+    for (const [index, event] of queue.entries()) {
+      // The preceding inputs have finished (including skipped inputs). Keep
+      // the lane and the final cut until the whole pass has settled.
+      job.resolve(index);
+      if (this.stopping) break;
+      // Removed by cancel, or settled meanwhile by an operator decision.
+      if (!this.state.events.includes(event) || (event.status !== 'pending' && event.status !== 'offered')) continue;
+      const source = this.configuredSource(event);
+      const paused = source?.paused === true;
+      if (event.status === 'pending') {
+        // Never offered while paused; never offered at all for a cancelled
+        // source. Neither holds back the thread's other inputs.
+        if (paused || source?.status === 'cancelled') continue;
+        if (needsAddressedBinding(event) && !this.addressedCurrent(event)) continue;
+        // Backoff gates only the act of offering; it fences what follows.
+        // An input offered before may have landed late: deliver checks its
+        // receipt first and applies these gates only to offering it.
+        if (!event.offerAttempts) {
+          if (event.nextAttemptAt && Date.parse(event.nextAttemptAt) > now) { pass.noOffers = true; continue; }
+          if (pass.noOffers) continue;
+        }
+      }
+      const key = eventKey(event.threadId, event.sourceId, event.eventId);
+      // An operator operation is deciding this input: offer nothing after it,
+      // and observe any proof about it again from the start afterwards.
+      if (this.inFlight.has(key)) { pass.noOffers = true; this.proofSeenAt.delete(key); continue; }
+      this.inFlight.add(key);
+      const unknownBefore = event.status === 'offered' && !event.turnId;
+      let result: Delivery = 'fence';
+      try { result = await this.deliver(event, now, pass, paused); }
+      finally { this.inFlight.delete(key); }
+      if (unknownBefore && !(this.state.events.includes(event) && event.status === 'offered' && !event.turnId)) {
+        pass.unknown -= 1;
+      }
+      if (result === 'failed') {
+        // Without history nothing on the thread was observed: a first
+        // complete proof must be observed again from the start.
+        for (const e of queue) this.proofSeenAt.delete(eventKey(e.threadId, e.sourceId, e.eventId));
+        break;
+      }
+      if (result === 'fence') pass.noOffers = true;
+    }
+    const ended = this.endedTurns.get(threadId);
+    if (ended) {
+      for (const turnId of ended) {
+        if (!this.state.events.some(e => e.threadId === threadId && e.status === 'offered' && e.turnId === turnId))
+          ended.delete(turnId);
+      }
+      if (!ended.size) this.endedTurns.delete(threadId);
     }
   }
 
@@ -2894,7 +3041,7 @@ export class WakeSources {
     const key = eventKey(event.threadId, event.sourceId, event.eventId);
     const contrary = (): 'none' => { this.proofSeenAt.delete(key); return 'none'; };
     const custodyOf = this.native.custody;
-    if (!custodyOf || !event.offeredAt) return contrary();
+    if (!custodyOf || !event.offeredAt || this.custodyReads.has(event.threadId)) return contrary();
     const offeredAt = Date.parse(event.offeredAt);
     if (!Number.isFinite(offeredAt) || now - offeredAt < OFFER_PROOF_MS) return contrary();
     const attempts = event.offerAttempts ?? 0;
@@ -2905,7 +3052,9 @@ export class WakeSources {
     try {
       // Both history reads are fresh, made here, never the pass's shared read.
       const before = await this.inspectWithDeadline(event.threadId, since, true);
-      const custody = await this.withDeadline(custodyOf.call(this.native, event.threadId, event.turnId),
+      const read = custodyOf.call(this.native, event.threadId, event.turnId);
+      this.custodyReads.add(event.threadId);
+      const custody = await this.withDeadline(read.finally(() => { this.custodyReads.delete(event.threadId); }),
         'Native custody timeout');
       // Read again after custody, so an input that landed meanwhile is seen.
       const after = await this.inspectWithDeadline(event.threadId, since, true);
