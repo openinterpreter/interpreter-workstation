@@ -1,0 +1,479 @@
+{
+  "schema": 2,
+  "runtime": {
+    "version": "0.0.70",
+    "sha256": "00ad944ace2ddf8760804c15bfe0a7e8306b56ad8efcf68f864ec977a4e2785c"
+  },
+  "networkIsolated": true,
+  "requestedGroups": [
+    "providers-and-models",
+    "connection-and-config",
+    "threads",
+    "goals-and-caller-policy",
+    "turns-and-streaming",
+    "background-terminals",
+    "server-requests",
+    "mcp",
+    "account",
+    "platform"
+  ],
+  "completedGroups": [
+    "providers-and-models",
+    "connection-and-config",
+    "threads",
+    "goals-and-caller-policy",
+    "turns-and-streaming",
+    "background-terminals",
+    "server-requests",
+    "mcp",
+    "account",
+    "platform"
+  ],
+  "setupFailures": {},
+  "timedOut": false,
+  "summary": {
+    "total": 85,
+    "pass": 73,
+    "fail": 7,
+    "skip": 5
+  },
+  "methods": {
+    "interpreter/provider/list": {
+      "group": "providers-and-models",
+      "status": "pass",
+      "recorded": true
+    },
+    "interpreter/provider/set": {
+      "group": "providers-and-models",
+      "status": "pass",
+      "recorded": true
+    },
+    "interpreter/model/list": {
+      "group": "providers-and-models",
+      "status": "pass",
+      "recorded": true
+    },
+    "interpreter/model/set": {
+      "group": "providers-and-models",
+      "status": "pass",
+      "recorded": true
+    },
+    "interpreter/harness/list": {
+      "group": "providers-and-models",
+      "status": "pass",
+      "recorded": true
+    },
+    "interpreter/harness/set": {
+      "group": "providers-and-models",
+      "status": "pass",
+      "recorded": true
+    },
+    "model/list": {
+      "group": "providers-and-models",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/settings/update": {
+      "group": "providers-and-models",
+      "status": "pass",
+      "recorded": true
+    },
+    "initialize": {
+      "group": "connection-and-config",
+      "status": "pass",
+      "recorded": true
+    },
+    "initialized": {
+      "group": "connection-and-config",
+      "status": "pass",
+      "recorded": true
+    },
+    "config/read": {
+      "group": "connection-and-config",
+      "status": "pass",
+      "recorded": true
+    },
+    "config/value/write": {
+      "group": "connection-and-config",
+      "status": "pass",
+      "recorded": true
+    },
+    "config/batchWrite": {
+      "group": "connection-and-config",
+      "status": "pass",
+      "recorded": true
+    },
+    "skills/list": {
+      "group": "connection-and-config",
+      "status": "pass",
+      "recorded": true
+    },
+    "skills/config/write": {
+      "group": "connection-and-config",
+      "status": "pass",
+      "recorded": true
+    },
+    "skills/changed": {
+      "group": "connection-and-config",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/start": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/started": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/resume": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/fork": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/name/set": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/name/updated": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/archive": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/unarchive": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/list": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/read": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/turns/list": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/loaded/list": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/queue/list": {
+      "group": "threads",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/goal/set": {
+      "group": "goals-and-caller-policy",
+      "status": "fail",
+      "reason": "the Goal bar's edit of an existing Goal (no CAS fields) was refused: code -32602: thread/goal/set requires expectedGoalId, expectedStatus, expectedMissionRevision, and expectedLifecycleRevision for an existing Goal",
+      "recorded": true
+    },
+    "thread/goal/get": {
+      "group": "goals-and-caller-policy",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/goal/clear": {
+      "group": "goals-and-caller-policy",
+      "status": "fail",
+      "reason": "code -32602: thread/goal/clear requires expectedGoalId, expectedStatus, expectedMissionRevision, and expectedLifecycleRevision for an existing Goal (runtime's thread/goal/clear answer: error -32602: thread/goal/clear requires expectedGoalId, expectedStatus, expectedMissionRevision, and expectedLifecycleRevision for an existing Goal)",
+      "recorded": true
+    },
+    "thread/goal/document/get": {
+      "group": "goals-and-caller-policy",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/goal/document/set": {
+      "group": "goals-and-caller-policy",
+      "status": "fail",
+      "reason": "category update_unconfirmed: Managed Goal document update unconfirmed; reread before retry. (runtime's thread/goal/document/set answer: result {\"goal\":{\"threadId\":\"<id>\",\"objective\":\"managed Goal document: managed-goals/<id>/mission-3-3ccd0842c1dfa85e79119f6a37e41f3cfd91f3ea7b33674ffe29a0f81d83979d.md (sha256=3ccd0842c1dfa85e79119f6a37e41f3cfd91f3ea7b33674ffe29a0f81d83979d, bytes=39, mission_revision=3)\",\"status\":\"active\",\"tokenBudget\":null,\"tokensUsed\":0,\"timeUsedSec)",
+      "recorded": true
+    },
+    "thread/goal/document/create": {
+      "group": "goals-and-caller-policy",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/goal/updated": {
+      "group": "goals-and-caller-policy",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/goal/cleared": {
+      "group": "goals-and-caller-policy",
+      "status": "pass",
+      "recorded": true
+    },
+    "agent/callerPolicy/read": {
+      "group": "goals-and-caller-policy",
+      "status": "pass",
+      "recorded": true
+    },
+    "agent/callerPolicy/repair": {
+      "group": "goals-and-caller-policy",
+      "status": "pass",
+      "recorded": true
+    },
+    "turn/start": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "turn/started": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/started": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/completed": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/agentMessage/delta": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "turn/completed": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/reasoning/summaryPartAdded": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/reasoning/summaryTextDelta": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/reasoning/textDelta": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "turn/steer": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "turn/interrupt": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "error": {
+      "group": "turns-and-streaming",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/compacted": {
+      "group": "turns-and-streaming",
+      "status": "fail",
+      "reason": "thread/compacted: not sent by the runtime within 10000ms; the runtime compacted (a contextCompaction item was emitted) without sending thread/compacted",
+      "recorded": true
+    },
+    "turn/plan/updated": {
+      "group": "turns-and-streaming",
+      "status": "skip",
+      "reason": "produced only by the update_plan tool, which the runtime offers only when [tools.update_plan] enabled = true; Workstation never sets that key",
+      "recorded": true
+    },
+    "item/plan/delta": {
+      "group": "turns-and-streaming",
+      "status": "skip",
+      "reason": "only emitted in the Plan collaboration mode; Workstation's turn/start never sends collaborationMode (app-server-client.ts:2745-2765)",
+      "recorded": true
+    },
+    "rawResponseItem/completed": {
+      "group": "turns-and-streaming",
+      "status": "skip",
+      "reason": "only emitted when thread/start sets experimentalRawEvents, which Workstation never sends (app-server-client.ts:2234-2251)",
+      "recorded": true
+    },
+    "item/commandExecution/outputDelta": {
+      "group": "background-terminals",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/commandExecution/terminalInteraction": {
+      "group": "background-terminals",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/backgroundTerminals/list": {
+      "group": "background-terminals",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/backgroundTerminals/status": {
+      "group": "background-terminals",
+      "status": "pass",
+      "recorded": true
+    },
+    "thread/backgroundTerminals/clean": {
+      "group": "background-terminals",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/commandExecution/requestApproval": {
+      "group": "server-requests",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/fileChange/requestApproval": {
+      "group": "server-requests",
+      "status": "fail",
+      "reason": "Workstation asks for apply_patch (include_apply_patch_tool: true) but the runtime offered no apply_patch tool (offered: exec_command, write_stdin, request_user_input, view_image, multi_agent_v1, get_goal, create_goal, update_goal); the runtime reports include_apply_patch_tool as an ignored setting; it offers apply_patch only for models whose catalogue entry sets apply_patch_tool_type, which the models of an app-managed provider do not",
+      "recorded": true
+    },
+    "item/fileChange/outputDelta": {
+      "group": "server-requests",
+      "status": "fail",
+      "reason": "produced only by apply_patch: Workstation asks for apply_patch (include_apply_patch_tool: true) but the runtime offered no apply_patch tool (offered: exec_command, write_stdin, request_user_input, view_image, multi_agent_v1, get_goal, create_goal, update_goal); the runtime reports include_apply_patch_tool as an ignored setting; it offers apply_patch only for models whose catalogue entry sets apply_patch_tool_type, which the models of an app-managed provider do not",
+      "recorded": true
+    },
+    "item/tool/requestUserInput": {
+      "group": "server-requests",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/tool/call": {
+      "group": "server-requests",
+      "status": "pass",
+      "recorded": true
+    },
+    "applyPatchApproval": {
+      "group": "server-requests",
+      "status": "skip",
+      "reason": "legacy v1 request; v2 threads, the only kind Workstation starts, use item/fileChange/requestApproval (handler kept at codexServerRequestApprovals.ts:1539)",
+      "recorded": true
+    },
+    "execCommandApproval": {
+      "group": "server-requests",
+      "status": "skip",
+      "reason": "legacy v1 request; v2 threads, the only kind Workstation starts, use item/commandExecution/requestApproval (handler kept at codexServerRequestApprovals.ts:1792)",
+      "recorded": true
+    },
+    "config/mcpServer/reload": {
+      "group": "mcp",
+      "status": "pass",
+      "recorded": true
+    },
+    "mcpServer/startupStatus/updated": {
+      "group": "mcp",
+      "status": "pass",
+      "recorded": true
+    },
+    "mcpServerStatus/list": {
+      "group": "mcp",
+      "status": "pass",
+      "recorded": true
+    },
+    "mcpServer/tool/call": {
+      "group": "mcp",
+      "status": "pass",
+      "recorded": true
+    },
+    "mcpServer/resource/read": {
+      "group": "mcp",
+      "status": "pass",
+      "recorded": true
+    },
+    "mcpServer/elicitation/request": {
+      "group": "mcp",
+      "status": "pass",
+      "recorded": true
+    },
+    "item/mcpToolCall/progress": {
+      "group": "mcp",
+      "status": "fail",
+      "reason": "item/mcpToolCall/progress: not sent by the runtime within 10000ms; the stub MCP server received a progressToken and sent notifications/progress before answering",
+      "recorded": true
+    },
+    "mcpServer/oauth/login": {
+      "group": "mcp",
+      "status": "pass",
+      "recorded": true
+    },
+    "mcpServer/oauthLogin/completed": {
+      "group": "mcp",
+      "status": "pass",
+      "recorded": true
+    },
+    "account/rateLimits/read": {
+      "group": "account",
+      "status": "pass",
+      "recorded": true
+    },
+    "account/login/start": {
+      "group": "account",
+      "status": "pass",
+      "recorded": true
+    },
+    "account/login/cancel": {
+      "group": "account",
+      "status": "pass",
+      "recorded": true
+    },
+    "account/login/completed": {
+      "group": "account",
+      "status": "pass",
+      "recorded": true
+    },
+    "account/updated": {
+      "group": "account",
+      "status": "pass",
+      "recorded": true
+    },
+    "account/read": {
+      "group": "account",
+      "status": "pass",
+      "recorded": true
+    },
+    "account/logout": {
+      "group": "account",
+      "status": "pass",
+      "recorded": true
+    },
+    "windowsSandbox/setupStart": {
+      "group": "platform",
+      "status": "pass",
+      "recorded": true
+    },
+    "windowsSandbox/setupCompleted": {
+      "group": "platform",
+      "status": "pass",
+      "recorded": true
+    }
+  }
+}
