@@ -50,7 +50,7 @@ export async function startWakeThreadTurn(
  * started, so it is always read, and the scan continues past it. A scan that
  * reaches the page bound fails; it never reports the rest as absent. */
 export async function readTurnsSince(threadId: string, since: string | undefined,
-  service = getCodexService(), checkDeadline?: () => void): Promise<v2.Turn[]> {
+  service = getCodexService(), checkDeadline?: () => void, beforePage?: () => void): Promise<v2.Turn[]> {
   const bound = since === undefined ? undefined : Date.parse(since) / 1000;
   const turns: v2.Turn[] = [];
   await service.scanTurnsNewestFirst(threadId, turn => {
@@ -58,7 +58,7 @@ export async function readTurnsSince(threadId: string, since: string | undefined
         typeof turn.completedAt === 'number' && turn.completedAt < bound) return true;
     turns.push(turn);
     return false;
-  }, undefined, checkDeadline);
+  }, undefined, () => { checkDeadline?.(); beforePage?.(); });
   checkDeadline?.();
   return turns.reverse();
 }
@@ -66,10 +66,12 @@ export async function readTurnsSince(threadId: string, since: string | undefined
 /** The wake queue's view of a thread's history from `since` on: its active
  * turn and every persisted user message and client ID with its turn. */
 export async function inspectThread(threadId: string, since: string | undefined,
-  service = getCodexService(), checkDeadline?: () => void): ReturnType<WakeNative['inspect']> {
+  service = getCodexService(), checkDeadline?: () => void,
+  step?: Parameters<WakeNative['inspect']>[3]): ReturnType<WakeNative['inspect']> {
   checkDeadline?.();
-  await service.readThreadShell(threadId);
-  const turns = await readTurnsSince(threadId, since, service, checkDeadline);
+  step?.('shell');
+  await service.readThreadShell(threadId, undefined, step);
+  const turns = await readTurnsSince(threadId, since, service, checkDeadline, () => step?.('page'));
   const messages: string[] = [];
   const messageTurnIds: string[] = [];
   for (const turn of turns) {
@@ -96,8 +98,8 @@ const TERMINAL_TURN = ['completed', 'interrupted', 'failed'];
 /** The production native adapter of the wake queue. Exported for route tests. */
 export const wakeNative: WakeNative = {
   onGoalInput: resumeBlockedGoalOnNativeInput,
-  inspect(threadId, since, checkDeadline) {
-    return inspectThread(threadId, since, undefined, checkDeadline);
+  inspect(threadId, since, checkDeadline, step) {
+    return inspectThread(threadId, since, undefined, checkDeadline, step);
   },
   async custody(threadId, turnId) {
     const service = getCodexService();

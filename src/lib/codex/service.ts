@@ -2178,14 +2178,23 @@ export class CodexService {
   /** The thread's identity, workspace and status without any turn history.
    * Rejects with ThreadNotFoundError only when the runtime answers that it has
    * no such thread; a timeout or transport failure rejects with another error. */
-  async readThreadShell(threadId: string, deadlineMs = THREAD_SHELL_DEADLINE_MS): Promise<ThreadShell> {
+  async readThreadShell(threadId: string, deadlineMs = THREAD_SHELL_DEADLINE_MS,
+    observe?: (step: 'shell-timeout' | 'shell-late-ok' | 'shell-late-error') => void): Promise<ThreadShell> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let thread: v2.Thread;
     try {
+      const read = this.client.threadRead({ threadId, includeTurns: false });
       ({ thread } = await Promise.race([
-        this.client.threadRead({ threadId, includeTurns: false }),
+        read,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Native thread read timed out')), deadlineMs);
+          timer = setTimeout(() => {
+            reject(new Error('Native thread read timed out'));
+            // The shell deadline only ends the wait, not the client read.
+            if (observe) {
+              void read.then(() => observe('shell-late-ok'), () => observe('shell-late-error')).catch(() => undefined);
+              try { observe('shell-timeout'); } catch { /* Observation only. */ }
+            }
+          }, deadlineMs);
         }),
       ]));
     } catch (error) {
