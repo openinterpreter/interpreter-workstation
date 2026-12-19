@@ -324,10 +324,13 @@ describe('goal notices', () => {
       let reject!: (error: Error) => void;
       const completion = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
       let saved: ReturnType<GoalAutoResume['snapshot']> = [];
-      const now = Date.parse('2026-11-16T00:00:00.000Z');
+      let now = Date.parse('2026-11-16T00:00:00.000Z');
       const auto = new GoalAutoResume({
         now: () => now,
-        setTimer: callback => { dispatch = callback; return callback; },
+        setTimer: (callback, delay) => {
+          dispatch = () => { now += delay; callback(); };
+          return callback;
+        },
         clearTimer: () => { dispatch = undefined; },
         readRevision: async () => expected,
         resume: async () => { calls++; await completion; },
@@ -1177,7 +1180,7 @@ describe('goal notices with the outcome-return store', () => {
     const before = new OutcomeReturns({ root, recheckMs: 0 });
     const after = new OutcomeReturns({ root, recheckMs: 0 });
     const expected = { goalId: GOAL_ID, status: 'blocked' as const, missionRevision: 2, lifecycleRevision: 5 };
-    const now = Date.now();
+    let now = Date.now();
     let calls = 0;
     let dispatch: (() => void) | undefined;
     let saved: ReturnType<GoalAutoResume['snapshot']> = [];
@@ -1185,7 +1188,10 @@ describe('goal notices with the outcome-return store', () => {
     const response = new Promise<void>((_, fail) => { reject = fail; });
     const deps = {
       now: () => now, readRevision: async () => expected,
-      setTimer: (callback: () => void) => { dispatch = callback; return callback; },
+      setTimer: (callback: () => void, delay: number) => {
+        dispatch = () => { now += delay; callback(); };
+        return callback;
+      },
       clearTimer: () => { dispatch = undefined; },
       resume: async () => { calls++; await response; },
       persist: (rows: typeof saved) => { saved = structuredClone(rows); },

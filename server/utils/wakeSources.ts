@@ -1549,21 +1549,27 @@ export class WakeSources {
         attempt.phase = 'rejected';
         await this.save();
       }),
-      // The handover owns its input exclusively. Only an existing retry
-      // needs a serialized expiry write. Let every fresh input in this
-      // pass join the gate before an immediate rejection can be observed.
-      custodyRetry: () => !input.goalInputCustodyRetry ? Promise.resolve(undefined) : this.exclusive(async () => {
-        const event = input;
-        const prior = event.goalInputCustodyRetry;
+      // The handover owns this input exclusively. Let all eligible retries
+      // join the same rotating admission batch as fresh inputs. Serializing
+      // snapshots would give the first retry the last free slot every pass.
+      custodyRetry: async () => {
+        const prior = input.goalInputCustodyRetry;
         if (!prior) return undefined;
-        // Exhaustion is decided before any read, and persisted before the notice.
-        const retry = expireGoalInputCustodyRetry(prior, Date.now());
-        if (retry !== prior) {
-          event.goalInputCustodyRetry = retry;
-          await this.save();
+        if (expireGoalInputCustodyRetry(prior, Date.now()) === prior) {
+          return { ...prior, goal: { ...prior.goal } };
         }
-        return { ...retry, goal: { ...retry.goal } };
-      }),
+        // Only expiry writes need the lock. Recheck and persist before notice.
+        return this.exclusive(async () => {
+          const current = input.goalInputCustodyRetry;
+          if (!current) return undefined;
+          const retry = expireGoalInputCustodyRetry(current, Date.now());
+          if (retry !== current) {
+            input.goalInputCustodyRetry = retry;
+            await this.save();
+          }
+          return { ...retry, goal: { ...retry.goal } };
+        });
+      },
       custodyFailed: (failure, goal) => this.exclusive(async () => {
         const event = this.goalInputEvent(admission);
         if (!event) throw new Error('Goal input admission unavailable');

@@ -59,6 +59,10 @@ export class GoalRevisionUnavailableError extends Error {
   }
 }
 
+/** Internal scheduling outcome. On the wire this is still read_unavailable,
+ * never evidence that the native runtime saw (or failed) a request. */
+export class GoalRevisionDeferredError extends GoalRevisionUnavailableError {}
+
 /** A failed CAS RPC may have reached native state; callers must reconcile, not retry. */
 export class GoalMutationUnconfirmedError extends Error {
   readonly category = 'mutation_unconfirmed';

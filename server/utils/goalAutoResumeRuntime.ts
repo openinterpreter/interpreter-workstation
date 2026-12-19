@@ -2,7 +2,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { getInterpreterAppDataDir } from '../configStore';
-import { GoalAutoResume, isTransientCapacityError, type GoalAutoResumeSnapshot,
+import { GoalAutoResume, isTransientCapacityError, validPreflightShape, type GoalAutoResumeSnapshot,
   type GoalAutoResumeState } from '../../src/lib/codex/goal-auto-resume';
 import { getCodexService, subscribeCodexNotifications } from '../../src/lib/codex/service';
 
@@ -23,8 +23,7 @@ function readEpisodes(): GoalAutoResumeSnapshot[] {
     typeof item.turnId !== 'string' || !['preflight', 'scheduled', 'uncertain', 'exhausted'].includes(item.phase) ||
     (item.phase !== 'preflight' && (typeof item.goalId !== 'string' ||
       !/^[0-9a-f-]{36}$/i.test(item.goalId) || !Number.isSafeInteger(item.missionRevision))) ||
-    (item.phase === 'preflight' && (item.goalId !== undefined || item.expected !== undefined ||
-      item.missionRevision !== undefined)) ||
+    (item.phase === 'preflight' && !validPreflightShape(item)) ||
     (item.observedGoalId !== undefined && (item.phase !== 'preflight' ||
       typeof item.observedGoalId !== 'string' ||
       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(item.observedGoalId))) ||

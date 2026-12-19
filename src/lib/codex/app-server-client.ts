@@ -22,6 +22,8 @@ import {
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
 import { boundedSupervisorThread } from "../../../server/utils/boundedSupervisorThread";
 import { workerInstructions } from "../../../server/utils/workerProfile";
+import { GoalRevisionReads } from "./goal-revision-reads";
+import { GoalRevisionDeferredError } from "./goal-revision";
 import type { JsonValue } from "../../../server/handlers/codex-generated-types/serde_json/JsonValue";
 import type {
   StreamImageAttachment,
@@ -636,7 +638,8 @@ export function mergeStartupStatusIntoToolServers(
 
 export interface JsonRpcTransport {
   start(landing?: AbortSignal): Promise<void>;
-  send(message: string, written?: (error?: Error | null) => void): void;
+  /** onUnsent is proof of refusal before entering write, never a write error. */
+  send(message: string, written?: (error?: Error | null) => void, onUnsent?: () => void): void;
   landingPipeIntact?(): boolean;
   onMessage(handler: (message: string) => void): void;
   onClose(handler: (error?: Error) => void): void;
@@ -1808,7 +1811,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     return runtime.binaryPath;
   }
 
-  send(message: string, written?: (error?: Error | null) => void) {
+  send(message: string, written?: (error?: Error | null) => void, onUnsent?: () => void) {
     if (!this.process?.stdin.writable) {
       // NOTE(victor): A non-writable stdin means the stdio transport itself is
       // gone, not that Codex returned a semantic turn error. Upstream app-server
@@ -1816,6 +1819,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       // connection closes and the runtime winds down. See
       // codex/codex-rs/app-server/src/transport.rs `start_stdio_connection()`
       // and codex/codex-rs/app-server/src/lib.rs `single_client_mode`.
+      onUnsent?.();
       throw new CodexRuntimeDisconnectedError("codex app-server stdio is not writable");
     }
 
@@ -2155,7 +2159,8 @@ export class CodexAppServerClient {
   // by parsing that text. Instead, track whether a request overlapped an actual
   // transport disconnect/write failure in this process.
   private disconnectSequence = 0;
-  private readonly rpc = new JSONRPCClient<void>((jsonRequest) => {
+  private readonly goalRevisionReads = new GoalRevisionReads();
+  private readonly rpc = new JSONRPCClient<(() => void) | undefined>((jsonRequest, onUnsent) => {
     const outgoingRequests = Array.isArray(jsonRequest) ? jsonRequest : [jsonRequest];
     for (const request of outgoingRequests) {
       const strippedRequest = stripJsonRpcField(
@@ -2166,7 +2171,7 @@ export class CodexAppServerClient {
       );
     }
     try {
-      this.transport.send(JSON.stringify(stripJsonRpcField(jsonRequest)));
+      this.transport.send(JSON.stringify(stripJsonRpcField(jsonRequest)), undefined, onUnsent);
     } catch (error) {
       if (error instanceof CodexRuntimeDisconnectedError) {
         this.disconnectSequence += 1;
@@ -2585,10 +2590,14 @@ export class CodexAppServerClient {
   }
 
   /** Owner inspection is read-only and must not launch or reconnect a native runtime. */
-  async threadGoalRevisionGet(params: v2.ThreadGoalGetParams): Promise<v2.ThreadGoalGetResponse> {
-    if (!this.initialized) throw new Error('Native Goal revision read is unavailable.');
+  async threadGoalRevisionGet({ threadId }: v2.ThreadGoalGetParams,
+    expiresAt = performance.now() + 5_000): Promise<v2.ThreadGoalGetResponse> {
+    if (!this.initialized) throw new GoalRevisionDeferredError();
     const generation = this.disconnectSequence;
-    const result = await this.rpcRequest(CLIENT_METHOD.threadGoalGet, params, { skipEnsureConnected: true });
+    const result = await this.goalRevisionReads.run(threadId, expiresAt, () => {
+      if (!this.initialized || this.disconnectSequence !== generation) throw new GoalRevisionDeferredError();
+      return this.rpcRequest(CLIENT_METHOD.threadGoalGet, { threadId }, { skipEnsureConnected: true });
+    });
     if (!this.initialized || this.disconnectSequence !== generation) {
       throw new Error('Native Goal revision observation crossed a runtime disconnect.');
     }
@@ -3536,6 +3545,12 @@ export class CodexAppServerClient {
     // - app-server `error` and `turn/completed` notifications in
     //   codex/codex-rs/app-server/src/bespoke_event_handling.rs
     const disconnectSequence = this.disconnectSequence;
+    // json-rpc-2.0 turns local send errors into ordinary error responses.
+    // Its per-request clientParams stay local. Only an explicit pre-write
+    // refusal can defer this inspection, never a disconnect or RPC message.
+    let unsent = false;
+    const onUnsent = skipEnsureConnected && method === CLIENT_METHOD.threadGoalGet
+      ? () => { unsent = true; } : undefined;
 
     try {
       // Connection establishment is part of the retry boundary for retryable
@@ -3547,7 +3562,7 @@ export class CodexAppServerClient {
       // Retire the correlation itself on timeout. A late wire reply cannot
       // complete the caller's request, change its cache or trigger a retry.
       const result = receiptTimeoutMs === undefined
-        ? await this.rpc.request(method, params)
+        ? await this.rpc.request(method, params, onUnsent)
         : await this.rpc.timeout(receiptTimeoutMs).request(method, params, undefined);
       const typedResult = result as RequestMap[M]["result"] | undefined;
       if (typedResult === undefined) {
@@ -3556,6 +3571,7 @@ export class CodexAppServerClient {
 
       return typedResult;
     } catch (error) {
+      if (unsent) throw new GoalRevisionDeferredError();
       if (
         skipEnsureConnected
         || remainingReconnectAttempts <= 0

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { GoalRevisionConflictError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
+import { GoalRevisionConflictError, GoalRevisionDeferredError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import { UsageLimitResume, usageAllowance, usageResumeSettings, type UsageLimitResumeDeps } from './usageLimitResume';
 
 const MINUTE = 60_000;
@@ -167,6 +167,46 @@ describe('usage-limited Goal resume loop', () => {
     h.advance(MINUTE);
     await h.resume.tick();
     expect(h.resumes.length).toBe(2);
+  });
+
+  test('unsent reads rotate without a failure, delay or release and retain bounded startup demand', async () => {
+    const h = harness({ step: 1, pending: { [thread(1)]: 1 }, candidates: [thread(3)] });
+    h.limit(thread(1));
+    h.limit(thread(2));
+    h.goals.set(thread(3), { ...h.goals.get(thread(2))!, lifecycleRevision: 12 });
+    const before = h.resume.tracked().get(thread(1))!.nextAttemptAt;
+    let full = true;
+    h.setRead(async id => {
+      if (full) throw new GoalRevisionDeferredError();
+      return h.goals.get(id) ?? null;
+    });
+    await h.resume.tick();
+    expect(h.released).toEqual([]);
+    expect(h.resume.tracked().get(thread(1))).toMatchObject({ attempts: 0, readFailures: 0, nextAttemptAt: before });
+    expect(h.logs.join(' ')).not.toContain('goal-revision-unavailable');
+    full = false;
+    await h.resume.tick();
+    expect(h.released).toEqual([thread(2)]);
+    await h.resume.tick();
+    await h.resume.tick();
+    expect(h.released.sort()).toEqual([thread(1), thread(2), thread(3)]);
+    expect(h.resumes.find(([id]) => id === thread(3))?.[1].lifecycleRevision).toBe(12);
+  });
+
+  test('a disconnected tick preserves every unsent startup candidate until a fresh read', async () => {
+    const candidates = Array.from({ length: 17 }, (_, i) => thread(i + 1));
+    const h = harness({ candidates });
+    const inspected: string[] = [];
+    h.setRead(async () => { throw new GoalRevisionDeferredError(); });
+    await h.resume.tick(); // No capacity.
+    await h.resume.tick(); // Still unsent on a closed connection.
+    expect(h.resume.tracked().size).toBe(0);
+    h.setRead(async id => { inspected.push(id); return null; });
+    await h.resume.tick();
+    await h.resume.tick();
+    expect(inspected.sort()).toEqual(candidates);
+    expect(h.released).toEqual([]);
+    expect(h.resumes).toEqual([]);
   });
 
   test('failed revision reads back off even with credits and do not starve another waiting input', async () => {

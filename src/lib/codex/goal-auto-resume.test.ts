@@ -5,8 +5,10 @@ import {
   goalAutoResumeDelayMs,
   isTransientCapacityError,
 } from './goal-auto-resume';
-import { GoalMutationUnconfirmedError, GoalRevisionConflictError, type ThreadGoalRevision } from './goal-revision';
+import { GoalMutationUnconfirmedError, GoalRevisionConflictError, GoalRevisionDeferredError,
+  type ThreadGoalRevision } from './goal-revision';
 import type { AppServerNotification } from './protocol';
+import { GoalRevisionReads } from './goal-revision-reads';
 
 const CAPACITY = 'Selected model is at capacity. Please try a different model.';
 const thread = '00000000-0000-4000-8000-000000000001';
@@ -315,6 +317,45 @@ describe('GoalAutoResume', () => {
     expect(replaced.resumed).toEqual([]);
   });
 
+  test('unsent preflight reads never spend a failure or authorize a mutation', async () => {
+    let full = true;
+    const h = harness({ revision: () => {
+      if (full) throw new GoalRevisionDeferredError();
+      throw new Error('native failed');
+    } });
+    await h.failTurn('t1', 1_000);
+    await h.advance(30_000);
+    expect(h.auto.snapshot()).toMatchObject([{ phase: 'preflight', preflightChecks: 0, attempts: 0 }]);
+    expect(h.logs.join(' ')).not.toContain('goal-revision-unavailable');
+    full = false;
+    await h.advance(30_000);
+    expect(h.auto.snapshot()).toMatchObject([{ phase: 'preflight', preflightChecks: 1, attempts: 0 }]);
+    expect(h.resumed).toEqual([]);
+  });
+
+  test('unsent restart reads revalidate the original tuple and turn without replay', async () => {
+    const h = harness();
+    await h.failTurn('t1', 1_000);
+    const saved = h.auto.snapshot();
+    h.auto.stop();
+    for (const mode of ['same', 'changed', 'foreign', 'stopped', 'expired']) {
+      let full = true;
+      const cold = harness({ revision: () => {
+        if (full) throw new GoalRevisionDeferredError();
+        return { ...saved[0].expected!, lifecycleRevision: mode === 'changed' ? 9 : 8 };
+      }, verifyFailedTurn: () => mode !== 'foreign' });
+      await cold.auto.restore(saved);
+      expect(cold.auto.snapshot()).toMatchObject([{ phase: 'scheduled', attempts: 0, expected: saved[0].expected }]);
+      expect(cold.resumed).toEqual([]);
+      if (mode === 'stopped') cold.auto.stop();
+      full = false;
+      await cold.advance(mode === 'expired' ? GOAL_AUTO_RESUME_WINDOW_MS * 2 : 31_000);
+      await cold.advance(0);
+      await cold.advance(30_000);
+      expect(cold.resumed).toEqual(mode === 'same' ? [saved[0].expected!] : []);
+    }
+  });
+
   test('a transient live preflight read retries within the window, but never after a changed turn', async () => {
     let available = false;
     const h = harness({ revision: () => {
@@ -379,7 +420,7 @@ describe('GoalAutoResume', () => {
     const saved = h.auto.snapshot();
     expect(saved).toHaveLength(1);
     h.auto.stop();
-    const recovered = harness({ revision: () => saved[0]!.expected });
+    const recovered = harness({ revision: () => saved[0]!.expected ?? null });
     await recovered.auto.restore(saved);
     expect(recovered.auto.state(thread)).toMatchObject({ state: 'scheduled', attempt: 1 });
     await recovered.advance(31_000);
@@ -470,6 +511,114 @@ describe('GoalAutoResume', () => {
       expect(h.logs.some(line => line.startsWith('[goal-auto-resume] scheduled') && line.includes('attempt=1'))).toBe(true);
       expect(h.logs.some(line => line.startsWith('[goal-auto-resume] resume CAS confirmed') && line.includes('attempt=1'))).toBe(true);
     }
+  });
+
+  test('repeat capacity: an unsent GET probes at 30s but never advances the 120s CAS', async () => {
+    const reads = new GoalRevisionReads();
+    const revision = { goalId, missionRevision: 1, status: 'blocked' as const, lifecycleRevision: 8 };
+    let probes = 0;
+    const h = harness({ revision: () => reads.run(thread, Infinity, async () => {
+      probes++;
+      return { ...revision };
+    }) });
+    await h.failTurn('t1', 60 * 60_000);
+    await h.advance(30_000);
+    h.resumedByUs();
+    revision.lifecycleRevision = 10;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const full = Array.from({ length: 16 }, (_, i) => reads.run(String(i), Infinity, () => held));
+    await h.failTurn('t2', 6_000);
+    release();
+    await Promise.all(full);
+    expect(probes).toBe(1);
+    expect(h.auto.snapshot()).toMatchObject([{ turnId: 't2', phase: 'preflight', preflightChecks: 0 }]);
+    await h.advance(30_000);
+    expect(probes).toBe(2);
+    await h.advance(0);
+    expect(h.resumed).toHaveLength(1);
+    await h.advance(89_999);
+    expect(h.resumed).toHaveLength(1);
+    await h.advance(1);
+    expect(h.resumed).toHaveLength(2);
+    expect(h.resumed[1]).toEqual(revision);
+  });
+
+  test('repeat capacity: restart preserves the CAS floor and both preflight identity fences', async () => {
+    const revision = { goalId, missionRevision: 1, status: 'blocked' as const, lifecycleRevision: 8 };
+    let full = false;
+    const h = harness({ revision: () => {
+      if (full) throw new GoalRevisionDeferredError();
+      return revision;
+    } });
+    await h.failTurn('t1', 60 * 60_000);
+    await h.advance(30_000);
+    h.resumedByUs();
+    full = true;
+    await h.failTurn('t2', 6_000);
+    const saved: ReturnType<GoalAutoResume['snapshot']> = JSON.parse(JSON.stringify(h.auto.snapshot()));
+    expect(saved).toMatchObject([{ goalId, observedGoalId: goalId, missionRevision: 1, phase: 'preflight' }]);
+    h.auto.stop();
+    const other = '00000000-0000-4000-8000-0000000000bb';
+    for (const mode of ['mission', 'observed', 'missing', 'prior', 'turn', 'same']) {
+      const current = { ...revision, lifecycleRevision: 10, missionRevision: mode === 'mission' ? 2 : 1 };
+      const cold = harness({ revision: () => current, verifyFailedTurn: () => mode !== 'turn' });
+      await cold.advance(3_636_000);
+      const observedGoalId = mode === 'missing' ? undefined : mode === 'observed' ? other : goalId;
+      await cold.auto.restore([{ ...saved[0]!, observedGoalId,
+        goalId: mode === 'prior' ? other : goalId }]);
+      expect(cold.auto.threadIds()).toEqual([thread]);
+      if (mode === 'same') {
+        // Simulate an early timer notification: the durable deadline still wins.
+        const timer = cold.pending()[0]!;
+        timer.cleared = true;
+        timer.callback();
+        await cold.settle();
+      }
+      await cold.advance(119_999);
+      expect(cold.resumed).toEqual([]);
+      await cold.advance(1);
+      expect(cold.resumed).toEqual(mode === 'same' ? [current] : []);
+    }
+  });
+
+  test('repeat capacity: an unfenced repeat cannot borrow a prior mission from a fresh GET', async () => {
+    const episodeStartedAt = Date.parse('2026-11-16T00:00:00.000Z');
+    const record = { threadId: thread, turnId: 'repeat', phase: 'preflight' as const, attempts: 1,
+      observedGoalId: goalId, episodeStartedAt, retryAt: episodeStartedAt + 120_000 };
+    let reads = 0;
+    const h = harness({ revision: () => {
+      reads++;
+      return { goalId, status: 'blocked', missionRevision: 1, lifecycleRevision: 10 };
+    } });
+    await h.auto.restore([record]);
+    await h.advance(120_000);
+    expect(h.resumed).toEqual([]);
+    expect(h.auto.snapshot()).toMatchObject([record]);
+    // The same episode can see another short failure, even after the window.
+    // Never emit a non-preflight row lacking the required mission pair.
+    for (const id of ['next', 'expired']) {
+      await h.failTurn(id, 1_000);
+      expect(h.auto.snapshot()).toMatchObject([{ phase: 'preflight', turnId: id, attempts: 1 }]);
+      expect(h.pending()).toEqual([]);
+      await h.advance(GOAL_AUTO_RESUME_WINDOW_MS);
+    }
+    expect(reads).toBe(0);
+    expect(h.resumed).toEqual([]);
+  });
+
+  test('repeat capacity: v1 initial preflight needs no prior mission but honors one if present', async () => {
+    const episodeStartedAt = Date.parse('2026-11-16T00:00:00.000Z');
+    const first = { threadId: thread, turnId: 'first', phase: 'preflight' as const, attempts: 0,
+      observedGoalId: goalId, episodeStartedAt, retryAt: episodeStartedAt + 30_000 };
+    const h = harness();
+    await h.auto.restore([first]);
+    await h.advance(30_000);
+    expect(h.resumed).toHaveLength(1);
+    const changed = harness();
+    await changed.auto.restore([{ ...first, goalId, missionRevision: 0 }]);
+    await changed.advance(30_000);
+    expect(changed.resumed).toEqual([]);
   });
 
   test('follows the incident: an immediate repeat failure backs off to 2 min, then 5 min', async () => {
@@ -729,7 +878,7 @@ describe('GoalAutoResume', () => {
     nativeId = replacementId;
     await h.failTurn('replacement', 1_000);
     expect(h.auto.state(thread)).toMatchObject({ state: 'scheduled', attempt: 1 });
-    rejectA!(new GoalMutationUnconfirmedError('late transport failure'));
+    rejectA!(new GoalMutationUnconfirmedError('native_error'));
     await h.settle();
     expect(h.auto.state(thread)).toMatchObject({ state: 'scheduled', attempt: 1 });
     expect(h.auto.snapshot()).toMatchObject([{ goalId: replacementId, turnId: 'replacement',
