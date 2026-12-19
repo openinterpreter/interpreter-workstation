@@ -1,4 +1,4 @@
-import { GoalRevisionConflictError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
+import { GoalRevisionConflictError, GoalRevisionDeferredError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import type { AppServerNotification } from '../../src/lib/codex/protocol';
 import type { v2 } from '../handlers/codex-generated-types/index';
 
@@ -107,6 +107,8 @@ type Entry = {
   attempts: number;
   /** Consecutive unreadable revisions; these never count as resume attempts. */
   readFailures: number;
+  /** Rotate locally deferred demand without advancing the native backoff. */
+  deferredOrder?: number;
   /** Earliest next attempt when the allowance is unknown, or after any attempt. */
   nextAttemptAt: number;
 };
@@ -121,6 +123,8 @@ export class UsageLimitResume {
   private readonly entries = new Map<string, Entry>();
   private ticking = false;
   private reconciled = false;
+  private deferredCandidates: string[] = [];
+  private deferredOrder = 0;
   private stopped = false;
   private readonly step: number;
 
@@ -134,6 +138,7 @@ export class UsageLimitResume {
   stop(): void {
     this.stopped = true;
     this.entries.clear();
+    this.deferredCandidates = [];
   }
 
   handleNotification(notification: AppServerNotification): void {
@@ -162,6 +167,7 @@ export class UsageLimitResume {
         if (entry?.limited) {
           entry.attempts = 0;
           entry.readFailures = 0;
+          entry.deferredOrder = undefined;
           entry.nextAttemptAt = this.deps.now();
         }
         else this.drop(threadId, 'turn=completed');
@@ -195,13 +201,17 @@ export class UsageLimitResume {
     return `limited=${goals} other=${limited.length - goals}`;
   }
 
-  /** Read once: threads whose Goal was already usage-limited at startup. */
+  /** Enumerate once. Only unsent IDs from the bounded startup list can
+   * carry over to the next ordinary tick, never a promise or mutation. */
   async reconcile(): Promise<void> {
-    if (this.reconciled) return;
-    this.reconciled = true;
-    let threads: string[];
-    try { threads = await this.deps.candidates(USAGE_RESUME_RECONCILE_LIMIT); }
-    catch { this.deps.log('[usage-resume] reconcile skipped reason=candidates-unavailable'); return; }
+    let threads = this.deferredCandidates;
+    this.deferredCandidates = [];
+    if (!this.reconciled) {
+      this.reconciled = true;
+      try { threads = (await this.deps.candidates(USAGE_RESUME_RECONCILE_LIMIT)).slice(0, USAGE_RESUME_RECONCILE_LIMIT); }
+      catch { this.deps.log('[usage-resume] reconcile skipped reason=candidates-unavailable'); return; }
+    }
+    if (!threads.length) return;
     let next = 0;
     let found = 0;
     const worker = async () => {
@@ -209,8 +219,13 @@ export class UsageLimitResume {
         const threadId = threads[next++]!;
         if (this.entries.has(threadId)) continue;
         try {
-          if ((await this.deps.readRevision(threadId))?.status === 'usageLimited') { this.markLimited(threadId, true); found++; }
-        } catch { /* An unreadable Goal is not guessed; a live notification still tracks it. */ }
+          if ((await this.deps.readRevision(threadId))?.status === 'usageLimited' && !this.stopped) {
+            this.markLimited(threadId, true);
+            found++;
+          }
+        } catch (error) {
+          if (!this.stopped && error instanceof GoalRevisionDeferredError) this.deferredCandidates.push(threadId);
+        }
       }
     };
     await Promise.all(Array.from({ length: Math.min(RECONCILE_CONCURRENCY, threads.length) }, worker));
@@ -236,8 +251,10 @@ export class UsageLimitResume {
       const due = limited.filter(([, entry]) =>
         (allowance === 'available' && entry.attempts === 0 && entry.readFailures === 0) ||
         now >= entry.nextAttemptAt);
-      // Stable order: threads with inputs waiting, then the longest stopped.
-      due.sort(([a, x], [b, y]) => Number(this.deps.pendingInputs(b) > 0) - Number(this.deps.pendingInputs(a) > 0) ||
+      // Rotate unsent reads to the back; otherwise a single hung GET could
+      // take the first poll slot forever, even when other slots are free.
+      due.sort(([a, x], [b, y]) => (x.deferredOrder ?? 0) - (y.deferredOrder ?? 0) ||
+        Number(this.deps.pendingInputs(b) > 0) - Number(this.deps.pendingInputs(a) > 0) ||
         x.since - y.since || (a < b ? -1 : a > b ? 1 : 0));
       if (!due.length) return;
       this.deps.log(`[usage-resume] tick ${this.counts(limited)} due=${due.length} allowance=${allowance} ` +
@@ -251,8 +268,13 @@ export class UsageLimitResume {
 
   private async attempt(threadId: string, entry: Entry, now: number): Promise<void> {
     let revision: ThreadGoalRevision | null;
+    entry.deferredOrder = undefined;
     try { revision = await this.deps.readRevision(threadId); }
-    catch {
+    catch (error) {
+      if (error instanceof GoalRevisionDeferredError) {
+        entry.deferredOrder = ++this.deferredOrder;
+        return;
+      }
       // A failed read must not take a poll slot every tick, even with credits.
       // Preserve any longer delay earned by prior resumes in this episode.
       const delay = usageResumeBackoffMs(Math.max(entry.attempts, entry.readFailures));

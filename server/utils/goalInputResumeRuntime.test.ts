@@ -6,7 +6,11 @@ import { GoalInputRevisionGate, resumeBlockedGoalOnInput, type GoalInputResumeDe
 import { GOAL_INPUT_CUSTODY_DEADLINE_MS, GOAL_INPUT_CUSTODY_MAX_ATTEMPTS, expireGoalInputCustodyRetry,
   goalInputCustodyDue, nextGoalInputCustodyRetry, type GoalInputAdmission, type GoalInputCustodyRetry, type GoalInputIntent,
   type GoalInputLedger, THREAD_INPUT_SOURCE, WakeSources, type WakeNative } from './wakeSources';
-import { GoalRevisionConflictError, GoalRevisionUnavailableError } from '../../src/lib/codex/goal-revision';
+import { GoalRevisionConflictError, GoalRevisionDeferredError, GoalRevisionUnavailableError } from '../../src/lib/codex/goal-revision';
+import { GoalRevisionReads } from '../../src/lib/codex/goal-revision-reads';
+import { CodexAppServerClient, CodexRuntimeDisconnectedError, StdioJsonRpcTransport } from '../../src/lib/codex/app-server-client';
+import { CodexService } from '../../src/lib/codex/service';
+import { UsageLimitResume } from './usageLimitResume';
 
 const THREAD = '00000000-0000-4000-8000-000000000071';
 const GOAL = '00000000-0000-4000-8000-000000000072';
@@ -77,6 +81,69 @@ function fixture(status: 'blocked' | 'paused' | 'usageLimited' | 'budgetLimited'
     now: () => now, advance: (ms: number) => { now += ms; },
     custodyReads: () => custodyReads, resumes: () => resumes };
 }
+
+// Real stdio send, JSON-RPC, service and consumers; no native child or reconnect.
+function closingPipe() {
+  const transport = new StdioJsonRpcTransport(() => { throw Error('unexpected launch'); });
+  const client = new CodexAppServerClient(transport);
+  const service = new CodexService(client);
+  const rpc = Reflect.get(client, 'rpc');
+  const writes: string[] = [], stages: string[] = [];
+  const stdin = { writable: false, write(line: string) {
+    const { id, method } = JSON.parse(line);
+    writes.push(method);
+    if (stdin.fail) throw new CodexRuntimeDisconnectedError('codex app-server stdio is not writable');
+    queueMicrotask(() => rpc.receive({ jsonrpc: '2.0', id, result: { goal: null, revision: null } }));
+  }, fail: false };
+  Object.assign(transport, { process: { stdin } });
+  Object.assign(client, { initialized: true });
+  const read = (id: string) => service.getThreadGoalWithRevision(id, 3_000, Infinity, stage => stages.push(stage));
+  return { stdin, service, read, stages, writes, pending: () => rpc.idToResolveMap.size };
+}
+
+test('closing stdin: no revision charge before write and no lost usage startup candidate', async () => {
+  const pipe = closingPipe();
+  const f = fixture();
+  const deps = { ...f.deps, read: pipe.read };
+  let charges = 0;
+  const probe = () => deps.revisions!.read(THREAD, deps, undefined, async () => { charges++; });
+  const usage = new UsageLimitResume({
+    now: Date.now, candidates: async () => [THREAD], readRevision: async id => (await pipe.read(id)).revision,
+    pendingInputs: () => 0, readAllowance: async () => { throw Error('unexpected allowance read'); },
+    resume: async () => { throw Error('unexpected resume'); }, resumed: async () => {}, log: () => {},
+  });
+  await probe();
+  await usage.reconcile();
+  const before = { charges, pending: pipe.pending(), writes: [...pipe.writes], stages: [...pipe.stages] };
+  pipe.stdin.writable = true;
+  await usage.reconcile();
+  await usage.reconcile();
+  expect({ before, after: pipe.writes }).toEqual({
+    before: { charges: 0, pending: 0, writes: [], stages: [] }, after: ['thread/goal/get'],
+  });
+  expect(await probe()).toEqual({ goal: null, revision: null });
+  expect(pipe.writes).toEqual(['thread/goal/get', 'thread/goal/get']);
+  pipe.stdin.writable = false;
+  await expect(pipe.read(THREAD)).rejects.toBeInstanceOf(GoalRevisionDeferredError);
+});
+
+test('closing stdin: matching write error is ambiguous; never soften or replay a CAS', async () => {
+  const pipe = closingPipe();
+  const f = fixture();
+  const cas = () => pipe.service.setThreadGoalWithRevision(THREAD,
+    { goalId: GOAL, missionRevision: 1, lifecycleRevision: 3, status: 'blocked' }, { status: 'active' });
+  await expect(cas()).rejects.toMatchObject({ category: 'mutation_unconfirmed' });
+  expect(pipe.writes).toEqual([]);
+  pipe.stdin.writable = true;
+  pipe.stdin.fail = true;
+  let charges = 0;
+  await f.deps.revisions!.read(THREAD, { ...f.deps, read: pipe.read }, undefined, async () => { charges++; });
+  expect(charges).toBe(1);
+  expect(pipe.stages).toEqual(['revision_rpc']);
+  await expect(cas()).rejects.toMatchObject({ category: 'mutation_unconfirmed' });
+  expect(pipe.writes).toEqual(['thread/goal/get', 'thread/goal/set']);
+  expect(pipe.pending()).toBe(0);
+});
 
 describe('blocked Goal resume on a native input receipt', () => {
   test('project reports cannot resume a Goal, even on direct deferred handoff', async () => {
@@ -152,6 +219,51 @@ describe('blocked Goal resume on a native input receipt', () => {
     } finally { setSystemTime(); await rm(root, { recursive: true, force: true }); }
   });
 
+  test.each(['custody', 'mixed'])('one reusable GET slot rotates across %s handover sweeps', async kind => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'goal-fair-'));
+    const f = fixture();
+    const reads = new GoalRevisionReads();
+    const ids = Array.from({ length: 8 }, (_, i) => THREAD.slice(0, -2) + String(10 + i));
+    const sent: string[] = [];
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    const held = Promise.all(Array.from({ length: 15 }, (_, i) => reads.run('held-' + i, Infinity, () => stalled)));
+    f.deps.read = id => reads.run(id, Infinity, async () => {
+      sent.push(id);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      throw new GoalRevisionUnavailableError();
+    });
+    const native: WakeNative = {
+      inspect: async () => { throw Error('unexpected inspect'); },
+      start: async () => { throw Error('unexpected start'); },
+      steer: async () => { throw Error('unexpected steer'); },
+      onGoalInput: (a, ledger) => resumeBlockedGoalOnInput(a, ledger, f.deps),
+    };
+    try {
+      setSystemTime(f.now());
+      const retry = nextGoalInputCustodyRetry(undefined, 'read_failed', {
+        goalId: GOAL, missionRevision: 1, lifecycleRevision: 3, goalCreatedAt: 1, goalUpdatedAt: 2,
+      }, f.now());
+      await writeFile(path.join(root, 'wake-sources.json'), JSON.stringify({ sources: [],
+        events: ids.map((threadId, i) => ({ ...f.admission, threadId, createdAt: new Date().toISOString(),
+          status: 'admitted', message: '', goalInputPending: true,
+          goalInputCustodyRetry: kind === 'custody' || i % 2 ? retry : undefined })) }));
+      for (let i = 0; i < ids.length; i++) {
+        f.advance(61_000);
+        setSystemTime(f.now());
+        const wake = new WakeSources(native, root, 30_000, { intervalMs: 0, followUpMs: 0, retryMs: 0 });
+        try { await wake.initialize(); } finally { await wake.stop(); }
+      }
+      expect(sent).toEqual(ids);
+      expect(f.custodyReads() + f.resumes() + f.notices.length).toBe(0);
+    } finally {
+      release();
+      await held;
+      setSystemTime();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test.each(['deadline', 'attempts'])('revision failure cohort persists to %s without replay', async bound => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'goal-backoff-'));
     const f = fixture();
@@ -196,6 +308,37 @@ describe('blocked Goal resume on a native input receipt', () => {
       expect(JSON.stringify(events)).not.toContain('private');
     } finally { setSystemTime(); await rm(root, { recursive: true, force: true }); }
   }, 30_000);
+
+  test('unsent contention spends neither a revision nor a custody failure and never replays a CAS', async () => {
+    for (const priorCustodyFailure of [false, true]) {
+      const f = fixture();
+      const handoff = () => resumeBlockedGoalOnInput(f.admission, f.ledger, f.deps);
+      const read = f.deps.read;
+      if (priorCustodyFailure) {
+        const custody = f.deps.custody;
+        f.deps.custody = async () => { throw Error('unavailable'); };
+        expect(await handoff()).toBe(false);
+        f.deps.custody = custody;
+        f.advance(60_000);
+      }
+      const prior = structuredClone(f.retry());
+      expect(Boolean(prior)).toBe(priorCustodyFailure);
+      let failures = 0;
+      let reads = 0;
+      f.ledger.revisionFailed = async () => { failures++; };
+      f.deps.read = async () => { reads++; throw new GoalRevisionDeferredError(); };
+      const results = await Promise.all(Array.from({ length: 64 }, handoff));
+      expect(results.every(result => !result)).toBe(true);
+      expect(reads).toBe(1);
+      expect(failures).toBe(0);
+      expect(f.retry()).toEqual(prior);
+      expect(f.intent()).toBeUndefined();
+      f.deps.read = read;
+      expect(await handoff()).toBe(true); // no local cooldown
+      expect(await handoff()).toBe(true);
+      expect(f.resumes()).toBe(1);
+    }
+  });
 
   test('an unavailable revision coalesces concurrent inputs without losing their admissions', async () => {
     const f = fixture();

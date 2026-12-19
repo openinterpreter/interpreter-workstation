@@ -32,6 +32,7 @@ import {
 } from "@/lib/codex/protocol";
 import type { InitializeResponse, v2 } from "@/schemas";
 import { CodexService } from "@/lib/codex/service";
+import { GoalRevisionDeferredError } from "@/lib/codex/goal-revision";
 import {
   clearConfigCache,
   getMcpServer,
@@ -318,13 +319,129 @@ async function waitForAsync(check: () => Promise<boolean>) {
   throw new Error("condition not met");
 }
 
-function completeInitHandshake(transport: FakeTransport) {
-  const initReq = assertSentRequest(transport, 0, CLIENT_METHOD.initialize);
+function completeInitHandshake(transport: FakeTransport, offset = 0) {
+  const initReq = assertSentRequest(transport, offset, CLIENT_METHOD.initialize);
   const response: InitializeResponse = { userAgent: "codex-test" };
   transport.respond(initReq, response);
 }
 
 describe("CodexAppServerClient", () => {
+  test('a caller timeout leaves one raw Goal read until reply, not a reusable CAS result', async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null);
+    const connected = client.ensureConnected();
+    await waitFor(() => transport.sent.length > 0);
+    completeInitHandshake(transport);
+    await connected;
+    const service = new CodexService(client);
+    const id = '00000000-0000-4000-8000-000000000077';
+    const before = transport.sent.length;
+    const stages: string[] = [];
+    const read = () => service.getThreadGoalWithRevision(id, 50, Infinity, stage => stages.push(stage));
+    try {
+      await assert.rejects(read(), { category: 'read_unavailable' });
+      const late = assertSentRequest(transport, before, CLIENT_METHOD.threadGoalGet);
+      const duplicates = await Promise.allSettled(Array.from({ length: 64 }, read));
+      assert.ok(duplicates.every(r => r.status === 'rejected' && r.reason instanceof GoalRevisionDeferredError));
+      assert.equal(transport.sent.length, before + 1);
+      assert.deepEqual(stages, ['revision_deadline'], 'no native failure stage on unsent contention');
+      transport.respond(late, { goal: null, revision: null });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(transport.sent.length, before + 1, 'no queued work after a late reply');
+      const fresh = service.getThreadGoalWithRevision(id);
+      await waitFor(() => transport.sent.length === before + 2);
+      const next = assertSentRequest(transport, before + 1, CLIENT_METHOD.threadGoalGet);
+      assert.notEqual(next.id, late.id);
+      transport.respond(next, { goal: null, revision: null });
+      assert.deepEqual(await fresh, { goal: null, revision: null });
+    } finally { transport.close(); }
+  });
+
+  test('bounded Goal GETs rotate fixed-order demand even with one slot free', async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null);
+    const connected = client.ensureConnected();
+    await waitFor(() => transport.sent.length > 0);
+    completeInitHandshake(transport);
+    await connected;
+    const before = transport.sent.length;
+    const threads = Array.from({ length: 35 }, (_, i) => '00000000-0000-4000-8000-' + String(i).padStart(12, '0'));
+    const offer = () => Promise.allSettled(threads.map(threadId => client.threadGoalRevisionGet({ threadId })));
+    const batches = [offer()];
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    try {
+      await flush();
+      assert.equal(transport.sent.length - before, 16);
+      batches.push(offer());
+      await flush();
+      assert.equal(transport.sent.length - before, 16);
+      for (let i = 16; i < threads.length; i++) {
+        transport.respond(assertSentRequest(transport, before + i - 1, CLIENT_METHOD.threadGoalGet),
+          { goal: null, revision: null });
+        await flush();
+        assert.equal(transport.sent.length - before, i, 'settlement alone must never send');
+        batches.push(offer());
+        await flush();
+        assert.equal(transport.sent.length - before, i + 1);
+      }
+      const ids = threads.map((_, i) =>
+        assertSentRequest(transport, before + i, CLIENT_METHOD.threadGoalGet).params.threadId);
+      assert.equal(new Set(ids).size, threads.length, 'repeated early callers cannot starve later threads');
+    } finally { transport.close(); }
+    await Promise.all(batches);
+  });
+
+  test('Goal GET slots are connection-local and retired only on raw settlement or disconnect', async () => {
+    const connect = async (client: CodexAppServerClient, transport: FakeTransport) => {
+      const offset = transport.sent.length;
+      const connected = client.ensureConnected();
+      await waitFor(() => transport.sent.length > offset);
+      completeInitHandshake(transport, offset);
+      await connected;
+      return transport.sent.length;
+    };
+    const a = new FakeTransport();
+    const b = new FakeTransport();
+    const first = new CodexAppServerClient(a, null);
+    const other = new CodexAppServerClient(b, null);
+    const params = { threadId: '00000000-0000-4000-8000-000000000066' };
+    const empty = { goal: null, revision: null };
+    const i = await connect(first, a);
+    const j = await connect(other, b);
+    try {
+      await assert.rejects(first.threadGoalRevisionGet(params, performance.now()), GoalRevisionDeferredError);
+      const stale = first.threadGoalRevisionGet(params);
+      a.close();
+      await assert.rejects(stale, GoalRevisionDeferredError);
+      await assert.rejects(new CodexService(first).getThreadGoalWithRevision(params.threadId),
+        GoalRevisionDeferredError);
+      assert.equal(a.sent.length, i, 'no request after deadline or pre-send disconnect');
+      const start = await connect(first, a);
+      await assert.rejects(new CodexService(first).getThreadGoalWithRevision(params.threadId, 3_000, 0),
+        GoalRevisionDeferredError);
+      assert.equal(a.sent.length, start);
+      a.failNextSend(new Error('write failed'));
+      await assert.rejects(first.threadGoalRevisionGet(params), /write failed/);
+      const pending = first.threadGoalRevisionGet(params);
+      const independent = other.threadGoalRevisionGet(params);
+      await waitFor(() => a.sent.length === start + 1 && b.sent.length === j + 1);
+      const old = assertSentRequest(a, start, CLIENT_METHOD.threadGoalGet);
+      b.respond(assertSentRequest(b, j, CLIENT_METHOD.threadGoalGet), empty);
+      assert.deepEqual(await independent, empty);
+      a.close();
+      await assert.rejects(pending);
+      const offset = await connect(first, a);
+      const fresh = first.threadGoalRevisionGet(params);
+      await waitFor(() => a.sent.length === offset + 1);
+      a.respond(old, empty);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await assert.rejects(first.threadGoalRevisionGet(params), GoalRevisionDeferredError);
+      assert.equal(a.sent.length, offset + 1, 'old reply cannot release a replacement slot');
+      a.respond(assertSentRequest(a, offset, CLIENT_METHOD.threadGoalGet), empty);
+      assert.deepEqual(await fresh, empty);
+    } finally { a.close(); b.close(); }
+  });
+
   test('managed Goal document get/set preserve full bytes and mission-revision precondition', async () => {
     const transport = new FakeTransport();
     const client = new CodexAppServerClient(transport, null);

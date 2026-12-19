@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isProjectReport } from './wakeSources';
 import { getCodexService } from '../../src/lib/codex/service';
-import { GoalRevisionConflictError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
+import { GoalRevisionConflictError, GoalRevisionDeferredError, type ThreadGoalRevision } from '../../src/lib/codex/goal-revision';
 import { outcomeReturns, readyOutcomeReturns } from './outcomeReturnsRuntime';
 import type { GoalInputAdmission, GoalInputCustodyFailure, GoalInputCustodyRetry, GoalInputIntent,
   GoalInputLedger } from './wakeSources';
@@ -27,7 +27,9 @@ const MAX_REVISION_BACKOFF_MS = 15 * 60_000;
  * the revision probes for one thread: coalesce failures, never share a Goal,
  * CAS token or completion across admissions. No private timers or replay. */
 export class GoalInputRevisionGate {
-  private readonly tails = new Map<string, Promise<void>>();
+  // An unsent admission defers only the current queue. A new sweep after
+  // it drains gets a fresh chance without paying a native failure cooldown.
+  private readonly tails = new Map<string, Promise<boolean>>();
   private readonly failures = new Map<string, { delay: number; until: number }>();
   private pruneAt = 0;
   constructor(private readonly now = () => performance.now()) {}
@@ -45,12 +47,13 @@ export class GoalInputRevisionGate {
     }
     if (queued < (this.failures.get(id)?.until ?? 0)) return;
     const previous = this.tails.get(id);
-    let release!: () => void;
-    const tail = new Promise<void>(resolve => { release = resolve; });
+    let deferred = false;
+    let release!: (deferred: boolean) => void;
+    const tail = new Promise<boolean>(resolve => { release = resolve; });
     this.tails.set(id, tail);
     try {
-      if (previous) await previous;
-      if (!await canProbeAfterWait()) return;
+      if (previous) deferred = await previous;
+      if (!await canProbeAfterWait() || deferred) return;
       const prior = this.failures.get(id);
       const now = this.now();
       // Don't let a backlog chain slow reads indefinitely during stop().
@@ -59,7 +62,11 @@ export class GoalInputRevisionGate {
         const result = await deps.read(id);
         this.failures.delete(id);
         return result;
-      } catch {
+      } catch (error) {
+        if (error instanceof GoalRevisionDeferredError) {
+          deferred = true;
+          return;
+        }
         // Only an actual pre-custody read failure spends retry budget.
         const delay = Math.min(MAX_REVISION_BACKOFF_MS, prior ? prior.delay * 2 : 60_000);
         this.failures.set(id, { delay, until: this.now() + delay });
@@ -68,7 +75,7 @@ export class GoalInputRevisionGate {
       }
     } finally {
       if (this.tails.get(id) === tail) this.tails.delete(id);
-      release();
+      release(deferred);
     }
   }
 }
@@ -155,7 +162,8 @@ export async function resumeBlockedGoalOnInput(admission: GoalInputAdmission,
   // Only the ledger can expire a custody retry. Check again before a queued
   // probe and after the probe, without keeping the thread gate during notice I/O.
   const canProbeAfterWait = async () => {
-    if (!retry) return ledger.revisionDue();
+    // Both paths must rejoin the same admission batch after the ledger read.
+    if (!retry) return await ledger.revisionDue();
     const current = await ledger.custodyRetry();
     return !!current && !current.exhaustedAt && !current.noticedAt;
   };

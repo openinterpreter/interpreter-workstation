@@ -1,5 +1,5 @@
 import type { AppServerNotification } from './protocol';
-import { GoalRevisionConflictError, type ThreadGoalRevision } from './goal-revision';
+import { GoalRevisionConflictError, GoalRevisionDeferredError, type ThreadGoalRevision } from './goal-revision';
 
 /**
  * Automatic resume of a Goal that the native runtime blocked only because the
@@ -94,6 +94,16 @@ export type GoalAutoResumeSnapshot = { threadId: string; turnId: string; expecte
   preflightChecks?: number; attempts: number; episodeStartedAt: number; retryAt: number;
   phase: 'preflight' | 'scheduled' | 'uncertain' | 'exhausted' };
 
+/** Validate the stored pair, not permission to resume. V1 initial preflights
+ * can lack both fields. Isolate an unfenced repeat in resolvePreflight rather
+ * than rejecting the whole ledger or dropping the row on the next write. */
+export function validPreflightShape(item: GoalAutoResumeSnapshot): boolean {
+  if (item.expected !== undefined) return false;
+  if (item.goalId === undefined) return item.missionRevision === undefined;
+  return typeof item.goalId === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(item.goalId) &&
+    Number.isSafeInteger(item.missionRevision) && (item.missionRevision ?? -1) >= 0;
+}
+
 export type GoalAutoResumeState =
   | { state: 'scheduled'; attempt: number; retryAt: number }
   | { state: 'waiting'; attempt: number }
@@ -134,6 +144,10 @@ type ThreadEntry = {
   generation: number;
 };
 
+function hasPriorMission(entry: ThreadEntry): boolean {
+  return entry.goalId !== undefined && entry.missionRevision !== undefined;
+}
+
 export class GoalAutoResume {
   private readonly threads = new Map<string, ThreadEntry>();
   private stopped = false;
@@ -169,8 +183,7 @@ export class GoalAutoResume {
           typeof item.turnId !== 'string' || (item.phase === 'scheduled' && item.expected?.status !== 'blocked') ||
           (item.phase !== 'preflight' && (typeof item.goalId !== 'string' ||
             !/^[0-9a-f-]{36}$/i.test(item.goalId) || !Number.isSafeInteger(item.missionRevision))) ||
-          (item.phase === 'preflight' && (item.expected !== undefined || item.goalId !== undefined ||
-            item.missionRevision !== undefined)) ||
+          (item.phase === 'preflight' && !validPreflightShape(item)) ||
           (item.observedGoalId !== undefined && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(item.observedGoalId)) ||
           (item.preflightChecks !== undefined && (!Number.isSafeInteger(item.preflightChecks) ||
             item.preflightChecks < 0 || item.preflightChecks > 100)) ||
@@ -221,23 +234,49 @@ export class GoalAutoResume {
         await this.refreshExhaustedIdentity(item.threadId);
         continue;
       }
-      try {
-        const current = await this.deps.readRevision(item.threadId);
-        if (superseded()) continue;
+      const unavailable = () => {
+        if (!superseded()) entry.exhaustedReason = 'model capacity retry identity unavailable after restart';
+      };
+      const restoreScheduled = async (): Promise<void> => {
+        if (superseded()) return;
+        let current: ThreadGoalRevision | null;
+        try {
+          current = await this.deps.readRevision(item.threadId);
+        } catch (error) {
+          if (superseded()) return;
+          // Retry only unsent inspection, retaining the exact saved tuple.
+          // Never convert this to a fresh preflight or reissue a CAS.
+          if (!(error instanceof GoalRevisionDeferredError)) throw error;
+          const next = this.deps.now() + 30_000;
+          if (next - item.episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS) {
+            entry.exhaustedReason = 'model capacity preflight window exhausted';
+            return;
+          }
+          entry.timer = this.deps.setTimer(() => {
+            if (superseded()) return;
+            entry.timer = undefined;
+            void restoreScheduled().catch(unavailable).then(() => {
+              // The unchanged scheduled intent is already durable.
+              if (!superseded() && entry.exhaustedReason) this.persist();
+            }).catch(() => this.deps.log('[goal-auto-resume] restart custody unavailable'));
+          }, 30_000);
+          return;
+        }
+        if (superseded()) return;
         const same = current && current.goalId === item.expected!.goalId &&
           current.missionRevision === item.expected!.missionRevision &&
           current.lifecycleRevision === item.expected!.lifecycleRevision && current.status === 'blocked';
         const turn = await this.deps.verifyFailedTurn?.(item.threadId, item.turnId);
-        if (superseded()) continue;
-        if (!same || turn !== true || item.retryAt - item.episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS) {
+        if (superseded()) return;
+        if (!same || turn !== true ||
+            Math.max(this.deps.now(), item.retryAt) - item.episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS) {
           entry.exhaustedReason = 'model capacity retry identity could not be verified after restart';
-          continue;
+          return;
         }
         entry.timer = this.deps.setTimer(() => { void this.fire(item.threadId, entry, generation); },
           Math.max(0, item.retryAt - this.deps.now()));
-      } catch {
-        if (!superseded()) entry.exhaustedReason = 'model capacity retry identity unavailable after restart';
-      }
+      };
+      await restoreScheduled().catch(unavailable);
     }
     // Shutdown cleared the in-memory entries, not the durable ledger.
     // A restore that was awaiting a native read must not flush that empty map.
@@ -434,7 +473,9 @@ export class GoalAutoResume {
     entry.exhaustedReason = undefined;
     const delayMs = goalAutoResumeDelayMs(entry.attempts);
     const retryAt = now + delayMs;
-    if (retryAt - entry.episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS) {
+    // An exhausted ledger row must have a mission pair. Otherwise leave
+    // the episode in preflight, which also enforces the window before GET.
+    if (retryAt - entry.episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS && hasPriorMission(entry)) {
       this.exhaust(threadId, entry, failed.turnId);
       return;
     }
@@ -497,6 +538,12 @@ export class GoalAutoResume {
     const turnId = entry.sourceTurnId;
     if (this.stopped || !turnId || !entry.observedGoalId || !entry.preflight ||
         entry.generation !== generation || this.threads.get(threadId) !== entry) return;
+    // A later GET cannot prove which mission the previous attempt targeted.
+    // The preflight is already durable; do not arm a timer or infer a fence.
+    if (entry.attempts > 0 && !hasPriorMission(entry)) {
+      entry.exhaustedReason = 'model capacity prior mission identity absent';
+      return;
+    }
     if (entry.episodeStartedAt === null ||
         Math.max(this.deps.now(), entry.retryAt ?? 0) - entry.episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS) {
       entry.exhaustedReason = 'model capacity preflight window exhausted';
@@ -551,16 +598,17 @@ export class GoalAutoResume {
       const remainingMs = Math.max(0, (entry.retryAt ?? this.deps.now()) - this.deps.now());
       entry.timer = this.deps.setTimer(() => { void this.fire(threadId, entry, generation); }, remainingMs);
       this.deps.log(`[goal-auto-resume] scheduled threadId=${threadId} turnId=${turnId} attempt=${entry.attempts + 1} retryAt=${new Date(entry.retryAt ?? 0).toISOString()} reason=model-at-capacity`);
-    } catch {
-      if (entry.generation === generation) this.retryPreflight(threadId, entry, generation);
+    } catch (error) {
+      if (entry.generation === generation) this.retryPreflight(threadId, entry, generation,
+        error instanceof GoalRevisionDeferredError);
     }
   }
 
-  private retryPreflight(threadId: string, entry: ThreadEntry, generation: number): void {
+  private retryPreflight(threadId: string, entry: ThreadEntry, generation: number, deferred = false): void {
     if (this.stopped || entry.exhaustedReason || entry.generation !== generation ||
         this.threads.get(threadId) !== entry) return;
-    const checks = (entry.preflightChecks ?? 0) + 1;
-    const next = this.deps.now() + Math.min(30_000 * 2 ** Math.min(checks - 1, 5), 15 * MINUTE);
+    const checks = (entry.preflightChecks ?? 0) + (deferred ? 0 : 1);
+    const next = this.deps.now() + (deferred ? 30_000 : Math.min(30_000 * 2 ** Math.min(checks - 1, 5), 15 * MINUTE));
     if (entry.episodeStartedAt === null || next - entry.episodeStartedAt > GOAL_AUTO_RESUME_WINDOW_MS) {
       entry.exhaustedReason = 'model capacity Goal identity unavailable before CAS';
       try { this.persist(); } catch {
@@ -570,7 +618,9 @@ export class GoalAutoResume {
       return;
     }
     entry.preflightChecks = checks;
-    entry.retryAt = next;
+    // The probe can run sooner than the mission's next CAS. Keep the
+    // not-before time durable even if we restart between those two timers.
+    entry.retryAt = Math.max(entry.retryAt ?? 0, next);
     try { this.persist(); } catch {
       entry.exhaustedReason = 'model capacity preflight custody unavailable';
       this.deps.log(`[goal-auto-resume] preflight custody unavailable threadId=${threadId}`);
@@ -580,13 +630,18 @@ export class GoalAutoResume {
       entry.timer = undefined;
       void this.resolvePreflight(threadId, entry, generation);
     }, Math.max(0, next - this.deps.now()));
-    this.deps.log(`[goal-auto-resume] preflight retry threadId=${threadId} attempt=${checks} reason=goal-revision-unavailable`);
+    if (!deferred) this.deps.log(`[goal-auto-resume] preflight retry threadId=${threadId} attempt=${checks} reason=goal-revision-unavailable`);
   }
 
   private async fire(threadId: string, entry: ThreadEntry, generation: number): Promise<void> {
     const expected = entry.expected;
     if (this.stopped || this.threads.get(threadId) !== entry || entry.generation !== generation || !expected) return;
     entry.timer = undefined;
+    const remaining = (entry.retryAt ?? 0) - this.deps.now();
+    if (remaining > 0) {
+      entry.timer = this.deps.setTimer(() => { void this.fire(threadId, entry, generation); }, remaining);
+      return;
+    }
     entry.attempts += 1;
     const attempt = entry.attempts;
     entry.uncertain = true;

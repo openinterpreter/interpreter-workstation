@@ -9,7 +9,8 @@ import { ManagedGoalDocumentError, validateGoalDocumentInput, verifyGoalDocument
   type ThreadGoalDocumentCreateParams, type ThreadGoalDocumentCreateResponse,
   type ThreadGoalDocumentSetParams, type ThreadGoalDocumentSetResponse } from './goal-document';
 import type { CallerPolicyReadResponse, CallerPolicyRepairValues } from './protocol';
-import { GoalMutationUnconfirmedError, GoalRevisionConflictError, GoalRevisionUnavailableError, goalCasExpectedParams,
+import { GoalMutationUnconfirmedError, GoalRevisionConflictError, GoalRevisionDeferredError,
+  GoalRevisionUnavailableError, goalCasExpectedParams,
   omittedGoalRevision, type GoalReadStage, type ReportGoalRead,
   verifyThreadGoalRevision, type ThreadGoalRevision } from './goal-revision';
 import { JSONRPCErrorCode, JSONRPCErrorException } from "json-rpc-2.0";
@@ -556,7 +557,7 @@ export type CodexClient = {
   threadGoalSet(params: v2.ThreadGoalSetParams): Promise<v2.ThreadGoalSetResponse>;
   threadGoalGet(params: v2.ThreadGoalGetParams): Promise<v2.ThreadGoalGetResponse>;
   captureSupervisorObservation?(): () => boolean;
-  threadGoalRevisionGet?(params: v2.ThreadGoalGetParams): Promise<v2.ThreadGoalGetResponse>;
+  threadGoalRevisionGet?(params: v2.ThreadGoalGetParams, expiresAt?: number): Promise<v2.ThreadGoalGetResponse>;
   threadGoalRevisionSet?(params: v2.ThreadGoalSetParams): Promise<v2.ThreadGoalSetResponse>;
   agentCallerPolicyRead?(params: { threadId: string }): Promise<CallerPolicyReadResponse>;
   /** Experimental thread/settings/update, model and effort only. */
@@ -2730,10 +2731,10 @@ export class CodexService {
       if (!this.client.threadGoalRevisionGet) throw new GoalRevisionUnavailableError();
       const expiresAt = Math.min(performance.now() + maxWaitMs, parentDeadlineAt);
       const waitMs = Math.ceil(expiresAt - performance.now());
-      if (!(waitMs > 0)) throw new GoalRevisionUnavailableError();
+      if (!(waitMs > 0)) throw new GoalRevisionDeferredError();
       failure = 'revision_rpc';
       const result = await Promise.race([
-        this.client.threadGoalRevisionGet({ threadId }),
+        this.client.threadGoalRevisionGet({ threadId }, expiresAt),
         new Promise<never>((_, reject) => {
           deadline = setTimeout(() => {
             failure = 'revision_deadline';
@@ -2750,7 +2751,8 @@ export class CodexService {
       const revision = verifyThreadGoalRevision(result.goal, (result as { revision?: unknown }).revision,
         threadId);
       return { goal: result.goal, revision };
-    } catch {
+    } catch (error) {
+      if (error instanceof GoalRevisionDeferredError) throw error;
       if (failure) report?.(failure);
       throw new GoalRevisionUnavailableError();
     } finally {
