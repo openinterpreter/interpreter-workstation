@@ -489,11 +489,9 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
       }));
       const message = command.kind === 'set'
         ? 'Goal set.'
-        : command.kind === 'clear'
-          ? 'Goal cleared.'
-          : command.kind === 'pause'
-            ? 'Goal paused.'
-            : 'Goal resumed.';
+        : command.kind === 'pause'
+          ? 'Goal paused.'
+          : 'Goal resumed.';
       showToast(message, 'success', 2500);
       return true;
     } catch (error) {

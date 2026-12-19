@@ -1,6 +1,8 @@
+import { GOAL_CLEAR_UNAVAILABLE, isGoalClearCommand } from '../../shared/goalClear';
 import { getApiUrl } from '../../src/ipc';
 
 export const THREAD_GOAL_UPDATED_EVENT = 'thread-goal:updated';
+export { GOAL_CLEAR_UNAVAILABLE };
 
 export type ThreadGoalCommand =
   | { kind: 'set'; objective: string }
@@ -17,12 +19,12 @@ export function parseThreadGoalCommand(text: string): ThreadGoalCommand | null {
   if (!argument) {
     return {
       kind: 'invalid',
-      message: 'Use /goal followed by an objective, or /goal clear, /goal pause, or /goal resume.',
+      message: 'Use /goal followed by an objective, /goal pause, or /goal resume.',
     };
   }
 
   const normalized = argument.toLocaleLowerCase('en-US');
-  if (normalized === 'clear') return { kind: 'clear' };
+  if (isGoalClearCommand(text)) return { kind: 'clear' };
   if (normalized === 'pause') return { kind: 'pause' };
   if (normalized === 'resume') return { kind: 'resume' };
 
@@ -30,7 +32,7 @@ export function parseThreadGoalCommand(text: string): ThreadGoalCommand | null {
   if (!objective) {
     return {
       kind: 'invalid',
-      message: 'Use /goal followed by an objective, or /goal clear, /goal pause, or /goal resume.',
+      message: 'Use /goal followed by an objective, /goal pause, or /goal resume.',
     };
   }
 
@@ -51,7 +53,7 @@ async function readGoalError(response: Response, fallback: string): Promise<Erro
 export async function executeThreadGoalCommand(
   threadId: string,
   text: string,
-): Promise<Exclude<ThreadGoalCommand, { kind: 'invalid' }>> {
+): Promise<Exclude<ThreadGoalCommand, { kind: 'invalid' | 'clear' }>> {
   const command = parseThreadGoalCommand(text);
   if (!command) {
     throw new Error('Not a thread goal command.');
@@ -60,16 +62,11 @@ export async function executeThreadGoalCommand(
     throw new Error(command.message);
   }
 
-  const endpoint = await getApiUrl(`/api/agent/threads/${encodeURIComponent(threadId)}/goal`);
   if (command.kind === 'clear') {
-    const response = await fetch(endpoint, {
-      method: 'DELETE',
-      credentials: 'include',
-    });
-    if (!response.ok) throw await readGoalError(response, 'Could not clear goal');
-    return command;
+    throw new Error(GOAL_CLEAR_UNAVAILABLE);
   }
 
+  const endpoint = await getApiUrl(`/api/agent/threads/${encodeURIComponent(threadId)}/goal`);
   const response = await fetch(endpoint, {
     method: 'PUT',
     credentials: 'include',

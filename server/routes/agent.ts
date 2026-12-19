@@ -2019,15 +2019,10 @@ router.put('/threads/:threadId/goal', async (req: Request, res: Response) => {
   }
 });
 
-router.delete('/threads/:threadId/goal', async (req: Request, res: Response) => {
-  try {
-    const cleared = await getCodexService().clearThreadGoal(req.params.threadId);
-    res.json({ cleared });
-  } catch (error) {
-    res.status(500).json({
-      error: error instanceof Error ? error.message : 'Failed to clear thread goal.',
-    });
-  }
+router.delete('/threads/:threadId/goal', (_req: Request, res: Response) => {
+  // A runtime can ignore revision fields and delete by thread alone. Refuse before any RPC.
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(503).json({ error: 'Clearing a goal is unavailable.' });
 });
 
 router.all('/groq-proxy/{*path}', async (req: Request<WildcardParams>, res: Response) => {

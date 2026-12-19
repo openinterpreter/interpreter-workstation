@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { v2 } from '../../server/handlers/codex-generated-types';
 
@@ -140,6 +140,38 @@ describe('ThreadGoalBar', () => {
     expect(screen.getByLabelText('Goal paused')).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Resume goal' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Edit goal' })).not.toBeInTheDocument();
+  });
+
+  test.each([
+    ['absent', {}],
+    ['null', { revision: null }],
+    ['present', { revision: { goalId: '00000000-0000-4000-8000-000000000002',
+      status: 'active', missionRevision: 0, lifecycleRevision: 0 } }],
+  ] as const)('disables Clear but still displays and edits with revision %s', async (_name, fields) => {
+    const update = { objective: 'Finish the revised work', status: 'active' as const };
+    const fetchMock = vi.fn(async (_url: string, options: RequestInit) => {
+      if (options.method === 'DELETE') return Response.json({ cleared: true });
+      if (options.method === 'PUT') return Response.json({ goal: goal(update) });
+      return Response.json({ goal: goal(), ...fields });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { ThreadGoalBar } = await import('./ThreadGoalBar');
+    render(<ThreadGoalBar threadId="thread-one" />);
+    expect(await screen.findByText('Finish the durable work')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit goal' }));
+    const clear = screen.getByRole('button', { name: 'Clear' });
+    expect(clear).toBeDisabled();
+    expect(screen.getByText(/clearing a goal is unavailable/i)).toBeVisible();
+    fireEvent.click(clear);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: update.objective } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save goal' }));
+    expect(await screen.findByRole('button', { name: 'Edit goal' })).toBeVisible();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.getByText(update.objective)).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/agent/threads/thread-one/goal',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify(update) }));
   });
 
   test('does not render private upstream error text from a rejected Goal update', async () => {

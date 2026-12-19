@@ -18,6 +18,7 @@ import { AgentThread } from "../../../agent/components/AgentThread";
 import { Approvals } from "../Approvals";
 import { getApprovalsSnapshot, refreshApprovals, subscribeApprovals } from "../../stores/approvalsStore";
 import { ComposerArea } from "../../../agent/components/ComposerArea";
+import { GOAL_CLEAR_UNAVAILABLE, isGoalClearCommand } from "../../../shared/goalClear";
 import type { ComposerVoiceAdapter } from '../../../agent/components/composerVoiceAdapter';
 import type { BaseTiptapComposerRef } from "../../../agent/components/composer/BaseTiptapComposer";
 import { AgentMetadataProvider, type AgentMetadata } from "../../../agent/contexts/AgentMetadataContext";
@@ -64,6 +65,7 @@ export function sendSimpleMessage(
   source?: string,
 ): void {
   if (!text.trim()) throw new Error("A message is required.");
+  if (isGoalClearCommand(text)) throw new Error(GOAL_CLEAR_UNAVAILABLE);
   if (
     document.querySelector(
       '[data-simple-shell][data-primary-thread-error="true"]',

@@ -96,6 +96,26 @@ describe("Simple executable interface", () => {
     expect(frame.getAttribute("sandbox")).not.toContain("allow-top-navigation");
   });
 
+  test("refuses raw Goal clear before either host can attribute or seed a message", async () => {
+    const onMessage = vi.fn();
+    render(<SimpleInterface onMessage={onMessage} />);
+    const frame = (await screen.findByTitle("Interpreter interface")) as HTMLIFrameElement;
+    const reply = vi.spyOn(frame.contentWindow!, "postMessage").mockImplementation(() => {});
+    const send = (message: string) => window.dispatchEvent(
+      new MessageEvent("message", {
+        source: frame.contentWindow,
+        data: { protocol: "interpreter-interface-v1", type: "send-message", id: "control", message },
+      }),
+    );
+    send(" /GOAL\nclear ");
+    expect(onMessage).not.toHaveBeenCalled();
+    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
+      id: "control", ok: false, error: expect.stringMatching(/newer goal/i),
+    }), "*");
+    send("/goal set clear");
+    expect(onMessage).toHaveBeenCalledWith("/goal set clear", "interface /project");
+  });
+
   test("routes generated React controls into the durable conversation", async () => {
     const onMessage = vi.fn().mockResolvedValue(undefined);
     render(<SimpleInterface onMessage={onMessage} />);

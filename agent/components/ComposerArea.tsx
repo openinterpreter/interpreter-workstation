@@ -113,7 +113,7 @@ import {
 } from '../../src/stores/agentPendingInputStore';
 import type { StreamImageAttachment } from '../../src/lib/codex/api-types';
 import type { SerializedComposerSubmission } from './composer/attachment/types';
-import { isThreadGoalCommand } from '../utils/threadGoalCommand';
+import { GOAL_CLEAR_UNAVAILABLE, isThreadGoalCommand, parseThreadGoalCommand } from '../utils/threadGoalCommand';
 
 export interface ComposerAreaProps {
   // Tab type
@@ -959,17 +959,16 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     text?: string,
     submission?: SerializedComposerSubmission,
   ): SerializedComposerSubmission => {
-    if (submission) {
-      return submission;
+    const resolved = submission ?? (typeof text === 'string'
+      ? { text, attachments: [] }
+      : composerRef.current?.getSubmission() ?? EMPTY_COMPOSER_SUBMISSION);
+    // Queue, steer and embedded composers can bypass the normal slash command handler.
+    if (!isTerminal && parseThreadGoalCommand(resolved.text)?.kind === 'clear') {
+      showToast(GOAL_CLEAR_UNAVAILABLE, 'error', 7000);
+      return EMPTY_COMPOSER_SUBMISSION;
     }
-    if (typeof text === 'string') {
-      return {
-        text,
-        attachments: [],
-      };
-    }
-    return composerRef.current?.getSubmission() ?? EMPTY_COMPOSER_SUBMISSION;
-  }, []);
+    return resolved;
+  }, [isTerminal, showToast]);
 
   const resolveMessageSource = useCallback((
     submission: SerializedComposerSubmission,

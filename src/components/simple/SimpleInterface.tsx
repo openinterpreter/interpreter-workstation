@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useSyncedProjectPathRef } from "../../hooks/useSyncedProjectPathRef";
 import { motion } from "motion/react";
 import { isWorkstationReadOnly } from "../../remote/workstationConnection";
+import { GOAL_CLEAR_UNAVAILABLE, isGoalClearCommand } from "../../../shared/goalClear";
 import { getPathForFile, showItemInFolder, simpleInterfaceAgents } from "../../ipc";
 import { EditorArea } from "../EditorArea";
 import { Explorer } from "../Explorer";
@@ -484,6 +485,10 @@ function Canvas({ onMessage, projectPath, primaryKey }: Props) {
             undefined,
             "This interface cannot send that message.",
           );
+          return;
+        }
+        if (isGoalClearCommand(message)) {
+          respond(source, requestId, false, undefined, GOAL_CLEAR_UNAVAILABLE);
           return;
         }
         const messageSource = projectPathRef.current
