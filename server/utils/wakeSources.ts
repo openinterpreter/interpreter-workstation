@@ -678,10 +678,81 @@ async function linuxProcessIdentity(pid: number): Promise<LinuxProcessIdentity |
       : {}) };
 }
 
+type InspectionStep = 'shell' | 'page' | 'shell-timeout' | 'shell-late-ok' | 'shell-late-error';
+
+// Only our deadlines count. A transport can reject with the same message.
+class InspectionDeadline extends Error {
+  constructor() { super('Native inspect timeout'); }
+}
+
+/** Anonymous counters owned by one inspection, never by an event or a timer.
+ * No native values (including errors) enter the diagnostic. */
+class InspectionTiming {
+  private static windowEnd = 0;
+  private static emitted = 0;
+  private stage: 'adapter' | 'shell' | 'page' = 'adapter';
+  private stageStart: number;
+  private shellMs = 0;
+  private pages = 0;
+  private joins = 0;
+  private deferred = 0;
+  private timeouts = 0;
+  private waiting = 0;
+  private atSettlement?: number;
+
+  constructor(private readonly started: number) { this.stageStart = started; }
+
+  readonly step = (step: InspectionStep) => {
+    if (step === 'shell' || step === 'page') {
+      this.stage = step;
+      this.stageStart = performance.now();
+      if (step === 'page' && ++this.pages === 1) this.shellMs = this.stageStart - this.started;
+    } else if (step === 'shell-timeout' || step === 'shell-late-ok' || step === 'shell-late-error') {
+      this.report(step);
+    }
+  };
+
+  count(kind: 'joins' | 'deferred' | 'timeouts') {
+    this[kind] = Math.min(65_535, this[kind] + 1);
+    if (this.timeouts && (this[kind] === 1 || this[kind] === 32)) this.report(kind);
+  }
+
+  beginWait() { this.waiting++; }
+
+  endWait() {
+    if (--this.waiting === 0 && this.atSettlement !== undefined && this.atSettlement !== this.timeouts) {
+      this.report('waiters-drained');
+    }
+  }
+
+  settled(deadline: number) {
+    // Adapter snapshot: its finally can run before the covered races reject.
+    this.atSettlement = this.timeouts;
+    if (this.timeouts || performance.now() >= deadline) this.report('settled');
+  }
+
+  private report(event: string) {
+    try {
+      const now = performance.now();
+      if (now >= InspectionTiming.windowEnd || now < InspectionTiming.windowEnd - 60_000) {
+        InspectionTiming.windowEnd = now + 60_000;
+        InspectionTiming.emitted = 0;
+      }
+      if (InspectionTiming.emitted >= 24) return;
+      InspectionTiming.emitted++;
+      const ms = (duration: number) => Math.min(2_147_483_647, Math.max(0, Math.floor(duration)));
+      console.warn('[Wake inspection]', JSON.stringify({ event, stage: this.stage, elapsedMs: ms(now - this.started),
+        shellMs: ms(this.stage === 'shell' ? now - this.stageStart : this.shellMs), stageMs: ms(now - this.stageStart),
+        pages: this.pages, joins: this.joins, deferred: this.deferred, timeouts: this.timeouts }));
+    } catch { /* An unavailable diagnostic sink must not affect admission. */ }
+  }
+}
+
 export interface WakeNative {
   /** Native history from `since` (an ISO time) on, or all of it without one:
    * every turn that may have ended at or after `since`, and the active turn. */
-  inspect(threadId: string, since?: string, checkDeadline?: () => void): Promise<{ activeTurnId?: string; messages: string[]; clientIds?: string[];
+  inspect(threadId: string, since?: string, checkDeadline?: () => void,
+    step?: (phase: InspectionStep) => void): Promise<{ activeTurnId?: string; messages: string[]; clientIds?: string[];
     /** The native turn holding each persisted client message ID. */
     clientTurns?: Array<{ clientId: string; turnId: string }>;
     /** The native turn of each entry of `messages`, in the same order. */
@@ -773,7 +844,7 @@ export class WakeSources {
   private readonly owner = randomUUID();
   /** At most one outstanding native history read per thread, with its window. */
   private readonly nativeInspections = new Map<string, {
-    since?: string; deadline: number; read: ReturnType<WakeNative['inspect']>;
+    since?: string; deadline: number; read: ReturnType<WakeNative['inspect']>; timing: InspectionTiming;
   }>();
   /** A timed-out exact read may still be outstanding; do not layer another
    * request on that thread until it settles. Never use its late result. */
@@ -2546,6 +2617,7 @@ export class WakeSources {
       if ((!owners.has(id) && overdue >= DISPATCH_LANES) ||
           this.nativeInspections.has(id) || this.exactStartReads.has(id) || this.custodyReads.has(id)) {
         // Retain the place, not callers or stale snapshots.
+        this.nativeInspections.get(id)?.timing.count('deferred');
         this.waiting.set(id, undefined);
         job.resolve();
         continue;
@@ -3131,37 +3203,47 @@ export class WakeSources {
   private async inspectWithDeadline(threadId: string, since?: string, fresh = false): ReturnType<WakeNative['inspect']> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const outstanding = this.nativeInspections.get(threadId);
+    const started = performance.now();
+    const timing = outstanding?.timing ?? new InspectionTiming(started);
     let inspection: ReturnType<WakeNative['inspect']>;
     let deadline: number;
     if (outstanding) {
       const covers = outstanding.since === undefined || (since !== undefined && outstanding.since <= since);
       if (fresh || !covers) throw new Error('Native inspect busy; timeout');
+      timing.count('joins');
       inspection = outstanding.read;
       deadline = outstanding.deadline;
     } else {
-      deadline = performance.now() + this.inspectTimeoutMs;
+      deadline = started + this.inspectTimeoutMs;
       const checkDeadline = () => {
-        if (performance.now() >= deadline) throw new Error('Native inspect timeout');
+        if (performance.now() >= deadline) throw new InspectionDeadline();
       };
-      inspection = this.native.inspect(threadId, since, checkDeadline);
-      const entry = { since, deadline, read: inspection };
+      inspection = this.native.inspect(threadId, since, checkDeadline, timing.step);
+      const entry = { since, deadline, read: inspection, timing };
       this.nativeInspections.set(threadId, entry);
       void inspection.finally(() => {
         if (this.nativeInspections.get(threadId) === entry) this.nativeInspections.delete(threadId);
+        timing.settled(deadline);
       }).catch(() => undefined);
     }
+    timing.beginWait();
     try {
       const result = await Promise.race([
         inspection,
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('Native inspect timeout')),
+          timer = setTimeout(() => reject(new InspectionDeadline()),
             Math.ceil(Math.max(0, deadline - performance.now())));
         }),
       ]);
-      if (performance.now() >= deadline) throw new Error('Native inspect timeout');
+      if (performance.now() >= deadline) throw new InspectionDeadline();
       return result;
+    } catch (error) {
+      // Count the winning outcome once per waiter, not the losing timer or late page.
+      if (error instanceof InspectionDeadline) timing.count('timeouts');
+      throw error;
     } finally {
       if (timer) clearTimeout(timer);
+      timing.endWait();
     }
   }
 
