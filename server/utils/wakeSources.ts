@@ -377,7 +377,7 @@ class DispatchRequest {
       }
     }
     this.events = events;
-    if (this.cuts.at(-1)!.end < events.length) this.done = this.addCut();
+    if (this.cuts[this.cuts.length - 1]!.end < events.length) this.done = this.addCut();
   }
 
   resolve(through = this.events.length) {
