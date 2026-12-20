@@ -602,6 +602,35 @@ function workstationOwnsTerminalSelector(
   );
 }
 
+function repairPackageAliasLink(
+  linkPath: string,
+  packageDir: string,
+  metadata: OixPackageMetadata,
+): void {
+  let resolvedTarget: string;
+  try {
+    resolvedTarget = path.resolve(
+      path.dirname(linkPath),
+      readlinkSync(linkPath),
+    );
+  } catch {
+    return;
+  }
+  if (
+    resolvedTarget === packageDir ||
+    resolvedTarget.startsWith(`${packageDir}${path.sep}`)
+  ) {
+    return;
+  }
+  const copiedEntrypoint = path.join(
+    path.dirname(linkPath),
+    path.basename(metadata.entrypoint),
+  );
+  if (existsSync(copiedEntrypoint)) {
+    replaceSymlink(linkPath, copiedEntrypoint);
+  }
+}
+
 function ensureUnixVisibleCommands(
   packageDir: string,
   metadata: OixPackageMetadata,
@@ -618,7 +647,14 @@ function ensureUnixVisibleCommands(
     if (!existsSync(source)) {
       continue;
     }
-    chmodSync(source, 0o755);
+    if (lstatSync(source).isSymbolicLink()) {
+      // chmod follows the link, and a link copied from the bundled app can
+      // point at its read-only binary. Leave the link target alone and make
+      // sure the alias resolves inside the installed package instead.
+      repairPackageAliasLink(source, packageDir, metadata);
+    } else {
+      chmodSync(source, 0o755);
+    }
     const visiblePath = path.join(paths.visibleBinDir, name);
     if (!canReplaceManagedLink(visiblePath, paths.standaloneRoot)) {
       console.warn(
@@ -736,7 +772,10 @@ async function installBundledPackageUnlocked(
       `.staging.${metadata.version}-${metadata.target}.${process.pid}`,
     );
     rmSync(stagingDir, { recursive: true, force: true });
-    cpSync(packageDir, stagingDir, { recursive: true });
+    cpSync(packageDir, stagingDir, {
+      recursive: true,
+      verbatimSymlinks: true,
+    });
     try {
       await renameDirectoryWithWindowsRetry(
         stagingDir,
