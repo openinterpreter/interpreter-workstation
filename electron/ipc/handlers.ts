@@ -8,9 +8,9 @@
 import { openOrganizationWindow } from './organizationWindow';
 import { ipcMain, dialog, shell, BrowserWindow, systemPreferences, clipboard, WebContents, app, Notification, desktopCapturer, screen, type IpcMainInvokeEvent } from 'electron';
 import { BOOLEAN_UI_SETTING_IDS, BOOLEAN_UI_SETTINGS, booleanSettingChannels, type BooleanSettingGetResponse, type BooleanSettingSetResult } from '../../shared/booleanSettings';
-import { getInterpreterFeedbackUrl } from '../../shared/hostedApi';
+import { PUBLIC_FEEDBACK_URL } from '../../shared/feedback';
 import { distributionProductConfig } from '../../shared/productConfig';
-import { needsSignedFeedback, requireSignedFeedback, submitSignedFeedback, type FeedbackOriginal } from '../utils/feedbackSignedUpload';
+import { submitFeedback } from '../utils/submitFeedback';
 
 // Type extension for WebContents.getOwnerBrowserWindow (exists at runtime but missing from types)
 type WebContentsWithOwner = WebContents & { getOwnerBrowserWindow(): BrowserWindow | null };
@@ -243,9 +243,6 @@ import { DEFAULT_STT_SETTINGS } from '../../shared/types/stt';
 import { getCurrentWorkspace, runWithWorkspaceOverride } from '../../server/utils/workspace';
 import { resolvePathWithWorkspace } from '../../server/utils/permissions';
 import { getSandboxDir } from '../../server/utils/sandboxManager';
-import { redactFeedbackMetadata } from '../utils/feedbackMetadata';
-import { buildFeedbackLogAttachment } from '../utils/feedbackLogAttachment';
-import { resolveDefaultLogDir } from '../utils/defaultLogPath';
 import { getCurrentRuntimeLogFilePath } from '../utils/runtimeLogFile';
 import { measureAsync, isPerfEnabled } from '../utils/perf';
 import { sendToWindow } from '../utils/safeIpcSend';
@@ -320,70 +317,6 @@ function formatRendererLogArg(arg: unknown): string {
 }
 
 const APP_SERVER_HOST = '127.0.0.1';
-
-type FeedbackConfigDumpSection = {
-  path: string | null;
-  config: unknown;
-  error?: string;
-};
-
-function feedbackDumpErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-async function getFeedbackMetadataDump(): Promise<{
-  interpreterConfigJson: FeedbackConfigDumpSection;
-  codexUserConfigToml: FeedbackConfigDumpSection;
-}> {
-  const [{ loadConfig }, { resolveInterpreterConfigFile }, { getCodexClient }] = await Promise.all([
-    import('../../server/configStore'),
-    import('../../shared/interpreterConfigPaths'),
-    import('../../server/utils/codexServiceBridge'),
-  ]);
-
-  const interpreterConfigPath = resolveInterpreterConfigFile();
-  const [interpreterConfigResult, codexConfigResult] = await Promise.allSettled([
-    loadConfig(),
-    getCodexClient().configRead({ includeLayers: true }),
-  ]);
-
-  const interpreterConfigJson: FeedbackConfigDumpSection = interpreterConfigResult.status === 'fulfilled'
-    ? {
-        path: interpreterConfigPath,
-        config: redactFeedbackMetadata(interpreterConfigResult.value),
-      }
-    : {
-        path: interpreterConfigPath,
-        config: null,
-        error: feedbackDumpErrorMessage(interpreterConfigResult.reason),
-      };
-
-  let codexUserConfigToml: FeedbackConfigDumpSection;
-  if (codexConfigResult.status === 'fulfilled') {
-    const userLayer = codexConfigResult.value.layers?.find((layer) => layer.name.type === 'user');
-    codexUserConfigToml = userLayer && 'file' in userLayer.name
-      ? {
-          path: userLayer.name.file,
-          config: redactFeedbackMetadata(userLayer.config),
-        }
-      : {
-          path: null,
-          config: null,
-          error: 'Codex user config layer unavailable',
-        };
-  } else {
-    codexUserConfigToml = {
-      path: null,
-      config: null,
-      error: feedbackDumpErrorMessage(codexConfigResult.reason),
-    };
-  }
-
-  return {
-    interpreterConfigJson,
-    codexUserConfigToml,
-  };
-}
 
 interface HandlerDependencies {
   serverPort: number;
@@ -3438,142 +3371,15 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   // Feedback Handler
   // ============================================================================
 
-  const FEEDBACK_URL = getInterpreterFeedbackUrl();
-  const FEEDBACK_EXTRA_LOG_FILES = [
-    {
-      fileName: 'browser-extension-relay.log',
-      label: 'browser_extension_relay_log',
-    },
-    {
-      fileName: 'browser-extension-relay-cdp.jsonl',
-      label: 'browser_extension_relay_cdp_log',
-    },
-  ] as const;
-
-  /**
-   * Submit user feedback to the API
-   */
   registerHandle(
     IPC_CHANNELS.FEEDBACK_SUBMIT,
-    async (_event, request: FeedbackSubmitRequest): Promise<FeedbackSubmitResponse> => {
-      const dedicatedFeedback = Boolean(distributionProductConfig.feedbackUrl?.trim());
-      const reportPasscode = dedicatedFeedback ? request.reportPasscode : undefined;
-      if (dedicatedFeedback && (typeof reportPasscode !== 'string' ||
-          Buffer.byteLength(reportPasscode, 'utf8') < 12 || Buffer.byteLength(reportPasscode, 'utf8') > 128)) {
-        return { success: false, error: 'A report passcode of 12–128 bytes is required' };
-      }
-      try {
-        const formData = new FormData();
-        const originals: FeedbackOriginal[] = [];
-
-        formData.append('email', request.email);
-        formData.append('message', request.message);
-        if (reportPasscode) formData.append('report_passcode', reportPasscode);
-        formData.append('version', app.getVersion());
-        formData.append('platform', process.platform);
-        formData.append('arch', process.arch);
-
-        if (request.includeLogs) {
-          const feedbackMetadata = await getFeedbackMetadataDump();
-          const logsDir = resolveDefaultLogDir({
-            devDirname: __dirname,
-            getPackagedLogDir: () => {
-              app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));
-              return app.getPath('logs');
-            },
-            isPackaged: app.isPackaged,
-          });
-          try {
-            const feedbackLogAttachment = await buildFeedbackLogAttachment({
-              logFilePath: getCurrentRuntimeLogFilePath(),
-              logsDir,
-              metadata: feedbackMetadata,
-              extraLogFiles: FEEDBACK_EXTRA_LOG_FILES.map((file) => ({
-                filePath: path.join(logsDir, file.fileName),
-                label: file.label,
-              })),
-            });
-            if (feedbackLogAttachment) {
-              const logBlob = new Blob([feedbackLogAttachment.content], { type: 'text/plain' });
-              formData.append(
-                'logs',
-                logBlob,
-                feedbackLogAttachment.filename
-              );
-              originals.push({ name: feedbackLogAttachment.filename, contentType: 'text/plain', blob: logBlob });
-            }
-          } catch {
-            // Logs not available
-          }
-        }
-
-        if (request.images) {
-          for (const image of request.images) {
-            const imageBuffer = Buffer.from(image.data, 'base64');
-            const ext = image.name.split('.').pop()?.toLowerCase() || 'png';
-            const contentType = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : `image/${ext}`;
-            const imageBlob = new Blob([imageBuffer], { type: contentType });
-            formData.append('images', imageBlob, image.name);
-            originals.push({ name: image.name, contentType, blob: imageBlob });
-          }
-        }
-
-        // Keep small multipart requests unchanged, but never proxy a large
-        // original if an older endpoint does not support direct signed uploads.
-        if (needsSignedFeedback(originals)) {
-          await requireSignedFeedback(FEEDBACK_URL);
-          const id = await submitSignedFeedback(FEEDBACK_URL, {
-            email: request.email, message: request.message, version: app.getVersion(),
-            platform: process.platform, arch: process.arch, reportPasscode,
-          }, originals);
-          console.log('[FEEDBACK] Submitted successfully:', id);
-          return { success: true, id };
-        }
-
-        const response = await fetch(FEEDBACK_URL, {
-          method: 'POST',
-          body: formData,
-        });
-
-        if (!response.ok) {
-          if (dedicatedFeedback) return { success: false, error: `Feedback endpoint returned HTTP ${response.status}` };
-          const errorText = await response.text();
-          return { success: false, error: `HTTP ${response.status}: ${errorText.slice(0, 200)}` };
-        }
-
-        const responseText = await response.text();
-        let result: { success?: boolean; id?: string; error?: string; detail?: unknown };
-        try {
-          result = JSON.parse(responseText);
-        } catch {
-          if (dedicatedFeedback) return { success: false, error: 'Invalid feedback response' };
-          return { success: false, error: `Invalid JSON response: ${responseText.slice(0, 100)}` };
-        }
-
-        if (!result.success) {
-          if (dedicatedFeedback) return { success: false, error: 'Feedback submission was not accepted' };
-          let errorMsg = 'Unknown error';
-          if (typeof result.error === 'string') {
-            errorMsg = result.error;
-          } else if (result.detail) {
-            errorMsg = typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail);
-          }
-          return { success: false, error: errorMsg };
-        }
-
-        console.log('[FEEDBACK] Submitted successfully:', result.id);
-        return { success: true, id: result.id };
-      } catch (error: any) {
-        if (dedicatedFeedback) {
-          console.error('[FEEDBACK] Submission failed');
-          return { success: false, error: 'Feedback could not be submitted' };
-        }
-        const errorMsg = error.message || 'Unknown network error';
-        console.error('[FEEDBACK] Submit error:', errorMsg);
-        console.error('[FEEDBACK] Full error:', error.stack || error);
-        return { success: false, error: errorMsg };
-      }
-    }
+    async (_event, request: FeedbackSubmitRequest): Promise<FeedbackSubmitResponse> =>
+      submitFeedback(request, {
+        publicUrl: PUBLIC_FEEDBACK_URL,
+        diagnosticsUrl: distributionProductConfig.feedbackUrl,
+        version: app.getVersion(),
+        getLogPath: getCurrentRuntimeLogFilePath,
+      })
   );
 
   // ============================================================================

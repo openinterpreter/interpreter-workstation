@@ -1370,6 +1370,11 @@ export async function openPath(filePath: string): Promise<{ error: string | null
   return window.electron.openPath(filePath);
 }
 
+// Reports must never use the browser HTTP fallback for missing namespaces.
+export function getDesktopFeedback() {
+  return isElectron ? window.electron?.feedback : undefined;
+}
+
 export async function writeClipboardText(text: string): Promise<void> {
   if (!isElectron) {
     if (!navigator.clipboard?.writeText) {

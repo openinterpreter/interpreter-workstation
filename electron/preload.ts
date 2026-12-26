@@ -7,6 +7,7 @@ import {
   parseWindowBootstrapLayoutArg,
   parseWindowSessionKeyArg,
 } from './windowSessionArgs';
+import { isResizeObserverNotification } from './utils/rendererError';
 import { shouldDisableMacTransparency } from './utils/macWindowAppearance';
 import type {
   ApiRequestParams,
@@ -279,6 +280,7 @@ const preloadGlobal = globalThis as unknown as {
 if (isPackagedApp && Boolean(WORKSTATION_ERROR_REPORTING_URL) && typeof preloadGlobal.addEventListener === 'function') {
   preloadGlobal.addEventListener('error', (event: Record<string, unknown>) => {
     try {
+      if (isResizeObserverNotification(event)) return;
       const err = event.error instanceof Error ? event.error : null;
       const eventMessage = typeof event.message === 'string' ? event.message : undefined;
       ipcRenderer.send(RENDERER_ERROR_IPC_CHANNEL, {
