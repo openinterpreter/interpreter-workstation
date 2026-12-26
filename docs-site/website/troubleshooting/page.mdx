@@ -1,6 +1,8 @@
 # Troubleshooting
 
-Most desktop workflow problems come from missing context, an unclear output format, an action waiting on review, or a permission the OS hasn't granted yet. Work through the specific case below before changing models or rewriting your instruction from scratch.
+## I can't get a first reply
+
+[Connect a model](/docs/desktop/models), then check the model selected beside the message box. If you see a plan or sign-in prompt for Interpreter-hosted models, choose a downloaded local model or your own API provider. [Check the server, model and key](/docs/desktop/models#troubleshooting) if the test fails.
 
 ## The agent picked the wrong field
 
@@ -28,7 +30,7 @@ The OS Accessibility permission is almost always the cause. Interpreter asks for
 
 ## A model said it can't do something it actually can
 
-Switch **profile** to a stronger model with `/model` or the profile picker, and retry. Smaller models sometimes refuse computer use, multi-step planning, or long-context tasks they're capable of in principle but unreliable at in practice.
+Use the model menu beside the message box to choose a model that supports the tools your task needs. Check whether switching opened a new chat before you retry.
 
 ## Voice mode mis-transcribes a word
 

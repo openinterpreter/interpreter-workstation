@@ -1,39 +1,33 @@
 # Install
 
-Interpreter is a desktop app. Download it, point it at a folder, pick a model, and it can start driving your real apps.
+Download Interpreter Desktop for your computer. To get a first reply without an API key, [set up Ollama and download a local model](/docs/desktop/models#local-models) before opening Interpreter.
 
 ## Download
 
-Grab the build for your OS from [the download page](/download).
+### Windows
 
-- macOS (Apple Silicon and Intel)
-- Windows
-- Linux
+1. Open the [Windows download page](/download/windows) on a Windows x64 computer. If the download doesn't start, use the download button on that page.
+2. Open **Downloads** and double-click the Interpreter `.exe` installer. Windows may ask for administrator permission to install the app.
+3. When installation finishes, open the **Start** menu, search for **Interpreter** and launch it as your normal user. The installer doesn't open the app automatically.
 
-Open the installer and launch the app. There is no account to create.
+The PowerShell install command in the [terminal guide](/docs/terminal/install) installs the command-line tool. For the desktop app, use the `.exe`. You can use PowerShell separately to download a model with Ollama.
+
+### macOS
+
+Choose [Apple silicon](/download/mac?arch=apple-silicon) or [Intel](/download/mac?arch=intel). If you're unsure, check **Apple menu → About This Mac**. Open the `.dmg`, drag **Interpreter** to **Applications** and open it there.
+
+### Linux
+
+Open the [Linux download page](/download/linux) and select your distribution. The experimental x64 builds include a `.deb` package for Debian-based systems and an AppImage for other distributions.
 
 ## First launch
 
-The app walks you through three things in order:
+The **Models** screen can automatically select detected providers. Click **Add** beside your provider if it doesn't already say **Added**. Turn off any others you don't want, then click **Continue** and finish setup.
 
-- **Pick a workspace folder.** This is the only directory Interpreter can read or write in by default. Use a real working folder, not your home directory. You can change it later or add more folders from settings.
-- **Pick a profile.** A profile is a provider plus a model plus credentials. Choose one of the built-in providers (OpenAI, OpenRouter, Ollama, LM Studio, NVIDIA, or any OpenAI-compatible endpoint) and paste in a key or base URL. See [Connect a model](/docs/desktop/models).
-- **Grant OS permissions.** Interpreter controls real desktop apps, so the OS will prompt for it.
+Interpreter-hosted models are paused. You can use [Ollama or LM Studio](/docs/desktop/models#local-models) locally, or [connect OpenRouter or OpenAI](/docs/desktop/models#openrouter-and-openai) with your own API key. Third-party providers may charge for usage.
+
+In a new chat, choose your model beside the message box and [send a test message](/docs/desktop/models#check-that-it-works). You can add or change models later in **Settings → Models**.
 
 ## OS permissions
 
-Be honest with the prompts. The agent cannot click, type, or read on-screen state without them.
-
-- **macOS:** grant Accessibility and Screen Recording in System Settings. Restart the app after granting.
-- **Windows:** approve the UAC prompt on first launch. Some apps require running Interpreter as the same user that owns them.
-- **Linux:** depends on your desktop environment; the app will print what it needs.
-
-If you skip a permission, the overlay will tell you which one is missing the first time it tries to use it.
-
-## Voice mode
-
-Voice mode auto-installs a local speech-to-text model the first time you launch the app. You do not need to install anything by hand. It runs offline once installed.
-
-## What to try first
-
-Open the app, point it at a folder with a few real files, and run through [Your first task](/docs/desktop/get-started). Pick something boring you already do by hand.
+Review permission prompts for the features you want to use. On macOS, computer control may require **Accessibility** and **Screen Recording** in **System Settings → Privacy & Security**. Restart Interpreter if prompted.
