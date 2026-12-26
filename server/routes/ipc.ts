@@ -298,8 +298,8 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       return { state };
     },
     set: async ([state]: [import('../../shared/types/onboardingState').OnboardingState]) => {
-      await configStore.setOnboardingState(state);
-      return { success: true, state };
+      const saved = await configStore.setOnboardingState(state);
+      return { success: true, state: saved };
     },
     reset: async () => {
       await configStore.resetOnboardingState();

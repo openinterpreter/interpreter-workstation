@@ -9,6 +9,7 @@ import {
   resolveInterpreterConfigFile,
   resolveLegacyInterpreterConfigFile,
 } from '../shared/interpreterConfigPaths';
+import { CURRENT_CONFIG_VERSION } from './configMigrations';
 import { DEFAULT_STT_SETTINGS } from '../shared/types/stt';
 import {
   CodexAppServerClient,
@@ -157,10 +158,14 @@ describeIf('configStore model config TOML migration (integration)', () => {
     const migratedConfig = await configStore.loadConfigWithModelState();
 
     const persistedJson = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    assert.deepEqual(
-      persistedJson,
-      normalizedConfig,
-    );
+    assert.ok(persistedJson.lastMigrationBackupPath.startsWith(
+      CONFIG_FILE + '.pre-migration-v' + CURRENT_CONFIG_VERSION,
+    ));
+    await access(persistedJson.lastMigrationBackupPath);
+    normalizedConfig.configVersion = CURRENT_CONFIG_VERSION;
+    normalizedConfig.lastMigrationVersion = CURRENT_CONFIG_VERSION;
+    normalizedConfig.lastMigrationBackupPath = persistedJson.lastMigrationBackupPath;
+    assert.deepEqual(persistedJson, normalizedConfig);
 
     const persistedModelState = await modelConfigTomlStore.loadModelConfigState();
     assert.deepEqual(
@@ -182,40 +187,18 @@ describeIf('configStore model config TOML migration (integration)', () => {
     assert.deepEqual(reloadedConfig as unknown as Record<string, unknown>, expectedConfig);
   }, 70_000);
 
-  test('imports a restored legacy config when userData config exists without model state', async () => {
+  test('keeps active settings when a legacy config is restored beside them', async () => {
     const legacyConfigText = await readFile(FIXTURE_FILE, 'utf-8');
-    const legacyConfig = JSON.parse(legacyConfigText) as Record<string, unknown>;
-    const normalizedConfig = normalizeExpectedMigratedConfig(legacyConfig);
     const existingConfig = {
-      configVersion: 11,
-      agents: {},
-      authToken: 'current-access-token',
-      refreshToken: 'current-refresh-token',
-      userName: 'Current User',
+      configVersion: 11, agents: {}, userName: 'Current User',
+      lastWorkspace: '/example', telemetryEnabled: false,
     };
-
     await writeCurrentAndLegacyConfig(JSON.stringify(existingConfig), legacyConfigText);
 
     const migratedConfig = await configStore.loadConfigWithModelState();
-
-    const persistedJson = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    assert.deepEqual(
-      persistedJson,
-      normalizedConfig,
-    );
-
-    const persistedModelState = await modelConfigTomlStore.loadModelConfigState();
-    assert.deepEqual(
-      persistedModelState,
-      modelConfigTomlStore.extractModelConfigState(legacyConfig as any),
-    );
-
-    const expectedConfig = modelConfigTomlStore.mergeModelConfigState(
-      normalizedConfig,
-      persistedModelState,
-    );
-    assert.deepEqual(migratedConfig as unknown as Record<string, unknown>, expectedConfig);
-
-    await assertMissing(LEGACY_CONFIG_FILE);
+    assert.equal(migratedConfig.userName, existingConfig.userName);
+    assert.equal(migratedConfig.onboardingState?.completed, true);
+    assert.equal(migratedConfig.telemetryEnabled, false);
+    assert.equal(await readFile(LEGACY_CONFIG_FILE, 'utf-8'), legacyConfigText);
   }, 70_000);
 });

@@ -77,6 +77,7 @@ async function ipc<T>(page: Page, namespace: string, method: string, args: unkno
 }
 
 async function setOnboardingState(page: Page, state: OnboardingState): Promise<void> {
+  await ipc(page, 'onboardingState', 'reset');
   await ipc(page, 'onboardingState', 'set', [state]);
 }
 
