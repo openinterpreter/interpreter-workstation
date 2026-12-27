@@ -6,6 +6,7 @@ import type { ProviderPlatform, ProviderRuntimeOptions } from 'electron-updater/
 import official from '../../distribution/product.official.json';
 import {
   distributionProductConfig,
+  hasUpdateFeed,
   resolveUpdateFeed,
   type DistributionProductConfig,
 } from '../../shared/productConfig';
@@ -109,6 +110,21 @@ describe('Workstation update address', () => {
     expect(resolveUpdateFeed({ ...storage, endpoint: '' }, false)).toBeNull();
     expect(resolveUpdateFeed({ ...storage, endpoint: 'invalid' }, false)).toBeNull();
     expect(resolveUpdateFeed({ ...publicUpdates, internalPath: '' }, true)).toBeNull();
+  });
+
+  test('availability follows the selected channel independently of the other path', () => {
+    const original = distributionProductConfig.updates;
+    try {
+      distributionProductConfig.updates = { ...publicUpdates, internalPath: '' };
+      expect(hasUpdateFeed()).toBe(true);
+      expect(hasUpdateFeed(true)).toBe(false);
+
+      distributionProductConfig.updates = { ...publicUpdates, url: undefined, path: '' };
+      expect(hasUpdateFeed()).toBe(false);
+      expect(hasUpdateFeed(true)).toBe(true);
+    } finally {
+      distributionProductConfig.updates = original;
+    }
   });
 
   test('a missing or invalid public URL never falls through to a populated S3 profile', () => {

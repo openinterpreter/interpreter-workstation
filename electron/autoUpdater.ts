@@ -181,7 +181,14 @@ export function initAutoUpdater() {
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = false;
 
-  autoUpdater.setFeedURL(feed);
+  try {
+    autoUpdater.setFeedURL(feed);
+  } catch {
+    // Provider construction is synchronous. Leave both check paths disabled
+    // without exposing the configured address or aborting app startup.
+    console.warn('[Auto-Updater] Could not configure the update provider');
+    return;
+  }
   feedConfigured = true;
 
   autoUpdater.on('checking-for-update', () => {

@@ -94,6 +94,6 @@ export function resolveUpdateFeed(
   };
 }
 
-export function hasUpdateFeed(): boolean {
-  return resolveUpdateFeed(distributionProductConfig.updates, false) !== null;
+export function hasUpdateFeed(internal = false): boolean {
+  return resolveUpdateFeed(distributionProductConfig.updates, internal) !== null;
 }
