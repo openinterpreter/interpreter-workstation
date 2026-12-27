@@ -1,5 +1,4 @@
 import { autoUpdater } from 'electron-updater';
-import { S3Options } from 'builder-util-runtime';
 import { app, BrowserWindow, Notification } from 'electron';
 import { spawn } from 'child_process';
 import * as path from 'node:path';
@@ -8,7 +7,7 @@ import { IPC_CHANNELS } from './ipc/registry';
 import { buildMacUpdateInstallScript } from './utils/macUpdateInstall';
 import { checkForUpdatesSafely } from './utils/updateCheck';
 import { isUpdaterDiskFullError, isUpdaterHttpStatusError } from './utils/transientNetworkErrors';
-import { distributionProductConfig, hasUpdateFeed } from '../shared/productConfig';
+import { distributionProductConfig, resolveUpdateFeed } from '../shared/productConfig';
 
 const UPDATE_INTERVAL = 30 * 60 * 1000;
 
@@ -19,6 +18,7 @@ export const isInternal = app.getName().toLowerCase().includes('internal') ||
 export let isUpdating = false;
 let downloadedVersion: string | null = null;
 let manualCheckInProgress = false;
+let feedConfigured = false;
 
 function emitToAllWindows(channel: string, payload?: unknown): void {
   const windows = BrowserWindow.getAllWindows();
@@ -122,7 +122,8 @@ export async function checkForUpdatesManually(): Promise<boolean> {
     return false;
   }
 
-  if (!hasUpdateFeed()) {
+  // A check before setFeedURL would use the provider from packaged app-update.yml.
+  if (!feedConfigured) {
     emitUpdateError('This distribution does not provide an automatic update feed.');
     return false;
   }
@@ -171,7 +172,8 @@ export function initAutoUpdater() {
     return;
   }
 
-  if (!hasUpdateFeed()) {
+  const feed = resolveUpdateFeed(distributionProductConfig.updates, isInternal);
+  if (!feed) {
     console.log('[Auto-Updater] No update feed is configured for this distribution');
     return;
   }
@@ -179,17 +181,8 @@ export function initAutoUpdater() {
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = false;
 
-  const updateConfig = distributionProductConfig.updates;
-  const s3Options: S3Options = {
-    provider: 's3',
-    bucket: updateConfig.bucket,
-    region: updateConfig.region,
-    acl: updateConfig.acl || undefined,
-    endpoint: updateConfig.endpoint,
-    path: isInternal ? updateConfig.internalPath : updateConfig.path,
-  };
-
-  autoUpdater.setFeedURL(s3Options);
+  autoUpdater.setFeedURL(feed);
+  feedConfigured = true;
 
   autoUpdater.on('checking-for-update', () => {
     console.log('[Auto-Updater] Checking for updates...');
