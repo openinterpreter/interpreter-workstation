@@ -82,21 +82,21 @@ export function StayConnectedScreen({
   const { t } = useTranslation();
   const { currentStep, setFooterConfig } = useOnboarding();
   const stepRef = useRef(currentStep);
-  const [email, setEmail] = useState(authenticatedEmail ?? '');
+  const newsletterEnabled = Boolean(onNewsletterSubscribe);
+  const [email, setEmail] = useState(newsletterEnabled ? authenticatedEmail ?? '' : '');
   const [subscribeState, setSubscribeState] = useState<SubscribeState>('idle');
   const [statusMessageKey, setStatusMessageKey] = useState<string | null>(null);
   const trimmedEmail = email.trim();
   const isValidEmail = emailPattern.test(trimmedEmail);
-  const newsletterEnabled = Boolean(onNewsletterSubscribe);
   const isEnterContinueEnabled = !newsletterEnabled || subscribeState === 'success' || trimmedEmail.length === 0;
   const isSubscribeDisabled = !isValidEmail || subscribeState === 'submitting' || subscribeState === 'success';
 
   // If the authenticated email arrives after mount, set it.
   useEffect(() => {
-    if (authenticatedEmail && !email) {
-      setEmail(authenticatedEmail);
+    if (newsletterEnabled && authenticatedEmail) {
+      setEmail(current => current || authenticatedEmail);
     }
-  }, [authenticatedEmail]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [authenticatedEmail, newsletterEnabled]);
 
   const handleEmailChange = useCallback((value: string) => {
     setEmail(value);
@@ -107,11 +107,11 @@ export function StayConnectedScreen({
   }, [subscribeState]);
 
   const handleContinue = useCallback(() => {
-    if (isValidEmail) {
+    if (newsletterEnabled && isValidEmail) {
       onEmailSubmit?.(trimmedEmail);
     }
     onNext();
-  }, [isValidEmail, onEmailSubmit, onNext, trimmedEmail]);
+  }, [isValidEmail, newsletterEnabled, onEmailSubmit, onNext, trimmedEmail]);
 
   const handleSubscribe = useCallback(async () => {
     if (!onNewsletterSubscribe) {
@@ -205,7 +205,7 @@ export function StayConnectedScreen({
       <div className="space-y-5">
         <OnboardingHeading
           title={t('onboarding.stayConnected.title')}
-          description={t('onboarding.stayConnected.description')}
+          description={newsletterEnabled ? t('onboarding.stayConnected.description') : undefined}
           className="space-y-2"
           descriptionClassName="max-w-[28rem]"
         />
