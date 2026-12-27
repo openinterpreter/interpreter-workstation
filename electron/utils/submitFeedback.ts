@@ -64,7 +64,9 @@ async function readDiagnosticLog(path: string | null, limit: number): Promise<st
     const buffer = Buffer.alloc(stat.size);
     const { bytesRead } = await file.read(buffer, 0, stat.size, 0);
     if (bytesRead !== stat.size) throw new Error('Incomplete log');
-    return redactFeedbackText(buffer.toString('utf8'));
+    // Session logs can contain account addresses unrelated to the chosen reply email.
+    // Match whole whitespace-delimited tokens, including JSON and display-name wrappers.
+    return redactFeedbackText(buffer.toString('utf8')).replace(/(?<!\S)\S+@\S+/g, '[EMAIL]');
   } finally {
     await file.close();
   }

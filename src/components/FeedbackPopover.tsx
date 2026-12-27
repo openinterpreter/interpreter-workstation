@@ -80,10 +80,13 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
       trackFeedbackOpened();
     }
   }, [openRequested]);
-  const [message, setMessage] = useState('');
+  const [ordinaryMessage, setOrdinaryMessage] = useState('');
+  const [diagnosticMessage, setDiagnosticMessage] = useState('');
   const [reportPasscode, setReportPasscode] = useState('');
   const [diagnostics, setDiagnostics] = useState(false);
   const [includeLogs, setIncludeLogs] = useState(false);
+  const message = diagnostics ? diagnosticMessage : ordinaryMessage;
+  const setMessage = diagnostics ? setDiagnosticMessage : setOrdinaryMessage;
   const manual = !diagnostics && !PUBLIC_FEEDBACK_URL;
   const [images, setImages] = useState<File[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -93,9 +96,11 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
     ? t('feedback.messagePlaceholder', { shortcut: formatPrimaryShortcut('V') })
     : t('feedback.textPlaceholder');
 
-  const resetDiagnostics = () => {
-    if (diagnostics) setEmail('');
-    setDiagnostics(false);
+  const changeMode = (protectedMode: boolean) => {
+    setDiagnostics(protectedMode);
+    setDiagnosticMessage('');
+    setEmail('');
+    setSubmitError(null);
     setReportPasscode('');
     setIncludeLogs(false);
     setImages([]);
@@ -105,8 +110,8 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
     if (isSubmitting) return;
     setIsOpen(open);
     if (!open) {
-      resetDiagnostics();
-      setSubmitError(null);
+      changeMode(false);
+      setOrdinaryMessage('');
     }
     onOpenChange?.(open);
   };
@@ -254,9 +259,8 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
         setSubmitError(t('feedback.errorSendFailed'));
         return;
       }
-      setMessage('');
-      setEmail('');
-      resetDiagnostics();
+      setOrdinaryMessage('');
+      changeMode(false);
       setIsOpen(false);
       onOpenChange?.(false);
       showToast(`${t('feedback.success')} Report ID: ${result.id}`, 'success', 15000);
@@ -290,7 +294,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
                 onAnimationEnd={() => setShowPulse(false)}
                 aria-label={iconOnly ? t('feedback.button') : undefined}
                 data-help-title={t('feedback.helpTitle')}
-                data-help-description={t('feedback.helpDescription')}
+                data-help-description={t(PUBLIC_FEEDBACK_URL ? 'feedback.helpDescription' : 'feedback.manualHelp')}
               >
                 <motion.button
                   whileTap={reducedMotion ? undefined : { scale: 0.982 }}
@@ -312,7 +316,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
         align="center"
         side="top"
         sideOffset={8}
-        className="z-50 w-[22rem] overflow-y-auto rounded-[18px] p-0"
+        className="z-[2147483001] w-[22rem] overflow-y-auto rounded-[18px] p-0"
         onCloseAutoFocus={(e) => e.preventDefault()}
       >
         <form onSubmit={handleSubmit} onDrop={handleDrop} onDragOver={handleDragOver}>
@@ -331,6 +335,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
               variant="ghost"
               size="icon-xs"
               className="mt-[-2px] text-muted-foreground hover:bg-black/[0.03] hover:text-foreground dark:hover:bg-white/[0.05]"
+              aria-label={t('common.close')}
               onClick={() => changeOpen(false)}
               disabled={isSubmitting}
             >
@@ -391,11 +396,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
             )}
             {distributionProductConfig.feedbackUrl?.trim() && (
               <Label className="flex items-center gap-2 text-ui-sm">
-                <Checkbox checked={diagnostics} onCheckedChange={(checked) => {
-                  setSubmitError(null);
-                  if (checked === true) setDiagnostics(true);
-                  else resetDiagnostics();
-                }} />
+                <Checkbox checked={diagnostics} onCheckedChange={(checked) => changeMode(checked === true)} />
                 {t('feedback.diagnostics')}
               </Label>
             )}
@@ -485,6 +486,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
                             type="button"
                             variant="ghost"
                             size="icon-xs"
+                            aria-label={t('composer.attachments.removeAria', { label: img.name })}
                             onClick={() => setImages(prev => prev.filter((_, idx) => idx !== i))}
                           >
                             <X className="h-3 w-3" />

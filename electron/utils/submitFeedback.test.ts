@@ -126,13 +126,17 @@ describe('protected diagnostics', () => {
     const dir = await mkdtemp(join(tmpdir(), 'feedback-'));
     try {
       const path = join(dir, 'synthetic.log');
-      await writeFile(path, 'Sample line\nAuthorization: Bearer synthetic');
+      await writeFile(path, [
+        'Sample line', 'Authorization: Bearer synthetic', 'session account+tag@example.test',
+        'contact <other@example.test>', '{"email":"third@example.test"}',
+      ].join('\n'));
       expect((await submitFeedback(request, { ...options, getLogPath: () => path })).success).toBe(true);
       const file = (calls[0].init.body as FormData).get('logs') as File;
       expect(file.name).toBe('session.log');
-      expect(await file.text()).toBe('Sample line\n[REDACTED]');
+      expect(await file.text()).toBe('Sample line\n[REDACTED]\nsession [EMAIL]\ncontact [EMAIL]\n[EMAIL]');
+      expect((calls[0].init.body as FormData).get('email')).toBe(diagnostics.email);
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true });
     }
   });
 

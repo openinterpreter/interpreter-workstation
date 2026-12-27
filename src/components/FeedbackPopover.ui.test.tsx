@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -87,7 +87,7 @@ function createDeferred<T>() {
 async function submitMeaningfulFeedback(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole('button', { name: 'Feedback' }));
   await user.clear(await screen.findByLabelText('Email'));
-  await user.type(screen.getByLabelText('Email'), 'tester@example.com');
+  await user.type(screen.getByLabelText('Email'), 'tester@example.test');
   await user.type(screen.getByLabelText('Message'), 'Feedback submission should show visible toast progress.');
   await user.click(screen.getByRole('button', { name: 'Send Feedback' }));
 }
@@ -220,6 +220,12 @@ describe('FeedbackPopover', () => {
     renderFeedbackPopover();
     await user.click(screen.getByRole('button', { name: 'Feedback' }));
     expect(await screen.findByText(/In-app sending is unavailable/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Feedback' })).toHaveAttribute('data-help-title', 'Open feedback');
+    expect(screen.getByRole('button', { name: 'Feedback' })).toHaveAttribute(
+      'data-help-description', 'Copy your message, review it, then send it from your email app.',
+    );
+    expect(screen.getByText('Write feedback')).toBeVisible();
+    expect(screen.queryByText(/send feedback/i)).toBeNull();
     expect(screen.queryByLabelText('Email')).toBeNull();
     await user.type(screen.getByLabelText('Message'), 'Export failed at https://example.test/report');
     await user.click(screen.getByRole('button', { name: 'Copy message' }));
@@ -283,5 +289,112 @@ describe('FeedbackPopover', () => {
     expect(field).toHaveValue('');
     expect(screen.getByLabelText('Message')).toHaveValue('Export button is missing');
     expect(telemetryMocks.trackFeedbackSubmitted).not.toHaveBeenCalled();
+  });
+
+  test('separates contact details and drafts across mode changes, failure and retry', async () => {
+    distributionProductConfig.feedbackUrl = 'https://feedback.example.test/v0/feedback';
+    const user = userEvent.setup();
+    const submit = ipcMocks.submit.mockResolvedValue({ success: false, error: 'rateLimited' });
+    renderFeedbackPopover();
+    await user.click(screen.getByRole('button', { name: 'Feedback' }));
+    const toggle = await screen.findByRole('checkbox', { name: 'Send protected diagnostics' });
+    const change = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    change('Message', 'Ordinary feedback draft');
+    change('Email', 'ordinary@example.test');
+    await user.click(toggle);
+    expect(screen.getByLabelText('Email')).toHaveValue('');
+    expect(screen.getByLabelText('Message')).toHaveValue('');
+    change('Message', 'Protected diagnostic draft');
+    change('Email', 'diagnostic@example.test');
+    change('Report passcode', 'x'.repeat(16));
+    await user.click(screen.getByRole('checkbox', { name: 'Attach logs' }));
+    await user.upload(document.querySelector<HTMLInputElement>('input[type=file]')!,
+      new File(['synthetic'], 'sample.png', { type: 'image/png' }));
+    const send = screen.getByRole('button', { name: 'Send Feedback' });
+    await user.click(send);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Too many requests');
+    expect(submit).toHaveBeenCalledWith({
+      kind: 'diagnostics', message: 'Protected diagnostic draft', email: 'diagnostic@example.test',
+      reportPasscode: 'x'.repeat(16), includeLogs: true, images: [{ name: 'sample.png', data: btoa('synthetic') }],
+    });
+    expect(screen.getByLabelText('Report passcode')).toHaveValue('');
+    await user.click(send);
+    expect(submit).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('checkbox', { name: 'Attach logs' }));
+    await user.click(screen.getByRole('button', { name: 'Remove sample.png' }));
+    change('Report passcode', 'y'.repeat(16));
+    await user.click(send);
+    expect(submit).toHaveBeenLastCalledWith({
+      kind: 'diagnostics', message: 'Protected diagnostic draft', email: 'diagnostic@example.test',
+      reportPasscode: 'y'.repeat(16), includeLogs: false, images: undefined,
+    });
+    await user.click(toggle);
+    expect(screen.getByLabelText('Email')).toHaveValue('');
+    expect(screen.getByLabelText('Message')).toHaveValue('Ordinary feedback draft');
+    expect(screen.queryByRole('alert')).toBeNull();
+    await user.click(send);
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(submit).toHaveBeenLastCalledWith({ kind: 'feedback', message: 'Ordinary feedback draft' });
+  });
+
+  test('returns to copy-only mode after a failed diagnostic attempt without copying protected data', async () => {
+    intake.enabled = false;
+    distributionProductConfig.feedbackUrl = 'https://feedback.example.test/v0/feedback';
+    const user = userEvent.setup();
+    ipcMocks.submit.mockResolvedValue({ success: false, error: 'failed' });
+    ipcMocks.writeClipboardText.mockResolvedValue(undefined);
+    renderFeedbackPopover();
+    await user.click(screen.getByRole('button', { name: 'Feedback' }));
+    fireEvent.change(await screen.findByLabelText('Message'), { target: { value: 'Ordinary feedback draft' } });
+    const toggle = screen.getByRole('checkbox', { name: 'Send protected diagnostics' });
+    await user.click(toggle);
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Protected draft' } });
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'diagnostic@example.test' } });
+    fireEvent.change(screen.getByLabelText('Report passcode'), { target: { value: 'x'.repeat(16) } });
+    await user.click(screen.getByRole('button', { name: 'Send Feedback' }));
+    expect(await screen.findByRole('alert')).toBeVisible();
+    await user.click(toggle);
+    expect(screen.queryByLabelText('Email')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Copy message' }));
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith('Ordinary feedback draft');
+    expect(ipcMocks.submit).toHaveBeenCalledTimes(1);
+  });
+
+  test('drops addresses on close and clears protected fields on deselection and Escape', async () => {
+    distributionProductConfig.feedbackUrl = 'https://feedback.example.test/v0/feedback';
+    const user = userEvent.setup();
+    renderFeedbackPopover();
+    const open = screen.getByRole('button', { name: 'Feedback' });
+    await user.click(open);
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'ordinary@example.test' } });
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    await user.click(open);
+    expect(await screen.findByLabelText('Email')).toHaveValue('');
+    const toggle = () => user.click(screen.getByRole('checkbox', { name: 'Send protected diagnostics' }));
+    await toggle();
+    for (const close of [false, true]) {
+      fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'diagnostic@example.test' } });
+      fireEvent.change(screen.getByLabelText('Report passcode'), { target: { value: 'x'.repeat(16) } });
+      fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Protected draft' } });
+      await user.click(screen.getByRole('checkbox', { name: 'Attach logs' }));
+      await user.upload(document.querySelector<HTMLInputElement>('input[type=file]')!,
+        new File(['synthetic'], 'sample.png', { type: 'image/png' }));
+      expect(screen.getByText('sample.png')).toBeVisible();
+      if (close) {
+        await user.keyboard('{Escape}');
+        await user.click(open);
+      } else {
+        await toggle();
+      }
+      expect(await screen.findByLabelText('Email')).toHaveValue('');
+      expect(screen.queryByLabelText('Report passcode')).toBeNull();
+      await toggle();
+      expect(screen.getByLabelText('Email')).toHaveValue('');
+      expect(screen.getByLabelText('Report passcode')).toHaveValue('');
+      expect(screen.getByLabelText('Message')).toHaveValue('');
+      expect(screen.getByRole('checkbox', { name: 'Attach logs' })).not.toBeChecked();
+      expect(screen.queryByText('sample.png')).toBeNull();
+    }
+    expect(ipcMocks.submit).not.toHaveBeenCalled();
   });
 });
