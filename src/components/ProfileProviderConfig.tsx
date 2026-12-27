@@ -27,16 +27,7 @@ import { Field, FieldGroup, FieldLabel, FieldDescription } from './ui/field';
 import { buildProviderChange, type Profile } from '../../shared/types/profile';
 import type { TerminalConfig } from '../../shared/types/model';
 import { normalizeDisplayText } from '../utils/normalizeDisplayText';
-import {
-  classifyOpenAIOAuthModelListError,
-  getOpenAIOAuthModelListErrorMessage,
-} from '../lib/openaiOAuthErrors';
-import {
-  trackOAuthModelListFailed,
-  trackOAuthSignInCompleted,
-  trackOAuthSignInFailed,
-  trackOAuthSignInStarted,
-} from '../utils/telemetry';
+import { useSettingsOpenAiOAuth } from '../hooks/useSettingsOpenAiOAuth';
 import {
   getDefaultOpenAIOAuthModelId,
   PROVIDER_MODEL_DEFAULTS,
@@ -49,7 +40,6 @@ import { cn } from '@/lib/utils';
 import {
   AUTH_URL_COPIED_MESSAGE,
   AUTH_URL_OPEN_FAILED_MESSAGE,
-  openAuthUrl,
 } from '../utils/authUrl';
 import {
   detectLocalModelServerUrl,
@@ -397,13 +387,11 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
     profile.modelId === 'codex' ? 'codex' : 'claude-code'
   );
 
-  // OpenAI OAuth state
-  const [oauthStatus, setOauthStatus] = useState<{ isConnected: boolean; email?: string; accountId?: string } | null>(null);
-  const [oauthLoading, setOauthLoading] = useState(false);
-  const [oauthError, setOauthError] = useState<string | null>(null);
-  const [openAiOAuthModels, setOpenAiOAuthModels] = useState<SupportedOpenAIOAuthModel[]>([]);
-  const [openAiOAuthModelOptions, setOpenAiOAuthModelOptions] = useState<ModelOption[]>([]);
-  const [, setHasLoadedOpenAiOAuthModels] = useState(false);
+  const oauth = useSettingsOpenAiOAuth(selectedType === 'openai-oauth' ? profile.id : null);
+  const { state: connection } = oauth;
+  const oauthStatus = connection.phase === 'connected' ? connection.status : null;
+  const openAiOAuthModels = connection.phase === 'connected' ? connection.models : undefined;
+  const oauthLoading = connection.phase === 'checking' || connection.phase === 'connecting';
 
   const tabChangeRequestIdRef = useRef(0);
 
@@ -412,7 +400,7 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
     ? [...SELECTABLE_PROVIDER_TABS, selectedTab]
     : SELECTABLE_PROVIDER_TABS;
 
-  const openAiModelOptions = openAiOAuthModelOptions;
+  const openAiModelOptions = toOpenAiOAuthModelOptions(openAiOAuthModels ?? []);
   const localRuntimeLabel = getLocalRuntimeLabel(localRuntime);
   const defaultLocalBaseURL = getLocalDefaultBaseURL(localRuntime);
   const localWireApi: WireApi = localUsesChatCompletions ? 'chat' : 'responses';
@@ -493,22 +481,6 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
     ?? (apiUsesCustomEndpoint
       ? (apiUsesDeepSeekEndpoint ? 'deepseek' : 'custom')
       : getApiCodexProfileId(apiBaseURL));
-
-  const refreshOpenAiOAuthModels = useCallback(async () => {
-    const { models } = await providersIpc.listOpenAIOAuthModels();
-    setOpenAiOAuthModels(models);
-    setHasLoadedOpenAiOAuthModels(true);
-    setOpenAiOAuthModelOptions(toOpenAiOAuthModelOptions(models));
-    return models;
-  }, []);
-
-  const resolveOpenAiOAuthDefaultModel = useCallback(async () => {
-    const { models } = await providersIpc.listOpenAIOAuthModels();
-    setOpenAiOAuthModels(models);
-    setHasLoadedOpenAiOAuthModels(true);
-    setOpenAiOAuthModelOptions(toOpenAiOAuthModelOptions(models));
-    return getDefaultOpenAIOAuthModelId(models);
-  }, []);
 
   /*
    * GAP(app-server): Local runtime model enumeration (Ollama / LM Studio)
@@ -619,51 +591,11 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
         .then((status) => setCodexStatus(status))
         .catch(() => setCodexStatus({ installed: false, loggedIn: false }))
         .finally(() => setCodexLoading(false));
-    } else if (selectedType === 'openai-oauth') {
-      setOauthLoading(true);
-      setOauthError(null);
-      void (async () => {
-        try {
-          const status = await providersIpc.getOAuthStatus('openai');
-          setOauthStatus(status);
-          if (status.isConnected) {
-            try {
-              await refreshOpenAiOAuthModels();
-            } catch (error) {
-              trackOAuthModelListFailed({
-                provider: 'openai',
-                surface: 'settings',
-                stage: 'tab_load',
-                errorKind: classifyOpenAIOAuthModelListError(error),
-                error,
-              });
-              setHasLoadedOpenAiOAuthModels(true);
-              setOpenAiOAuthModels([]);
-              setOpenAiOAuthModelOptions([]);
-              setOauthError(
-                getOpenAIOAuthModelListErrorMessage(error)
-                ?? normalizeDisplayText(error instanceof Error ? error.message : String(error)),
-              );
-            }
-          } else {
-            setHasLoadedOpenAiOAuthModels(true);
-            setOpenAiOAuthModels([]);
-            setOpenAiOAuthModelOptions([]);
-          }
-        } catch {
-          setOauthStatus({ isConnected: false });
-          setHasLoadedOpenAiOAuthModels(true);
-          setOpenAiOAuthModels([]);
-          setOpenAiOAuthModelOptions([]);
-        } finally {
-          setOauthLoading(false);
-        }
-      })();
     }
-  }, [refreshOpenAiOAuthModels, selectedType]);
+  }, [selectedType]);
 
   useEffect(() => {
-    if (selectedType !== 'openai-oauth' || !oauthStatus?.isConnected || openAiOAuthModels.length === 0) {
+    if (selectedType !== 'openai-oauth' || !oauthStatus?.isConnected || !openAiOAuthModels?.length) {
       return;
     }
 
@@ -803,22 +735,9 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
         }
         break;
       case 'openai-oauth':
-        try {
-          const modelId = await resolveOpenAiOAuthDefaultModel();
-          if (tabChangeRequestIdRef.current !== requestId) {
-            return;
-          }
-          onChange(buildProviderChange({
-            provider: 'openai-oauth' as any,
-            providerId: 'builtin:openai-oauth',
-            modelId,
-          }));
-          break;
-        } catch {
-          // Fall back to the static default if the OAuth account is not connected yet.
-        }
+        // The account check loads the catalog and syncs a default once connected.
         onChange(buildProviderChange({
-          provider: 'openai-oauth' as any,
+          provider: 'openai-oauth',
           providerId: 'builtin:openai-oauth',
           modelId: DEFAULT_OPENAI_MODEL,
         }));
@@ -958,117 +877,6 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
     }
   }, [profile.modelId, terminalCommand, terminalRichInput, terminalHideInput, terminalInputMarker, terminalTitleMarker, selectedType]);
 
-  // OAuth handlers
-  const handleOAuthConnect = async () => {
-    setOauthError(null);
-    try {
-      const { authUrl, flowId } = await providersIpc.initiateOAuth('openai');
-      trackOAuthSignInStarted({
-        provider: 'openai',
-        surface: 'settings',
-        flowId,
-      });
-      const openResult = await openAuthUrl(authUrl);
-      if (openResult.status === 'failed') {
-        trackOAuthSignInFailed({
-          provider: 'openai',
-          surface: 'settings',
-          flowId,
-          error: openResult.openError,
-          stage: 'open_browser',
-        });
-        setOauthError(AUTH_URL_OPEN_FAILED_MESSAGE);
-        setOauthLoading(false);
-        return;
-      }
-      setOauthError(openResult.status === 'copied' ? AUTH_URL_COPIED_MESSAGE : null);
-
-      setOauthLoading(true);
-      const pollInterval = setInterval(async () => {
-        try {
-          const status = await providersIpc.getOAuthStatus('openai');
-          if (status.error) {
-            clearInterval(pollInterval);
-            setOauthLoading(false);
-            trackOAuthSignInFailed({
-              provider: 'openai',
-              surface: 'settings',
-              flowId,
-              error: status.error,
-              stage: 'poll',
-            });
-            setOauthError(status.error);
-            return;
-          }
-          if (status.isConnected) {
-            clearInterval(pollInterval);
-            setOauthStatus(status);
-            trackOAuthSignInCompleted({
-              provider: 'openai',
-              surface: 'settings',
-              flowId,
-              hasEmail: Boolean(status.email),
-            });
-            try {
-              await refreshOpenAiOAuthModels();
-              setOauthError(null);
-            } catch (error) {
-              trackOAuthModelListFailed({
-                provider: 'openai',
-                surface: 'settings',
-                flowId,
-                stage: 'after_signin',
-                errorKind: classifyOpenAIOAuthModelListError(error),
-                error,
-              });
-              setHasLoadedOpenAiOAuthModels(true);
-              setOpenAiOAuthModels([]);
-              setOpenAiOAuthModelOptions([]);
-              setOauthError(
-                getOpenAIOAuthModelListErrorMessage(error)
-                ?? normalizeDisplayText(error instanceof Error ? error.message : String(error)),
-              );
-            }
-            setOauthLoading(false);
-          }
-        } catch {
-          // Keep polling
-        }
-      }, 2000);
-
-      setTimeout(() => {
-        clearInterval(pollInterval);
-        trackOAuthSignInFailed({
-          provider: 'openai',
-          surface: 'settings',
-          flowId,
-          error: 'OAuth connection timed out after 5 minutes.',
-          stage: 'timeout',
-        });
-        setOauthLoading(false);
-      }, 5 * 60 * 1000);
-    } catch (error) {
-      console.error('Failed to initiate OAuth:', error);
-      trackOAuthSignInFailed({
-        provider: 'openai',
-        surface: 'settings',
-        error,
-        stage: 'initiate',
-      });
-      setOauthLoading(false);
-    }
-  };
-
-  const handleOAuthDisconnect = async () => {
-    try {
-      await providersIpc.disconnectOAuth('openai');
-      setOauthStatus({ isConnected: false });
-      setOpenAiOAuthModelOptions([]);
-    } catch (error) {
-      console.error('Failed to disconnect OAuth:', error);
-    }
-  };
-
   const handleClaudeLogin = async () => {
     try {
       setClaudeCodeLoading(true);
@@ -1155,14 +963,14 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
                           </p>
                         </div>
                       </div>
-                      <Button variant="utility" size="sm" onClick={handleOAuthDisconnect} className="rounded-full">
+                      <Button variant="utility" size="sm" type="button" onClick={oauth.disconnect} className="rounded-full">
                         {t('common.disconnect')}
                       </Button>
                     </div>
                   </div>
 
-                  {oauthError ? (
-                    <StatusPanel tone="warning">{oauthError}</StatusPanel>
+                  {connection.phase === 'connected' && connection.error ? (
+                    <StatusPanel tone="warning">{connection.error}</StatusPanel>
                   ) : null}
 
                   {openAiModelOptions.length > 0 && profile.modelId?.trim()
@@ -1181,8 +989,8 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
                       onModelChange={(modelId) => onChange({ modelId, name: modelIdToDisplayName(modelId) })}
                       allowCustomModel={false}
                     />
-                  ) : oauthLoading ? (
-                    <StatusPanel tone="info">{t('settings.profiles.provider.openaiOauth.waitingAuth')}</StatusPanel>
+                  ) : !openAiOAuthModels ? (
+                    <StatusPanel tone="info">{t('common.loading')}</StatusPanel>
                   ) : null}
                 </div>
               ) : (
@@ -1208,23 +1016,44 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
                   </div>
 
                   <div className="space-y-3">
-                    <Button
-                      variant="default"
-                      size="lg"
-                      onClick={handleOAuthConnect}
-                      disabled={oauthLoading}
-                      className="w-full rounded-full sm:w-auto sm:px-5"
-                    >
-                      <OpenAIIcon className="size-4" />
-                      {t('settings.profiles.provider.openaiOauth.connectButton')}
-                    </Button>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="default"
+                        size="lg"
+                        onClick={oauth.connect}
+                        disabled={oauthLoading}
+                        className="w-full rounded-full sm:w-auto sm:px-5"
+                      >
+                        <OpenAIIcon className="size-4" />
+                        {connection.phase === 'failed'
+                          ? t('settings.profiles.editor.retry')
+                          : t('settings.profiles.provider.openaiOauth.connectButton')}
+                      </Button>
+                      {oauthLoading || connection.phase === 'failed' ? (
+                        <Button type="button" variant="utility" size="sm" onClick={oauth.cancel}>
+                          {t('common.cancel')}
+                        </Button>
+                      ) : null}
+                    </div>
 
                     {oauthLoading ? (
-                      <StatusPanel tone="info">{t('settings.profiles.provider.openaiOauth.waitingAuth')}</StatusPanel>
+                      <StatusPanel tone="info">
+                        {connection.phase === 'checking' ? t('common.loading')
+                          : connection.copied ? AUTH_URL_COPIED_MESSAGE
+                          : t('settings.profiles.provider.openaiOauth.waitingAuth')}
+                      </StatusPanel>
                     ) : null}
 
-                    {oauthError ? (
-                      <StatusPanel tone="warning">{oauthError}</StatusPanel>
+                    {connection.phase === 'failed' ? (
+                      <StatusPanel tone="warning">
+                        <span role="alert">
+                          {connection.failure === 'timeout' ? t('onboarding.modelSetup.connectionTimedOut')
+                            : connection.failure === 'initiate' ? t('onboarding.modelSetup.failedConnection')
+                            : connection.failure === 'open_browser' ? AUTH_URL_OPEN_FAILED_MESSAGE
+                            : t('threadError.auth.providerTitle', { provider: 'OpenAI' })}
+                        </span>
+                      </StatusPanel>
                     ) : null}
                   </div>
                 </div>
