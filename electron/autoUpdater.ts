@@ -1,4 +1,4 @@
-import { autoUpdater } from 'electron-updater';
+import type { AppUpdater, UpdateInfo } from 'electron-updater';
 import { app, BrowserWindow, Notification } from 'electron';
 import { spawn } from 'child_process';
 import * as path from 'node:path';
@@ -16,9 +16,19 @@ export const isInternal = app.getName().toLowerCase().includes('internal') ||
 
 // NOTE(victor): Flag to skip before-quit handler intervention during update install
 export let isUpdating = false;
-let downloadedVersion: string | null = null;
-let manualCheckInProgress = false;
-let feedConfigured = false;
+
+interface UpdateSession {
+  updater: AppUpdater;
+  checking: boolean;
+  downloadedVersion?: string;
+  stop: () => void;
+}
+
+let active: UpdateSession | undefined;
+let restartRequired = false;
+let officeTimer: ReturnType<typeof setInterval> | undefined;
+const CONFIG_ERROR = 'Automatic updates are unavailable for this configuration.';
+const RESTART = 'Restart the app before checking for updates again.';
 
 function emitToAllWindows(channel: string, payload?: unknown): void {
   const windows = BrowserWindow.getAllWindows();
@@ -50,12 +60,13 @@ function emitUpdateError(message: string): void {
 }
 
 export function installDownloadedUpdate(): boolean {
-  if (!downloadedVersion) {
+  if (!active?.downloadedVersion) {
     console.warn('[Auto-Updater] installDownloadedUpdate called but no downloaded update is ready');
     return false;
   }
 
-  console.log('[Auto-Updater] Installing update via user action:', downloadedVersion);
+  const autoUpdater = active.updater;
+  console.log('[Auto-Updater] Installing update via user action');
 
   if (process.platform === 'darwin') {
     const script = buildMacUpdateInstallScript({
@@ -116,151 +127,154 @@ export function installDownloadedUpdate(): boolean {
   return true;
 }
 
+// Provider errors can include URLs, headers, response bodies and local paths.
+// Only fixed messages may reach console reporting or renderer IPC.
+function updateFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
+  if (code === 'ENOSPC' || isUpdaterDiskFullError(message) || /\bENOSPC\b/i.test(message)) {
+    return 'ENOSPC: Free up disk space and try again.';
+  }
+  if (isUpdaterHttpStatusError(message) || /\bHTTP\b|Cannot find channel/i.test(message)
+    || (error instanceof Error && 'statusCode' in error && typeof error.statusCode === 'number')) {
+    return 'The update server could not complete the request. Try again later.';
+  }
+  if (/net::|\b(EAI_AGAIN|ECONN\w+|ENOTFOUND|ETIMEDOUT|offline|network)\b/i.test(code + ' ' + message)) {
+    return 'Check your network connection and try again.';
+  }
+  return 'The update could not be completed. Try again later.';
+}
+
 export async function checkForUpdatesManually(): Promise<boolean> {
   if (!app.isPackaged) {
     emitUpdateError('Update checks are unavailable in development mode.');
     return false;
   }
 
-  // A check before setFeedURL would use the provider from packaged app-update.yml.
-  if (!feedConfigured) {
-    emitUpdateError('This distribution does not provide an automatic update feed.');
+  const session = active;
+  if (!session) {
+    emitUpdateError(restartRequired ? RESTART : CONFIG_ERROR);
     return false;
   }
+  if (session.checking) return false;
 
-  if (manualCheckInProgress) {
-    return false;
-  }
-
-  manualCheckInProgress = true;
+  session.checking = true;
   emitUpdateChecking();
-
   try {
-    await checkForUpdatesSafely(autoUpdater);
+    // The singleton also emits events for background work. Only this promise
+    // can complete the manual request, even when it joins a scheduled check.
+    const available = await checkForUpdatesSafely(session.updater, (error) => {
+      if (active === session) emitUpdateError(updateFailure(error));
+    });
+    if (active !== session) return false;
+    if (available === undefined) {
+      emitUpdateError(CONFIG_ERROR);
+      return false;
+    }
+    if (!available) emitUpdateUpToDate();
     return true;
   } catch (error) {
-    manualCheckInProgress = false;
-    const message = error instanceof Error ? error.message : 'Unknown update error';
-    emitUpdateError(message);
+    if (active === session) emitUpdateError(updateFailure(error));
     return false;
+  } finally {
+    session.checking = false;
   }
 }
 
+// Only the numeric release version belongs in notifications, IPC and telemetry.
+function displayVersion(info: UpdateInfo): string {
+  return typeof info.version === 'string'
+    ? /^(\d{1,10}\.\d{1,10}\.\d{1,10})(?:[-+]|$)/.exec(info.version)?.[1] ?? 'unknown'
+    : 'unknown';
+}
+
+function startAppUpdates(updater: AppUpdater) {
+  const onAvailable = (info: UpdateInfo) => {
+    if (active !== session) return;
+    new Notification({
+      title: 'Update Available',
+      body: `A new version ${displayVersion(info)} is available and will be downloaded automatically.`,
+    }).show();
+  };
+  const onDownloaded = (info: UpdateInfo) => {
+    if (active !== session) return;
+    session.downloadedVersion = displayVersion(info);
+    emitUpdateReady(session.downloadedVersion);
+  };
+  const check = () => {
+    if (active !== session) return;
+    // Retry only at the regular interval. The updater emits errors separately.
+    checkForUpdatesSafely(updater).catch(() => {});
+  };
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const session: UpdateSession = {
+    updater,
+    checking: false,
+    stop() {
+      clearInterval(timer);
+      updater.off('update-available', onAvailable);
+      updater.off('update-downloaded', onDownloaded);
+      // A pending metadata request can finish after retirement.
+      updater.autoDownload = false;
+    },
+  };
+  try {
+    updater.on('update-available', onAvailable);
+    updater.on('update-downloaded', onDownloaded);
+    timer = setInterval(check, UPDATE_INTERVAL);
+  } catch (error) {
+    session.stop();
+    throw error;
+  }
+  active = session;
+  check();
+}
+
+function logUpdateFailure(error: Error) {
+  console.warn('[Auto-Updater]', updateFailure(error));
+}
+
 export function initAutoUpdater() {
-  const isDevOrTest = !app.isPackaged || process.env.NODE_ENV === 'test';
+  // Main initializes once. The singleton shares pending checks, downloads and
+  // untagged events across feeds. Never bind a replacement in this process.
+  const previous = active;
+  active = undefined;
+  if (previous) {
+    restartRequired = true;
+    previous.stop();
+    if (previous.checking || previous.downloadedVersion) emitUpdateError(RESTART);
+    console.warn('[Auto-Updater]', RESTART);
+  }
+
   const isTest = process.env.NODE_ENV === 'test';
-
-  const channel = isInternal ? 'internal' : 'production';
-  console.log(`[Auto-Updater] Initializing for ${channel} channel, version ${app.getVersion()}`);
-
-  if (!isTest) {
-    // oo-editors updates run in dev and packaged app runs, but test startup must
-    // stay deterministic and avoid background downloads during fixture setup.
-    const checkOoEditorsUpdates = () => {
+  if (!isTest && officeTimer === undefined) {
+    const checkOffice = () => {
       checkForOoEditorsUpdate().catch((error) => {
         console.error('[OfficeExtension] Update check failed:', error);
       });
     };
-    checkOoEditorsUpdates();
-    setInterval(checkOoEditorsUpdates, UPDATE_INTERVAL);
-  } else {
-    console.log('[OfficeExtension] Skipping oo-editors update checks in test mode');
+    checkOffice();
+    officeTimer = setInterval(checkOffice, UPDATE_INTERVAL);
   }
-
-  if (isDevOrTest) {
-    console.warn('[Auto-Updater] Skipping app auto-updater in dev/test mode');
-    return;
-  }
-
-  const feed = resolveUpdateFeed(distributionProductConfig.updates, isInternal);
-  if (!feed) {
-    console.log('[Auto-Updater] No update feed is configured for this distribution');
-    return;
-  }
-
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = false;
+  if (restartRequired || !app.isPackaged || isTest) return;
 
   try {
+    const feed = resolveUpdateFeed(distributionProductConfig.updates, isInternal);
+    if (!feed) return;
+
+    // The first property access constructs the platform updater and may throw.
+    const { autoUpdater } = require('electron-updater') as typeof import('electron-updater');
+    autoUpdater.logger = null;
+    // Keep a stateless, sanitized error sink for late events, including after
+    // a failed setup. Leave the updater's own listeners intact.
+    if (!autoUpdater.listeners('error').includes(logUpdateFailure)) {
+      autoUpdater.on('error', logUpdateFailure);
+    }
+    autoUpdater.autoInstallOnAppQuit = false;
+    autoUpdater.autoDownload = true;
     autoUpdater.setFeedURL(feed);
+    startAppUpdates(autoUpdater);
   } catch {
-    // Provider construction is synchronous. Leave both check paths disabled
-    // without exposing the configured address or aborting app startup.
-    console.warn('[Auto-Updater] Could not configure the update provider');
-    return;
+    console.warn('[Auto-Updater]', CONFIG_ERROR);
   }
-  feedConfigured = true;
-
-  autoUpdater.on('checking-for-update', () => {
-    console.log('[Auto-Updater] Checking for updates...');
-  });
-
-  autoUpdater.on('update-available', (info) => {
-    console.log('[Auto-Updater] Update available:', info.version);
-    if (manualCheckInProgress) {
-      manualCheckInProgress = false;
-    }
-    const notification = new Notification({
-      title: 'Update Available',
-      body: `A new version ${info.version} is available and will be downloaded automatically.`
-    });
-    notification.show();
-  });
-
-  autoUpdater.on('update-not-available', (_info) => {
-    console.log('[Auto-Updater] Current version is up to date.');
-    if (manualCheckInProgress) {
-      manualCheckInProgress = false;
-      emitUpdateUpToDate();
-    }
-  });
-
-  autoUpdater.on('error', (err) => {
-    const message = err?.message ?? String(err ?? 'Failed to check for updates.');
-    if (isUpdaterDiskFullError(message)) {
-      console.warn('[Auto-Updater] Disk full during update copy (ignored for Sentry):', message);
-      if (manualCheckInProgress) {
-        manualCheckInProgress = false;
-        emitUpdateError(message);
-      }
-      return;
-    }
-
-    if (isUpdaterHttpStatusError(message)) {
-      console.warn('[Auto-Updater] HTTP error during update download (ignored for Sentry):', message);
-      if (manualCheckInProgress) {
-        manualCheckInProgress = false;
-        emitUpdateError(message);
-      }
-      return;
-    }
-
-    console.error('[Auto-Updater] Error:', err);
-    if (manualCheckInProgress) {
-      manualCheckInProgress = false;
-      emitUpdateError(message);
-    }
-  });
-
-  autoUpdater.on('download-progress', (progressObj) => {
-    const logMessage = `Downloaded ${progressObj.percent.toFixed(1)}% (${progressObj.transferred}/${progressObj.total})`;
-    console.log('[Auto-Updater]', logMessage);
-  });
-
-  autoUpdater.on('update-downloaded', (info) => {
-    console.log('[Auto-Updater] Update downloaded:', info.version);
-    // NOTE(victor): No longer using blocking native dialog here.
-    // Update is now surfaced in renderer as a persistent modal via APP_UPDATE_READY.
-    downloadedVersion = info.version;
-    emitUpdateReady(info.version);
-  });
-
-  const runScheduledAppUpdateCheck = () => {
-    // NOTE(victor): Keep retry behavior fixed at the scheduler interval only.
-    // Do not add exponential backoff/jitter or immediate retry loops for updater errors.
-    checkForUpdatesSafely(autoUpdater).catch(() => {});
-  };
-
-  runScheduledAppUpdateCheck();
-  setInterval(runScheduledAppUpdateCheck, UPDATE_INTERVAL);
 }
