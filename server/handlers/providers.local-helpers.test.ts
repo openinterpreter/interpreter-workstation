@@ -749,3 +749,21 @@ describe("formatLocalModelToolUseError", () => {
     );
   });
 });
+
+test('loopback discovery rejects redirects and retains tool metadata without a digest', async () => {
+  const paths: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.hostname, '127.0.0.1');
+    assert.equal(init?.redirect, 'error');
+    paths.push(url.pathname);
+    if (url.pathname === '/api/tags') return jsonResponse({
+      models: [{ name: 'chat' }, { name: 'embed' }, { name: 'remote:cloud' }, { name: 'remote', remote_model: 'chat' }],
+    });
+    if (url.pathname === '/api/show') return jsonResponse({ capabilities: ['tools'] });
+    return jsonResponse({});
+  };
+  const status = await getOllamaStatus('http://127.0.0.1:11434/v1');
+  assert.deepEqual(status.models, ['chat']);
+  assert.equal(paths.filter(path => path === '/api/show').length, 2);
+});

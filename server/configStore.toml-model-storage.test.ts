@@ -1205,6 +1205,100 @@ base_url = "http://localhost:11434/v1"
     expect((userLayerConfig as any).interpreter_app).toBeUndefined();
   });
 
+  const original = {
+    id: 'custom:original', name: 'Original', provider: 'local' as const, isBuiltin: false,
+    providerId: 'builtin:local', modelId: 'original', baseURL: 'http://127.0.0.1:11434/v1',
+  };
+  const second = { ...original, id: 'custom:second', name: 'Second', modelId: 'second' };
+  const candidate = { ...original, id: 'onboarding:ollama-next', name: 'Next', modelId: 'next' };
+
+  async function seedSelection() {
+    await writeConfig({ agents: {}, theme: 'dark' });
+    userLayerConfig = {
+      ...AUTH_CREDENTIAL_DEFAULTS,
+      interpreter_app: {
+        storage_version: 1, profiles: [original, second], providers: buildProviders(),
+        default_profile_id: original.id, fast_profile_id: second.id,
+      },
+    };
+  }
+
+  async function expectOriginalSelection() {
+    expect(await configStore.getDefaultProfile()).toEqual(original);
+    expect(await configStore.loadConfigWithModelState()).toMatchObject({
+      profiles: [original, second], defaultProfileId: original.id, fastProfileId: second.id, theme: 'dark',
+    });
+  }
+
+  for (const action of ['create', 'update', 'default'] as const) {
+    test(`failed profile ${action} keeps the saved selection live and permits retry across reloads`, async () => {
+      await seedSelection();
+      const write = () => {
+        if (action === 'create') return configStore.addProfile(candidate);
+        if (action === 'update') return configStore.updateProfile(original.id, { modelId: candidate.modelId });
+        return configStore.setDefaultProfileId(second.id);
+      };
+      configWriteFailure = new Error('write rejected');
+      await expect(write()).rejects.toThrow('write rejected');
+      await expectOriginalSelection();
+      configStore.clearConfigCache();
+      await expectOriginalSelection();
+      await write();
+      configStore.clearConfigCache();
+      const updated = action === 'update' ? { ...original, modelId: candidate.modelId } : original;
+      expect(await configStore.loadConfigWithModelState()).toMatchObject({
+        profiles: action === 'create' ? [original, second, candidate] : [updated, second],
+        defaultProfileId: action === 'default' ? second.id : original.id,
+        fastProfileId: second.id,
+      });
+    });
+  }
+
+  const selection = {
+    profiles: [candidate, second], defaultProfileId: candidate.id, fastProfileId: candidate.id,
+    previousDefaultId: original.id, existingIds: [original.id, second.id],
+  };
+
+  test('commits setup and the checked default in one batch and preserves the existing fast profile', async () => {
+    await seedSelection();
+    configWriteFailure = new Error('write rejected');
+    await expect(configStore.saveSetupSelection(selection)).rejects.toThrow('write rejected');
+    expect(mockConfigBatchWrite).toHaveBeenCalledTimes(1);
+    await expectOriginalSelection();
+    expect(await configStore.saveSetupSelection(selection)).toEqual({
+      defaultProfileId: candidate.id, fastProfileId: second.id,
+    });
+    expect(mockConfigBatchWrite).toHaveBeenCalledTimes(2);
+    configStore.clearConfigCache();
+    expect(await configStore.loadConfigWithModelState()).toMatchObject({
+      profiles: [original, second, candidate], defaultProfileId: candidate.id, fastProfileId: second.id,
+    });
+  });
+
+  test('rejects stale settings and colliding model IDs without writing any of the pack', async () => {
+    await seedSelection();
+    for (const change of [
+      { previousDefaultId: second.id }, { defaultProfileId: original.id },
+      { existingIds: [...selection.existingIds, candidate.id] },
+      { profiles: [candidate, { ...second, modelId: 'another' }] },
+      { profiles: [candidate, { ...candidate, modelId: 'another' }] },
+    ]) {
+      expect(await configStore.saveSetupSelection({ ...selection, ...change })).toBeNull();
+    }
+    expect(mockConfigBatchWrite).not.toHaveBeenCalled();
+    await expectOriginalSelection();
+  });
+
+  test('a failed first create leaves setup unconfigured', async () => {
+    await writeConfig({ agents: {} });
+    configWriteFailure = new Error('write rejected');
+    await expect(configStore.addProfile(candidate)).rejects.toThrow('write rejected');
+    expect(await configStore.getDefaultProfile()).toBeNull();
+    expect((await configStore.loadConfigWithModelState()).profiles).toEqual([]);
+    await configStore.addProfile(candidate);
+    expect(await configStore.getProfile(candidate.id)).toEqual(candidate);
+  });
+
   test('removes only reserved local provider sections and preserves unrelated TOML content on read recovery', async () => {
     const profile = {
       id: 'custom:openai-profile',

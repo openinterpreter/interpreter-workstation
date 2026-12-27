@@ -724,16 +724,20 @@ const client = isMarketingDemoMode()
 type OAuthProviderType = 'openai' | 'claude';
 
 interface ProvidersIpc {
+  saveSetupSelection(selection: import('../shared/types/setupConnection').SetupSelection): Promise<import('../shared/types/setupConnection').SetupSaveResult>;
+  checkSetupConnection(id: string, input: import('../shared/types/setupConnection').SetupConnection): Promise<import('../shared/types/setupConnection').SetupCheckResult>;
+  cancelSetupConnection(id: string): Promise<{ success: boolean }>;
+  cancelOAuth(flowId: string): Promise<{ success: boolean }>;
   initiateOAuth(providerType: OAuthProviderType): Promise<{ authUrl: string; flowId: string }>;
   completeOAuth(providerType: OAuthProviderType, code: string, flowId: string): Promise<{ success: boolean; email?: string; error?: string }>;
-  getOAuthStatus(providerType: OAuthProviderType): Promise<OAuthStatus>;
+  getOAuthStatus(providerType: OAuthProviderType, flowId?: string): Promise<OAuthStatus>;
   listOpenAIOAuthModels(): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
   listOpenRouterModels(options?: { forceRefresh?: boolean }): Promise<OpenRouterModelCatalogResult>;
   listDeepSeekModels(apiKey: string): Promise<{ models: ApiProviderModelOption[] }>;
   listInterpreterProviders(includeUnconfigured?: boolean): Promise<{ providers: v2.InterpreterProvider[] }>;
   setInterpreterProvider(providerId: string, profile?: string): Promise<{ success: true }>;
   listInterpreterModels(providerId?: string, includeHidden?: boolean): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
-  listLatestOnboardingModels?(providerId: string, limit?: number): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
+  listLatestOnboardingModels?(providerId: string, limit?: number, offline?: boolean): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
   setInterpreterModel(
     model: string,
     reasoningEffort?: v2.InterpreterModelSetParams["reasoningEffort"],

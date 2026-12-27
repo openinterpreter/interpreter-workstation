@@ -4,13 +4,13 @@
  * Unified horizontal provider card list for onboarding:
  * - ChatGPT presented in the same first-class card grammar alongside API & local providers
  * - Auto-detects configured keys, OAuth sessions, and local runtimes and auto-adds them
- * - Displays live latest curated model lists directly on each card (no separate per-model subscreen)
+ * - Reviews model choices and checks provider metadata before saving
  * - Users can un-add detected providers, add API keys inline, or add a custom endpoint
  */
 
 import { useCallback, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, ChevronUp, Key, Loader2, Plus } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, HardDrive, Key, Loader2, Plus } from 'lucide-react';
 
 import {
   buildOpenAIOAuthOnboardingPack,
@@ -21,7 +21,6 @@ import type { WireApi } from '../../../../shared/types/model';
 import type { Profile } from '../../../../shared/types/profile';
 import {
   getApiPresetBaseURL,
-  getUnsupportedResponsesApiBaseUrlMessage,
   isDeepSeekApiBaseURL,
   type ApiFormat,
   type EnvApiKeysResult,
@@ -31,10 +30,8 @@ import {
 } from '../../../../shared/types/provider';
 import {
   createProfile,
-  deleteProfile,
   getProfiles,
   setDefaultProfile,
-  setFastProfile,
   updateProfile,
 } from '../../../api';
 import { useInterpreterProviders } from '../../../hooks/use-interpreter-models';
@@ -47,7 +44,6 @@ import { inferProfileIdFromEndpoint } from '@/lib/codex/profile-options';
 import { cn } from '../../../lib/utils';
 import { AUTH_URL_COPIED_MESSAGE, AUTH_URL_OPEN_FAILED_MESSAGE, openAuthUrl } from '../../../utils/authUrl';
 import {
-  trackOnboardingError,
   trackOAuthSignInCompleted,
   trackOAuthSignInFailed,
   trackOAuthSignInStarted,
@@ -59,12 +55,13 @@ import { Button } from '../../ui/button';
 import { Input } from '../../ui/input';
 import { OnboardingModal } from '../components/OnboardingModal';
 import { OnboardingHeading, OnboardingScreenShell } from '../components/OnboardingScreenShell';
-import { useOAuthPollTimers, useRunOnDeps } from '../../../hooks/useOnboardingModelSetup';
+import { copyTextToClipboard } from '../../../utils/clipboard';
+import { bindOAuthCancellation, isOAuthBusy } from '../../../utils/oauthCancellation';
+import { useOAuthPollTimers, useRunOnDeps, withSetupTimeout } from '../../../hooks/useOnboardingModelSetup';
 import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
-import {
-  buildLocalPackReviewPlan,
-  resolvePersistedLocalProfiles,
-} from './localRuntimeOnboarding';
+import { buildLmStudioPack, buildOllamaPack } from './localRuntimeOnboarding';
+import { SetupConnectionReview, type SetupGroup, type SetupReview } from './SetupConnectionReview';
+import { GEMINI_BASE_URL, SETUP_LOOPBACK, setupDestinations, setupEndpoint, setupErrors } from '../../../../shared/types/setupConnection';
 
 export { buildLmStudioPack, buildOllamaPack } from './localRuntimeOnboarding';
 
@@ -121,7 +118,7 @@ const API_PROVIDER_METAS: readonly ApiProviderMeta[] = [
     label: 'Google Gemini',
     oixProviderId: 'google',
     envVar: 'GEMINI_API_KEY',
-    baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    baseURL: GEMINI_BASE_URL,
     apiFormat: 'openai',
     wireApi: 'chat',
     placeholder: 'AIza...',
@@ -197,17 +194,6 @@ function getDefaultBaseUrlForFormat(format: ApiFormat): string {
     : getApiPresetBaseURL('openai');
 }
 
-function BrandFavicon({ domain, className }: { domain: string; className?: string }) {
-  return (
-    <img
-      src={`https://www.google.com/s2/favicons?domain=${domain}&sz=128`}
-      alt=""
-      className={className}
-      loading="lazy"
-    />
-  );
-}
-
 function renderProviderIcon(id: UnifiedProviderId): ReactNode {
   switch (id) {
     case 'chatgpt':
@@ -224,24 +210,33 @@ function renderProviderIcon(id: UnifiedProviderId): ReactNode {
     case 'api:deepseek':
       return <DeepSeekIcon className="h-5 w-5 text-foreground" />;
     case 'local:ollama':
-      return <BrandFavicon domain="ollama.com" className="h-5 w-5 rounded-sm" />;
     case 'local:lmstudio':
-      return <BrandFavicon domain="lmstudio.ai" className="h-5 w-5 rounded-sm" />;
+      return <HardDrive className="h-5 w-5" />;
   }
 }
 
 function matchExistingProfileForMeta(profile: Profile, meta: ApiProviderMeta): boolean {
   if (profile.isBuiltin || profile.provider !== 'api') return false;
-  if (profile.id.startsWith(`onboarding:api-${meta.id}-`) || profile.id.startsWith(`onboarding:${meta.id}-`)) return true;
-  if (profile.environmentKey && profile.environmentKey === meta.envVar) return true;
-  const base = (profile.baseURL || '').toLowerCase();
-  if (meta.id === 'google' && base.includes('generativelanguage.googleapis.com')) return true;
-  if (meta.id === 'anthropic' && (profile.apiFormat === 'anthropic' || base.includes('anthropic.com'))) return true;
-  if (meta.id === 'openai' && base.includes('api.openai.com')) return true;
-  if (meta.id === 'openrouter' && base.includes('openrouter.ai')) return true;
-  if (meta.id === 'groq' && base.includes('api.groq.com')) return true;
-  if (meta.id === 'deepseek' && base.includes('api.deepseek.com')) return true;
-  return false;
+  const endpoint = setupEndpoint(profile.baseURL);
+  return endpoint?.href.replace(/\/+$/, '') === meta.baseURL;
+}
+
+function listedForInference(status: LmStudioStatus) {
+  if (!status.inferenceModelIds) return status;
+  const visible = new Set(status.inferenceModelIds);
+  return {
+    ...status,
+    models: status.models?.filter(id => visible.has(id)),
+    lmStudioModels: status.lmStudioModels?.filter(model => visible.has(model.id)),
+  };
+}
+
+function localStatusText(status: OllamaStatus | LmStudioStatus) {
+  if (!status.running || ('inferenceAvailable' in status && status.inferenceAvailable === false)) {
+    return 'Start the local server, then refresh providers.';
+  }
+  const count = status.models?.length ?? 0;
+  return count ? `${count} with reported tool support · Choose on Continue` : 'Install a model with tool support, then refresh.';
 }
 
 interface UnifiedProviderCardProps {
@@ -357,8 +352,11 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   const capabilities = getHostCapabilities().modelSetup;
 
   const [loadingInitial, setLoadingInitial] = useState(true);
+  const [review, setReview] = useState<SetupReview | null>(null);
+  const [refresh, setRefresh] = useState(0);
   const [saving, setSaving] = useState(false);
   const [setupError, setSetupError] = useState<string | null>(null);
+  const [existingDefaultId, setExistingDefaultId] = useState<string | null>(null);
   const [existingProfiles, setExistingProfiles] = useState<Profile[]>([]);
 
   const [oauthConnected, setOauthConnected] = useState(false);
@@ -392,17 +390,23 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   const [browserSelectedModelId, setBrowserSelectedModelId] = useState<string>('');
   const [browserDownloadProgress, setBrowserDownloadProgress] = useState<string | null>(null);
 
-  const { pollRef: oauthPollTimerRef, timeoutRef: oauthTimeoutTimerRef, clearTimers: clearOAuthTimers } = useOAuthPollTimers();
+  const {
+    pollRef: oauthPollTimerRef, timeoutRef: oauthTimeoutTimerRef,
+    clearTimers: clearOAuthTimers, start: startOAuth, cancel: cancelOAuth,
+  } = useOAuthPollTimers();
 
   const fetchProviderModels = useCallback(async (oixProviderId: string): Promise<SupportedOpenAIOAuthModel[]> => {
     try {
       if (typeof providersIpc.listLatestOnboardingModels === 'function') {
-        const res = await providersIpc.listLatestOnboardingModels(oixProviderId, 4);
+        const res = capabilities.runtimeLocalModels
+          ? await providersIpc.listLatestOnboardingModels(oixProviderId, 4)
+          : await providersIpc.listLatestOnboardingModels(oixProviderId, 50, true);
         if (res?.models && res.models.length > 0) return res.models;
       }
     } catch {
       // Fallback below.
     }
+    if (!capabilities.runtimeLocalModels) return [];
     try {
       if (typeof providersIpc.listInterpreterModels === 'function') {
         const res = await providersIpc.listInterpreterModels(oixProviderId);
@@ -412,7 +416,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
       // Ignore fallback error.
     }
     return [];
-  }, []);
+  }, [capabilities.runtimeLocalModels]);
 
   useRunOnDeps(() => {
     let active = true;
@@ -422,10 +426,11 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
       setSetupError(null);
 
       try {
-        const profilesResp = await getProfiles().catch(() => ({ profiles: [] as Profile[] }));
+        const profilesResp = await withSetupTimeout(getProfiles());
         if (!active) return;
         const currentProfiles = profilesResp?.profiles ?? [];
         setExistingProfiles(currentProfiles);
+        setExistingDefaultId(profilesResp.defaultProfileId);
 
         if (capabilities.runtimeLocalModels) {
           const browserProvider = runtimeProviders?.find((p) => p.id === 'local') || runtimeProviders?.[0];
@@ -445,7 +450,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           ollamaResp,
           lmStudioResp,
           ...catalogEntries
-        ] = await Promise.all([
+        ] = await withSetupTimeout(Promise.all([
           capabilities.chatgptSignIn !== 'unavailable' && typeof providersIpc.getOAuthStatus === 'function'
             ? providersIpc.getOAuthStatus('openai').catch(() => ({ isConnected: false }))
             : Promise.resolve({ isConnected: false }),
@@ -453,22 +458,24 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
             ? providersIpc.getEnvApiKeys().catch(() => null)
             : Promise.resolve(null),
           capabilities.localRuntimeProbes && typeof providersIpc.getOllamaStatus === 'function'
-            ? providersIpc.getOllamaStatus().catch(() => ({ running: false }))
+            ? providersIpc.getOllamaStatus(SETUP_LOOPBACK.ollama).catch(() => ({ running: false }))
             : Promise.resolve({ running: false }),
           capabilities.localRuntimeProbes && typeof providersIpc.getLmStudioStatus === 'function'
-            ? providersIpc.getLmStudioStatus().catch(() => ({ running: false }))
+            ? providersIpc.getLmStudioStatus(SETUP_LOOPBACK.lmstudio).catch(() => ({ running: false }))
             : Promise.resolve({ running: false }),
           ...API_PROVIDER_METAS.map(async (meta) => [meta.oixProviderId, await fetchProviderModels(meta.oixProviderId)] as const),
-        ]);
+        ]));
 
         if (!active) return;
 
         const isOAuth = Boolean(oauthResp?.isConnected);
+        setOauthModels([]);
         setOauthConnected(isOAuth);
         setOauthEmail((oauthResp as { email?: string })?.email);
         setEnvApiKeys(envResp);
         setOllamaStatus(ollamaResp || { running: false });
-        setLmStudioStatus(lmStudioResp || { running: false });
+        const availableLmStudio = listedForInference(lmStudioResp);
+        setLmStudioStatus(availableLmStudio);
 
         const modelsMap: Record<string, SupportedOpenAIOAuthModel[]> = {};
         for (const [providerId, models] of catalogEntries) {
@@ -483,7 +490,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         }
 
         const autoAdded = new Set<UnifiedProviderId>();
-        if (isOAuth || currentProfiles.some((p) => !p.isBuiltin && p.provider === 'openai-oauth')) {
+        if (isOAuth) {
           autoAdded.add('chatgpt');
         }
         for (const meta of API_PROVIDER_METAS) {
@@ -493,21 +500,13 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
             autoAdded.add(meta.packId);
           }
         }
-        if (
-          ollamaResp?.running ||
-          currentProfiles.some((p) => !p.isBuiltin && p.provider === 'local' && p.id.includes('ollama'))
-        ) {
-          autoAdded.add('local:ollama');
-        }
-        if (
-          lmStudioResp?.running ||
-          currentProfiles.some((p) => !p.isBuiltin && p.provider === 'local' && p.id.includes('lmstudio'))
-        ) {
+        if ('models' in ollamaResp && ollamaResp.models?.length) autoAdded.add('local:ollama');
+        if (availableLmStudio.models?.length && availableLmStudio.inferenceAvailable !== false) {
           autoAdded.add('local:lmstudio');
         }
 
         setEnabledProviders((prev) => {
-          const merged = new Set(prev);
+          const merged = new Set([...prev].filter(id => userToggledRef.current.has(id)));
           for (const id of autoAdded) {
             if (!userToggledRef.current.has(id)) {
               merged.add(id);
@@ -515,6 +514,8 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           }
           return merged;
         });
+      } catch {
+        if (active) setSetupError('Could not load model settings. Refresh and try again.');
       } finally {
         if (active) setLoadingInitial(false);
       }
@@ -530,7 +531,8 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
     capabilities.localRuntimeProbes,
     capabilities.runtimeLocalModels,
     fetchProviderModels,
-    runtimeProviders,
+    capabilities.runtimeLocalModels ? runtimeProviders : null,
+    refresh,
   ]);
 
   const toggleProvider = useCallback((id: UnifiedProviderId, nextState?: boolean) => {
@@ -556,23 +558,55 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
     setSetupError(null);
     setOauthNotice(null);
     setOauthConnecting(true);
-    clearOAuthTimers();
+    const signal = startOAuth();
+    let flowId: string | undefined;
+    oauthTimeoutTimerRef.current = setTimeout(() => {
+      cancelOAuth();
+      setOauthConnecting(false);
+      setOauthNotice(null);
+      trackOAuthSignInFailed({
+        provider: 'openai', surface: 'onboarding', flowId, error: 'OAuth timed out', stage: 'timeout',
+      });
+      setSetupError(t('onboarding.modelSetup.connectionTimedOut', 'Timed out while waiting for ChatGPT sign-in.'));
+    }, 5 * 60 * 1000);
 
     try {
-      const { flowId, authUrl } = await providersIpc.initiateOAuth('openai');
+      const login = await providersIpc.initiateOAuth('openai');
+      if (!login.flowId) throw new Error('Missing login flow');
+      flowId = login.flowId;
+      const releaseLogin = bindOAuthCancellation(signal, login.flowId);
+      if (signal.aborted) return;
       trackOAuthSignInStarted({ provider: 'openai', surface: 'onboarding', flowId });
 
-      const openResult = await openAuthUrl(authUrl);
+      const openResult = await openAuthUrl(login.authUrl, {
+        copyTextToClipboard: async (url, options) => !signal.aborted && copyTextToClipboard(url, options),
+      });
+      if (signal.aborted) return;
       if (openResult.status === 'copied') {
         setOauthNotice(AUTH_URL_COPIED_MESSAGE);
       } else if (openResult.status === 'failed') {
-        setOauthNotice(AUTH_URL_OPEN_FAILED_MESSAGE);
+        cancelOAuth();
+        setOauthConnecting(false);
+        setSetupError(AUTH_URL_OPEN_FAILED_MESSAGE);
+        return;
       }
 
+      let polling = false;
       oauthPollTimerRef.current = setInterval(async () => {
+        if (polling || signal.aborted) return;
+        polling = true;
         try {
-          const status = await providersIpc.getOAuthStatus('openai');
+          const status = await providersIpc.getOAuthStatus('openai', login.flowId);
+          if (signal.aborted) return;
+          if (status.error || status.flowId !== login.flowId) {
+            cancelOAuth();
+            setOauthConnecting(false);
+            setOauthNotice(null);
+            setSetupError(setupErrors.oauth);
+            return;
+          }
           if (status.isConnected) {
+            releaseLogin();
             clearOAuthTimers();
             setOauthConnected(true);
             setOauthEmail(status.email);
@@ -582,37 +616,29 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
             trackOAuthSignInCompleted({
               provider: 'openai',
               surface: 'onboarding',
-              flowId,
+              flowId: login.flowId,
               hasEmail: Boolean(status.email),
             });
             if (typeof providersIpc.listOpenAIOAuthModels === 'function') {
               const res = await providersIpc.listOpenAIOAuthModels().catch(() => ({ models: [] }));
-              setOauthModels(res.models || []);
+              if (!signal.aborted) setOauthModels(res.models || []);
             }
           }
         } catch {
           // Keep polling.
+        } finally {
+          polling = false;
         }
       }, 2000);
-
-      oauthTimeoutTimerRef.current = setTimeout(() => {
-        clearOAuthTimers();
-        setOauthConnecting(false);
-        trackOAuthSignInFailed({
-          provider: 'openai',
-          surface: 'onboarding',
-          flowId,
-          error: 'OAuth timed out',
-          stage: 'timeout',
-        });
-        setSetupError(t('onboarding.modelSetup.connectionTimedOut', 'Timed out while waiting for ChatGPT sign-in.'));
-      }, 5 * 60 * 1000);
-    } catch (err) {
-      clearOAuthTimers();
+    } catch (error) {
+      if (signal.aborted) return;
+      cancelOAuth();
       setOauthConnecting(false);
-      setSetupError(err instanceof Error ? err.message : t('onboarding.modelSetup.failedConnection', 'Failed to start ChatGPT sign-in.'));
+      setSetupError(isOAuthBusy(error)
+        ? t('onboarding.modelSetup.signInBusy')
+        : t('onboarding.modelSetup.failedConnection', 'Failed to start ChatGPT sign-in.'));
     }
-  }, [clearOAuthTimers, oauthConnected, t, toggleProvider]);
+  }, [cancelOAuth, clearOAuthTimers, oauthConnected, startOAuth, t, toggleProvider]);
 
   const handleSaveInlineApiKey = useCallback((meta: ApiProviderMeta) => {
     const trimmed = draftApiKey.trim();
@@ -627,11 +653,11 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
     toggleProvider(meta.packId, true);
   }, [draftApiKey, t, toggleProvider]);
 
-  const handleAddCustomModel = useCallback(async () => {
+  const handleAddCustomModel = useCallback(() => {
     const normalizedModelId = customModelId.trim();
     const normalizedApiKey = customApiKey.trim();
     const normalizedName = customName.trim() || normalizedModelId || 'Custom Model';
-    const normalizedBaseURL = customBaseURL.trim() || getDefaultBaseUrlForFormat(customApiFormat);
+    const normalizedBaseURL = customBaseURL.trim();
     setSetupError(null);
 
     if (!normalizedModelId) {
@@ -643,17 +669,11 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
       return;
     }
 
-    const isDeepSeekEndpoint = isDeepSeekApiBaseURL(normalizedBaseURL);
-    if (!isDeepSeekEndpoint && typeof providersIpc.probeResponsesApiSupport === 'function') {
-      const probeResult = await providersIpc.probeResponsesApiSupport(normalizedBaseURL).catch(() => ({
-        reachable: false,
-        supported: true,
-      }));
-      if (probeResult.reachable && !probeResult.supported) {
-        setSetupError(getUnsupportedResponsesApiBaseUrlMessage(normalizedBaseURL));
-        return;
-      }
+    if (!setupDestinations({ baseURL: normalizedBaseURL, apiKey: normalizedApiKey, modelId: normalizedModelId }).length) {
+      setSetupError(setupErrors.endpoint);
+      return;
     }
+    const isDeepSeekEndpoint = isDeepSeekApiBaseURL(normalizedBaseURL);
 
     const customProfile: Profile = {
       id: `onboarding:custom-${toSlug(normalizedModelId) || 'model'}-${Date.now()}`,
@@ -665,8 +685,8 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
       apiFormat: customApiFormat,
       baseURL: normalizedBaseURL,
       codexProfileId: inferProfileIdFromEndpoint(normalizedBaseURL),
-      wireApi: isDeepSeekEndpoint ? 'chat' : 'responses',
-      useResponsesApi: !isDeepSeekEndpoint,
+      wireApi: customApiFormat === 'anthropic' ? 'messages' : isDeepSeekEndpoint ? 'chat' : 'responses',
+      useResponsesApi: customApiFormat !== 'anthropic' && !isDeepSeekEndpoint,
       isBuiltin: false,
     };
 
@@ -680,10 +700,10 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   const hasAnyAddedProvider = capabilities.runtimeLocalModels
     ? Boolean(browserSelectedModelId)
     : enabledProviders.size > 0 ||
-      customAddedProfiles.length > 0 ||
-      existingProfiles.some((profile) => !profile.isBuiltin);
+      customAddedProfiles.length > 0;
 
   const handleContinue = useCallback(async () => {
+    if (saving || loadingInitial || oauthConnecting || customExpanded || expandedApiProvider) return;
     setSetupError(null);
     setSaving(true);
 
@@ -727,28 +747,31 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         return;
       }
 
-      const desiredProfiles: Profile[] = [...customAddedProfiles];
+      const groups: SetupGroup[] = [];
+      const desiredProfiles: Profile[] = [];
       let preferredDefaultId: string | undefined;
       let preferredFastId: string | undefined;
 
+      if (enabledProviders.has('chatgpt') && !oauthConnected) {
+        setSetupError(setupErrors.oauth);
+        return;
+      }
       if (enabledProviders.has('chatgpt') && oauthConnected) {
-        let models = oauthModels;
-        if (models.length === 0 && typeof providersIpc.listOpenAIOAuthModels === 'function') {
-          models = (await providersIpc.listOpenAIOAuthModels().catch(() => ({ models: [] }))).models ?? [];
+        const models = oauthModels.length ? oauthModels : await withSetupTimeout(providersIpc.listOpenAIOAuthModels())
+          .then(result => result.models, () => []);
+        if (!models.length) {
+          setSetupError(setupErrors.oauth);
+          return;
         }
-        if (models.length === 0) {
-          models = latestModelsByProvider.openai ?? [];
-        }
-        if (models.length > 0) {
-          const pack = buildOpenAIOAuthOnboardingPack(models);
-          const built = toOnboardingProfiles(pack);
-          desiredProfiles.push(...built);
-          preferredDefaultId ||= pack.defaultProfileId;
-          const roles = chooseOpenAIModelRoles(models);
-          if (roles.fastModelId) {
-            const fastSlug = `onboarding:openai-${toSlug(roles.fastModelId)}`;
-            preferredFastId ||= built.find((p) => p.id === fastSlug)?.id;
-          }
+        const pack = buildOpenAIOAuthOnboardingPack(models);
+        const built = toOnboardingProfiles(pack);
+        groups.push({ label: 'ChatGPT', profiles: built, preferredId: pack.defaultProfileId });
+        desiredProfiles.push(...built);
+        preferredDefaultId ||= pack.defaultProfileId;
+        const roles = chooseOpenAIModelRoles(models);
+        if (roles.fastModelId) {
+          const fastSlug = `onboarding:openai-${toSlug(roles.fastModelId)}`;
+          preferredFastId ||= built.find((p) => p.id === fastSlug)?.id;
         }
       }
 
@@ -756,26 +779,29 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         if (!enabledProviders.has(meta.packId)) continue;
         const manualKey = inlineApiKeys[meta.id]?.trim();
         const envDetected = envApiKeys?.[meta.envResultKey];
-        const envVarName = envDetected?.found ? meta.envVar : undefined;
-        const alreadySavedProfile = existingProfiles.find((p) => matchExistingProfileForMeta(p, meta));
+        const envVarName = envDetected?.environmentKey ?? meta.envVar;
+        const saved = existingProfiles.filter((p) => matchExistingProfileForMeta(p, meta));
 
-        if (!manualKey && !envVarName && alreadySavedProfile) {
-          preferredDefaultId ||= alreadySavedProfile.id;
+        if (!manualKey && saved.length) {
+          groups.push({ label: meta.label, profiles: saved });
           continue;
         }
 
         let models = latestModelsByProvider[meta.oixProviderId] ?? [];
         if (models.length === 0) {
-          models = await fetchProviderModels(meta.oixProviderId);
+          models = await withSetupTimeout(fetchProviderModels(meta.oixProviderId));
         }
-        const selectedModels = models.slice(0, 4);
-        const roles = chooseOpenAIModelRoles(selectedModels);
-        const defaultModel = selectedModels.find((m) => m.id === roles.defaultModelId) ?? selectedModels[0];
-        const fastModel = selectedModels.find((m) => m.id === roles.fastModelId) ?? selectedModels[1];
+        const roles = chooseOpenAIModelRoles(models);
+        const defaultModel = models.find((m) => m.id === roles.defaultModelId) ?? models[0];
+        if (!defaultModel) {
+          setSetupError(`${meta.label} — no models found. Refresh or add a custom model.`);
+          return;
+        }
+        const profiles: Profile[] = [];
 
-        for (const model of selectedModels) {
+        for (const model of models) {
           const id = `onboarding:api-${meta.id}-${toSlug(model.id) || 'default'}`;
-          desiredProfiles.push({
+          profiles.push({
             id,
             name: model.name || model.id,
             provider: 'api',
@@ -786,90 +812,83 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
             wireApi: meta.wireApi,
             codexProfileId: meta.codexProfileId,
             useResponsesApi: meta.wireApi === 'responses',
-            ...(manualKey ? { apiKey: manualKey } : { environmentKey: envVarName || meta.envVar }),
+            ...(manualKey ? { apiKey: manualKey } : { environmentKey: envVarName }),
             isBuiltin: false,
           });
-          if (defaultModel?.id === model.id && !preferredDefaultId) {
-            preferredDefaultId = id;
-          }
-          if (fastModel?.id === model.id && !preferredFastId) {
-            preferredFastId = id;
-          }
         }
+        groups.push({ label: meta.label, profiles, preferredId: profiles.find(p => p.modelId === defaultModel.id)?.id });
       }
 
-      if (enabledProviders.has('local:ollama')) {
-        const plan = buildLocalPackReviewPlan('ollama', ollamaStatus);
-        const localProfiles = resolvePersistedLocalProfiles('ollama', plan.profiles.slice(0, 3), plan.profiles);
-        desiredProfiles.push(...localProfiles);
-        preferredDefaultId ||= plan.defaultProfileId;
+      for (const runtime of ['ollama', 'lmstudio'] as const) {
+        if (!enabledProviders.has(`local:${runtime}`)) continue;
+        const label = runtime === 'ollama' ? 'Ollama' : 'LM Studio';
+        const status = runtime === 'ollama' ? ollamaStatus : lmStudioStatus;
+        const options = { includeRecommendedFallback: false };
+        const pack = runtime === 'ollama'
+          ? buildOllamaPack(ollamaStatus.ollamaModels, options)
+          : buildLmStudioPack(lmStudioStatus.lmStudioModels, [], options);
+        if (!status.running || (runtime === 'lmstudio' && lmStudioStatus.inferenceAvailable === false)) {
+          setSetupError(`${label} — start the local server and refresh.`);
+          return;
+        }
+        if (!pack.profiles.length) {
+          setSetupError(`${label} — install a model with tool support and refresh.`);
+          return;
+        }
+        groups.push({ label, profiles: pack.profiles });
       }
-      if (enabledProviders.has('local:lmstudio')) {
-        const plan = buildLocalPackReviewPlan('lmstudio', lmStudioStatus);
-        const localProfiles = resolvePersistedLocalProfiles('lmstudio', plan.profiles.slice(0, 3), plan.profiles);
-        desiredProfiles.push(...localProfiles);
-        preferredDefaultId ||= plan.defaultProfileId;
+      for (const profile of customAddedProfiles) groups.push({ label: 'Custom', profiles: [profile] });
+
+      if (groups.length) {
+        const defaultGroup = groups.findIndex(group => group.profiles.some(p => p.id === existingDefaultId));
+        if (defaultGroup >= 0 && existingDefaultId) {
+          const [group] = groups.splice(defaultGroup, 1);
+          groups.unshift({ ...group, preferredId: existingDefaultId });
+        }
+        const selection = await new Promise<Profile[] | null>(finish => setReview({ groups, finish }));
+        setReview(null);
+        if (!selection) return;
+        preferredDefaultId = selection[0].id;
+        for (const profile of selection) {
+          if (!desiredProfiles.includes(profile)) desiredProfiles.push(profile);
+        }
+      }
+      if (!preferredDefaultId) {
+        setSetupError('Select a model to continue.');
+        return;
       }
 
-      const { profiles: current } = await getProfiles().catch(() => ({ profiles: [] as Profile[] }));
-      const currentIds = new Set(current.map((p) => p.id));
-
-      for (const profile of current) {
-        if (!profile.id.startsWith('onboarding:')) continue;
-        if (profile.provider === 'openai-oauth' && !enabledProviders.has('chatgpt')) {
-          await deleteProfile(profile.id).catch(() => {});
-          continue;
-        }
-        const matchedMeta = profile.provider === 'api'
-          ? API_PROVIDER_METAS.find(
-              (meta) => profile.id.startsWith(`onboarding:api-${meta.id}-`) || profile.id.startsWith(`onboarding:${meta.id}-`),
-            )
-          : undefined;
-        if (matchedMeta && !enabledProviders.has(matchedMeta.packId)) {
-          await deleteProfile(profile.id).catch(() => {});
-          continue;
-        }
-        if (profile.id.startsWith('onboarding:ollama-') && !enabledProviders.has('local:ollama')) {
-          await deleteProfile(profile.id).catch(() => {});
-          continue;
-        }
-        if (profile.id.startsWith('onboarding:lmstudio-') && !enabledProviders.has('local:lmstudio')) {
-          await deleteProfile(profile.id).catch(() => {});
-        }
+      const saved = await withSetupTimeout(providersIpc.saveSetupSelection({
+        profiles: desiredProfiles,
+        defaultProfileId: preferredDefaultId,
+        fastProfileId: preferredFastId,
+        previousDefaultId: existingDefaultId ?? null,
+        existingIds: existingProfiles.map(profile => profile.id),
+      })).catch(() => undefined);
+      // A lost acknowledgement cannot tell us whether the batch committed.
+      if (!saved) {
+        setSetupError('Could not confirm the save. Refresh providers to check your settings before retrying.');
+        return;
       }
-
-      for (const profilePayload of desiredProfiles) {
-        if (currentIds.has(profilePayload.id)) {
-          await updateProfile(profilePayload.id, { ...profilePayload, isBuiltin: false });
-        } else {
-          await createProfile({ ...profilePayload, isBuiltin: false });
-          currentIds.add(profilePayload.id);
-        }
-      }
-
-      const defaultToSet = preferredDefaultId || desiredProfiles[0]?.id;
-      if (defaultToSet) {
-        await setDefaultProfile(defaultToSet);
-      }
-      if (preferredFastId) {
-        await setFastProfile(preferredFastId).catch(() => {});
+      if (saved !== 'saved') {
+        setSetupError(saved === 'changed'
+          ? 'Saved settings differ from this selection. Refresh providers and review the model in Settings.'
+          : 'Could not save model settings. Check file permissions and retry.');
+        return;
       }
 
       await onComplete(Array.from(enabledProviders));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save model setup.';
-      trackOnboardingError({
-        step: 'model_setup',
-        stage: 'save_unified_models',
-        error: err,
-        displayMessage: msg,
-      });
-      setSetupError(msg);
+    } catch {
+      setSetupError('Could not save model settings. Check the connection and retry.');
     } finally {
       setSaving(false);
       setBrowserDownloadProgress(null);
     }
   }, [
+    saving,
+    loadingInitial,
+    customExpanded,
+    expandedApiProvider,
     browserModels,
     browserSelectedModelId,
     capabilities.runtimeLocalModels,
@@ -877,12 +896,14 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
     enabledProviders,
     envApiKeys,
     existingProfiles,
+    existingDefaultId,
     fetchProviderModels,
     hasAnyAddedProvider,
     inlineApiKeys,
     latestModelsByProvider,
     lmStudioStatus,
     oauthConnected,
+    oauthConnecting,
     oauthModels,
     ollamaStatus,
     onComplete,
@@ -892,7 +913,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   useOnboardingFooter({
     continueLabel: t('onboarding.nav.continue', 'Continue'),
     continueLoading: saving,
-    continueDisabled: saving || loadingInitial,
+    continueDisabled: saving || loadingInitial || oauthConnecting || customExpanded || !!expandedApiProvider,
     onContinue: handleContinue,
   });
 
@@ -939,12 +960,13 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           title={t('onboarding.modelSetup.unifiedTitle', 'Models')}
           description={t(
             'onboarding.modelSetup.unifiedDescription',
-            'Detected accounts and API keys are added automatically with the latest models. Toggle off anything you do not want.',
+            'Detected providers are preselected. Turn off any you don’t want, then continue to choose and test your models.',
           )}
           align="center"
         />
 
-        <div className="space-y-2.5">
+        {review && <SetupConnectionReview {...review} />}
+        <div className="space-y-2.5" inert={saving}>
           {capabilities.chatgptSignIn !== 'unavailable' ? (
             <UnifiedProviderCard
               testId="provider-card-chatgpt"
@@ -960,7 +982,14 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
               }
               modelSummary={formatModelSummary(oauthModels.length > 0 ? oauthModels : latestModelsByProvider.openai)}
               added={enabledProviders.has('chatgpt')}
-              busy={oauthConnecting}
+              busy={oauthConnecting || loadingInitial || saving}
+              expandedContent={oauthConnecting && (
+                <Button type="button" variant="outline" size="sm" onClick={() => {
+                  cancelOAuth();
+                  setOauthConnecting(false);
+                  setOauthNotice(null);
+                }}>Cancel sign-in</Button>
+              )}
               actionButtonLabel={
                 oauthConnecting
                   ? t('onboarding.modelSetup.connecting', 'Connecting...')
@@ -987,18 +1016,20 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                     title={meta.label}
                     badge={envFound ? t('onboarding.modelSetup.detected', 'Detected') : undefined}
                     subtitle={
-                      envFound
-                        ? `${meta.envVar} detected`
-                        : manualKey
-                          ? 'API key entered'
-                          : savedMatch
-                            ? 'Configured in saved profiles'
+                      manualKey ? 'API key entered'
+                        : savedMatch ? 'Configured in saved profiles'
+                          : envFound ? `${envApiKeys?.[meta.envResultKey]?.environmentKey ?? meta.envVar} detected`
                             : `Enter ${meta.envVar}`
                     }
                     modelSummary={formatModelSummary(latestModelsByProvider[meta.oixProviderId])}
                     added={isAdded}
                     actionButtonLabel={isConfigured ? 'Add' : isExpanded ? 'Cancel' : 'Add'}
                     onToggleOrAction={() => {
+                      if (isExpanded) {
+                        setExpandedApiProvider(null);
+                        setDraftApiKey('');
+                        return;
+                      }
                       if (isConfigured) {
                         toggleProvider(meta.packId);
                         return;
@@ -1034,6 +1065,11 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                             Save
                           </Button>
                         </div>
+                      ) : isConfigured ? (
+                        <Button type="button" variant="outline" size="sm" onClick={() => {
+                          setExpandedApiProvider(meta.id);
+                          setDraftApiKey('');
+                        }}>Change key</Button>
                       ) : undefined
                     }
                   />
@@ -1048,18 +1084,8 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                 icon={renderProviderIcon('local:ollama')}
                 title={t('onboarding.modelSetup.ollamaTitle', 'Ollama')}
                 badge={ollamaStatus.running ? t('onboarding.modelSetup.detected', 'Detected') : 'Local'}
-                subtitle={
-                  ollamaStatus.running
-                    ? `${ollamaStatus.models?.length ?? 0} tool-capable local model(s) running`
-                    : 'Run local models on your own hardware'
-                }
-                modelSummary={
-                  ollamaStatus.ollamaModels?.length
-                    ? ollamaStatus.ollamaModels.slice(0, 3).map((m) => m.displayName || m.id).join(' · ')
-                    : ollamaStatus.models?.length
-                      ? ollamaStatus.models.slice(0, 3).join(' · ')
-                      : undefined
-                }
+                subtitle={localStatusText(ollamaStatus)}
+                modelSummary={ollamaStatus.ollamaModels?.map(model => model.id).join(' · ')}
                 added={enabledProviders.has('local:ollama')}
                 onToggleOrAction={() => toggleProvider('local:ollama')}
               />
@@ -1069,23 +1095,18 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                 icon={renderProviderIcon('local:lmstudio')}
                 title={t('onboarding.modelSetup.lmStudioTitle', 'LM Studio')}
                 badge={lmStudioStatus.running ? t('onboarding.modelSetup.detected', 'Detected') : 'Local'}
-                subtitle={
-                  lmStudioStatus.running
-                    ? `${lmStudioStatus.models?.length ?? 0} tool-capable local model(s) running`
-                    : 'Run GGUF/MLX models with LM Studio'
-                }
-                modelSummary={
-                  lmStudioStatus.lmStudioModels?.length
-                    ? lmStudioStatus.lmStudioModels.slice(0, 3).map((m) => m.displayName || m.id).join(' · ')
-                    : lmStudioStatus.models?.length
-                      ? lmStudioStatus.models.slice(0, 3).join(' · ')
-                      : undefined
-                }
+                subtitle={localStatusText(lmStudioStatus)}
+                modelSummary={lmStudioStatus.lmStudioModels?.map(model => model.id).join(' · ')}
                 added={enabledProviders.has('local:lmstudio')}
                 onToggleOrAction={() => toggleProvider('local:lmstudio')}
               />
             </>
           ) : null}
+
+          <Button type="button" variant="outline" size="sm" disabled={loadingInitial || saving || oauthConnecting}
+            onClick={() => { cancelOAuth(); setRefresh(value => value + 1); }}>
+            {loadingInitial ? 'Checking providers…' : 'Refresh providers'}
+          </Button>
 
           {capabilities.customEndpoint ? (
             <div className="pt-1">
@@ -1102,6 +1123,12 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                 {customExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
               </button>
 
+              {customAddedProfiles.map(profile => (
+                <Button key={profile.id} type="button" variant="outline" size="sm"
+                  onClick={() => setCustomAddedProfiles(prev => prev.filter(p => p !== profile))}>
+                  Remove {profile.modelId}
+                </Button>
+              ))}
               {customExpanded ? (
                 <OnboardingModal
                   open={customExpanded}
@@ -1128,6 +1155,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                           const fmt = value as ApiFormat;
                           setCustomApiFormat(fmt);
                           setCustomBaseURL(getDefaultBaseUrlForFormat(fmt));
+                          setCustomApiKey('');
                         }}
                         items={[
                           { value: 'openai', label: t('onboarding.modelSetup.openaiCompatible', 'OpenAI Responses API') },
@@ -1147,7 +1175,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                       <label className="text-ui-xs text-[var(--oa-text-muted)]">{t('onboarding.modelSetup.baseUrlLabel', 'Base URL')}</label>
                       <Input
                         value={customBaseURL}
-                        onChange={(e) => setCustomBaseURL(e.target.value)}
+                        onChange={(e) => { setCustomBaseURL(e.target.value); setCustomApiKey(''); }}
                       />
                     </div>
                     <div>
@@ -1159,6 +1187,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                         placeholder="sk-..."
                       />
                     </div>
+                    {setupError && <p role="alert" className="text-ui-xs text-destructive">{setupError}</p>}
                     <div className="flex justify-end gap-2 pt-2">
                       <Button type="button" variant="outline" size="sm" onClick={() => setCustomExpanded(false)}>
                         Cancel
@@ -1174,8 +1203,8 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           ) : null}
         </div>
 
-        {setupError ? (
-          <p className="text-center text-ui-xs text-destructive">{setupError}</p>
+        {setupError && !customExpanded ? (
+          <p role="alert" className="text-center text-ui-xs text-destructive">{setupError}</p>
         ) : null}
       </div>
     </OnboardingScreenShell>

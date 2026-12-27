@@ -3000,6 +3000,10 @@ export const marketingDemoMcpDiscoveryIpc = {
 };
 
 export const marketingDemoProvidersIpc = {
+  saveSetupSelection: async () => 'failed' as const,
+  checkSetupConnection: async () => 'unavailable' as const,
+  cancelSetupConnection: async () => ({ success: true }),
+  cancelOAuth: async () => ({ success: true }),
   initiateOAuth: async (providerType: 'openai' | 'claude') => ({
     authUrl: 'about:blank',
     flowId: `marketing-demo-${providerType}`,
@@ -3008,8 +3012,13 @@ export const marketingDemoProvidersIpc = {
     success: true,
     email: getMarketingDemoOAuthStatus(providerType).email,
   }),
-  getOAuthStatus: async (providerType: 'openai' | 'claude') =>
-    structuredClone(getMarketingDemoOAuthStatus(providerType)),
+  getOAuthStatus: async (providerType: 'openai' | 'claude', flowId?: string) => {
+    const status = structuredClone(getMarketingDemoOAuthStatus(providerType));
+    if (flowId === undefined) return status;
+    return flowId === `marketing-demo-${providerType}`
+      ? { ...status, flowId }
+      : { isConnected: false, flowId, error: 'Sign-in failed' };
+  },
   getAllProfileStatuses: async () => structuredClone(marketingDemoProfileStatuses),
   listOpenAIOAuthModels: async () => ({
     models: structuredClone(MARKETING_DEMO_OAUTH_MODELS),

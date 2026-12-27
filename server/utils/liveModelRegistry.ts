@@ -48,7 +48,7 @@ export interface LiveModelRegistryServiceDeps {
 export interface LiveModelRegistryService {
   listProviderModels(
     providerId: string,
-    options?: { forceRefresh?: boolean },
+    options?: { forceRefresh?: boolean; offline?: boolean },
   ): Promise<LiveRegistryModelEntry[]>;
 }
 
@@ -192,7 +192,7 @@ export function createLiveModelRegistryService(
   }
 
   return {
-    async listProviderModels(providerId: string, options?: { forceRefresh?: boolean }) {
+    async listProviderModels(providerId: string, options?: { forceRefresh?: boolean; offline?: boolean }) {
       const providerKey = mapProviderToModelsDevKey(providerId);
       const cached = await deps.readCache();
       const nowMs = deps.now();
@@ -205,6 +205,7 @@ export function createLiveModelRegistryService(
         }
       }
 
+      if (options?.offline) return cached?.providers[providerKey] ?? getBundledFallbackModels(providerKey);
       const remoteProviders = await refreshFromRemote();
       if (remoteProviders?.[providerKey]?.length) {
         return remoteProviders[providerKey]!;
@@ -319,12 +320,14 @@ export async function getLatestModelsForProvider(
     limit?: number;
     service?: LiveModelRegistryService;
     forceRefresh?: boolean;
+    offline?: boolean;
   },
 ): Promise<SupportedOpenAIOAuthModel[]> {
   const limit = options?.limit ?? 4;
   const service = options?.service ?? liveModelRegistry;
   const registryModels = await service.listProviderModels(providerId, {
     forceRefresh: options?.forceRefresh,
+    offline: options?.offline,
   });
 
   const releaseDates = new Map<string, string>();

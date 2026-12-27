@@ -111,6 +111,18 @@ export async function getProfile(profileId: string): Promise<any> {
   return profile && { ...profile, destinationRevision: destinationRevision(profile, config) };
 }
 
+export async function saveSetupSelection(
+  selection: import('../../shared/types/setupConnection').SetupSelection,
+): Promise<import('../../shared/types/setupConnection').SetupSaveResult> {
+  const saved = await configStore.saveSetupSelection(selection).catch(() => undefined);
+  if (saved === undefined) return 'failed';
+  if (!saved) return 'changed';
+  listProfilesInFlight = null;
+  broadcastEvent('profiles:changed', { ...saved, profileId: saved.defaultProfileId });
+  broadcastEvent('profiles:default-changed', saved);
+  return 'saved';
+}
+
 export async function createProfile(profile: any): Promise<{
   success: boolean;
   profile: any;
