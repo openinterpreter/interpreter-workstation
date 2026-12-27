@@ -103,21 +103,40 @@ describe('settings upgrade on disk', () => {
     expect(await readFile(path, 'utf8')).toBe(newer);
   });
 
-  test('malformed active JSON is quarantined privately and a failed replacement leaves it in place', async () => {
-    const broken = '{"partial":';
-    await writeFile(path, broken);
-    configStoreFs.rename = async () => { throw new Error('locked'); };
-    await expect(upgradeSettings(path, legacy, async () => true)).rejects.toThrow('locked');
-    expect(await readFile(path, 'utf8')).toBe(broken);
-    const invalid = (await readdir(dir)).find(name => name.startsWith('config.json.invalid-'));
-    expect(invalid).toBeDefined();
-    const original = join(dir, invalid!);
-    expect(await readFile(original, 'utf8')).toBe(broken);
-    if (process.platform !== 'win32') expect((await stat(original)).mode & 0o777).toBe(0o600);
-    configStoreFs.rename = originalFs.rename;
-    await upgradeSettings(path, legacy, async () => true);
-    expect(JSON.parse(await readFile(path, 'utf8')).configVersion).toBe(CURRENT_CONFIG_VERSION);
-    expect(await readFile(original, 'utf8')).toBe(broken);
+  test('invalid active settings never invoke migration, write files or fall back to legacy', async () => {
+    await writeFile(legacy, prior);
+    const inputs = [
+      '{"partial":', '{"configVersion":999}', '{"telemetryEnabled":"false"}',
+      '{"onboardingState":null}', '{"onboardingState":{"version":2,"completed":true}}',
+      '{"onboardingState":{"version":1,"completed":"false"}}',
+    ];
+    let prepared = false;
+    for (const input of inputs) {
+      await writeFile(path, input);
+      await expect(upgradeSettings(path, legacy, async () => {
+        prepared = true;
+        return true;
+      })).rejects.toThrow();
+      expect(prepared).toBe(false);
+      expect(await readFile(path, 'utf8')).toBe(input);
+      expect(await readFile(legacy, 'utf8')).toBe(prior);
+      expect((await readdir(dir)).sort()).toEqual(['config.json', 'legacy.json']);
+    }
+  });
+
+  test('a legacy read error leaves the destination absent until a successful retry', async () => {
+    const destination = join(dir, 'active', 'config.json');
+    await writeFile(legacy, prior);
+    const source = {};
+    configStoreFs.readFile = async () => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }); };
+    await expect(upgradeSettings(destination, legacy, prepare, source)).rejects.toMatchObject({ code: 'EBUSY' });
+    expect(await readdir(dir)).toEqual(['legacy.json']);
+    expect(await readFile(legacy, 'utf8')).toBe(prior);
+    configStoreFs.readFile = originalFs.readFile;
+    await upgradeSettings(destination, legacy, prepare, source);
+    const config = JSON.parse(await readFile(destination, 'utf8'));
+    expect(config.telemetryEnabled).toBe(false);
+    expect(config.onboardingState.completed).toBe(true);
   });
 
   test('malformed legacy data and unsupported versions are left untouched', async () => {

@@ -97,7 +97,7 @@ export const CURRENT_CONFIG_VERSION = 12;
 
 // Require a saved name, an explicit privacy choice and evidence of prior use.
 // A launch count, built-in profiles or detected tools alone also occur on first run.
-export function legacyOnboardingState(config: AppConfig) {
+function legacyOnboardingState(config: AppConfig) {
   if ((config.configVersion ?? 0) >= 12 || config.onboardingState !== undefined
     || typeof config.telemetryEnabled !== 'boolean'
     || typeof config.userName !== 'string' || !config.userName.trim()) return undefined;

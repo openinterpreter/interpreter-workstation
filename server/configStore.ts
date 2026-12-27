@@ -45,8 +45,8 @@ import {
   sanitizeInterpreterOverlaySettings,
   type InterpreterOverlaySettings,
 } from "../apps/interpreter-overlay/shared/settings";
-import { parseConfig, readSettingsForRecovery, upgradeSettings } from './configUpgrade';
-import { legacyOnboardingState, migrateConfig, CURRENT_CONFIG_VERSION } from "./configMigrations";
+import { parseConfig, upgradeSettings } from './configUpgrade';
+import { migrateConfig, CURRENT_CONFIG_VERSION } from "./configMigrations";
 import type { SettingsSnapshot as SettingsSnapshotShape } from "./configSchema";
 import {
   DEFAULT_AUTO_CONTINUATION_LIMIT,
@@ -285,6 +285,7 @@ let watchedConfigFilePath: string | null = null;
 
 let overrideConfig: AppConfig | null = null; // For testing
 let migrationDone = false;
+let profileSource: { path?: string } = {};
 let modelConfigMigrationDone = false;
 
 function stripLegacyRootFilePermissionFields(config: AppConfig): AppConfig {
@@ -357,6 +358,7 @@ function resetConfigStore(): void {
   observePrimarySelection(null);
   stopConfigFileWatcher();
   store = null;
+  profileSource = {};
   migrationDone = false;
   migrationPromise = null;
   modelConfigMigrationDone = false;
@@ -397,7 +399,7 @@ async function ensureMigrated(): Promise<void> {
         const oauth = await migrateLegacyMcpOAuthToCodex(config as AppConfig & { mcpOAuth?: unknown });
         const repaired = repairBuiltins(config);
         return migrated || oauth.changed || repaired;
-      });
+      }, profileSource);
       migrationDone = true;
       if (imported) trackLegacyConfigFileMigration(readStoreValue('telemetryEnabled') === true);
     } finally {
@@ -598,10 +600,18 @@ async function updateSettingsSnapshot(
   });
 }
 
+// Conf turns ENOENT into an empty object. Once migration has succeeded a
+// settings file must exist, including on first launch.
+function readMigratedConfig(): AppConfig {
+  const config = getStore().store;
+  if (Object.keys(config).length === 0) throw new Error('Settings file unavailable');
+  return config;
+}
+
 export async function loadConfig(): Promise<AppConfig> {
   if (overrideConfig) return overrideConfig;
   await ensureMigrated();
-  const config = getStore().store;
+  const config = readMigratedConfig();
   const cleanedConfig = stripLegacyRootFilePermissionFields(config);
   if (cleanedConfig !== config) getStore().store = cleanedConfig;
   return cleanedConfig;
@@ -612,7 +622,7 @@ export async function loadConfig(): Promise<AppConfig> {
 async function updateBaseConfig<T>(update: (config: AppConfig) => T): Promise<T> {
   if (overrideConfig) return update(overrideConfig);
   await ensureMigrated();
-  const config = stripLegacyRootFilePermissionFields(getStore().store);
+  const config = stripLegacyRootFilePermissionFields(readMigratedConfig());
   const result = update(config);
   getStore().store = config;
   return result;
@@ -639,7 +649,7 @@ async function ensureModelConfigMigrated(baseConfig?: AppConfig): Promise<void> 
 
   await saveModelConfigState(extractModelConfigState(config));
   // Privacy or onboarding may have been saved while the runtime was writing TOML.
-  getStore().store = stripLegacyModelConfigFields(getStore().store);
+  getStore().store = stripLegacyModelConfigFields(readMigratedConfig());
   modelConfigMigrationDone = true;
 }
 
@@ -879,7 +889,7 @@ async function buildConfigWithModelState(baseConfig: AppConfig): Promise<AppConf
   const { state: modelState, recoveryEvent, authCredentialsMissing } = await loadModelConfigResultWithRecovery();
 
   const mergedConfig = mergeModelConfigState(
-    getStore().store as unknown as Record<string, unknown>,
+    readMigratedConfig() as unknown as Record<string, unknown>,
     modelState,
   ) as unknown as AppConfig;
 
@@ -912,7 +922,7 @@ export async function loadConfigWithModelState(): Promise<AppConfig> {
       }
       const { state: modelState, recoveryEvent } = await buildRecoveredModelConfigLoadResult(error);
       const mergedConfig = mergeModelConfigState(
-        getStore().store as unknown as Record<string, unknown>,
+        readMigratedConfig() as unknown as Record<string, unknown>,
         modelState,
       ) as unknown as AppConfig;
 
@@ -939,6 +949,10 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     return;
   }
 
+  // A caller may hold a snapshot from before an asynchronous operation.
+  // Conf's setter alone silently ignores errors reading the destination.
+  await ensureMigrated();
+  readMigratedConfig();
   const hasModelFields = hasLegacyModelConfigFields(cleanedConfig);
   if (!hasModelFields || !modelConfigMigrationDone) {
     getStore().store = cleanedConfig;
@@ -1357,6 +1371,8 @@ export async function setCuaAccessPolicy(policy: CuaAccessPolicy): Promise<CuaAc
 
 // Reset config to default
 export async function resetConfig(): Promise<void> {
+  await ensureMigrated();
+  readMigratedConfig();
   getStore().store = { agents: {} };
   await saveModelConfigState(createDefaultModelConfigState());
   modelConfigMigrationDone = true;
@@ -2639,17 +2655,8 @@ export async function setUserEmail(email: string): Promise<void> {
  * Get the explicit durable onboarding state.
  */
 export async function getOnboardingState(): Promise<OnboardingState> {
-  try {
-    const config = await loadConfig();
-    return config.onboardingState ?? createDefaultOnboardingState();
-  } catch (error) {
-    // The renderer shows first-run setup on read errors. A failed backup or
-    // replacement must not erase an established profile's gate for this launch.
-    const prior = await readSettingsForRecovery(getConfigFilePath(), resolveLegacyInterpreterConfigFile());
-    const state = prior && (prior.onboardingState ?? legacyOnboardingState(prior));
-    if (state?.completed === true) return state;
-    throw error;
-  }
+  const config = await loadConfig();
+  return config.onboardingState ?? createDefaultOnboardingState();
 }
 
 /**

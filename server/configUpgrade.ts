@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, link, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { CURRENT_CONFIG_VERSION } from './configMigrations';
 import { AppConfigSchema, SettingsSnapshotSchema } from './configSchema';
 import type { AppConfig } from './configStore';
 
-export const configStoreFs = { open, link, rename };
+export const configStoreFs = { open, link, rename, readFile };
 
 function hasCode(error: unknown, code: string): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === code;
@@ -76,22 +76,29 @@ export function parseConfig(contents: string): AppConfig {
   if (version !== undefined && (!Number.isSafeInteger(version) || version < 0 || version > CURRENT_CONFIG_VERSION)) {
     throw new Error('Unsupported settings version. Open this profile with a compatible Workstation version.');
   }
+  if (!AppConfigSchema.shape.onboardingState.safeParse(config.onboardingState).success
+    || !AppConfigSchema.shape.telemetryEnabled.safeParse(config.telemetryEnabled).success) {
+    throw new Error('Invalid or unsupported setup or privacy settings');
+  }
   return config;
 }
 
-async function readExisting(path: string): Promise<string | undefined> {
+// Keep track of an observed source across retries and file watcher events.
+// A temporarily missing profile must not turn into a fresh install on retry.
+type ProfileSource = { path?: string };
+
+async function readExisting(path: string, source?: ProfileSource): Promise<string | undefined> {
   try {
-    if (!(await lstat(path)).isFile()) throw new Error('Expected a regular settings file');
-    return await readFile(path, 'utf8');
+    const entry = await lstat(path);
+    if (source) source.path = path;
+    if (!entry.isFile()) throw new Error('Expected a regular settings file');
   } catch (error) {
-    if (hasCode(error, 'ENOENT')) return undefined;
+    if (hasCode(error, 'ENOENT') && source?.path !== path) return undefined;
     throw error;
   }
-}
-
-export async function readSettingsForRecovery(path: string, legacyPath: string): Promise<AppConfig | undefined> {
-  const contents = await readExisting(path) ?? await readExisting(legacyPath);
-  return contents === undefined ? undefined : parseConfig(contents);
+  // Once a file was observed, even ENOENT during the read is a failure.
+  // Never switch to legacy settings or first launch in that case.
+  return configStoreFs.readFile(path, 'utf8');
 }
 
 // Prepare the replacement in the destination directory, including when the
@@ -111,24 +118,16 @@ export async function upgradeSettings(
   path: string,
   legacyPath: string,
   prepare: (config: AppConfig) => Promise<boolean>,
+  source: ProfileSource = {},
 ): Promise<boolean> {
-  const active = await readExisting(path);
-  const legacy = active === undefined && path !== legacyPath ? await readExisting(legacyPath) : undefined;
+  const active = await readExisting(path, source);
+  const legacy = active === undefined && path !== legacyPath ? await readExisting(legacyPath, source) : undefined;
   const contents = active ?? legacy;
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-
-  let config: AppConfig;
+  const config: AppConfig = contents === undefined
+    ? { agents: {}, configVersion: CURRENT_CONFIG_VERSION }
+    : parseConfig(contents);
   const replace = active !== undefined;
-  try {
-    config = contents === undefined ? { agents: {}, configVersion: CURRENT_CONFIG_VERSION } : parseConfig(contents);
-  } catch (error) {
-    if (!(error instanceof SyntaxError) || active === undefined) throw error;
-    // Quarantine the original inode before replacing it. On a failed write
-    // the original remains at its normal location. Do not copy its bytes.
-    if (process.platform !== 'win32') await chmod(path, 0o600);
-    await configStoreFs.link(path, `${path}.invalid-${randomUUID()}`);
-    config = { agents: {}, configVersion: CURRENT_CONFIG_VERSION };
-  }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 
   if (legacy !== undefined || (config.configVersion ?? 0) < CURRENT_CONFIG_VERSION) {
     config.lastMigrationBackupPath = await backupSettings(path, config);
@@ -140,6 +139,7 @@ export async function upgradeSettings(
     }
     await publishConfig(path, config, replace);
   }
+  source.path = path;
   if (legacy !== undefined) {
     // A leftover after failed cleanup must never win on the next launch.
     if (await readExisting(legacyPath) === legacy) await unlink(legacyPath).catch(() => {});

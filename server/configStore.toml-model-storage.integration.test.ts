@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, mock, test } from 'bun:test';
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
-import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { access, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,7 +26,7 @@ import {
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE_FILE = join(ROOT, 'server', 'test-fixtures', 'configStore.legacy-complex.json');
-const TEST_CODEX_HOME = '/tmp/test-config-store-migration-codex-home';
+let testCodexHome: string;
 
 const CONFIG_FILE = resolveInterpreterConfigFile();
 const LEGACY_CONFIG_FILE = resolveLegacyInterpreterConfigFile();
@@ -131,12 +131,12 @@ function assertMissing(filePath: string) {
 describeIf('configStore model config TOML migration (integration)', () => {
   beforeAll(async () => {
     await backupConfig();
-    rmSync(TEST_CODEX_HOME, { recursive: true, force: true });
+    testCodexHome = await mkdtemp(join(tmpdir(), 'config-store-migration-'));
 
     transport = new StdioJsonRpcTransport(
       (_command, args, env) =>
         spawnInterpreterAppServerForTest(args, env),
-      TEST_CODEX_HOME,
+      testCodexHome,
     );
     client = new CodexAppServerClient(transport, null);
     await client.ensureConnected();
@@ -144,7 +144,7 @@ describeIf('configStore model config TOML migration (integration)', () => {
 
   afterAll(async () => {
     await transport?.stop();
-    rmSync(TEST_CODEX_HOME, { recursive: true, force: true });
+    if (testCodexHome) await rm(testCodexHome, { recursive: true });
     await restoreConfig();
   });
 

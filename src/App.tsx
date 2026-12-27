@@ -35,7 +35,7 @@ import { WorkspaceConfirmationModalHost } from "./components/WorkspaceConfirmati
 import { MarketingDemoShield } from "./components/MarketingDemoShield";
 import { MarketingDemoSurfaceRenderer } from "./demo/MarketingDemoSurfaceRenderer";
 import { getOnboardingState } from "./api";
-import { shouldShowOnboarding } from "./lib/onboardingGate";
+import { ProfileStartupGate } from "./components/ProfileStartupGate";
 import { appToasts, backgroundOpacity as backgroundOpacityIpc, theme as themeIpc, windowIpc, locale as localeIpc, profiles as profilesIpc, zoomFactor as zoomFactorIpc, openPath, getRuntimeSystemInfo } from "@/ipc";
 
 declare global {
@@ -80,7 +80,7 @@ const FIRST_STARTUP_NUDGE_EVENT = 'onboarding:first-startup-nudge';
 const TITLEBAR_LAYOUT_CHANGED_EVENT = 'titlebar:layout-changed';
 const DEFAULT_TAB_BAR_RIGHT_RESERVE = 130;
 
-function AppContent() {
+function AppContent({ firstRunSession }: { firstRunSession: boolean }) {
   "use no memo";
 
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>('system');
@@ -91,7 +91,6 @@ function AppContent() {
   const [simpleThreadLoaded, setSimpleThreadLoaded] = useState(false);
   const [simpleError, setSimpleError] = useState<string | null>(null);
   const [simpleSettingsOpen, setSimpleSettingsOpen] = useState(false);
-  const [firstRunSession, setFirstRunSession] = useState(false);
   const [showSimpleFeedback, setShowSimpleFeedback] = useState(true);
   const [feedbackRequested, setFeedbackRequested] = useState(false);
 
@@ -222,9 +221,8 @@ function AppContent() {
   }, [showToast]);
 
   // Onboarding state
-  // null = still loading config, true = needs onboarding, false = onboarding not needed / completed
-  const [isOnboarding, setIsOnboarding] = useState<boolean | null>(marketingDemoMode ? false : null);
-  const [showOnboardingOverlay, setShowOnboardingOverlay] = useState(!marketingDemoMode);
+  const [isOnboarding, setIsOnboarding] = useState(firstRunSession);
+  const [showOnboardingOverlay, setShowOnboardingOverlay] = useState(firstRunSession);
   const configRecoveryNoticeCountRef = useRef(0);
   const windowSurfaceMode = isMac
     ? (nativeMacTransparencyDisabled ? 'opaque' : 'vibrant')
@@ -325,25 +323,6 @@ function AppContent() {
     });
     return unsubscribe;
   }, []);
-
-  // Check if user needs onboarding on mount
-  useEffect(() => {
-    if (marketingDemoMode) return;
-    getOnboardingState()
-      .then(({ state }) => {
-        const needsOnboarding = shouldShowOnboarding(state);
-        setFirstRunSession(needsOnboarding);
-        setIsOnboarding(needsOnboarding);
-        if (!needsOnboarding) {
-          setShowOnboardingOverlay(false);
-        }
-      })
-      .catch((error) => {
-        console.error('[App] Failed to load onboarding state:', error);
-        setIsOnboarding(true);
-        setShowOnboardingOverlay(true);
-      });
-  }, [marketingDemoMode]);
 
   // Listen for restart-onboarding event from Settings
   useEffect(() => {
@@ -963,7 +942,7 @@ function AppContent() {
   }, [openFile]);
 
   // Determine if we should hide the app behind the onboarding overlay
-  const appHidden = isOnboarding === true || isOnboarding === null;
+  const appHidden = isOnboarding;
   // Defer mounting expensive/interactive surfaces until onboarding finishes so
   // they initialize from post-onboarding settings (e.g., default profile/model).
   const shouldRenderMainSurfaces = isOnboarding === false;
@@ -1154,21 +1133,25 @@ export default function App() {
     <MotionConfig transition={APP_DEFAULT_TRANSITION} reducedMotion="user">
       <I18nextProvider i18n={i18n}>
         <WorkstationConnectionGate>
-          <LowerLeftNoticeProvider>
-            <ToastProvider>
-              <AuthProvider>
-                <ToolServersProvider>
-                  <LayoutProvider>
-                    <CommandOverlayProvider>
-                      <AppContent />
-                      <BrowserContextMenu />
-                      <BrowserSelect />
-                    </CommandOverlayProvider>
-                  </LayoutProvider>
-                </ToolServersProvider>
-              </AuthProvider>
-            </ToastProvider>
-          </LowerLeftNoticeProvider>
+          <ProfileStartupGate load={getOnboardingState} skip={isMarketingDemoMode()}>
+            {firstRunSession => (
+              <LowerLeftNoticeProvider>
+                <ToastProvider>
+                  <AuthProvider>
+                    <ToolServersProvider>
+                      <LayoutProvider>
+                        <CommandOverlayProvider>
+                          <AppContent firstRunSession={firstRunSession} />
+                          <BrowserContextMenu />
+                          <BrowserSelect />
+                        </CommandOverlayProvider>
+                      </LayoutProvider>
+                    </ToolServersProvider>
+                  </AuthProvider>
+                </ToastProvider>
+              </LowerLeftNoticeProvider>
+            )}
+          </ProfileStartupGate>
         </WorkstationConnectionGate>
       </I18nextProvider>
     </MotionConfig>

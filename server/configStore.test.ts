@@ -1,15 +1,15 @@
 import { describe, test, expect, beforeEach, afterAll, mock } from 'bun:test';
-import { constants } from 'node:fs';
 import { chmod, readFile, stat, writeFile, mkdir, unlink, access } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   loadConfig,
+  reloadConfig,
   clearConfigCache,
   setConfigOverride,
   configStoreFs,
   getConfigPath,
   getWatchedConfigFilePathForTests,
-  getAuthTokens,
+  saveConfig,
   setAuthTokens,
   clearAuthTokens,
   getPermissions,
@@ -146,9 +146,7 @@ describe('config file watcher lifecycle', () => {
   });
 });
 
-// NOTE(victor): config.json containing non-object JSON (e.g. `null`) bypasses SyntaxError catch,
-// reaches validateBuiltins which assumes non-null object, crashes app on startup with uncaught TypeError.
-describe('loadConfig recovers from corrupt config files', () => {
+describe('loadConfig preserves unreadable profiles', () => {
   const NON_OBJECT_JSON = [
     { name: 'null', content: 'null' },
     { name: 'true', content: 'true' },
@@ -160,10 +158,11 @@ describe('loadConfig recovers from corrupt config files', () => {
   ];
 
   for (const { name, content } of NON_OBJECT_JSON) {
-    test(`recovers when config file is valid JSON but non-object: ${name}`, async () => {
+    test(`rejects when config file is valid JSON but non-object: ${name}`, async () => {
       await writeCorruptConfig(content);
-      const config = await loadConfig();
-      assertValidConfig(config);
+      await expect(getOnboardingState()).rejects.toThrow();
+      await expect(setTelemetryEnabled(true)).rejects.toThrow();
+      expect(await readFile(CONFIG_FILE, 'utf8')).toBe(content);
     });
   }
 
@@ -178,10 +177,11 @@ describe('loadConfig recovers from corrupt config files', () => {
   ];
 
   for (const { name, content } of MALFORMED_CONTENT) {
-    test(`recovers when config file is malformed: ${name}`, async () => {
+    test(`rejects when config file is malformed: ${name}`, async () => {
       await writeCorruptConfig(content);
-      const config = await loadConfig();
-      assertValidConfig(config);
+      await expect(getOnboardingState()).rejects.toThrow();
+      await expect(setTelemetryEnabled(true)).rejects.toThrow();
+      expect(await readFile(CONFIG_FILE, 'utf8')).toBe(content);
     });
   }
 
@@ -208,116 +208,77 @@ describe('loadConfig recovers from corrupt config files', () => {
   }
 });
 
-describe('auth and workspace writes recover from malformed config', () => {
-  test('setAuthTokens repairs truncated config and persists tokens', async () => {
-    await writeCorruptConfig('{"agents":');
+describe('startup profile recovery', () => {
+  const prior = JSON.stringify({
+    configVersion: 11, agents: {}, userName: 'Example', lastWorkspace: '/example',
+    telemetryEnabled: false,
+  });
 
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
-
-    const storedTokens = await getAuthTokens();
-    expect(storedTokens).toEqual({
-      access_token: 'access-token',
-      refresh_token: 'refresh-token',
+  for (const code of ['EACCES', 'EBUSY', 'ENOENT']) {
+    test(`a failed read (${code}) blocks setup and writes until a successful retry`, async () => {
+      await writeCorruptConfig(prior);
+      const original = configStoreFs.readFile;
+      configStoreFs.readFile = async () => { throw Object.assign(new Error('unavailable'), { code }); };
+      try {
+        await expect(getOnboardingState()).rejects.toMatchObject({ code });
+        await expect(setTelemetryEnabled(true)).rejects.toMatchObject({ code });
+        await expect(setLastWorkspace('/other')).rejects.toMatchObject({ code });
+        expect(await readFile(CONFIG_FILE, 'utf8')).toBe(prior);
+      } finally {
+        configStoreFs.readFile = original;
+      }
+      expect((await getOnboardingState()).completed).toBe(true);
+      expect(await getTelemetryEnabled()).toBe(false);
     });
+  }
 
-    const persistedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(persistedConfig.authToken).toBe('access-token');
-    expect(persistedConfig.refreshToken).toBe('refresh-token');
+  test('two absent files start setup without a privacy choice', async () => {
+    await unlink(CONFIG_FILE).catch(() => {});
+    await unlink(LEGACY_CONFIG_FILE).catch(() => {});
+    expect(await getOnboardingState()).toEqual(createDefaultOnboardingState());
+    expect(await getTelemetryEnabled()).toBeNull();
   });
 
-  test('setAuthTokens repairs non-object JSON and persists tokens', async () => {
-    await writeCorruptConfig('null');
-
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
+  test('a profile lost after migration cannot become an empty profile through the store cache', async () => {
+    await writeCorruptConfig(prior);
+    await loadConfig();
+    await unlink(CONFIG_FILE);
+    await expect(getOnboardingState()).rejects.toThrow();
+    await expect(setTelemetryEnabled(true)).rejects.toThrow();
+    await expect(reloadConfig()).rejects.toThrow();
+    await expect(access(CONFIG_FILE)).rejects.toThrow();
+    await writeFile(CONFIG_FILE, prior);
+    expect((await getOnboardingState()).completed).toBe(true);
+    expect(await getTelemetryEnabled()).toBe(false);
   });
 
-  test('clearAuthTokens repairs malformed config and clears stored tokens', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await clearAuthTokens();
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBeUndefined();
-    expect(config.refreshToken).toBeUndefined();
-
-    const storedTokens = await getAuthTokens();
-    expect(storedTokens).toEqual({
-      access_token: null,
-      refresh_token: null,
-    });
+  test('a cached store cannot overwrite a newer profile with a stale snapshot', async () => {
+    await writeCorruptConfig(prior);
+    const snapshot = await loadConfig();
+    const future = JSON.stringify({ ...snapshot, configVersion: CURRENT_CONFIG_VERSION + 1 });
+    await writeFile(CONFIG_FILE, future);
+    await expect(getOnboardingState()).rejects.toThrow('Unsupported settings version');
+    await expect(saveConfig(snapshot)).rejects.toThrow('Unsupported settings version');
+    await expect(setTelemetryEnabled(true)).rejects.toThrow('Unsupported settings version');
+    expect(await readFile(CONFIG_FILE, 'utf8')).toBe(future);
   });
 
-  test('workspace save and auth token write both persist after malformed config recovery', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await setLastWorkspace('/tmp/issue-1102-workspace');
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.lastWorkspace).toBe('/tmp/issue-1102-workspace');
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
-
-    const persistedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(persistedConfig.lastWorkspace).toBe('/tmp/issue-1102-workspace');
-    expect(persistedConfig.authToken).toBe('access-token');
-    expect(persistedConfig.refreshToken).toBe('refresh-token');
-  });
-
-  test('concurrent workspace and auth writes recover from malformed config without losing either update', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await Promise.all([
-      setLastWorkspace('/tmp/issue-1102-concurrent-workspace'),
-      setAuthTokens('concurrent-access-token', 'concurrent-refresh-token'),
+  test('an unreadable profile blocks concurrent writes, including auth and workspace changes', async () => {
+    const broken = '{"agents":';
+    await writeCorruptConfig(broken);
+    const results = await Promise.allSettled([
+      setAuthTokens('synthetic', 'synthetic'), clearAuthTokens(), setLastWorkspace('/example'),
+      setOnboardingState(createDefaultOnboardingState()), setTelemetryEnabled(true),
+      saveConfig({ agents: {} }),
     ]);
-
+    expect(results.every(result => result.status === 'rejected')).toBe(true);
+    expect(await readFile(CONFIG_FILE, 'utf8')).toBe(broken);
+    await writeFile(CONFIG_FILE, prior);
+    await Promise.all([setLastWorkspace('/other'), setAuthTokens('synthetic', 'synthetic')]);
     const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.lastWorkspace).toBe('/tmp/issue-1102-concurrent-workspace');
-    expect(config.authToken).toBe('concurrent-access-token');
-    expect(config.refreshToken).toBe('concurrent-refresh-token');
-  });
-});
-
-describe('loadConfig recovers from unexpected errors', () => {
-  // NOTE(victor): chmod 0o000 is a Unix concept -- on Windows it silently succeeds
-  // without restricting read access, so conf reads the corrupt content and its
-  // debounced onChange handler throws an async SyntaxError outside the test's try/catch.
-  test.skipIf(process.platform === 'win32')('does not treat unreadable settings as a new profile (EACCES)', async () => {
-    await writeCorruptConfig('{"this will not parse');
-    try {
-      await chmod(CONFIG_FILE, 0o000);
-    } catch {
-      return;
-    }
-
-    try {
-      await access(CONFIG_FILE, constants.R_OK);
-      await chmod(CONFIG_FILE, 0o644).catch(() => {});
-      return;
-    } catch {
-      // Continue only when the file truly became unreadable.
-    }
-
-    try {
-      await expect(loadConfig()).rejects.toMatchObject({ code: 'EACCES' });
-      await expect(setTelemetryEnabled(true)).rejects.toMatchObject({ code: 'EACCES' });
-    } finally {
-      await chmod(CONFIG_FILE, 0o644).catch(() => {});
-    }
+    expect(config.lastWorkspace).toBe('/other');
+    expect(config.authToken).toBe('synthetic');
+    expect(config.telemetryEnabled).toBe(false);
   });
 });
 
@@ -991,7 +952,7 @@ describe('upgrade safety', () => {
     configStoreFs.rename = async () => { throw Object.assign(new Error('locked'), { code: 'EBUSY' }); };
     try {
       await expect(setTelemetryEnabled(true)).rejects.toMatchObject({ code: 'EBUSY' });
-      expect((await getOnboardingState()).completed).toBe(true);
+      await expect(getOnboardingState()).rejects.toMatchObject({ code: 'EBUSY' });
       expect(await readFile(CONFIG_FILE, 'utf8')).toBe(prior);
     } finally {
       configStoreFs.rename = originalRename;
