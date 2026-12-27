@@ -203,6 +203,8 @@ export type McpServerStatusListParams = v2.ListMcpServerStatusParams & {
   detail?: "full" | "toolsAndAuthOnly" | null;
 };
 
+export type LocalPreparePrefix = 'simple-v1' | 'advanced-v1';
+
 export type RequestMap = {
   [CLIENT_METHOD.initialize]: {
     params: InitializeParams;
@@ -407,7 +409,10 @@ export type RequestMap = {
   [CLIENT_METHOD.interpreterLocalList]: { params: { model?: string }; result: LocalCatalog };
   [CLIENT_METHOD.interpreterLocalAcquire]: { params: LocalAcquire; result: LocalReceipt };
   [CLIENT_METHOD.interpreterLocalCancel]: { params: LocalCancel; result: LocalCancellation };
-  [CLIENT_METHOD.interpreterLocalPrepare]: { params: { model: string | null }; result: { ready: boolean } };
+  [CLIENT_METHOD.interpreterLocalPrepare]: {
+    params: { model: string; prefix?: LocalPreparePrefix } | { model: null };
+    result: { ready: boolean };
+  };
   [CLIENT_METHOD.interpreterProviderList]: {
     params: v2.InterpreterProviderListParams;
     result: v2.InterpreterProviderListResponse;

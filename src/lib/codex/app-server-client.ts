@@ -43,6 +43,7 @@ import {
   type McpServerToolCallParams,
   type McpServerToolCallResponse,
   type NotificationOfMethod,
+  type LocalPreparePrefix,
   type RequestMap,
   SERVER_METHOD,
   type ServerRequest,
@@ -75,6 +76,15 @@ import type {
 } from "../../../server/tools/toolTypes";
 import { resolveInterpreterHome } from "../../../shared/interpreterHome";
 import { withoutHostOnlyEnvironment } from "../../../server/utils/hostOnlyEnvironment";
+
+// Only these built-in Qwen artifacts accept the fixed preparation prefixes.
+// Other verified Local models still receive the original model-only hint.
+const localPrefixModels = new Set([
+  "unsloth/Qwen3-1.7B-GGUF:Q4_K_M",
+  "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M",
+  "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:Q4_K_M",
+  "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M",
+]);
 
 async function getConfigApprovalPolicy(): Promise<string> {
   try {
@@ -2907,6 +2917,8 @@ export class CodexAppServerClient {
   interpreterLocalPrepare(generation: number, selection: {
     model: string;
     catalog: LocalCatalog;
+    prefix?: LocalPreparePrefix;
+    current?(): boolean;
   } | null): void {
     const connected = this.connectedRuntimeGeneration();
     if (connected === undefined || generation !== connected ||
@@ -2928,14 +2940,23 @@ export class CodexAppServerClient {
     if (model) this.transport.protectLocalDiagnostics?.();
     const attempt = { generation, model };
     this.localPreparation = attempt;
-    void this.rpcRequest(CLIENT_METHOD.interpreterLocalPrepare, { model }, {
-      skipEnsureConnected: true, receiptTimeoutMs: 15_000,
-    }).catch((error: unknown) => {
-      if (this.localPreparation === attempt && this.connectedRuntimeGeneration() === generation &&
-          (error as { code?: number } | null)?.code === -32601) {
-        this.localPreparation = { generation, model: null, unsupported: true };
-      }
-    });
+    const send = (prefix?: LocalPreparePrefix) => {
+      const params = model === null ? { model: null } : { model, prefix };
+      void this.rpcRequest(CLIENT_METHOD.interpreterLocalPrepare, params, {
+        skipEnsureConnected: true, receiptTimeoutMs: 15_000,
+      }).catch((error: unknown) => {
+        if (this.localPreparation !== attempt || this.connectedRuntimeGeneration() !== generation) return;
+        const code = (error as { code?: number } | null)?.code;
+        if (code === -32601) this.localPreparation = { generation, model: null, unsupported: true };
+        if (prefix && code === -32602) {
+          try {
+            if (!selection?.current || selection.current()) send();
+          } catch { /* desktop owner is gone */ }
+        }
+      });
+    };
+    const hint = selection?.prefix;
+    send(model && localPrefixModels.has(model) && (hint === 'simple-v1' || hint === 'advanced-v1') ? hint : undefined);
   }
 
   async interpreterLocalAcquire(input: LocalAcquire) {

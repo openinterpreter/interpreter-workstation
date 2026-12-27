@@ -1,11 +1,13 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { nativeLocalProfile } from "../../../shared/nativeLocal";
+import { getMainAgentBaseInstructions, getSimpleLocalBaseInstructions } from "../../../server/utils/mainAgentPrompt";
 import { LocalPreparation } from "../../../server/utils/localPreparation";
 import { CodexAppServerClient, type JsonRpcTransport } from "./app-server-client";
 
-const model = "example/Small-GGUF:Q4";
+const model = "unsloth/Qwen3-1.7B-GGUF:Q4_K_M";
 const other = "example/Other-GGUF:Q4";
 const catalog = { engineAvailable: true, models: [model, other].map(id => ({ id, displayName: "Example", sizeBytes: 100, downloaded: true })) };
 const selected = { model, catalog };
@@ -39,6 +41,9 @@ function fixture() {
     },
     reply(index: number, response: unknown) {
       receive(JSON.stringify({ id: frames[index].id, result: response }));
+    },
+    invalid(index: number) {
+      receive(JSON.stringify({ id: frames[index].id, error: { code: -32602, message: "Invalid params" } }));
     },
     unsupported(index: number) {
       receive(JSON.stringify({ id: frames[index].id, error: { code: -32601, message: "Unknown method" } }));
@@ -146,15 +151,18 @@ test("disconnect during a pending hint never replays or blocks a new explicit se
 test("pending preparation does not serialize existing-turn input or receive its contents", async () => {
   const f = fixture();
   const generation = await f.open();
-  f.client.interpreterLocalPrepare(generation, selected);
+  f.client.interpreterLocalPrepare(generation, { ...selected, prefix: "simple-v1" });
   const input = f.client.steerTurn({ threadId: "existing", turnId: "turn", message: "synthetic" });
   assert.deepEqual(f.frames.map(frame => frame.method), ["interpreter/local/prepare", "turn/steer"]);
-  assert.deepEqual(f.frames[0].params, { model });
+  assert.deepEqual(f.frames[0].params, { model, prefix: "simple-v1" });
   f.reply(1, { turnId: "turn" });
   assert.deepEqual(await input, { turnId: "turn" });
-  f.reply(0, { ready: false });
+  f.invalid(0);
   await tick();
-  assert.equal(f.frames.length, 2);
+  assert.deepEqual(f.frames[2].params, { model });
+  f.invalid(2);
+  await tick();
+  assert.deepEqual(f.frames.map(frame => frame.method), ["interpreter/local/prepare", "turn/steer", "interpreter/local/prepare"]);
   f.client.shutdown();
 });
 
@@ -273,16 +281,18 @@ test("missing engine, restricted or absent model and unavailable list remain opt
 
 test("mode, scope and policy changes retire pending preparation without forwarding settings", async () => {
   for (const change of [{ simpleProjectPath: "example" }, { advancedMode: true },
-    { sandboxNetworkAccess: true }, { codexSandboxMode: "read-only" as const }]) {
+    { codexNetworkAccess: false }, { sandboxNetworkAccess: true }, { codexSandboxMode: "read-only" as const }]) {
     const f = await desktopFixture();
-    f.lifecycle.observeSettings({ agents: {} });
+    f.lifecycle.observeSettings({ agents: {}, advancedMode: false });
     f.lifecycle.committed(f.verified);
     await f.observe();
     f.lifecycle.sessionChanged("other");
-    f.lifecycle.observeSettings({ agents: {}, showHelpPanelPreview: true });
+    f.lifecycle.observeSettings({ agents: {}, advancedMode: false, showHelpPanelPreview: true });
     assert.equal(f.frames.length, 1);
-    f.lifecycle.observeSettings({ agents: {}, ...change });
-    assert.deepEqual(f.frames.map(frame => frame.params), [{ model }, { model: null }]);
+    f.lifecycle.observeSettings({ agents: {}, advancedMode: false, ...change });
+    f.invalid(0);
+    await tick();
+    assert.deepEqual(f.frames.map(frame => frame.params), [{ model, prefix: "simple-v1" }, { model: null }]);
     assert.equal(f.listeners.size, 0);
     f.client.shutdown();
   }
@@ -318,4 +328,93 @@ test("existing picker checks may revoke a warm offer but never trigger a new pre
   f.lifecycle.checkOffer(client, generation, catalog);
   assert.deepEqual(f.frames.map(frame => frame.params), [{ model }, { model: null }]);
   f.client.shutdown();
+});
+
+test("verified Simple Local on selection and cold reopen needs no project, discovery or send", async () => {
+  assert.equal(createHash("sha256").update(getSimpleLocalBaseInstructions()).digest("hex"),
+    "7f5cf54932a6f02f6229ddc11ffe05d83cde549949a01970c7a1eb683f91f385");
+  for (const id of [
+    model,
+    "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M",
+    "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:Q4_K_M",
+    "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M",
+  ]) {
+    for (const harness of [undefined, "minimal"]) for (const cold of [false, true]) {
+      const f = await desktopFixture();
+      const item = { ...catalog.models[0], id };
+      const offer = { engineAvailable: true, models: [item] };
+      const profile = { ...nativeLocalProfile(item), harness };
+      const snapshot = { profiles: [profile], defaultProfileId: profile.id };
+      f.lifecycle.observeSettings({ agents: {}, advancedMode: false });
+      if (!cold) f.lifecycle.committed({ ...f.verified, model: id, catalog: offer });
+      const pending = f.observe(snapshot);
+      await tick();
+      if (cold) f.reply(0, offer);
+      await pending;
+      await f.observe(snapshot);
+      assert.deepEqual(f.frames.map(frame => frame.method), [
+        ...(cold ? ["interpreter/local/list"] : []), "interpreter/local/prepare",
+      ]);
+      assert.deepEqual(f.frames[f.frames.length - 1].params, { model: id, prefix: "simple-v1" });
+      f.client.shutdown();
+    }
+  }
+});
+
+test("only an eligible observed experience can add a fixed prefix", async () => {
+  assert.equal(createHash("sha256").update(getMainAgentBaseInstructions()).digest("hex"),
+    "b75c6982113da7589eb627a924b3a3592870553b8b7a1ce3fcb00aeea4b050b6");
+  for (const mode of ["default", "advanced", "invalid", "codex", "terminus", "unobserved"]) {
+    const f = await desktopFixture();
+    const advancedMode = mode === "default" ? undefined : mode === "invalid" ? "false" : mode === "advanced";
+    if (mode !== "unobserved") f.lifecycle.observeSettings({ agents: {}, advancedMode: advancedMode as boolean | undefined });
+    f.lifecycle.committed(f.verified);
+    const harness = mode === "codex" || mode === "terminus" ? mode : undefined;
+    await f.observe({ ...stored, profiles: [{ ...saved, harness }] });
+    const expected = mode === "default" || mode === "advanced" ? { model, prefix: "advanced-v1" } : { model };
+    assert.deepEqual(f.frames.map(frame => frame.params), [expected], mode);
+    f.client.shutdown();
+  }
+});
+
+test("no arbitrary prefix or retry after withdrawal, replacement, loss of ownership or method not found", async () => {
+  for (const change of ["withdraw", "replace", "hidden", "lost", "unsupported", "unknown"]) {
+    const f = await desktopFixture();
+    f.lifecycle.observeSettings({ agents: {}, advancedMode: false });
+    f.lifecycle.committed(f.verified);
+    if (change === "unknown") {
+      f.client.interpreterLocalPrepare(f.verified.generation, { ...selected, prefix: "other" as "simple-v1" });
+    } else await f.observe();
+    if (change === "withdraw") f.lifecycle.retire();
+    if (change === "replace") f.client.interpreterLocalPrepare(f.verified.generation, { model: other, catalog });
+    if (change === "hidden") f.desktop.visible = false;
+    if (change === "lost") f.losePipe();
+    if (change === "unsupported") f.unsupported(0);
+    else f.invalid(0);
+    await tick();
+    const rest = change === "withdraw" ? [{ model: null }] : change === "replace" ? [{ model: other }] : [];
+    assert.deepEqual(f.frames.map(frame => frame.params), [
+      change === "unknown" ? { model } : { model, prefix: "simple-v1" }, ...rest,
+    ], change);
+    f.client.shutdown();
+  }
+});
+
+test("other verified Local artifacts keep model-only preparation even on strict servers", async () => {
+  for (const id of [
+    "yuxinlu1/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-GGUF:Q4_K_M",
+    "other/Qwen3-1.7B-GGUF:Q4_K_M",
+    "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q8_0",
+  ]) {
+    const f = await desktopFixture();
+    const item = { ...catalog.models[0], id };
+    const profile = nativeLocalProfile(item);
+    f.lifecycle.observeSettings({ agents: {}, advancedMode: false });
+    f.lifecycle.committed({ ...f.verified, model: id, catalog: { engineAvailable: true, models: [item] } });
+    await f.observe({ profiles: [profile], defaultProfileId: profile.id });
+    f.invalid(0);
+    await tick();
+    assert.deepEqual(f.frames.map(frame => frame.params), [{ model: id }]);
+    f.client.shutdown();
+  }
 });

@@ -1,3 +1,5 @@
+import { BOOLEAN_UI_SETTINGS } from '../../shared/booleanSettings';
+import { workerProfileMetadata } from './workerProfile';
 import { matchesNativeLocal, type LocalCatalog } from '../../shared/nativeLocal';
 import { isRetiredModel } from '../../shared/retiredModels';
 import type { Profile } from '../../shared/types/profile';
@@ -21,6 +23,7 @@ type Desktop = {
 // Persistence can retire a choice or supply a one-use receipt, never launch one.
 export class LocalPreparation {
   private context?: string;
+  private advancedMode?: boolean;
   private verified?: VerifiedSelection;
   private active?: Owner & {
     session: string; model: string; harness?: string | null; requested: boolean; dispose(): void;
@@ -29,9 +32,12 @@ export class LocalPreparation {
 
   observeSettings(config: AppConfig | null) {
     // Compared only in memory. None of this context goes to the runtime.
+    // Only an observed settings object can establish the first-run default.
+    this.advancedMode = config && config.advancedMode === undefined
+      ? BOOLEAN_UI_SETTINGS.advancedMode.default : config?.advancedMode;
     const key = config && JSON.stringify([
-      config.simpleWorkspacePath, config.simpleProjectPath, config.lastWorkspace, config.advancedMode,
-      config.codexApprovalPolicy, config.codexSandboxMode, config.codexReadAccessMode,
+      config.simpleWorkspacePath, config.simpleProjectPath, config.lastWorkspace, config.advancedMode, this.advancedMode,
+      config.codexNetworkAccess, config.codexApprovalPolicy, config.codexSandboxMode, config.codexReadAccessMode,
       config.browserAccessPolicy, config.cuaAccessPolicy, config.sandboxNetworkAccess,
       config.codexMacosTempAccess, config.codexMacosScreenshotAccess,
     ]);
@@ -114,7 +120,14 @@ export class LocalPreparation {
     }
     if (catalog?.engineAvailable && catalog.models.some(item => item.id === model && item.downloaded)) {
       active.requested = true;
-      client.interpreterLocalPrepare(generation, { model, catalog });
+      // A guess about public text only. Never consult the project or feed
+      // this back into the foreground's independent prompt and harness checks.
+      const prefix = this.advancedMode === false ? 'simple-v1' as const
+        : this.advancedMode === true ? 'advanced-v1' as const : undefined;
+      const eligible = (selected.harness === undefined || selected.harness === 'minimal')
+        && !workerProfileMetadata().profileId;
+      const current = () => this.active === active && desktop.current() && client === currentClient();
+      client.interpreterLocalPrepare(generation, { model, catalog, ...(eligible && prefix && { prefix, current }) });
     }
   }
 }
