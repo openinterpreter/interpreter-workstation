@@ -18,6 +18,7 @@ type ClientMethod =
   | "interpreter/local/list"
   | "interpreter/local/acquire"
   | "interpreter/local/cancel"
+  | "interpreter/local/prepare"
   | "thread/queue/list"
   | "thread/backgroundTerminals/clean"
   | "thread/backgroundTerminals/status"
@@ -85,6 +86,7 @@ export const CLIENT_METHOD = {
   interpreterLocalList: "interpreter/local/list",
   interpreterLocalAcquire: "interpreter/local/acquire",
   interpreterLocalCancel: "interpreter/local/cancel",
+  interpreterLocalPrepare: "interpreter/local/prepare",
   interpreterProviderList: "interpreter/provider/list",
   interpreterProviderSet: "interpreter/provider/set",
   interpreterModelList: "interpreter/model/list",
@@ -402,9 +404,10 @@ export type RequestMap = {
     params: v2.ModelListParams;
     result: v2.ModelListResponse;
   };
-  [CLIENT_METHOD.interpreterLocalList]: { params: Record<string, never>; result: LocalCatalog };
+  [CLIENT_METHOD.interpreterLocalList]: { params: { model?: string }; result: LocalCatalog };
   [CLIENT_METHOD.interpreterLocalAcquire]: { params: LocalAcquire; result: LocalReceipt };
   [CLIENT_METHOD.interpreterLocalCancel]: { params: LocalCancel; result: LocalCancellation };
+  [CLIENT_METHOD.interpreterLocalPrepare]: { params: { model: string | null }; result: { ready: boolean } };
   [CLIENT_METHOD.interpreterProviderList]: {
     params: v2.InterpreterProviderListParams;
     result: v2.InterpreterProviderListResponse;

@@ -7,8 +7,9 @@ import { addProfile, saveSetupSelection, clearConfigCache, getProfile, updatePro
 import { profileToModelConfig, type Profile } from '../shared/types/profile';
 
 const store = vi.hoisted(() => ({ toml: '', fail: false, version: 0, available: true, allowed: true }));
-vi.mock('./utils/codexServiceBridge', () => ({
-  getCodexClient: () => ({
+vi.mock('./utils/codexServiceBridge', () => {
+  const client = {
+    connectedRuntimeGeneration: () => 1,
     interpreterLocalList: async () => ({
       engineAvailable: store.available,
       models: [{ id: 'fixture', displayName: 'Fixture', sizeBytes: 10, downloaded: true }],
@@ -30,8 +31,9 @@ vi.mock('./utils/codexServiceBridge', () => ({
       store.toml = stringify(values);
       return { version: String(++store.version) };
     },
-  }),
-}));
+  };
+  return { getCodexClient: () => client };
+});
 vi.mock('./utils/legacyMcpOAuthMigration', () => ({
   migrateLegacyMcpOAuthToCodex: async () => ({ changed: false }),
 }));

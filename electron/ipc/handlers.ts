@@ -229,6 +229,7 @@ import { setElectronAudienceCounter, setElectronBroadcaster, type BroadcastScope
 import * as settingsHandlers from '../../server/handlers/settings';
 import * as approvalsHandlers from '../../server/handlers/approvals';
 import * as agentTabsHandlers from '../../server/handlers/agentTabs';
+import { nativeLocalRequest, observeDesktopProfiles } from './nativeLocal';
 import * as profilesHandlers from '../../server/handlers/profiles';
 import * as toolServersHandlers from '../../server/handlers/toolServers';
 import { checkpointManager } from '../../server/utils/checkpointManager';
@@ -570,7 +571,6 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
     async (event, params: ApiRequestParams): Promise<ApiRequestResponse> => {
       if (params.path.startsWith('/api/ipc/nativeLocal/')) {
         if (!getWindowSessionKeyForWindowId(getEventWindowId(event))) return { ok: false, status: 403, data: null };
-        const { nativeLocalRequest } = await import('./nativeLocal');
         return nativeLocalRequest(event, params);
       }
       // Express accepts query/trailing-slash variants of the same route. Guard
@@ -3333,8 +3333,10 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   // Profile Handlers
   // ============================================================================
 
-  registerHandle(IPC_CHANNELS.PROFILES_LIST, async () => {
-    return profilesHandlers.listProfiles();
+  registerHandle(IPC_CHANNELS.PROFILES_LIST, async (event) => {
+    const profiles = profilesHandlers.listProfiles();
+    void observeDesktopProfiles(event, BrowserWindow.fromWebContents(event.sender), profiles).catch(() => {});
+    return profiles;
   });
 
   registerHandle(IPC_CHANNELS.PROFILES_GET, async (_event, profileId: string) => {

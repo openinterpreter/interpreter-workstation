@@ -1,4 +1,4 @@
-import type { LocalAcquire, LocalCancel, LocalProgress } from '../../../shared/nativeLocal';
+import { validLocalModelId, type LocalAcquire, type LocalCancel, type LocalCatalog, type LocalProgress } from '../../../shared/nativeLocal';
 import { execFile, type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { copyFile, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
@@ -2181,6 +2181,7 @@ export class CodexAppServerClient {
   // by parsing that text. Instead, track whether a request overlapped an actual
   // transport disconnect/write failure in this process.
   private disconnectSequence = 0;
+  private localPreparation?: { generation: number; model: string | null; unsupported?: boolean };
   private readonly goalRevisionReads = new GoalRevisionReads();
   private readonly rpc = new JSONRPCClient<(() => void) | undefined>((jsonRequest, onUnsent) => {
     const outgoingRequests = Array.isArray(jsonRequest) ? jsonRequest : [jsonRequest];
@@ -2282,6 +2283,7 @@ export class CodexAppServerClient {
   }
 
   shutdown(): void {
+    this.localPreparation = undefined;
     this.initialized = false;
     this.connectPromise = null;
     this.disconnectSequence += 1;
@@ -2871,9 +2873,47 @@ export class CodexAppServerClient {
   // --- end thread model settings ---
 
   // Never launch or reconnect a runtime for capability discovery or replay a download.
-  async interpreterLocalList() {
+  async interpreterLocalList({ model }: { model?: string } = {}) {
     if (!this.initialized) throw new Error('Runtime unavailable');
-    return this.rpcRequest(CLIENT_METHOD.interpreterLocalList, {}, { skipEnsureConnected: true, receiptTimeoutMs: 15000 });
+    if (model !== undefined && !validLocalModelId(model)) throw new Error('Invalid Local model');
+    return this.rpcRequest(CLIENT_METHOD.interpreterLocalList, model === undefined ? {} : { model },
+      { skipEnsureConnected: true, receiptTimeoutMs: 15000 });
+  }
+
+  /** Desktop hint only. The host supplies the current selection and its already
+   * validated Local list from this client. Never connect, acquire or gate Send. */
+  interpreterLocalPrepare(generation: number, selection: {
+    model: string;
+    catalog: LocalCatalog;
+  } | null): void {
+    const connected = this.connectedRuntimeGeneration();
+    if (connected === undefined || generation !== connected ||
+        this.apiKey || this.options.syncMcpServersFromConfigStore) return;
+
+    const previous = this.localPreparation;
+    const current = previous?.generation === generation ? previous : undefined;
+    if (current?.unsupported) return;
+    let model: string | null = null;
+    if (selection?.catalog?.engineAvailable === true && Array.isArray(selection.catalog.models) &&
+        validLocalModelId(selection.model)) {
+      const matches = selection.catalog.models.filter(item => item?.id === selection.model);
+      if (matches.length === 1 && matches[0].downloaded === true) model = selection.model;
+    }
+    if ((current?.model ?? null) === model) return;
+
+    // Record intent before writing. Retirement must get through even when
+    // preparation is still pending. Readiness never changes the chosen route.
+    if (model) this.transport.protectLocalDiagnostics?.();
+    const attempt = { generation, model };
+    this.localPreparation = attempt;
+    void this.rpcRequest(CLIENT_METHOD.interpreterLocalPrepare, { model }, {
+      skipEnsureConnected: true, receiptTimeoutMs: 15_000,
+    }).catch((error: unknown) => {
+      if (this.localPreparation === attempt && this.connectedRuntimeGeneration() === generation &&
+          (error as { code?: number } | null)?.code === -32601) {
+        this.localPreparation = { generation, model: null, unsupported: true };
+      }
+    });
   }
 
   async interpreterLocalAcquire(input: LocalAcquire) {
@@ -3644,6 +3684,7 @@ export class CodexAppServerClient {
     });
 
     this.transport.onClose((error) => {
+      this.localPreparation = undefined;
       this.initialized = false;
       this.connectPromise = null;
       this.disconnectSequence += 1;

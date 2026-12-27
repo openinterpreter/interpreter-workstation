@@ -16,7 +16,10 @@ vi.mock('../configStore', async importOriginal => ({
 }));
 vi.mock('../simpleProjects', () => ({ previewFreshPrimaryProject: () => '/project' }));
 vi.mock('../simpleWorkspace', () => ({ getSimpleWorkspacePath: async () => '/workspace' }));
-vi.mock('../utils/codexServiceBridge', () => ({ getCodexClient: () => ({ configRead, interpreterLocalList }) }));
+vi.mock('../utils/codexServiceBridge', () => {
+  const client = { configRead, interpreterLocalList, connectedRuntimeGeneration: () => 1 };
+  return { getCodexClient: () => client };
+});
 
 const profile = { id: 'new', name: 'Replacement', provider: 'api' as const, isBuiltin: false,
   modelId: 'example-model', baseURL: 'https://new.invalid/v1', codexProfileId: 'test-preset', apiKey: 'synthetic' };
@@ -67,6 +70,7 @@ test.each(['verified', 'gateway', 'missing', 'wrong model'])('checks built-in Lo
   const result = clearSimplePrimaryThread({ ...request, profileId: local.id, destinationRevision: destinationRevision(local, state)! });
   if (kind === 'verified') {
     await expect(result).resolves.toEqual({ threadId: null });
+    expect(interpreterLocalList).toHaveBeenCalledExactlyOnceWith({ model: model.id });
     expect(configRead).toHaveBeenCalledWith({ cwd: '/project' });
     expect(save).toHaveBeenCalledOnce();
   } else {

@@ -2,6 +2,7 @@ import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../shared/retiredModels';
 import { isDeepStrictEqual } from 'node:util';
 import { isNativeLocal, matchesNativeLocal } from '../shared/nativeLocal';
 import { unwatchFile, watchFile } from "node:fs";
+import { localPreparation, type VerifiedSelection } from './utils/localPreparation';
 import { observePrimarySelection } from './utils/primaryPreviewLease';
 import { randomUUID } from "node:crypto";
 import { access, copyFile, lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -331,6 +332,11 @@ function stopConfigFileWatcher(): void {
   watchedConfigFilePath = null;
 }
 
+function observeSettings(config: AppConfig | null) {
+  observePrimarySelection(config);
+  localPreparation.observeSettings(config);
+}
+
 // NOTE(victor): conf v15.0.0's `watch: true` is a directory fs.watch with no 'error' listener,
 // so async watcher failures (e.g. EMFILE broadcast by libuv's shared FSEventStream on
 // macOS) crash the process as uncaught exceptions. Stat-polling fs.watchFile (conf's own
@@ -342,8 +348,8 @@ function startConfigFileWatcher(): void {
     if (file !== watchedConfigFilePath) return;
     cancelAutomaticReports(file, activeStamp());
     migrationDone = false;
-    try { observePrimarySelection(overrideConfig ?? store?.store ?? null); }
-    catch { observePrimarySelection(null); }
+    try { observeSettings(overrideConfig ?? store?.store ?? null); }
+    catch { observeSettings(null); }
   });
 }
 
@@ -373,7 +379,7 @@ function resetConfigStore(): void {
   if (watchedConfigFilePath) cancelAutomaticReports(watchedConfigFilePath);
   clearTelemetryCache();
   privacyRevision = undefined;
-  observePrimarySelection(null);
+  observeSettings(null);
   stopConfigFileWatcher();
   store = null;
   migrationDone = false;
@@ -1108,6 +1114,7 @@ async function buildConfigWithModelState(): Promise<AppConfig> {
     broadcastEvent(IPC_CHANNELS.PROFILES_CONFIG_RECOVERED, recoveryEvent);
   }
 
+  localPreparation.observeSettings(mergedConfig);
   return mergedConfig;
 }
 
@@ -1133,7 +1140,7 @@ export async function loadConfigWithModelState(): Promise<AppConfig> {
 export async function saveConfig(config: AppConfig): Promise<void> {
   const cleanedConfig = stripLegacyRootFilePermissionFields(config);
   if (overrideConfig) {
-    observePrimarySelection(cleanedConfig);
+    observeSettings(cleanedConfig);
     overrideConfig = cleanedConfig;
     return;
   }
@@ -1187,7 +1194,7 @@ export async function saveConfig(config: AppConfig): Promise<void> {
   }
   writeProfile(next);
   if (original) jsonSnapshots.set(config, structuredClone(cleanedConfig));
-  observePrimarySelection(next);
+  observeSettings(next);
 }
 
 export function getConfigPath(): string {
@@ -1275,7 +1282,7 @@ export function getWatchedConfigFilePathForTests(): string | null {
 
 export function setConfigOverride(config: AppConfig | null): void {
   privacyRevision = undefined;
-  observePrimarySelection(config);
+  observeSettings(config);
   overrideConfig = config;
   migrationDone = false;
   migrationPromise = null;
@@ -1713,11 +1720,12 @@ function validateProfileProviderRefs(profile: Partial<Profile>, config: AppConfi
 // different one that happens to have the same generated profile ID.
 export async function saveSetupSelection(selection: import('../shared/types/setupConnection').SetupSelection) {
   const request = ++selectionRequests.defaultProfileId;
+  let verified: VerifiedSelection | undefined;
   const native = selection.profiles.find(isNativeLocal);
   if (native) {
     if (selection.profiles.length !== 1 || native.harness !== undefined || !matchesNativeLocal(native, native.id)) return null;
     const { requireNativeLocal } = await import('./handlers/nativeLocal');
-    await requireNativeLocal(native.modelId);
+    verified = await requireNativeLocal(native.modelId);
   }
   const config = await loadConfigWithModelState();
   if (request !== selectionRequests.defaultProfileId) return null;
@@ -1759,6 +1767,7 @@ export async function saveSetupSelection(selection: import('../shared/types/setu
   // The settings JSON is unrelated to this transaction.
   if (overrideConfig) await saveConfig(next);
   else await saveModelConfigState(extractModelConfigState(next), { source: config });
+  if (request === selectionRequests.defaultProfileId) localPreparation.committed(verified);
   return { defaultProfileId, fastProfileId: fastProfileId ?? null };
 }
 
@@ -1819,9 +1828,10 @@ export async function updateProfile(profileId: string, updates: Partial<Profile>
     // Only a preference on an existing verified profile. Setup still owns the route.
     const next = { ...current, harness: storedHarness(updates.harness) };
     if (!matchesNativeLocal(next, profileId)) throw new Error('Invalid Local harness.');
+    let verified: VerifiedSelection | undefined;
     if (next.harness !== undefined) {
       const { requireNativeLocal } = await import('./handlers/nativeLocal');
-      await requireNativeLocal(current.modelId);
+      verified = await requireNativeLocal(current.modelId);
       const { getCodexClient } = await import('./utils/codexServiceBridge');
       const { data, source } = await getCodexClient().interpreterHarnessList({ providerId: 'local', model: current.modelId });
       const { readHarnessCatalog, offeredHarness } = await import('../shared/interpreterHarness');
@@ -1831,6 +1841,10 @@ export async function updateProfile(profileId: string, updates: Partial<Profile>
     }
     config.profiles[index] = next;
     await saveConfig(config);
+    if (config.defaultProfileId === profileId && current.harness !== next.harness) {
+      localPreparation.retire();
+      if (verified) localPreparation.committed(verified);
+    }
     return;
   }
   if (updates.codexProfileId === 'local' || (current && isNativeLocal(current))) {
@@ -1895,7 +1909,8 @@ export async function deleteProfile(profileId: string): Promise<void> {
   config.profiles = config.profiles.filter(p => p.id !== profileId);
 
   // Clear selected/fast pointers if they point to the deleted profile
-  if (config.defaultProfileId === profileId) {
+  const wasDefault = config.defaultProfileId === profileId;
+  if (wasDefault) {
     delete config.defaultProfileId;
   }
   if (config.fastProfileId === profileId) {
@@ -1903,6 +1918,7 @@ export async function deleteProfile(profileId: string): Promise<void> {
   }
 
   await saveConfig(config);
+  if (wasDefault) localPreparation.committed();
 }
 
 /**
@@ -1924,14 +1940,16 @@ async function selectProfile(slot: keyof typeof selectionRequests, profileId: st
   const selected = config.profiles?.find(profile => profile.id === profileId);
   if (!selected) throw new Error(`Profile ${profileId} not found`);
   if (isRetiredModel(selected)) throw new Error(RETIRED_MODEL_MESSAGE);
+  let verified: VerifiedSelection | undefined;
   if (isNativeLocal(selected)) {
     if (!matchesNativeLocal(selected, profileId)) throw new Error('Invalid built-in Local profile.');
     const { requireNativeLocal } = await import('./handlers/nativeLocal');
-    await requireNativeLocal(selected.modelId);
+    verified = await requireNativeLocal(selected.modelId);
     if (request !== selectionRequests[slot]) throw new ModelConfigChanged();
   }
   config[slot] = profileId;
   await saveConfig(config);
+  if (slot === 'defaultProfileId' && request === selectionRequests[slot]) localPreparation.committed(verified);
 }
 
 export async function setDefaultProfileId(profileId: string): Promise<void> {

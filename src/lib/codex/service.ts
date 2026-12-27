@@ -409,7 +409,7 @@ function describeTurnActivity(notification: AppServerNotification): string {
 }
 
 export type CodexClient = Partial<Pick<CodexAppServerClient,
-  'interpreterLocalList' | 'interpreterLocalAcquire' | 'interpreterLocalCancel' | 'onLocalProgress'>> & {
+  'interpreterLocalList' | 'interpreterLocalAcquire' | 'interpreterLocalCancel' | 'interpreterLocalPrepare' | 'onLocalProgress'>> & {
   ensureConnected(): Promise<void>;
   connectedRuntimeGeneration?(): number | undefined;
   subscribe(handler: (notification: AppServerNotification) => void): () => void;
@@ -3404,6 +3404,11 @@ export async function prepareLandingOwner(signal: AbortSignal): Promise<() => vo
     attachPersistentNotificationSubscribers(owner);
     landing = false;
   };
+}
+
+// Optional desktop hints must never construct a client or enter an isolated runtime.
+export function currentDesktopClient(): CodexClient | null {
+  return landing ? null : sharedClient;
 }
 
 export function getCodexClient(): CodexClient {

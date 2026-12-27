@@ -1,3 +1,4 @@
+import { localPreparation } from './localPreparation';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 export interface WindowSessionRecord {
@@ -42,6 +43,7 @@ export function updateWindowSessionSimpleProject(
 ): WindowSessionRecord | null {
   const existingRecord = sessionsByKey.get(sessionKey);
   if (!existingRecord) return null;
+  if (existingRecord.simpleProjectPath !== simpleProjectPath) localPreparation.sessionChanged(sessionKey);
   const nextRecord = { ...existingRecord, simpleProjectPath };
   sessionsByKey.set(sessionKey, nextRecord);
   return nextRecord;
@@ -59,6 +61,7 @@ export function unregisterWindowSession(windowId: number): WindowSessionRecord |
     return null;
   }
 
+  localPreparation.sessionChanged(sessionKey);
   sessionKeyByWindowId.delete(windowId);
   const existingRecord = sessionsByKey.get(sessionKey) ?? null;
   sessionsByKey.delete(sessionKey);
@@ -74,6 +77,7 @@ export function updateWindowSessionWorkspace(
     return null;
   }
 
+  if (existingRecord.workspacePath !== workspacePath) localPreparation.sessionChanged(sessionKey);
   const nextRecord: WindowSessionRecord = {
     ...existingRecord,
     workspacePath,

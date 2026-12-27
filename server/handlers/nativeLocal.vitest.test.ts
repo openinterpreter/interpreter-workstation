@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { beforeEach, expect, test, vi } from 'vitest';
 import type { IpcMainInvokeEvent } from 'electron';
+import { requireNativeLocal } from './nativeLocal';
 import { nativeLocalRequest } from '../../electron/ipc/nativeLocal';
 import { LOCAL_PROGRESS, nativeLocalProfile } from '../../shared/nativeLocal';
 import { profileToModelConfig } from '../../shared/types/profile';
@@ -74,6 +75,8 @@ class Wire implements JsonRpcTransport {
   pending = 0;
   legacy = false;
   catalog = offer;
+  lists: { model?: string }[] = [];
+  onList?: (id: number) => void;
   settings: Record<string, unknown> = {};
   version = 1;
   writeFailure?: 'before' | 'after';
@@ -96,7 +99,8 @@ class Wire implements JsonRpcTransport {
           description: 'Fixture', isRecommended: configName === 'minimal',
         })) });
       case 'interpreter/local/list':
-        expect(params).toEqual({});
+        this.lists.push(params);
+        if (this.onList) return this.onList(id);
         return this.legacy ? this.error(id, -32601) : this.reply(id, this.catalog);
       case 'interpreter/local/acquire':
         expect(params).toEqual(attempt);
@@ -187,6 +191,7 @@ test('pending acquire allows only owner cancellation and scoped, bounded progres
   const owner = windowFixture();
   const other = windowFixture();
   expect((await owner.request('list')).data).toEqual(offer);
+  expect(wire.lists).toEqual([{}]);
   const pending = owner.request('acquire', attempt);
   expect(wire.pending).toBeGreaterThan(0);
   expect((await owner.request('acquire', attempt)).ok).toBe(false);
@@ -245,6 +250,7 @@ test('profile survives OIX application settings roundtrip and reaches real threa
     profileId: config.profileId, model: config.modelId, codexProfileId: config.codexProfileId, threadId: null,
   });
   const resolved = await resolveCodexProfileForStreamRequest(request);
+  expect(wire.lists).toEqual([{ model: model.id }]);
   expect(resolved.isChatGptProfile).toBe(false);
   expect(resolved.profile).toEqual(resolveCodexProfileFromModelConfig(config));
   const service = new CodexService(client);
@@ -454,13 +460,13 @@ test('first Local download cannot change saved threads, earlier choices or recov
 });
 
 test('Local preflight distinguishes a missing engine, absent download and restricted catalog', async () => {
-  const { requireNativeLocal } = await import('./nativeLocal');
   wire.catalog = { engineAvailable: false, models: [] };
   await expect(requireNativeLocal(model.id)).rejects.toMatchObject({ category: 'local.missingEngine' });
   wire.catalog = offer;
   await expect(requireNativeLocal(model.id)).rejects.toMatchObject({ category: 'local.notInstalled' });
   wire.catalog = { engineAvailable: true, models: [] };
   await expect(requireNativeLocal(model.id)).rejects.not.toHaveProperty('category');
+  expect(wire.lists).toEqual([targeted, targeted, targeted]);
 });
 
 test.each(['codex', 'minimal', 'terminus'])('a saved Local %s choice reaches the exact verified start route', async harness => {
@@ -470,4 +476,78 @@ test.each(['codex', 'minimal', 'terminus'])('a saved Local %s choice reaches the
   expect(await fresh(saved)).toContain('event: turn');
   expect(wire.startFields).toEqual({ model: model.id, provider: 'local', override: 'local', provisioned: false, harness });
   expect(wire.methods).not.toContain('interpreter/local/acquire');
+});
+
+const second = { ...verified, id: 'sample/Other:Q4' };
+const both = { engineAvailable: true, models: [second, verified] };
+const targeted = { model: model.id };
+
+test('Local admission targets one id while discovery still lists all installed models', async () => {
+  wire.catalog = both;
+  expect((await windowFixture().request('list')).data).toEqual(both);
+  wire.catalog = { ...both, models: [verified] };
+  expect((await requireNativeLocal(model.id)).catalog.models).toEqual([verified]);
+  expect(wire.lists).toEqual([{}, targeted]);
+});
+
+test('an ignored filter admits only the exact id and never broadens a failed lookup', async () => {
+  wire.catalog = both;
+  expect((await requireNativeLocal(model.id)).catalog.models).toEqual([verified]);
+  await expect(requireNativeLocal('sample/Unknown:Q4')).rejects.toThrow();
+  await expect(requireNativeLocal('../invalid')).rejects.toThrow();
+  wire.catalog = { ...both, models: [verified, verified] };
+  await expect(requireNativeLocal(model.id)).rejects.toThrow();
+  wire.catalog = { ...both, models: [verified, { ...second, sizeBytes: -1 }] };
+  await expect(requireNativeLocal(model.id)).rejects.toThrow();
+  expect(wire.lists).toEqual([targeted, { model: 'sample/Unknown:Q4' }, targeted, targeted]);
+});
+
+test('invalid params permits a single full list on the same connection, with unchanged history checks', async () => {
+  wire.onList = id => wire.lists.length === 1 ? wire.error(id, -32602) : wire.reply(id, both);
+  await expect(requireNativeLocal(model.id, 'unrelated')).rejects.toMatchObject({ category: 'local.historyBlocked' });
+  expect(wire.lists).toEqual([targeted, {}]);
+  expect(wire.methods.at(-1)).toBe('thread/read');
+  wire.lists = [];
+  expect((await requireNativeLocal(model.id)).catalog.models).toEqual([verified]);
+  expect(wire.lists).toEqual([targeted, {}]);
+  wire.lists = [];
+  wire.onList = id => wire.error(id, -32602);
+  await expect(requireNativeLocal(model.id)).rejects.toThrow();
+  expect(wire.lists).toEqual([targeted, {}]);
+});
+
+test.each([-32601, -32603, -32000, -32800])('Local error %i never retries', async code => {
+  wire.onList = id => wire.error(id, code);
+  await expect(requireNativeLocal(model.id)).rejects.toThrow();
+  expect(wire.lists).toEqual([targeted]);
+});
+
+test.each(['success', 'invalid params', 'transport loss', 'legacy reply'])(
+  'a stale Local %s cannot admit a model or retry on a replacement', async kind => {
+    wire.onList = id => {
+      if (kind === 'legacy reply' && wire.lists.length === 1) return wire.error(id, -32602);
+      if (kind === 'invalid params') wire.error(id, -32602);
+      else if (kind !== 'transport loss') wire.reply(id, both);
+      wire.close();
+    };
+    await expect(requireNativeLocal(model.id, 'synthetic')).rejects.toThrow();
+    expect(wire.lists).toEqual(kind === 'legacy reply' ? [targeted, {}] : [targeted]);
+    expect(wire.methods).not.toContain('thread/read');
+    expect(wire.start).toHaveBeenCalledOnce();
+  });
+
+test('replacement client with the same generation cannot inherit the reply or the legacy retry', async () => {
+  const replacement = new CodexAppServerClient(new Wire());
+  await replacement.ensureConnected();
+  expect(replacement.connectedRuntimeGeneration()).toBe(client.connectedRuntimeGeneration());
+  for (const rejected of [false, true]) {
+    mocks.getClient.mockReturnValue(client);
+    wire.onList = id => {
+      mocks.getClient.mockReturnValue(replacement);
+      if (rejected) wire.error(id, -32602);
+      else wire.reply(id, both);
+    };
+    await expect(requireNativeLocal(model.id)).rejects.toThrow();
+  }
+  expect(wire.lists).toEqual([targeted, targeted]);
 });

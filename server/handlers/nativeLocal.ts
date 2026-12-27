@@ -1,15 +1,19 @@
+import { JSONRPCErrorCode, JSONRPCErrorException } from 'json-rpc-2.0';
 import {
   validDownloadId, validLocalModelId, validProgress,
   type LocalCatalog, type LocalProgress,
 } from '../../shared/nativeLocal';
+import { localPreparation } from '../utils/localPreparation';
 import { getCodexClient } from '../utils/codexServiceBridge';
 
 type Client = ReturnType<typeof getCodexClient>;
 const unavailable = () => new Error('Local model unavailable');
 
-export async function listNativeLocal(client: Client = getCodexClient()): Promise<LocalCatalog> {
+export async function listNativeLocal(
+  client: Client = getCodexClient(), params: { model?: string } = {},
+): Promise<LocalCatalog> {
   if (!client.interpreterLocalList) throw unavailable();
-  const result = await client.interpreterLocalList();
+  const result = await client.interpreterLocalList(params);
   if (typeof result?.engineAvailable !== 'boolean' || !Array.isArray(result.models)) throw unavailable();
   const seen = new Set<string>();
   const models = result.models.map(({ id, displayName, downloaded, sizeBytes }) => {
@@ -29,19 +33,34 @@ export class LocalPreflightError extends Error {
 }
 
 export async function requireNativeLocal(model: string, threadId?: string | null) {
+  if (!validLocalModelId(model)) throw unavailable();
   const client = getCodexClient();
-  const catalog = await listNativeLocal(client).catch(() => null);
-  if (!catalog) throw unavailable();
+  const generation = client.connectedRuntimeGeneration?.();
+  if (generation === undefined) throw unavailable();
+  const current = () => generation === client.connectedRuntimeGeneration?.() && client === getCodexClient();
+
+  // Only an older peer rejecting the optional field can warrant a full scan.
+  // A missing entry, denied request or changed runtime must never broaden it.
+  const catalog = await listNativeLocal(client, { model }).catch(error => {
+    if (error instanceof JSONRPCErrorException && error.code === JSONRPCErrorCode.InvalidParams && current()) {
+      return listNativeLocal(client);
+    }
+    throw error;
+  }).catch(() => null);
+  if (!catalog || !current()) throw unavailable();
   if (!catalog.engineAvailable) throw new LocalPreflightError('local.missingEngine');
   const item = catalog.models.find(item => item.id === model);
   if (!item) throw unavailable(); // A restricted catalog does not establish installation state.
   if (!item.downloaded) throw new LocalPreflightError('local.notInstalled');
   if (threadId) {
-    const { thread } = await client.threadRead({ threadId, includeTurns: false });
+    const { thread } = await client.threadRead({ threadId, includeTurns: false }, generation);
+    if (!current()) throw unavailable();
     if (thread.id !== threadId || thread.modelProvider !== 'local' || thread.model !== model) {
       throw new LocalPreflightError('local.historyBlocked');
     }
   }
+  // Legacy peers can ignore the filter. Only the exact validated model is admitted.
+  return { client, generation, model, catalog: { ...catalog, models: [item] } };
 }
 
 // Multiple renderer windows share one stdio client. Keep both the offer and the
@@ -63,6 +82,7 @@ export class NativeLocalBridge {
       const catalog = await listNativeLocal(client);
       if (this.listing.get(owner) !== request || generation !== client.connectedRuntimeGeneration?.()
         || client !== getCodexClient()) throw unavailable();
+      localPreparation.checkOffer(client, generation, catalog);
       this.offers.set(owner, { client, generation, catalog });
       return catalog;
     } catch (error) {
