@@ -60,6 +60,8 @@ import { Button } from '../../ui/button';
 import { Input } from '../../ui/input';
 import { OnboardingModal } from '../components/OnboardingModal';
 import { OnboardingHeading, OnboardingScreenShell } from '../components/OnboardingScreenShell';
+import { copyTextToClipboard } from '../../../utils/clipboard';
+import { bindOAuthCancellation, isOAuthBusy } from '../../../utils/oauthCancellation';
 import { useOAuthPollTimers, useRunOnDeps, withSetupTimeout } from '../../../hooks/useOnboardingModelSetup';
 import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
 import { buildLmStudioPack, buildOllamaPack } from './localRuntimeOnboarding';
@@ -590,18 +592,23 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
 
     try {
       const login = await providersIpc.initiateOAuth('openai');
+      if (!login.flowId) throw new Error('Missing login flow');
       flowId = login.flowId;
-      const stopLogin = () => { void providersIpc.cancelOAuth(login.flowId).catch(() => {}); };
-      if (signal.aborted) return stopLogin();
-      signal.onabort = stopLogin;
+      const releaseLogin = bindOAuthCancellation(signal, login.flowId);
+      if (signal.aborted) return;
       trackOAuthSignInStarted({ provider: 'openai', surface: 'onboarding', flowId });
 
-      const openResult = await openAuthUrl(login.authUrl);
+      const openResult = await openAuthUrl(login.authUrl, {
+        copyTextToClipboard: async (url, options) => !signal.aborted && copyTextToClipboard(url, options),
+      });
       if (signal.aborted) return;
       if (openResult.status === 'copied') {
         setOauthNotice(AUTH_URL_COPIED_MESSAGE);
       } else if (openResult.status === 'failed') {
-        setOauthNotice(AUTH_URL_OPEN_FAILED_MESSAGE);
+        cancelOAuth();
+        setOauthConnecting(false);
+        setSetupError(AUTH_URL_OPEN_FAILED_MESSAGE);
+        return;
       }
 
       let polling = false;
@@ -609,9 +616,9 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         if (polling || signal.aborted) return;
         polling = true;
         try {
-          const status = await providersIpc.getOAuthStatus('openai');
+          const status = await providersIpc.getOAuthStatus('openai', login.flowId);
           if (signal.aborted) return;
-          if (status.error) {
+          if (status.error || status.flowId !== login.flowId) {
             cancelOAuth();
             setOauthConnecting(false);
             setOauthNotice(null);
@@ -619,7 +626,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
             return;
           }
           if (status.isConnected) {
-            signal.onabort = null;
+            releaseLogin();
             clearOAuthTimers();
             setOauthConnected(true);
             setOauthEmail(status.email);
@@ -643,11 +650,13 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           polling = false;
         }
       }, 2000);
-    } catch {
+    } catch (error) {
       if (signal.aborted) return;
       cancelOAuth();
       setOauthConnecting(false);
-      setSetupError(t('onboarding.modelSetup.failedConnection', 'Failed to start ChatGPT sign-in.'));
+      setSetupError(isOAuthBusy(error)
+        ? t('onboarding.modelSetup.signInBusy')
+        : t('onboarding.modelSetup.failedConnection', 'Failed to start ChatGPT sign-in.'));
     }
   }, [cancelOAuth, clearOAuthTimers, oauthConnected, startOAuth, t, toggleProvider]);
 

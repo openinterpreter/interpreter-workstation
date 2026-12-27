@@ -730,7 +730,7 @@ interface ProvidersIpc {
   cancelOAuth(flowId: string): Promise<{ success: boolean }>;
   initiateOAuth(providerType: OAuthProviderType): Promise<{ authUrl: string; flowId: string }>;
   completeOAuth(providerType: OAuthProviderType, code: string, flowId: string): Promise<{ success: boolean; email?: string; error?: string }>;
-  getOAuthStatus(providerType: OAuthProviderType): Promise<OAuthStatus>;
+  getOAuthStatus(providerType: OAuthProviderType, flowId?: string): Promise<OAuthStatus>;
   listOpenAIOAuthModels(): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
   listOpenRouterModels(options?: { forceRefresh?: boolean }): Promise<OpenRouterModelCatalogResult>;
   listDeepSeekModels(apiKey: string): Promise<{ models: ApiProviderModelOption[] }>;

@@ -513,9 +513,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { completeOAuth } = await import('../handlers/providers');
       return completeOAuth(providerType, code, flowId);
     },
-    getOAuthStatus: async ([providerType]: ['openai' | 'claude']) => {
+    getOAuthStatus: async ([providerType, flowId]: ['openai' | 'claude', string?]) => {
       const { getOAuthStatus } = await import('../handlers/providers');
-      return getOAuthStatus(providerType);
+      return getOAuthStatus(providerType, flowId);
     },
     listOpenAIOAuthModels: async () => {
       const { listOpenAIOAuthModels } = await import('../handlers/providers');

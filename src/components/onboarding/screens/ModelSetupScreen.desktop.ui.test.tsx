@@ -25,7 +25,7 @@ const ipcMock = vi.hoisted(() => ({
   check: vi.fn(async (): Promise<import('../../../../shared/types/setupConnection').SetupCheckResult> => 'ok'),
   cancel: vi.fn(async () => ({ success: true })),
   download: vi.fn(() => undefined),
-  oauth: vi.fn(async (): Promise<{ isConnected: boolean; email?: string }> => ({ isConnected: false })),
+  oauth: vi.fn(async (): Promise<import('../../../../shared/types/provider').OAuthStatus> => ({ isConnected: false })),
   env: vi.fn(async () => ({
     openai: { found: true, envVar: 'OPENAI_API_KEY' },
     anthropic: { found: false },
@@ -50,7 +50,10 @@ vi.mock('../../../utils/telemetry', async original => ({
   trackOAuthSignInFailed: vi.fn(),
 }));
 
-vi.mock('../../../utils/authUrl', () => ({ openAuthUrl: ipcMock.open }));
+vi.mock('../../../utils/authUrl', async original => ({
+  ...await original<typeof import('../../../utils/authUrl')>(),
+  openAuthUrl: ipcMock.open,
+}));
 
 vi.mock('../../../api', async original => ({
   ...(await original<typeof import('../../../api')>()),
@@ -341,16 +344,71 @@ test.each(['cancel', 'timeout'])('ChatGPT sign-in %s ignores a late status and p
       await act(async () => { await vi.advanceTimersByTimeAsync(298000); });
       expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
     }
+    expect(ipcMock.oauth).toHaveBeenLastCalledWith('openai', 'fixture');
     expect(ipcMock.stop).toHaveBeenCalledExactlyOnceWith('fixture');
     await act(async () => { connected(); });
     expect(button).toBeEnabled();
     expect(button).not.toHaveTextContent('Added');
     expect(ipcMock.models).not.toHaveBeenCalled();
-    ipcMock.oauth.mockResolvedValueOnce({ isConnected: true });
+    ipcMock.initiate.mockResolvedValueOnce({ flowId: 'retry', authUrl: 'https://example.invalid' });
+    ipcMock.oauth.mockResolvedValueOnce({ isConnected: true, flowId: 'retry' });
     await act(async () => { fireEvent.click(button); });
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(ipcMock.oauth).toHaveBeenLastCalledWith('openai', 'retry');
     expect(button).toHaveTextContent('Added');
     expect(ipcMock.models).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a busy sign-in gives retry guidance without cancelling another window', async () => {
+  const button = await signInButton();
+  ipcMock.initiate.mockRejectedValueOnce(new Error('Sign-in already in progress'));
+  await act(async () => { fireEvent.click(button); });
+  expect(screen.getByRole('alert')).toHaveTextContent(/finish or cancel it, then try again/i);
+  expect(button).toBeEnabled();
+  expect(ipcMock.open).not.toHaveBeenCalled();
+  expect(ipcMock.stop).not.toHaveBeenCalled();
+});
+
+test('failure to launch the browser releases the matching login', async () => {
+  const button = await signInButton();
+  ipcMock.open.mockResolvedValueOnce({ status: 'failed' });
+  await act(async () => { fireEvent.click(button); });
+  expect(screen.getByRole('alert')).toHaveTextContent(/default browser/i);
+  expect(button).toBeEnabled();
+  expect(ipcMock.stop).toHaveBeenCalledExactlyOnceWith('fixture');
+});
+
+test('unmount after completed sign-in never cancels a connection', async () => {
+  const view = render(<OnboardingProvider><ModelSetupScreen onComplete={vi.fn()} /><FooterBtn /></OnboardingProvider>);
+  const button = await screen.findByTestId('provider-card-chatgpt-toggle');
+  await waitFor(() => expect(button).toBeEnabled());
+  ipcMock.oauth.mockResolvedValueOnce({ isConnected: true, flowId: 'fixture' });
+  vi.useFakeTimers();
+  try {
+    await act(async () => { fireEvent.click(button); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(300000); });
+    expect(button).toHaveTextContent('Added');
+    view.unmount();
+    expect(ipcMock.stop).not.toHaveBeenCalled();
+    expect(ipcMock.models).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a shared account response cannot complete onboarding sign-in', async () => {
+  const button = await signInButton();
+  ipcMock.oauth.mockResolvedValueOnce({ isConnected: true });
+  vi.useFakeTimers();
+  try {
+    await act(async () => { fireEvent.click(button); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(button).not.toHaveTextContent('Added');
+    expect(ipcMock.stop).toHaveBeenCalledExactlyOnceWith('fixture');
+    expect(ipcMock.models).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
   }

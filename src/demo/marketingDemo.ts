@@ -3012,8 +3012,13 @@ export const marketingDemoProvidersIpc = {
     success: true,
     email: getMarketingDemoOAuthStatus(providerType).email,
   }),
-  getOAuthStatus: async (providerType: 'openai' | 'claude') =>
-    structuredClone(getMarketingDemoOAuthStatus(providerType)),
+  getOAuthStatus: async (providerType: 'openai' | 'claude', flowId?: string) => {
+    const status = structuredClone(getMarketingDemoOAuthStatus(providerType));
+    if (flowId === undefined) return status;
+    return flowId === `marketing-demo-${providerType}`
+      ? { ...status, flowId }
+      : { isConnected: false, flowId, error: 'Sign-in failed' };
+  },
   getAllProfileStatuses: async () => structuredClone(marketingDemoProfileStatuses),
   listOpenAIOAuthModels: async () => ({
     models: structuredClone(MARKETING_DEMO_OAUTH_MODELS),

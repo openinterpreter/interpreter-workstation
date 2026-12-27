@@ -1014,6 +1014,7 @@
   "onboarding.modelSetup.failedProvider": "Failed to configure {{provider}} provider.",
   "onboarding.modelSetup.failedProviders": "Couldn't load providers.",
   "onboarding.modelSetup.failedCustom": "Failed to add custom model.",
+  "onboarding.modelSetup.signInBusy": "Another OpenAI sign-in is in progress. Finish or cancel it, then try again. If it stays stuck, restart Workstation.",
   "onboarding.modelSetup.failedConnection": "Failed to start OpenAI connection.",
   "onboarding.modelSetup.pickProviderToContinue": "Pick a provider to continue",
   "onboarding.modelSetup.connectionTimedOut": "Timed out while waiting for OpenAI connection.",
