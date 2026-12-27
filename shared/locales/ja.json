@@ -982,6 +982,7 @@
   "onboarding.modelSetup.failedProviders": "プロバイダを読み込めませんでした。",
   "onboarding.modelSetup.failedCustom": "カスタムモデルの追加に失敗しました。",
   "onboarding.modelSetup.failedConnection": "OpenAI 接続の開始に失敗しました。",
+  "onboarding.modelSetup.signInBusy": "別の OpenAI ログインが進行中です。完了またはキャンセルしてから、もう一度お試しください。操作できない場合は Interpreter を再起動してください。",
   "onboarding.modelSetup.connectionTimedOut": "OpenAI 接続の待機中にタイムアウトしました。",
   "onboarding.modelSetup.noEnvKey": "アプリ環境で {{envVar}} が見つかりませんでした。",
   "onboarding.modelSetup.modelIdRequired": "カスタムモデルにはモデル ID が必要です。",

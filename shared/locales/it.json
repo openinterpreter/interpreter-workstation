@@ -1002,6 +1002,7 @@
   "onboarding.modelSetup.failedCustom": "Impossibile aggiungere il modello personalizzato.",
   "onboarding.modelSetup.failedConnection": "Impossibile avviare la connessione OpenAI.",
   "onboarding.modelSetup.pickProviderToContinue": "Scegli un fornitore per continuare",
+  "onboarding.modelSetup.signInBusy": "È già in corso un altro accesso a OpenAI. Completalo o annullalo, poi riprova. Se non riesci, riavvia Interpreter.",
   "onboarding.modelSetup.connectionTimedOut": "Timeout durante l'attesa della connessione OpenAI.",
   "onboarding.modelSetup.noEnvKey": "Non è stato trovato alcun {{envVar}} nell'ambiente dell'app.",
   "onboarding.modelSetup.modelIdRequired": "L'ID modello è obbligatorio per i modelli personalizzati.",

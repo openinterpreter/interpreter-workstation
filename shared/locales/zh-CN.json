@@ -982,6 +982,7 @@
   "onboarding.modelSetup.failedProviders": "无法加载提供商。",
   "onboarding.modelSetup.failedCustom": "添加自定义模型失败。",
   "onboarding.modelSetup.failedConnection": "启动 OpenAI 连接失败。",
+  "onboarding.modelSetup.signInBusy": "另一个 OpenAI 登录正在进行中。请完成或取消该登录，然后重试。如果无法操作，请重启 Interpreter。",
   "onboarding.modelSetup.connectionTimedOut": "等待 OpenAI 连接超时。",
   "onboarding.modelSetup.noEnvKey": "在应用环境中未找到 {{envVar}}。",
   "onboarding.modelSetup.modelIdRequired": "自定义模型需要模型 ID。",

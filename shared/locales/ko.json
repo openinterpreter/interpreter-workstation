@@ -982,6 +982,7 @@
   "onboarding.modelSetup.failedProviders": "제공자를 불러오지 못했습니다.",
   "onboarding.modelSetup.failedCustom": "사용자 정의 모델 추가에 실패했습니다.",
   "onboarding.modelSetup.failedConnection": "OpenAI 연결 시작에 실패했습니다.",
+  "onboarding.modelSetup.signInBusy": "다른 OpenAI 로그인이 진행 중입니다. 해당 로그인을 완료하거나 취소한 후 다시 시도하세요. 진행할 수 없다면 Interpreter를 다시 시작하세요.",
   "onboarding.modelSetup.connectionTimedOut": "OpenAI 연결 대기 중 시간이 초과되었습니다.",
   "onboarding.modelSetup.noEnvKey": "앱 환경에서 {{envVar}}을(를) 찾을 수 없습니다.",
   "onboarding.modelSetup.modelIdRequired": "사용자 정의 모델에는 모델 ID가 필요합니다.",

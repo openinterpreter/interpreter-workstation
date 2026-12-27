@@ -1002,6 +1002,7 @@
   "onboarding.modelSetup.failedCustom": "Не удалось добавить пользовательскую модель.",
   "onboarding.modelSetup.failedConnection": "Не удалось установить подключение к OpenAI.",
   "onboarding.modelSetup.pickProviderToContinue": "Выберите провайдера, чтобы продолжить",
+  "onboarding.modelSetup.signInBusy": "Уже выполняется другой вход в OpenAI. Завершите или отмените его и повторите попытку. Если это невозможно, перезапустите Interpreter.",
   "onboarding.modelSetup.connectionTimedOut": "Истекло время ожидания подключения к OpenAI.",
   "onboarding.modelSetup.noEnvKey": "Переменная {{envVar}} не найдена в окружении приложения.",
   "onboarding.modelSetup.modelIdRequired": "Для пользовательских моделей требуется ID модели.",

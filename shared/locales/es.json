@@ -982,6 +982,7 @@
   "onboarding.modelSetup.failedProviders": "No se pudieron cargar los proveedores.",
   "onboarding.modelSetup.failedCustom": "Error al añadir el modelo personalizado.",
   "onboarding.modelSetup.failedConnection": "Error al iniciar la conexión con OpenAI.",
+  "onboarding.modelSetup.signInBusy": "Ya hay otro inicio de sesión de OpenAI en curso. Termínalo o cancélalo y vuelve a intentarlo. Si no puedes, reinicia Interpreter.",
   "onboarding.modelSetup.connectionTimedOut": "Se agotó el tiempo de espera para la conexión con OpenAI.",
   "onboarding.modelSetup.noEnvKey": "No se encontró {{envVar}} en el entorno de la aplicación.",
   "onboarding.modelSetup.modelIdRequired": "El ID del modelo es requerido para modelos personalizados.",
