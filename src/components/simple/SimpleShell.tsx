@@ -329,6 +329,12 @@ export function SimpleShell({
     [workspacePath],
   );
 
+  const verifyProject = useCallback(async () => {
+    if (!project || projectPending || modelPending || starting || busy.current || persistenceError) return false;
+    const { active } = await simpleInterfaceClient.projects();
+    return active.path === project.path && active.metadata.id === project.metadata.id;
+  }, [project, projectPending, modelPending, starting, persistenceError]);
+
   const loadProjects = useCallback(async () => {
     const result = await simpleInterfaceClient.projects();
     setProject(result.active);
@@ -1050,6 +1056,7 @@ export function SimpleShell({
                       >
                         <AgentThread
                           key={callerToken}
+                          verifyProject={verifyProject}
                           onBlockedThread={reportBlocked}
                           agentId={SIMPLE_PRIMARY_AGENT_ID}
                           codexThreadId={threadId ?? undefined}

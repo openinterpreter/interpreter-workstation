@@ -1,3 +1,4 @@
+import type { ChatRecovery } from '../../../src/hooks/use-chat';
 import { type ComponentProps, type FC, type ReactElement, useMemo } from 'react';
 import { resources } from '../../../shared/locales';
 import { isRetiredEndpoint, isRetiredProvider, RETIRED_MODEL_MESSAGE } from '../../../shared/retiredModels';
@@ -1170,7 +1171,7 @@ interface ThreadErrorWithLayoutProps {
   requestEndpointBaseUrl?: string | null;
   openSettings?: (workspace?: undefined, tab?: string) => void;
   onStartNewChatWithHistory?: () => void;
-  onRetry?: () => void;
+  recovery?: ChatRecovery;
   showProfileSwitchWarning?: boolean;
   providerLabel?: string;
 }
@@ -1192,7 +1193,7 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
   requestEndpointBaseUrl,
   openSettings,
   onStartNewChatWithHistory,
-  onRetry,
+  recovery,
   showProfileSwitchWarning = false,
   providerLabel,
 }) => {
@@ -1218,11 +1219,12 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
 
   // Retry sends a new turn. Copying history can also cross a provider boundary.
   const retired = type === 'interpreter_credits_exhausted';
-  if (!retired && onRetry) {
+  if (!retired && recovery && recovery.kind !== 'review') {
+    const retry = recovery.kind === 'retry';
     actions.push({
-      label: tr('threadError.action.retry'),
-      onClick: onRetry,
-      tooltip: tr('threadError.action.retryTooltip'),
+      label: retry ? tr('threadError.action.retry') : tr('threadError.action.continue'),
+      onClick: recovery.run,
+      tooltip: retry ? tr('threadError.action.retryTooltip') : tr('threadError.action.continueTooltip'),
       variant: 'default',
     });
   }
@@ -1297,7 +1299,7 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
     <ThreadErrorDisplay
       title={title}
       message={message}
-      suggestion={suggestion}
+      suggestion={recovery?.kind === 'review' ? [suggestion, tr('threadError.review')].filter(Boolean).join('\n') : suggestion}
       actions={actions}
       showReportBug={type !== 'session_expired' && type !== 'chatgpt_session_expired' && !retired && type !== 'local_runtime_outdated'}
       profileSwitchWarning={profileSwitchWarning}

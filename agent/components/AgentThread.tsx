@@ -1,4 +1,4 @@
-import { isNativeLocal } from '../../shared/nativeLocal';
+import { isNativeLocal, matchesNativeLocal } from '../../shared/nativeLocal';
 import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { tr } from '../../src/i18n';
@@ -216,6 +216,7 @@ interface AgentThreadProps {
   codexThreadId?: string;
   callerToken: string;
   workspacePath?: string;
+  verifyProject?: () => Promise<boolean>;
   agentChannel?: MessagingChannel;
   isVisible: boolean;
   onLabelUpdate?: (agentId: string, label: string, isRunning: boolean) => void;
@@ -252,6 +253,7 @@ export function AgentThread({
   onCodexThreadIdAssigned,
   onBlockedThread,
   workspacePath,
+  verifyProject,
   modelConfig,
   didSwitchRuntimeDuringConversation,
   startupId,
@@ -293,6 +295,7 @@ export function AgentThread({
       onCodexThreadIdAssigned={onCodexThreadIdAssigned}
       onBlockedThread={onBlockedThread}
       workspacePath={workspacePath}
+      verifyProject={verifyProject}
       startupId={nativeLocal ? undefined : startupId}
       requestId={nativeLocal ? undefined : requestId}
       initialMessage={nativeLocal ? undefined : initialMessage}
@@ -347,7 +350,17 @@ function DesktopChatBridge(props: AgentThreadRuntimeProps) {
     setLastSentContext(props.agentId, pendingInput.contextSnapshot);
     return true;
   }, [props.agentId]);
+  const { modelConfig, verifyProject } = props;
+  const verifyRecovery = useCallback(async () => {
+    if (!modelConfig.profileId || !modelConfig.destinationRevision || (verifyProject && !await verifyProject())) return false;
+    const saved = await profiles.get(modelConfig.profileId);
+    return !!saved && saved.id === modelConfig.profileId && saved.destinationRevision === modelConfig.destinationRevision
+      && saved.provider === modelConfig.provider && saved.providerId === modelConfig.providerId
+      && saved.modelId === modelConfig.modelId && saved.codexProfileId === modelConfig.codexProfileId
+      && saved.baseURL === modelConfig.baseURL && (!isNativeLocal(saved) || matchesNativeLocal(saved, saved.id));
+  }, [modelConfig, verifyProject]);
   const chat = useChat(props.modelConfig.profileId || '', {
+    verifyRecovery,
     agentId: props.agentId,
     callerToken: props.callerToken,
     retiredModel: isRetiredModel(props.modelConfig),
@@ -411,6 +424,7 @@ function AgentThreadWithRuntime({
   onCodexThreadIdAssigned?: (agentId: string, threadId: string) => void;
   onBlockedThread?: (threadId: string | null, caller: string) => void;
   workspacePath?: string;
+  verifyProject?: () => Promise<boolean>;
   startupId?: string;
   requestId?: string;
   initialMessage?: string;
@@ -440,6 +454,8 @@ function AgentThreadWithRuntime({
     errorDetails,
     errorEndpointBaseUrl,
     retrying,
+    recovery,
+    slowFirstReply,
     planChecklist,
     showError: showChatError,
     sendMessage: rawSendMessage,
@@ -1350,9 +1366,6 @@ function AgentThreadWithRuntime({
       else openTab?.(pane, section);
     };
   }, [layout?.openSettings, onOpenModels]);
-  const retryWithContinue = useCallback(() => {
-    sendMessage('Continue');
-  }, [sendMessage]);
   const startNewChatWithHistory = useCallback(() => {
     const prompt = buildConversationRestartPrompt(messages);
     const newAgentId = layoutRef.current?.resetAgentTab(agentId);
@@ -1382,6 +1395,9 @@ function AgentThreadWithRuntime({
       data-read-only={readOnly ? 'true' : undefined}
     >
       {threadId && !browserProject && !isMarketingDemoMode() ? <ThreadWakeIndicator threadId={threadId} /> : null}
+      {slowFirstReply && <div role="status" className="px-4 py-2 text-ui-sm text-muted-foreground">
+        {tr('threadError.waiting')}
+      </div>}
       <ThreadMessages
         agentId={agentId}
         messages={messages}
@@ -1400,7 +1416,7 @@ function AgentThreadWithRuntime({
         isEditorPane={isEditorPane}
         openSettings={readOnly ? undefined : openSettings}
         onStartNewChatWithHistory={readOnly || retired || !historyLoaded || !allowConversationRestart ? undefined : startNewChatWithHistory}
-        onRetry={readOnly || retired || !historyLoaded ? undefined : retryWithContinue}
+        recovery={readOnly || retired || !historyLoaded ? undefined : recovery}
         showProfileSwitchWarning={didSwitchRuntimeDuringConversation === true}
         suggestionOverlayHeight={suggestionOverlayHeight}
         onSuggestionOverlayOpacityChange={onSuggestionOverlayOpacityChange}

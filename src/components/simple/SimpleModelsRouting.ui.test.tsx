@@ -3,6 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { type ComponentProps, useState } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 
+const readProfile = vi.hoisted(() => vi.fn());
+const activeProject = vi.hoisted(() => ({ id: 'project' }));
 const readDraft = vi.hoisted(() => vi.fn(async () => ({ draft: "" })));
 const clear = vi.hoisted(() => vi.fn());
 const bind = vi.hoisted(() => vi.fn());
@@ -19,6 +21,7 @@ vi.mock("../../../agent/components/composer/ContextPreview", () => ({ setLastSen
 vi.mock("../../../agent/components/ThreadWakeSources", () => ({ ThreadWakeIndicator: () => null }));
 const chat = vi.hoisted(() => ({
   messages: [], historyBlocked: false, retiredThread: false, streamingMessage: null, observedActiveTurnId: null, historyLoaded: true, isStreaming: false,
+  recovery: { kind: "retry", run: vi.fn() },
   error: "[not_enough_tokens]", errorDetails: null, errorEndpointBaseUrl: null, retrying: null,
   planChecklist: null, showError: vi.fn(), sendMessage: vi.fn(), stopGeneration: vi.fn(),
   stopBackgroundProcess: vi.fn(), threadId: "example-thread",
@@ -30,11 +33,11 @@ vi.mock("../../hooks/use-chat", () => ({ useChat: (id: string, options: { initia
 vi.mock("../../../agent/components/prompt-kit/thread-messages", async () => {
   const { ThreadErrorWithLayout } = await import("../../../agent/components/prompt-kit/thread-error-display");
   return {
-    ThreadMessages: ({ error, openSettings, providerLabel, onRetry, onStartNewChatWithHistory }: ComponentProps<
+    ThreadMessages: ({ error, openSettings, providerLabel, recovery, onStartNewChatWithHistory }: ComponentProps<
       typeof import("../../../agent/components/prompt-kit/thread-messages").ThreadMessages
     >) => (
       <ThreadErrorWithLayout rawError={error} providerLabel={providerLabel} openSettings={openSettings}
-        onRetry={onRetry} onStartNewChatWithHistory={onStartNewChatWithHistory} />
+        recovery={recovery} onStartNewChatWithHistory={onStartNewChatWithHistory} />
     ),
   };
 });
@@ -86,7 +89,7 @@ vi.mock("@/ipc", () => ({
   tts: { getSettings: async () => ({ settings: { voiceResetEnabled: false } }), onSettingsChanged: () => () => {} },
   theme: { get: async () => ({ theme: 'system' }), set: async () => ({ success: true }), onChanged: () => () => {} },
   openFolderDialog: vi.fn(),
-  profiles: { onChanged: () => () => {}, onDefaultChanged: () => () => {} },
+  profiles: { get: readProfile, onChanged: () => () => {}, onDefaultChanged: () => () => {} },
   quickActions: { onSimpleProjectAction: () => () => {} },
   simplePrimaryThread: {
     clear,
@@ -114,7 +117,7 @@ vi.mock("./simpleInterfaceClient", () => ({
         legacy: false,
         metadata: {
           version: 1,
-          id: "project",
+          id: activeProject.id,
           name: "My Interface",
           createdAt: "2026-09-30T00:00:00.000Z",
         },
@@ -158,6 +161,23 @@ beforeEach(() => {
   vi.clearAllMocks();
   selection.retired = false;
   selection.missing = false;
+  activeProject.id = 'project';
+});
+
+test('Simple recovery verifies the current project and saved provider revision', async () => {
+  const saved = { id: 'openai', modelId: 'gpt-6-sol', provider: 'api', destinationRevision: 'v1' };
+  readProfile.mockResolvedValue(saved);
+  render(<SimpleSurface />);
+  await waitFor(() => expect(destinations.mock.calls.slice(-1)[0]?.[0]).toBe(saved.id));
+  const verify = destinations.mock.calls.slice(-1)[0]![1].verifyRecovery;
+  expect(await verify()).toBe(true);
+  readProfile.mockResolvedValueOnce({ ...saved, destinationRevision: 'changed' });
+  expect(await verify()).toBe(false);
+  readProfile.mockResolvedValueOnce({ ...saved, modelId: 'changed' });
+  expect(await verify()).toBe(false);
+  activeProject.id = 'different';
+  expect(await verify()).toBe(false);
+  expect(chat.sendMessage).not.toHaveBeenCalled();
 });
 
 test("a saved credit error opens the Simple Models drawer without navigating the hidden Advanced layout", async () => {

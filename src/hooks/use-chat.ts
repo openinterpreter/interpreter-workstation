@@ -788,7 +788,19 @@ export function mergeCommittedAssistantMessages(
   return [...(changed ? nextTimeline : timelineMessages), ...appendedMessages];
 }
 
+export type ChatRecovery = { kind: "review" } | { kind: "retry" | "continue"; run: () => void };
+
+// Preserve the ordinary request deadlines. Only a failure before dispatch
+// establishes that the input was not sent.
+async function prepareChatUrl(verify?: () => Promise<boolean>) {
+  const url = await getApiUrl("/api/agent/chat/stream");
+  if (!url || (verify && !await verify())) throw new Error(tr("errors.chat.streamFailedGeneric"));
+  return url;
+}
+
 export type UseChatReturn = {
+  recovery?: ChatRecovery;
+  slowFirstReply: boolean;
   messages: ChatMessage[];
   streamingMessage: ChatMessage | null;
   planChecklist: PlanChecklistState | null;
@@ -822,6 +834,7 @@ export type UseChatReturn = {
 };
 
 export type UseChatOptions = {
+  verifyRecovery?: () => Promise<boolean>;
   /** Optional browser-local implementation of the existing app-server SSE contract. */
   browserSession?: BrowserProjectSession;
   retiredModel?: boolean;
@@ -1249,6 +1262,13 @@ export function useChat(
   // rejected immediately.
   const sendInFlightRef = useRef(false);
   const existingThreadStreamRef = useRef(false);
+  const [slowFirstReply, setSlowFirstReply] = useState(false);
+  const desktopSendInFlight = useRef(false);
+  const destination = useMemo(() => ({}), [generation, options.verifyRecovery, options.system, options.reasoningEffort]);
+  const [failed, setFailed] = useState<{
+    destination: object; threadId: string | null; row: ChatMessage;
+    kind: ChatRecovery["kind"]; original?: string;
+  } | null>(null);
   const streamStopTargetRef = useRef<{ threadId: string; turnId: string } | null>(null);
   const draftRef = useRef<ChatMessage | null>(null);
   // Tracks every tool-call id we publish to liveItemsStore during the
@@ -1866,13 +1886,13 @@ export function useChat(
   );
 
   const sendMessage = useCallback(
-    (messageOverride?: string, overrides?: SendMessageOverrides) => {
+    (messageOverride?: string, overrides?: SendMessageOverrides, prepared?: { url: string; row?: ChatMessage }) => {
       const message = (messageOverride ?? input).trim();
       const parsedSkills = extractSkillMentionsFromText(message);
       const cleanedMessage = parsedSkills.text;
       const normalizedMarketingDemoMessage =
         stripWorkstationContext(cleanedMessage).trim();
-      const pendingAttachments = overrides?.attachments ?? [];
+      const pendingAttachments = overrides?.attachments?.map(image => ({ ...image })) ?? [];
       if (
         (!message && pendingAttachments.length === 0)
         || isStreaming
@@ -1881,6 +1901,7 @@ export function useChat(
         || !historyLoaded
       ) return false as const;
       sendInFlightRef.current = true;
+      setFailed(null);
 
       window.dispatchEvent(new Event("assistant-tts:stop"));
 
@@ -1896,7 +1917,7 @@ export function useChat(
       setPlanChecklist(null);
 
       const shouldShowUserMessage = overrides?.hideUserMessage !== true;
-      const userMsg: ChatMessage = {
+      const userMsg: ChatMessage = prepared?.row ?? {
         id: crypto.randomUUID(),
         role: "user",
         parts: [{ kind: "text", content: buildUserMessagePreview(message) }],
@@ -1905,7 +1926,7 @@ export function useChat(
           ? { attachments: pendingAttachments }
           : {}),
       };
-      const initialMessages = shouldShowUserMessage
+      const initialMessages = shouldShowUserMessage && !prepared?.row
         ? [...messagesRef.current, userMsg]
         : messagesRef.current;
       stateRef.current = {
@@ -1913,7 +1934,7 @@ export function useChat(
         messages: initialMessages,
         threadId,
       };
-      if (shouldShowUserMessage) {
+      if (shouldShowUserMessage && !prepared?.row) {
         setMessages((prev) => [...prev, userMsg]);
       }
 
@@ -2232,6 +2253,15 @@ export function useChat(
       let scheduledFrame: number | null = null;
       let boundTurnId: string | null = null;
       let sawBoundTurnEnd = false;
+      let submitted = false;
+      let completed = false;
+      let replyTimer: ReturnType<typeof setTimeout> | undefined;
+      let interrupted = false;
+      let progress = false;
+      let ambiguous = false;
+      // Queued drafts have their own ownership and review controls.
+      const desktopSend = !options.browserSession && !overrides?.pendingDelivery && shouldShowUserMessage;
+      desktopSendInFlight.current = desktopSend;
       let sawUnconfirmedAdmission = false;
       const admissionUnconfirmed = () => sawUnconfirmedAdmission && !boundTurnId;
       // Until headers arrive a submitted POST might have reached the server.
@@ -2262,8 +2292,11 @@ export function useChat(
         const batch = pendingEvents.splice(0, pendingEvents.length);
         for (const event of batch) {
           try {
-            if (event.event === "turn" && event.payload.threadId === requestBody.threadId && event.payload.turnId) {
+            const streamThreadId = requestBody.threadId ?? stateRef.current.threadId;
+            if (event.event === "turn" && streamThreadId && event.payload.threadId === streamThreadId && event.payload.turnId) {
               if (boundTurnId !== event.payload.turnId) {
+                progress = false;
+                interrupted = false;
                 boundTurnId = event.payload.turnId;
                 sawBoundTurnEnd = false;
               }
@@ -2271,26 +2304,43 @@ export function useChat(
               streamStopTargetRef.current = event.payload.status === "inProgress"
                 ? { threadId: event.payload.threadId, turnId: event.payload.turnId }
                 : null;
+            } else if (event.event === "turn" ||
+              (event.event === "thread" && stateRef.current.threadId && event.payload.threadId !== stateRef.current.threadId)) {
+              ambiguous = true;
             } else if (event.event === "completed") {
               // Completion carries a turn ID, not proof that this POST was
               // admitted. Only the stream's thread-bound turn event can bind it.
               const matches = !!boundTurnId && boundTurnId === event.payload.turnId &&
                 isTerminalTurnStatus(event.payload.status);
+              completed = isTerminalTurnStatus(event.payload.status);
+              if (!matches) ambiguous = true;
               if (nativeAdmissionMayBePending && requestBody.clientUserMessageId && !matches) {
                 continue; // Do not settle the current draft or its tools on unrelated completion.
               }
               if (matches) {
+                interrupted = event.payload.status === "failed" || event.payload.status === "interrupted";
                 sawBoundTurnEnd = true;
                 streamStopTargetRef.current = null;
               }
             } else if (event.event === "error") {
               const admission = event.payload.admission;
+              if (admission) ambiguous = true;
               if (
                 requestBody.threadId && requestBody.clientUserMessageId &&
                 admission?.status === "unconfirmed" &&
                 admission.threadId === requestBody.threadId &&
                 admission.clientUserMessageId === requestBody.clientUserMessageId
               ) sawUnconfirmedAdmission = true;
+            }
+            if (boundTurnId && !sawBoundTurnEnd && (
+              ((event.event === "delta" || event.event === "final") && event.payload.text.trim()) ||
+              (event.event === "tool" && event.payload.phase === "completed" &&
+                event.payload.item.type !== "plan" && event.payload.item.type !== "reasoning" &&
+                "status" in event.payload.item && event.payload.item.status === "completed")
+            )) {
+              if (!progress) setSlowFirstReply(false);
+              progress = true;
+              clearTimeout(replyTimer);
             }
             handleParsedEvent(event);
           } catch (handlerError) {
@@ -2324,12 +2374,19 @@ export function useChat(
             response = options.browserSession.stream(requestBody, abortController.signal);
             overrides?.pendingDelivery?.finish(true);
           } else {
-            const url = await getApiUrl("/api/agent/chat/stream");
+            const url = prepared?.url ?? await (desktopSend ? prepareChatUrl() : getApiUrl("/api/agent/chat/stream"));
             const delivery = overrides?.pendingDelivery;
             if ((delivery && !await delivery.validate()) || activeOwner.current !== owner || abortController.signal.aborted) {
               throw new Error("Conversation changed before sending.");
             }
             const body = JSON.stringify(requestBody);
+            if (desktopSend && !requestBody.threadId) {
+              // Stay attached. The server can still be working after a network delay.
+              replyTimer = setTimeout(() => {
+                if (desktopSendInFlight.current && abortRef.current === abortController) setSlowFirstReply(true);
+              }, 60_000);
+            }
+            submitted = true;
             nativeAdmissionMayBePending = true;
             response = await fetch(url, {
               method: "POST",
@@ -2433,6 +2490,10 @@ export function useChat(
           setMessages((prev) => appendVisibleDraftMessage(prev, finalDraft));
           // Closing this stream is not evidence that the input ran or failed.
           if (reportUnconfirmedOutcomeAtStreamEnd()) return;
+          if (desktopSend && !requestBody.threadId && !completed && !sawBoundTurnEnd && !stateRef.current.error) {
+            showError(tr(nativeLocal ? "local.unknown" : "errors.chat.connectionLost"));
+            return;
+          }
           playSound("agentFinished");
           if (nativeLocal) return;
           const toolCallCount = finalDraft
@@ -2565,6 +2626,17 @@ export function useChat(
           }
         } finally {
           overrides?.pendingDelivery?.finish(false);
+          if (desktopSend && stateRef.current.error && !abortController.signal.aborted) {
+            const sameWorkspace = requestBody.workspacePath === options.workspacePath && !!options.workspacePath;
+            const kind = !sameWorkspace || !profileId || !options.model || !options.destinationRevision ? "review"
+              : !submitted ? "retry"
+              : interrupted && progress && !ambiguous && stateRef.current.threadId ? "continue" : "review";
+            setFailed({ destination, threadId: stateRef.current.threadId, row: userMsg, kind,
+              original: kind === "retry" ? message : undefined });
+          }
+          clearTimeout(replyTimer);
+          setSlowFirstReply(false);
+          desktopSendInFlight.current = false;
           abortRef.current = null;
           sendInFlightRef.current = false;
           existingThreadStreamRef.current = false;
@@ -2575,6 +2647,7 @@ export function useChat(
     },
     [
       input,
+      destination,
       nativeLocal,
       owner,
       historyBlocked,
@@ -2594,6 +2667,40 @@ export function useChat(
       showError,
     ],
   );
+
+  // Recheck after async preparation as well as on click. Never recreate a
+  // recovery action from history or a message that merely has the same text.
+  const current = failed && error && !isStreaming && historyLoaded &&
+    !historyBlocked && !retiredThread && !observedActiveTurnId &&
+    failed.destination === destination && failed.threadId === threadId &&
+    (!options.initialThreadId || threadId === options.initialThreadId) &&
+    messages.filter(row => row.role === "user").pop()?.id === failed.row.id ? failed : null;
+  const live = useRef<typeof current>(null);
+  useLayoutEffect(() => {
+    live.current = current;
+    return () => { live.current = null; };
+  }, [current]);
+  const verifying = useRef(false);
+  const recover = async () => {
+    if (!current || live.current !== current || verifying.current || sendInFlightRef.current || !options.verifyRecovery) return;
+    verifying.current = true;
+    const url = await prepareChatUrl(options.verifyRecovery).catch(() => null);
+    verifying.current = false;
+    if (live.current !== current || sendInFlightRef.current || activeOwner.current !== owner) return;
+    if (!url) {
+      setFailed({ ...current, kind: "review", original: undefined });
+      return;
+    }
+    live.current = null;
+    if (current.kind === "retry" && current.original !== undefined) {
+      sendMessage(current.original, { attachments: current.row.attachments }, { url, row: current.row });
+    } else if (current.kind === "continue") {
+      sendMessage("Continue", undefined, { url });
+    }
+  };
+  const recovery: ChatRecovery | undefined = !failed || !error || isStreaming ? undefined
+    : current && current.kind !== "review" && options.verifyRecovery
+      ? { kind: current.kind, run: recover } : { kind: "review" };
 
   const stopGeneration = useCallback((threadIdOverride?: string | null) => {
     const streamStopTarget = existingThreadStreamRef.current ? streamStopTargetRef.current : null;
@@ -2679,7 +2786,9 @@ export function useChat(
       // Runtime restart owns interruption. Neither an open stream nor an
       // acknowledged active turn proves that the original turn is terminal.
       // Do not turn the broadcast into a thread-wide stop and replacement.
-      if (existingThreadStreamRef.current) return;
+      // A partial answer still belongs to the original turn. A restart
+      // must not schedule a hidden continuation on the user's behalf.
+      if (existingThreadStreamRef.current || desktopSendInFlight.current) return;
 
       stoppedForRuntimeRestartRef.current = true;
       pendingRuntimeContinuationRef.current = true;
@@ -2798,6 +2907,8 @@ export function useChat(
   );
 
   return {
+    recovery,
+    slowFirstReply: slowFirstReply && isStreaming && !error,
     messages,
     streamingMessage,
     planChecklist,

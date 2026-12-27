@@ -474,6 +474,162 @@ describe('useChat telemetry', () => {
     });
   });
 
+  const destination = {
+    agentId: 'agent-1', callerToken: 'fixture', model: 'small', workspacePath: '/project',
+    destinationRevision: 'A', verifyRecovery: async () => true,
+  };
+
+  test('preflight failure allows one explicit retry of the original request and image', async () => {
+    vi.useFakeTimers();
+    try {
+      ipcMocks.getApiUrl.mockRejectedValueOnce(new Error('Preparation failed'));
+      const { result } = renderHook(() => useChat('saved', destination));
+      const image = { kind: 'image' as const, id: 'one', name: 'one.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==' };
+      act(() => { result.current.sendMessage('literal <tag>question</tag>', { attachments: [image] }); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(fetch).not.toHaveBeenCalled();
+      expect(result.current.recovery?.kind).toBe('retry');
+      const retry = result.current.recovery!;
+      act(() => result.current.setInput('a separate draft'));
+      await act(async () => {
+        if (retry.kind === 'retry') { retry.run(); retry.run(); }
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0]?.[1]?.body))).toMatchObject({
+        message: 'literal <tag>question</tag>', attachments: [image], profileId: 'saved',
+        model: 'small', threadId: null, workspacePath: '/project',
+      });
+      expect(result.current.messages.filter(row => row.role === 'user')).toHaveLength(1);
+      expect(result.current.input).toBe('a separate draft');
+    } finally { vi.useRealTimers(); }
+  });
+
+  test.each(['model', 'workspacePath', 'destinationRevision', 'unmount'] as const)(
+    'a change to %s during retry verification never replays the earlier input', async field => {
+      ipcMocks.getApiUrl.mockRejectedValueOnce(new Error('Preparation failed'));
+      let release!: (valid: boolean) => void;
+      const verifyRecovery = vi.fn(() => new Promise<boolean>(resolve => { release = resolve; }));
+      const mount = () => renderHook(options => useChat('saved', { ...options, verifyRecovery }),
+        { initialProps: destination });
+      const view = mount();
+      await act(async () => {
+        view.result.current.sendMessage('synthetic', { attachments: [{
+          kind: 'image', id: 'one', name: 'one.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==',
+        }] });
+      });
+      const retry = view.result.current.recovery;
+      expect(retry?.kind).toBe('retry');
+      await act(async () => { if (retry?.kind === 'retry') retry.run(); });
+      expect(verifyRecovery).toHaveBeenCalledOnce();
+      if (field === 'unmount') {
+        view.unmount();
+        expect(mount().result.current.recovery).toBeUndefined();
+      } else {
+        view.rerender({ ...destination, [field]: 'changed' });
+      }
+      await act(async () => { release(true); });
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  test('a restart during first-turn content never schedules a hidden continuation', async () => {
+    let close!: () => void;
+    const data = sse('thread', { threadId: 'partial' })
+      + sse('turn', { threadId: 'partial', turnId: 'a', status: 'inProgress' })
+      + sse('delta', { itemId: 'answer', text: 'Partial' });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(data));
+        close = () => controller.close();
+      },
+    })));
+    const { result } = renderHook(() => useChat('saved', destination));
+    act(() => { result.current.sendMessage('synthetic'); });
+    await waitFor(() => expect(result.current.streamingMessage).not.toBeNull());
+    act(() => ipcMocks.runtime.onRestarting.mock.calls.slice(-1)[0]?.[0]());
+    expect(hasRuntimeRestartContinuation('partial')).toBe(false);
+    act(() => ipcMocks.runtime.onRestarted.mock.calls.slice(-1)[0]?.[0]());
+    await act(async () => { close(); });
+    expect(result.current.recovery?.kind).toBe('review');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('Continue asks for a new turn on the interrupted thread without replaying the original input', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(streamResponse([
+      sse('thread', { threadId: 't' }),
+      sse('turn', { threadId: 't', turnId: 'a', status: 'inProgress' }),
+      sse('delta', { itemId: 'answer', text: 'Partial' }),
+      sse('completed', { turnId: 'a', status: 'failed', error: null }),
+    ]));
+    const { result } = renderHook(() => useChat('saved', destination));
+    await act(async () => { result.current.sendMessage('synthetic'); });
+    const action = result.current.recovery;
+    expect(action?.kind).toBe('continue');
+    await act(async () => { if (action?.kind === 'continue') action.run(); });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[1]?.[1]?.body))).toMatchObject({
+      message: 'Continue', attachments: [], profileId: 'saved', threadId: 't',
+    });
+  });
+
+  test('a slow first reply stays attached without sending twice', async () => {
+    vi.useFakeTimers();
+    try {
+      let release!: (response: Response) => void;
+      vi.mocked(fetch).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+      const { result } = renderHook(() => useChat('saved', destination));
+      await act(async () => {
+        result.current.sendMessage('wait');
+        await vi.advanceTimersByTimeAsync(60_001);
+      });
+      expect(result.current.slowFirstReply).toBe(true);
+      expect(result.current.recovery).toBeUndefined();
+      await act(async () => {
+        release(streamResponse([sse('thread', { threadId: 't' }),
+          sse('turn', { threadId: 't', turnId: 'a', status: 'inProgress' }),
+          sse('final', { text: 'late reply' }),
+          sse('completed', { turnId: 'a', status: 'completed', error: null })]));
+      });
+      expect(result.current.slowFirstReply).toBe(false);
+      expect(messageTexts(result.current.messages)).toEqual(['wait', 'late reply']);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  test.each(['drop', 'empty', 'partial', 'other-turn', 'restart'] as const)(
+    'first response recovery after %s', async kind => {
+      let close!: () => void;
+      vi.mocked(fetch).mockImplementationOnce(async () => {
+        if (kind === 'drop') throw new TypeError('Failed to fetch');
+        if (kind === 'restart') return new Response(new ReadableStream({ start(c) { close = () => c.close(); } }));
+        return streamResponse([
+          sse('thread', { threadId: 't' }),
+          sse('turn', { threadId: 't', turnId: 'a', status: 'inProgress' }),
+          ...(kind === 'empty' ? [] : [sse('delta', { itemId: 'answer', text: 'Partial answer' })]),
+          sse('completed', { turnId: kind === 'other-turn' ? 'b' : 'a', status: 'failed', error: null }),
+        ]);
+      });
+      const { result, rerender } = renderHook(model => useChat('saved', { ...destination, model }),
+        { initialProps: 'small' });
+      act(() => { result.current.sendMessage('question'); });
+      if (kind === 'restart') {
+        await waitFor(() => expect(close).toBeDefined());
+        act(() => ipcMocks.runtime.onRestarting.mock.calls.slice(-1)[0]?.[0]());
+        act(() => ipcMocks.runtime.onRestarted.mock.calls.slice(-1)[0]?.[0]());
+        close();
+      }
+      await waitFor(() => expect(result.current.isStreaming).toBe(false));
+      expect(result.current.recovery?.kind).toBe(kind === 'partial' ? 'continue' : 'review');
+      const saved = result.current.recovery;
+      rerender('other');
+      if (saved?.kind === 'continue') await act(async () => saved.run());
+      expect(result.current.recovery?.kind).toBe('review');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(messageTexts(result.current.messages)[0]).toBe('question');
+    },
+  );
+
   test('accepts only one send when the composer is activated twice in one render', async () => {
     const { result } = renderHook(() =>
       useChat('interpreter', {

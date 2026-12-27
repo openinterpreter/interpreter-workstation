@@ -19,7 +19,7 @@ describe('ThreadErrorDisplay', () => {
     render(
       <ThreadErrorWithLayout
         rawError="stream disconnected before completion"
-        onRetry={onRetry}
+        recovery={{ kind: 'retry', run: onRetry }}
         onStartNewChatWithHistory={onNewChatWithHistory}
       />,
     );
@@ -29,7 +29,7 @@ describe('ThreadErrorDisplay', () => {
     expect(screen.queryByRole('button', { name: 'Start new chat' })).not.toBeInTheDocument();
 
     const retryButton = screen.getByRole('button', { name: 'Retry' });
-    expect(retryButton).toHaveAttribute('title', 'Send Continue in this chat.');
+    expect(retryButton).toHaveAttribute('title', 'Send the original unsent message and its attachments.');
     fireEvent.click(retryButton);
     expect(onRetry).toHaveBeenCalledTimes(1);
 
@@ -60,7 +60,7 @@ describe('ThreadErrorDisplay', () => {
         rawError={rawError}
         providerLabel={providerLabel}
         openSettings={openSettings}
-        onRetry={retry}
+        recovery={{ kind: 'retry', run: retry }}
         onStartNewChatWithHistory={copyHistory}
       />,
     );
@@ -78,14 +78,14 @@ describe('ThreadErrorDisplay', () => {
     const openSettings = vi.fn();
     render(<ThreadErrorWithLayout rawError="Unauthorized" providerLabel="api"
       requestEndpointBaseUrl={`https://${RETIRED_PROXY_HOST}/v0/openrouter`}
-      onRetry={vi.fn()} onStartNewChatWithHistory={vi.fn()} openSettings={openSettings} />);
+      recovery={{ kind: 'retry', run: vi.fn() }} onStartNewChatWithHistory={vi.fn()} openSettings={openSettings} />);
     expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Models']);
   });
 
   test('external OAuth still offers sign-in and the Advanced Models route', () => {
     const openSettings = vi.fn();
     render(<ThreadErrorWithLayout rawError={{ status: 401 }} providerLabel="openai-oauth"
-      openSettings={openSettings} onRetry={vi.fn()} />);
+      openSettings={openSettings} recovery={{ kind: 'retry', run: vi.fn() }} />);
     expect(screen.getByText(/Sign in with ChatGPT again/)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Setup Provider' }));
