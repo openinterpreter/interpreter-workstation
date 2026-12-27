@@ -17,13 +17,14 @@
     "interviewBookingUrl": "https://cal.com/killianlucas/30min",
     "billingApiBaseUrl": "",
     "updates": {
-      "provider": "s3",
+      "provider": "none",
       "bucket": "workstationupdater",
       "endpoint": "https://neyguovvcjxfzhqpkicj.supabase.co/storage/v1/object/public",
-      "path": "releases",
+      "path": "",
       "internalPath": "releasesinternal",
       "region": "us-west-1",
-      "acl": "public-read"
+      "acl": "public-read",
+      "url": "https://downloads.openinterpreter.com/releases/"
     },
     "documentEngine": {
       "releaseRepository": "openinterpreter/oo-editors",
