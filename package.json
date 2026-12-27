@@ -1,8 +1,8 @@
 {
   "name": "interpreter",
   "version": "0.1.24",
-  "internalVersion": "0.2.171",
-  "publicVersion": "0.2.281",
+  "internalVersion": "0.2.172",
+  "publicVersion": "0.2.282",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
