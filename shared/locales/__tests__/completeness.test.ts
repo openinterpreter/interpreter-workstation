@@ -5,6 +5,9 @@ import { resources, supportedLanguages } from '../index';
 const enKeys = Object.keys(resources.en.translation).sort();
 const localeFileUrl = (lang: string) => new URL(`../${lang}.json`, import.meta.url);
 const criticalLocalizedKeys = [
+  'local.recommended',
+  'local.basicChat',
+  'local.communityGGUF',
   'errors.turn.insufficientTokens',
   'errors.turn.usageLimit.chatGptClarifier',
   'errors.turn.authGeneric',

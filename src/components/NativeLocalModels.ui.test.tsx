@@ -318,3 +318,85 @@ test.each(['default', 'profile', 'retired', 'cancel', 'leave', 'context', 'works
     }
   },
 );
+
+const community = {
+  id: 'unsloth/Qwen3-1.7B-GGUF:Q4_K_M', displayName: 'Qwen3 1.7B', sizeBytes: 1107409472, downloaded: false,
+};
+const large = {
+  id: 'yuxinlu1/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-GGUF:Q4_K_M',
+  displayName: 'Gemma 4 12B Agentic Fable5 Composer', sizeBytes: 7381381664, downloaded: false,
+};
+const coder = (size: string, sizeBytes: number) => ({
+  id: 'Qwen/Qwen2.5-Coder-' + size + 'B-Instruct-GGUF:Q4_K_M',
+  displayName: 'Qwen2.5 Coder ' + size + 'B', sizeBytes, downloaded: false,
+});
+const small = coder('0.5', 491400064);
+const medium = coder('1.5', 1117320768);
+const big = coder('3', 2104932800);
+
+test('five Local entries show one recommendation and download its exact id only on explicit first use', async () => {
+  const models = [large, small, medium, big, community];
+  const verified = { ...community, downloaded: true };
+  const saved = nativeLocalProfile(verified);
+  const recheck = deferred<LocalCatalog>();
+  rpc.list.mockResolvedValueOnce({ engineAvailable: true, models }).mockReturnValueOnce(recheck.promise);
+  rpc.acquire.mockResolvedValueOnce({ model: community.id, sizeBytes: community.sizeBytes });
+  mocks.profiles.mockResolvedValueOnce({ profiles: [] }).mockResolvedValue({ profiles: [saved], defaultProfileId: saved.id });
+  render(<NativeLocalModels onboarding onFirstLocalSelection={vi.fn()} onSelected={mocks.selected} />);
+  click('Check availability');
+  const buttons = await screen.findAllByRole('button', { name: 'Download and use' });
+  expect(buttons).toHaveLength(5);
+  expect(screen.getAllByText(/ · [\d.]+ [GM]B$/).map(el => el.textContent)).toEqual([
+    'Qwen3 1.7B · 1.1 GB', 'Qwen2.5 Coder 0.5B · 491 MB', 'Qwen2.5 Coder 1.5B · 1.1 GB',
+    'Qwen2.5 Coder 3B · 2.1 GB', 'Gemma 4 12B Agentic Fable5 Composer · 7.4 GB',
+  ]);
+  expect(models[0]).toBe(large);
+  expect(screen.getByText(/^Recommended/)).toHaveTextContent(/^Recommended$/);
+  expect(screen.getByText('Community GGUF by Unsloth')).toBeVisible();
+  expect(screen.getAllByText('Published by Qwen')).toHaveLength(3);
+  expect(screen.queryByText(/official|tool/i)).toBeNull();
+  fireEvent.click(screen.getAllByText('Model details')[0]);
+  expect(screen.getByText(/1,107,409,472 bytes/)).toBeVisible();
+  expect(rpc.acquire).not.toHaveBeenCalled();
+  fireEvent.click(buttons[0]);
+  await waitFor(() => expect(rpc.list).toHaveBeenCalledTimes(2));
+  expect(rpc.acquire).toHaveBeenCalledExactlyOnceWith({ model: community.id, downloadId: expect.any(String) });
+  expect(mocks.save).not.toHaveBeenCalled();
+  await act(async () => recheck.resolve({ engineAvailable: true, models: [small, verified] }));
+  expect(mocks.save).toHaveBeenCalledExactlyOnceWith({
+    profiles: [saved], defaultProfileId: saved.id, existingIds: [], previousDefaultId: null, firstLocalDownload: true,
+  });
+  expect(mocks.selected).toHaveBeenCalledOnce();
+});
+
+test.each([null, { ...community, id: 'other/Qwen3-1.7B-GGUF:Q4_K_M' },
+  { ...community, sizeBytes: community.sizeBytes + 1 }, { ...community, displayName: 'Changed' },
+])('missing or changed community identity recommends the smallest matching Coder for chat (%#)', async changed => {
+  const models = changed ? [large, big, changed, { ...small, sizeBytes: 1 }, medium] : [large, big, medium, small];
+  rpc.list.mockResolvedValue({ engineAvailable: true, models });
+  open();
+  expect(await screen.findByText('Recommended for basic chat')).toBeVisible();
+  expect(screen.getAllByText(/^Recommended/)).toHaveLength(1);
+  expect(screen.getAllByText(/ · [\d.]+ [GM]B$/)[0]).toHaveTextContent(changed ? medium.displayName : small.displayName);
+  expect(screen.queryByText(/community GGUF|tool/i)).toBeNull();
+  expect(rpc.acquire).not.toHaveBeenCalled();
+  expect(mocks.save).not.toHaveBeenCalled();
+});
+
+test('unknown models remain unendorsed and an existing choice survives a reordered refresh', async () => {
+  const existing = { ...large, downloaded: true };
+  const saved = nativeLocalProfile(existing);
+  mocks.profiles.mockResolvedValue({ profiles: [saved], defaultProfileId: saved.id });
+  rpc.list.mockResolvedValueOnce({ engineAvailable: true, models: [existing, { ...small, id: 'Qwen/other' }] })
+    .mockResolvedValue({ engineAvailable: true, models: [existing, community] });
+  open();
+  await screen.findByText('Use for new chats');
+  expect(screen.queryByText(/^Recommended/)).toBeNull();
+  click('Refresh Local');
+  await screen.findByText('Recommended');
+  expect(mocks.selected).not.toHaveBeenCalled();
+  click('Use for new chats');
+  await waitFor(() => expect(mocks.selected).toHaveBeenCalledOnce());
+  expect(mocks.save).not.toHaveBeenCalled();
+  expect(rpc.acquire).not.toHaveBeenCalled();
+});

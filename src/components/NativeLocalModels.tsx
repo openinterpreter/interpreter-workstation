@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { localPresentation } from '../utils/nativeLocalPresentation';
+import { localModelRows, localPresentation } from '../utils/nativeLocalPresentation';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { HardDrive } from 'lucide-react';
 import {
@@ -185,13 +185,18 @@ function LocalPicker({ ipc, onboarding, onFirstLocalSelection, onSelected, onBus
       {catalog === null && <p>{t('local.unsupported')}</p>}
       {catalog && !catalog.engineAvailable && <p>{t('local.missingEngine')}</p>}
       {catalog?.engineAvailable && !catalog.models.length && <p>{t('local.empty')}</p>}
-      {catalog?.engineAvailable && catalog.models.map(model => {
+      {catalog?.engineAvailable && localModelRows(catalog.models).map(({ model, community, recommended }) => {
         const { name, publisher } = localPresentation(model);
         return (
           <div key={model.id} className="flex flex-wrap items-center gap-3 border-t pt-3">
             <div className="min-w-0 flex-1 break-words">
               <p className="font-medium">{name} · {size(model.sizeBytes)}</p>
-              {publisher && <p className="text-ui-xs">{t('local.publisher', { publisher })}</p>}
+              {recommended && <p className="text-ui-xs font-medium">
+                {community ? t('local.recommended') : t('local.basicChat')}
+              </p>}
+              {publisher && <p className="text-ui-xs">
+                {community ? t('local.communityGGUF') : t('local.publisher', { publisher })}
+              </p>}
               <details className="text-ui-xs text-muted-foreground">
                 <summary className="cursor-pointer">{t('local.details')}</summary>
                 {model.id}{model.sizeBytes >= 1e6 && (' · ' + model.sizeBytes.toLocaleString() + ' bytes')}
