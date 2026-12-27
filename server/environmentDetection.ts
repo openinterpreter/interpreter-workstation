@@ -190,7 +190,11 @@ async function detectCommands(commands: string[]): Promise<Record<string, boolea
     }
 
     // Set a generous timeout since we're running many checks
-    exec(shellCommand, { timeout: 15000, shell: currentPlatform === 'win32' ? 'cmd.exe' : '/bin/bash' }, (_error, stdout) => {
+    exec(shellCommand, {
+      timeout: 15000,
+      shell: currentPlatform === 'win32' ? 'cmd.exe' : '/bin/bash',
+      windowsHide: true,
+    }, (_error, stdout) => {
       // Parse output even if there was a partial error
       const output = stdout || '';
       for (const cmd of commands) {

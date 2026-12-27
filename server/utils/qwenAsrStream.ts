@@ -23,7 +23,7 @@ const FINISH_STREAM_TERM_GRACE_MS = 1_500;
 // flag that makes real-time transcription work.
 // --enc-window-sec 2: Reduce encoder attention window from 8s to 2s for
 // faster per-segment processing.
-const DEFAULT_STREAM_ARGS: readonly string[] = ['-S', '1', '--enc-window-sec', '2'];
+const DEFAULT_STREAM_ARGS: readonly string[] = ['--stdin', '--stream', '-S', '1', '--enc-window-sec', '2'];
 const DEFAULT_NATIVE_RECOGNIZER_LOCALE = 'en-US';
 const STREAM_WRITE_TIMEOUT_MS = 3000;
 const QWEN_STREAM_CYCLE_AUDIO_BYTES = 16_000 * 2 * 25;
@@ -305,6 +305,8 @@ function registerSessionClose(session: StreamSession): void {
 
 function spawnQwenStreamProcess(binaryPath: string, args: string[]): ChildProcessWithoutNullStreams {
   return spawn(binaryPath, args, {
+    // Restarts reuse the original arguments. Leave custom invocations visible.
+    windowsHide: args.length === 2 + DEFAULT_STREAM_ARGS.length,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: process.env,
   });
@@ -545,7 +547,7 @@ export async function startQwenAsrStreamSession(options?: StartStreamSessionOpti
     const { binaryPath, modelDir } = await resolveBundledQwenPaths();
     const extraArgsRaw = process.env.QWEN_ASR_STREAM_EXTRA_ARGS?.trim();
     const extraArgs = extraArgsRaw ? extraArgsRaw.split(/\s+/).filter(Boolean) : [];
-    const args = ['-d', modelDir, '--stdin', '--stream', ...DEFAULT_STREAM_ARGS, ...extraArgs];
+    const args = ['-d', modelDir, ...DEFAULT_STREAM_ARGS, ...extraArgs];
 
     qwenBinaryPath = binaryPath;
     qwenArgs = args;

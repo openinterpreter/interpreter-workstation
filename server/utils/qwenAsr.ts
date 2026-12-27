@@ -154,6 +154,7 @@ async function runQwenAsrCli(wavPath: string): Promise<string> {
   const args = ['-d', modelDir, '-i', wavPath, '-S', '0', ...extraArgs];
 
   const child = spawn(binaryPath, args, {
+    windowsHide: extraArgs.length === 0,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: process.env,
   });

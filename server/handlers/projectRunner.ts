@@ -246,7 +246,7 @@ async function terminateRuntime(runtime: ProjectRuntime): Promise<boolean> {
 
   if (process.platform === 'win32') {
     try {
-      await execFileAsync('taskkill', ['/pid', String(pid), '/t', '/f']);
+      await execFileAsync('taskkill', ['/pid', String(pid), '/t', '/f'], { windowsHide: true });
     } catch {
       // Ignore taskkill failures; the process may already be gone.
     }

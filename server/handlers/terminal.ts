@@ -121,7 +121,7 @@ function killProcessTree(pid: number): void {
   if (process.platform === 'win32') {
     // Windows: use taskkill /T to terminate the process tree
     try {
-      execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore' });
+      execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore', windowsHide: true });
     } catch {
       // Process may have already exited
     }

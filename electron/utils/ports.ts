@@ -2,7 +2,7 @@ import { execSync } from 'child_process';
 
 interface KillPortProcessSyncOptions {
   platform?: NodeJS.Platform;
-  exec?: (command: string, options?: { encoding?: 'utf8'; stdio?: 'ignore' | 'pipe' }) => string | Buffer;
+  exec?: (command: string, options?: { encoding?: 'utf8'; stdio?: 'ignore' | 'pipe'; windowsHide?: boolean }) => string | Buffer;
   kill?: (pid: number) => void;
   breadcrumbContext?: string;
   addBreadcrumb?: (context: string, ports: number[]) => void;
@@ -31,7 +31,7 @@ export function killPortProcessSync(ports: number | number[], options: KillPortP
   for (const port of portList) {
     try {
       if (isWindows) {
-        const netstatOutput = String(run(`netstat -ano | findstr :${port}`, { encoding: 'utf8', stdio: 'pipe' }));
+        const netstatOutput = String(run(`netstat -ano | findstr :${port}`, { encoding: 'utf8', stdio: 'pipe', windowsHide: true }));
         const lines = netstatOutput.split('\n').filter(line => line.trim());
         const pids = new Set<number>();
         for (const line of lines) {
