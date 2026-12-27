@@ -52,6 +52,10 @@ import {
 } from "./protocol";
 
 const DEFAULT_RUN_TURN_IDLE_TIMEOUT_MS = 3 * 60 * 1000;
+// Native Local can be silent across two sequential OIX phases: packaged
+// llama-server readiness (120s) and the first Chat SSE event (300s).
+// Bound that wait once, without mistaking input receipts for model output.
+const LOCAL_FIRST_OUTPUT_DEADLINE_MS = (120 + 300) * 1000;
 const NATIVE_CUSTODY_PHASE_DEADLINE_MS = 12_000;
 export const THREAD_LIST_OPERATOR_DEADLINE_MS = 12_000;
 // Keep the exact-thread operator HTTP read bounded independently of the native
@@ -1867,6 +1871,7 @@ export class CodexService {
     };
     emitEvent({ kind: "thread", threadId });
     const idleTimeoutMs = normalizeRunTurnIdleTimeoutMs(options.idleTimeoutMs);
+    let awaitingLocalOutput = options.modelProvider === "local" && options.idleTimeoutMs == null;
 
     let turnId = "";
     let turnStarted = false;
@@ -1933,7 +1938,6 @@ export class CodexService {
     };
 
     const scheduleIdleTimeout = (activity: string) => {
-      lastTurnActivity = activity;
       if (!turnStarted || !idleTimeoutMs || turnSettled || !rejectCompletion) {
         return;
       }
@@ -1941,6 +1945,9 @@ export class CodexService {
         clearIdleTimer();
         return;
       }
+      if (awaitingLocalOutput && idleTimer) return;
+      lastTurnActivity = activity;
+      const delay = awaitingLocalOutput ? LOCAL_FIRST_OUTPUT_DEADLINE_MS : idleTimeoutMs;
       const idleReject = rejectCompletion;
       clearIdleTimer();
       idleTimer = setTimeout(() => {
@@ -1951,10 +1958,10 @@ export class CodexService {
         rejectTurn(
           idleReject,
           new Error(
-            `Codex turn ${turnId} went idle for ${idleTimeoutMs}ms after ${lastTurnActivity} without reaching turn/completed.`,
+            `Codex turn ${turnId} went idle for ${delay}ms after ${lastTurnActivity} without reaching turn/completed.`,
           ),
         );
-      }, idleTimeoutMs);
+      }, delay);
       (idleTimer as { unref?: () => void }).unref?.();
     };
 
@@ -2009,6 +2016,20 @@ export class CodexService {
         }
         if (!this.belongsToTurn(notification, threadId, turnId)) {
           return;
+        }
+
+        if (awaitingLocalOutput && (
+          notification.method === SERVER_METHOD.agentMessageDelta
+          || notification.method === SERVER_METHOD.reasoningTextDelta
+          || notification.method === SERVER_METHOD.reasoningSummaryTextDelta
+          || notification.method === SERVER_METHOD.planDelta
+          || ((notification.method === SERVER_METHOD.itemStarted || notification.method === SERVER_METHOD.itemCompleted)
+            && (notification.params.item.type === "agentMessage"
+              || notification.params.item.type === "reasoning"
+              || notification.params.item.type === "plan"
+              || isTurnBlockingItem(notification.params.item)))
+        )) {
+          awaitingLocalOutput = false;
         }
 
         if (

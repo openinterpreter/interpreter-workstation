@@ -2594,6 +2594,106 @@ describe("CodexService", () => {
     );
   });
 
+  test("Local waits through cold prefill, then uses the usual stream watchdog", async () => {
+    const fake = createFakeClient();
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const run = new CodexService(fake.client).runTurn({
+        modelProvider: "local", model: "test-model", message: "hello", onEvent: () => {},
+      });
+      await waitFor(() => fake.calls.startTurn === 1);
+      const ids = { threadId: "thr_new", turnId: "turn_1" };
+      fake.emit({ method: SERVER_METHOD.itemCompleted, params: {
+        ...ids, completedAtMs: 1, item: { id: "input", type: "userMessage", clientId: null, content: [] },
+      } });
+      fake.emit({ method: SERVER_METHOD.agentMessageDelta, params: {
+        ...ids, turnId: "old", itemId: "stale", delta: "x",
+      } });
+      const deadlines = () => timers.mock.calls.flatMap(([, ms]: readonly unknown[]) =>
+        typeof ms === "number" && ms >= 180_000 ? [ms] : []);
+      const beforeOutput = deadlines();
+      fake.emit({ method: SERVER_METHOD.reasoningTextDelta, params: {
+        ...ids, itemId: "item", contentIndex: 0, delta: "x",
+      } });
+      fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+        threadId: ids.threadId, turn: createTurn(ids.turnId, "completed"),
+      } });
+      assert.equal((await run).status, "completed");
+      assert.deepEqual(beforeOutput, [420_000]);
+      assert.equal(deadlines()[1], 180_000);
+      assert.deepEqual(fake.calls.interruptTurn, []);
+      assert.equal(fake.calls.startTurn, 1);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  test("Local preserves caller deadlines and other providers retain the default", async () => {
+    for (const [modelProvider, idleTimeoutMs, expected] of [
+      ["local", 12_345, 12_345], ["external", undefined, 180_000],
+    ] as const) {
+      const fake = createFakeClient();
+      const timers = spyOn(globalThis, "setTimeout");
+      try {
+        const run = new CodexService(fake.client).runTurn({
+          modelProvider, idleTimeoutMs, model: "test-model", message: "hello", onEvent: () => {},
+        });
+        await waitFor(() => fake.calls.startTurn === 1);
+        const delays = timers.mock.calls.map(([, ms]: readonly unknown[]) => ms);
+        fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+          threadId: "thr_new", turn: createTurn("turn_1", "completed"),
+        } });
+        await run;
+        assert.ok(delays.includes(expected));
+        assert.ok(!delays.includes(420_000));
+      } finally {
+        timers.mockRestore();
+      }
+    }
+  });
+
+  test("silent Local startup remains bounded and interrupts only its own turn", async () => {
+    const fake = createFakeClient();
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const run = new CodexService(fake.client).runTurn({
+        modelProvider: "local", model: "test-model", message: "hello", onEvent: () => {},
+      });
+      await waitFor(() => fake.calls.startTurn === 1);
+      const expiry = timers.mock.calls.find(([, ms]: readonly unknown[]) => ms === 420_000)?.[0];
+      assert.ok(expiry);
+      const rejected = assert.rejects(run, /went idle for 420000ms/);
+      expiry();
+      await rejected;
+      assert.deepEqual(fake.calls.interruptTurn, [{ threadId: "thr_new", turnId: "turn_1" }]);
+      assert.equal(fake.calls.startTurn, 1);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  test("Local cold startup forwards cancellation and native failure without retry", async () => {
+    for (const status of ["interrupted", "failed"] as const) {
+      const fake = createFakeClient();
+      const controller = new AbortController();
+      const run = new CodexService(fake.client).runTurn({
+        modelProvider: "local", model: "test-model", message: "hello",
+        signal: controller.signal, onEvent: () => {},
+      });
+      await waitFor(() => fake.calls.startTurn === 1);
+      if (status === "interrupted") {
+        controller.abort();
+        await waitFor(() => fake.calls.interruptTurn.length === 1);
+      }
+      fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+        threadId: "thr_new", turn: createTurn("turn_1", status),
+      } });
+      assert.equal((await run).status, status);
+      assert.equal(fake.calls.interruptTurn.length, status === "interrupted" ? 1 : 0);
+      assert.equal(fake.calls.startTurn, 1);
+    }
+  });
+
   test("rejects and interrupts when an active turn goes idle without completion", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
