@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, test, vi } from 'vitest';
 
 import { ThreadErrorDisplay, ThreadErrorWithLayout } from './thread-error-display';
+import { SETTINGS_SECTION_TO_TAB } from '../../../shared/settingsCatalog';
 import { openFeedbackPopover } from '../../../src/utils/feedback';
 
 vi.mock('../../../src/utils/feedback', () => ({
@@ -34,6 +35,22 @@ describe('ThreadErrorDisplay', () => {
     expect(newChatButton).toHaveAttribute('title', 'Start a fresh chat and preserve history.');
     fireEvent.click(newChatButton);
     expect(onNewChatWithHistory).toHaveBeenCalledTimes(1);
+  });
+
+  test('an old hosted credit error opens Models without offering checkout or login', () => {
+    const openSettings = vi.fn();
+    render(
+      <ThreadErrorWithLayout
+        rawError="[not_enough_tokens]"
+        providerLabel="hosted"
+        openSettings={openSettings}
+      />,
+    );
+    expect(screen.getByText(/Choose a provider in Settings > Models/)).toBeInTheDocument();
+    expect(screen.queryByText(/upgrade|checkout|sign in|billing/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Models' }));
+    expect(openSettings).toHaveBeenCalledTimes(1);
+    expect(SETTINGS_SECTION_TO_TAB[openSettings.mock.calls[0]![1]]).toBe('models');
   });
 
   test('report bug is primary and opens the feedback popover', () => {

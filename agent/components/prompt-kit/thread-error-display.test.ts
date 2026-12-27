@@ -33,9 +33,9 @@ function assertInterpreterCreditsExhausted(
 ) {
   assertShape(result);
   assert.equal(result.type, "interpreter_credits_exhausted");
-  assert.equal(result.title, "Interpreter hosted models temporarily unavailable");
+  assert.equal(result.title, "Setup Provider");
   assert.doesNotMatch(result.message + result.suggestion, /upgrade|buy|plan|sign in/i);
-  assert.match(result.suggestion!, /provider/i);
+  assert.match(result.message, /Choose a provider in Settings > Models/);
 }
 
 function assertNoOllamaCopy(result: ReturnType<typeof parseError>) {
