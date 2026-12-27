@@ -6672,7 +6672,17 @@ ${promptBody}
 
     this.syncProgressiveBlurVisibility();
 
-    if (renderedState.mode !== 'idle' || hasAgentDashboard || hasStickyChat) {
+    if (
+      process.platform === 'linux'
+      && renderedState.mode === 'idle'
+      && !hasStickyChat
+      && !renderedState.globalApproval
+      && !renderedState.advancedVoiceActive
+      && !renderedState.advancedVoiceCompletionNotice
+      && !renderedState.worldPinActive
+    ) {
+      this.overlay.showLinuxDashboard(renderedState.runningAgents.length, renderedState.dashboardApprovals.length > 0);
+    } else if (renderedState.mode !== 'idle' || hasAgentDashboard || hasStickyChat) {
       this.showOverlayOnInteractionDisplay();
     }
 

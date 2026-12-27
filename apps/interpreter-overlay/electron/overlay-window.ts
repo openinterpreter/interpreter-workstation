@@ -42,6 +42,7 @@ export class OverlayWindow {
   private lastIgnoreMouse: { ignore: boolean; forward: boolean } | null = null;
   private mode: OverlayMode = 'production';
   private shouldRemainVisible = false;
+  private linuxDashboard = false;
   private visibilityKeepalive: NodeJS.Timeout | null = null;
   private worldWindow = new WorldOverlayWindow();
   private static ipcHandlersRegistered = false;
@@ -209,6 +210,8 @@ export class OverlayWindow {
         if (!window || window.isDestroyed()) return;
         const forward = Boolean(options?.forward);
         const owner = this.win === window ? this : null;
+        // Linux cannot rely on forwarded mouse moves to regain dashboard clicks.
+        if (owner?.linuxDashboard && ignore) return;
         if (owner && owner.lastIgnoreMouse?.ignore === ignore && owner.lastIgnoreMouse?.forward === forward) {
           return;
         }
@@ -234,8 +237,49 @@ export class OverlayWindow {
     return window;
   }
 
+  // A transparent full-display window can be opaque on Linux. Only the
+  // dashboard needs to be visible for ordinary background agent activity.
+  showLinuxDashboard(agentCount: number, hasApprovals: boolean): void {
+    if (!agentCount && !hasApprovals) {
+      this.hide();
+      return;
+    }
+    const window = this.create();
+    if (this.captureSuppressionDepth > 0) return;
+
+    this.shouldRemainVisible = false;
+    this.stopVisibilityKeepalive();
+    this.lastAppliedBounds = null;
+    if (!this.linuxDashboard) {
+      this.currentDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    }
+    const area = (this.currentDisplay ?? screen.getPrimaryDisplay()).workArea;
+    // Leave room for the inline message form and the scrollable approval shelf.
+    const width = Math.min(area.width, agentCount > 1 || hasApprovals ? 948 : 520);
+    const height = Math.min(Math.floor(area.height / 3), hasApprovals ? 224 : 112);
+    try {
+      window.setBounds({ x: area.x + Math.floor((area.width - width) / 2), y: area.y, width, height });
+      const actual = window.getBounds();
+      if (actual.width > width || actual.height > height) {
+        this.hide();
+        return;
+      }
+    } catch {
+      // Never fall back to a full-display window if placement is unavailable.
+      this.hide();
+      return;
+    }
+    this.linuxDashboard = true;
+    this.enableMouseEvents();
+    if (!window.isVisible()) window.showInactive();
+  }
+
   showOnDisplay(display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())): void {
     const window = this.create();
+    if (this.linuxDashboard) {
+      this.linuxDashboard = false;
+      this.disableMouseEvents();
+    }
     if (this.captureSuppressionDepth > 0) {
       this.currentDisplay = display;
       return;
@@ -311,7 +355,7 @@ export class OverlayWindow {
     }
 
     window.webContents.once('dom-ready', () => {
-      if (this.captureSuppressionDepth > 0) {
+      if (this.captureSuppressionDepth > 0 || (process.platform === 'linux' && (this.win !== window || !this.shouldRemainVisible))) {
         return;
       }
 
@@ -326,6 +370,7 @@ export class OverlayWindow {
   }
 
   hide(): void {
+    this.linuxDashboard = false;
     this.shouldRemainVisible = false;
     this.stopVisibilityKeepalive();
     if (!this.win || this.win.isDestroyed()) {
