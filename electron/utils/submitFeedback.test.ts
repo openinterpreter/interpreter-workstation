@@ -79,6 +79,39 @@ describe('account-free feedback', () => {
     expect((await submitFeedback({ ...feedback, message: 'a'.repeat(MAX_MESSAGE_BYTES) }, options)).success).toBe(true);
   });
 
+  test('checks release metadata and ordinary input before making a request', async () => {
+    const { calls, options, logReads } = mockIntake();
+    for (const version of ['unknown', '0.2.100000', '1.2.3-' + 'a'.repeat(25), '1.2.3+' + 'a'.repeat(17)]) {
+      expect(await submitFeedback(feedback, { ...options, version })).toEqual({ success: false, error: 'unavailable' });
+    }
+    for (const email of ['.a@example.test', 'a..b@example.test', 'ñ@example.test', 'x'.repeat(65) + '@example.test',
+      'a@-example.test', 'a@a..test', 'a@' + 'x'.repeat(64) + '.test', 'a@a_.test']) {
+      expect(await submitFeedback({ ...feedback, email }, options)).toEqual({ success: false, error: 'invalid' });
+    }
+    for (const character of ['\x00', '\x0b', '\x7f', '\ud800', '\udfff']) {
+      expect(await submitFeedback({ ...feedback, message: message + character + 'x' }, options))
+        .toEqual({ success: false, error: 'invalid' });
+    }
+    expect(calls).toHaveLength(0);
+    expect(logReads()).toBe(0);
+  });
+
+  test('accepts Unicode and address boundaries and only includes the chosen contact', async () => {
+    const { calls, options } = mockIntake(() => Response.json({ success: true, id }, { status: 201 }));
+    const email = 'x'.repeat(64) + '@' + ['a'.repeat(63), 'b'.repeat(63), 'c'.repeat(61)].join('.');
+    const version = '0.2.99999-' + 'a'.repeat(24) + '+' + 'b'.repeat(16);
+    for (const text of ['😀'.repeat(10), '😀'.repeat(2048), 'Synthetic\tissue\r\nwith accents é']) {
+      expect(await submitFeedback({ ...feedback, message: text, email }, { ...options, version }))
+        .toEqual({ success: true, id });
+    }
+    const text = message + ' <unrelated@example.test> account=other+tag@example.test';
+    await submitFeedback({ ...feedback, message: text, email: 'reply@example.test' }, options);
+    expect(calls).toHaveLength(4);
+    expect(JSON.parse(String(calls[3].init.body))).toMatchObject({
+      email: 'reply@example.test', message: message + ' [EMAIL] [EMAIL]',
+    });
+  });
+
   test('exposes only safe errors and never reroutes a failed submission', async () => {
     for (const [status, error] of [[400, 'invalid'], [401, 'failed'], [403, 'failed'], [404, 'failed'],
       [413, 'tooLarge'], [422, 'invalid'], [429, 'rateLimited'], [503, 'failed'], [307, 'failed']] as const) {

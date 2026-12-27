@@ -12,7 +12,7 @@ import { FEEDBACK_BUTTON_ID, FEEDBACK_POPOVER_ID } from '../../shared/element-id
 import { FEEDBACK_BUTTON_FLASH_EVENT, FEEDBACK_POPOVER_OPEN_EVENT } from '../utils/feedback';
 import {
   MAX_ATTACHMENT_BYTES, MAX_EMAIL_BYTES, MAX_IMAGES,
-  MAX_MESSAGE_BYTES, PUBLIC_FEEDBACK_URL, redactFeedbackText,
+  MAX_MESSAGE_BYTES, PUBLIC_FEEDBACK_URL, redactOrdinaryFeedback,
 } from '../../shared/feedback';
 import { isMeaningfulFeedbackMessage } from '../utils/feedbackValidation';
 import { distributionProductConfig } from '../../shared/productConfig';
@@ -190,7 +190,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
     setSubmitError(null);
     if (manual) {
       try {
-        await writeClipboardText(redactFeedbackText(trimmedMessage));
+        await writeClipboardText(redactOrdinaryFeedback(trimmedMessage));
         showToast(t('feedback.copied'), 'info', 5000);
       } catch {
         setSubmitError(t('feedback.copyFailed'));
@@ -357,6 +357,10 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
+                  onKeyDown={(e) => {
+                    // Editing an optional reply address must not implicitly send the draft.
+                    if (!diagnostics && e.key === 'Enter') e.preventDefault();
+                  }}
                   placeholder={t('feedback.emailPlaceholder')}
                   className="h-9 rounded-[12px] text-ui-sm shadow-none"
                   style={{

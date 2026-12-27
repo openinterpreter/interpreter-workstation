@@ -20,3 +20,9 @@ export function redactFeedbackText(text: string): string {
     .replace(/(?:\b|_)(?:authorization|cookie|api[_ -]?key|(?:access|refresh|auth|session|upload|id)[_ -]?token|token|password|(?:client[_ -]?)?secret|(?:report[_ -]?)?passcode|upload[_ -]?capability)["']?\s*[:=][^\r\n]*/gi, '[REDACTED]')
     .replace(/\bBearer\s+[^\s,;]+|\bBasic\s+[a-z\d+/=]{16,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi, '[REDACTED]');
 }
+
+// Keep pasted contacts separate from the optional reply address.
+export function redactOrdinaryFeedback(text: string): string {
+  return redactFeedbackText(text).replace(/\S+/gu, word =>
+    /[^@]@[^@]+\.[^@]/u.test(word) ? '[EMAIL]' : word);
+}

@@ -2,7 +2,7 @@ import { open } from 'node:fs/promises';
 import type { FeedbackSubmitRequest, FeedbackSubmitResponse } from '../ipc/registry';
 import {
   isMeaningfulFeedbackMessage, MAX_ATTACHMENT_BYTES, MAX_EMAIL_BYTES,
-  MAX_IMAGES, MAX_MESSAGE_BYTES, redactFeedbackText,
+  MAX_IMAGES, MAX_MESSAGE_BYTES, redactFeedbackText, redactOrdinaryFeedback,
 } from '../../shared/feedback';
 import {
   needsSignedFeedback, requireSignedFeedback, submitSignedFeedback, type FeedbackOriginal,
@@ -27,6 +27,22 @@ function validEndpoint(url: string, path: string): boolean {
   } catch {
     return false;
   }
+}
+
+// Ordinary intake accepts a bounded release version and desktop runtime identifiers.
+function supportsOrdinaryFeedback(version: string): boolean {
+  return ['darwin', 'win32', 'linux', 'macos', 'windows'].includes(process.platform)
+    && ['x64', 'arm64', 'x86_64', 'aarch64'].includes(process.arch)
+    && /^\d{1,5}(?:\.\d{1,5}){2}(?:-[\da-z.-]{1,24})?(?:\+[\da-z.-]{1,16})?$/i.test(version);
+}
+
+// The common email check already requires one @ and a dotted domain.
+function validReplyAddress(email: string): boolean {
+  const [name, host] = email.split('@');
+  return name.length <= 64
+    && name.split('.').every(atom => /^[\w!#$%&'*+/=?^`{|}~-]+$/.test(atom))
+    && host.split('.').every(label => /^[a-z0-9-]{1,63}$/i.test(label)
+      && !label.startsWith('-') && !label.endsWith('-'));
 }
 
 async function receipt(response: Response): Promise<FeedbackSubmitResponse> {
@@ -83,14 +99,20 @@ export async function submitFeedback(
         Buffer.byteLength(request.email ?? '') > MAX_EMAIL_BYTES) return tooLarge;
     const email = request.email?.trim() ?? '';
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return invalid;
-    const message = redactFeedbackText(request.message.trim());
+    const text = request.message.trim();
+    const message = request.kind === 'feedback' ? redactOrdinaryFeedback(text) : redactFeedbackText(text);
     if (!isMeaningfulFeedbackMessage(request.message) || !isMeaningfulFeedbackMessage(message)) return invalid;
     if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES) return tooLarge;
     const metadata = { message, version, platform: process.platform, arch: process.arch };
 
     if (request.kind === 'feedback') {
       if (Object.keys(request).some(key => !['kind', 'message', 'email'].includes(key))) return invalid;
-      if (!validEndpoint(publicUrl, '/v0/feedback/public')) return { success: false, error: 'unavailable' };
+      if (!validEndpoint(publicUrl, '/v0/feedback/public') || !supportsOrdinaryFeedback(version)) {
+        return { success: false, error: 'unavailable' };
+      }
+      // Allow tab, CR and LF. Reject malformed UTF-16 before JSON encoding.
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\p{Surrogate}]/u.test(message) ||
+          (email && !validReplyAddress(email))) return invalid;
       const body = JSON.stringify({ origin: 'workstation', ...metadata, ...(email ? { email } : {}) });
       if (Buffer.byteLength(body) > 64 * 1024) return tooLarge;
       return await receipt(await fetchImpl(publicUrl, {

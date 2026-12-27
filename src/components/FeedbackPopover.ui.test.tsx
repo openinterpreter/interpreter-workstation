@@ -159,6 +159,26 @@ describe('FeedbackPopover', () => {
     expect(ipcMocks.submit).not.toHaveBeenCalled();
   });
 
+  test('requires Send activation and ignores repeated activation while pending', async () => {
+    const user = userEvent.setup();
+    const pending = createDeferred<{ success: boolean; id: string }>();
+    ipcMocks.submit.mockReturnValue(pending.promise);
+    renderFeedbackPopover();
+    await user.click(screen.getByRole('button', { name: 'Feedback' }));
+    expect(await screen.findByText(/Send shares your message, optional email, app version/)).toBeVisible();
+    await user.type(screen.getByLabelText('Message'), 'Synthetic issue after restart');
+    await user.type(screen.getByLabelText('Email'), 'reply@example.test{Enter}');
+    expect(ipcMocks.submit).not.toHaveBeenCalled();
+    const send = screen.getByRole('button', { name: 'Send Feedback' });
+    send.focus();
+    await user.keyboard('{Enter}');
+    expect(send).toBeDisabled();
+    await user.click(send);
+    expect(ipcMocks.submit).toHaveBeenCalledOnce();
+    await act(async () => pending.resolve({ success: true, id: 'a'.repeat(32) }));
+    expect(await screen.findByText(/Feedback sent!/)).toBeVisible();
+  });
+
   test('tabs from the email field to the message field inside the popover form', async () => {
     const user = userEvent.setup();
 
@@ -227,9 +247,9 @@ describe('FeedbackPopover', () => {
     expect(screen.getByText('Write feedback')).toBeVisible();
     expect(screen.queryByText(/send feedback/i)).toBeNull();
     expect(screen.queryByLabelText('Email')).toBeNull();
-    await user.type(screen.getByLabelText('Message'), 'Export failed at https://example.test/report');
+    await user.type(screen.getByLabelText('Message'), 'Export failed at https://example.test/report for other@example.test');
     await user.click(screen.getByRole('button', { name: 'Copy message' }));
-    expect(copy).toHaveBeenCalledWith('Export failed at [URL]');
+    expect(copy).toHaveBeenCalledWith('Export failed at [URL] for [EMAIL]');
     expect(await screen.findByText(/Nothing has been sent/)).toBeVisible();
     expect(ipcMocks.submit).not.toHaveBeenCalled();
     expect(telemetryMocks.trackFeedbackSubmitted).not.toHaveBeenCalled();
