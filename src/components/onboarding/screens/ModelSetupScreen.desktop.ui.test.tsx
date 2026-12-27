@@ -467,7 +467,7 @@ test('built-in Local explicitly continues with only the verified choice, without
   expect(list).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText('Check availability'));
   fireEvent.click(await screen.findByText('Use Local and continue'));
-  await waitFor(() => expect(done).toHaveBeenCalledExactlyOnceWith(['native-local']));
+  await waitFor(() => expect(done).toHaveBeenCalledExactlyOnceWith(['native-local'], ipcMock.save.mock.calls[0][0].defaultProfileId));
   expect(ipcMock.save.mock.calls[0][0].profiles).toEqual([expect.objectContaining({
     modelId: 'public/exact', codexProfileId: 'local', provider: 'local',
   })]);
@@ -496,7 +496,7 @@ test('empty desktop setup confirms the verified Local default before advancing',
   await screen.findByText('Refresh providers');
   fireEvent.click(screen.getByText('Check availability'));
   fireEvent.click(await screen.findByText('Download and use'));
-  await waitFor(() => expect(done).toHaveBeenCalledExactlyOnceWith(['native-local']));
+  await waitFor(() => expect(done).toHaveBeenCalledExactlyOnceWith(['native-local'], ipcMock.save.mock.calls[0][0].defaultProfileId));
   expect(announce).toHaveBeenCalledOnce();
   expect(acquire).toHaveBeenCalledOnce();
   expect(ipcMock.save).toHaveBeenCalledOnce();

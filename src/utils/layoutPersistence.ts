@@ -1,3 +1,4 @@
+import { rememberInitialTab } from './initialLocalTab';
 import { isNativeLocal } from '../../shared/nativeLocal';
 /**
  * Layout Persistence Utilities
@@ -167,7 +168,9 @@ export function loadLayoutState(
     const storageKey = getStorageKey(windowSessionKey);
     const stored = localStorage.getItem(storageKey);
     if (!stored) {
-      return resolveInitialLayoutState(windowSessionKey, bootstrapLayout);
+      const initial = resolveInitialLayoutState(windowSessionKey, bootstrapLayout);
+      if (!bootstrapLayout) rememberInitialTab(initial);
+      return initial;
     }
 
     const parsed = JSON.parse(stored);

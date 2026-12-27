@@ -40,6 +40,8 @@ import { SimpleBrowserSetupScreen } from './screens/SimpleBrowserSetupScreen';
 import { SimpleWhatsAppSetupScreen } from './screens/SimpleWhatsAppSetupScreen';
 import { SimpleMcpSetupScreen } from './screens/SimpleMcpSetupScreen';
 import { discoverSimpleMcps, shouldShowSimpleMcpStep, type SimpleMcpSummary } from './simpleSetupDiscovery';
+import { matchesNativeLocal } from '../../../shared/nativeLocal';
+import type { Profile } from '../../../shared/types/profile';
 import type { ProfilesResponse } from '../../api';
 import { buildOnboardingImportedToolSummary } from '../../../shared/types/onboardingState';
 
@@ -100,10 +102,11 @@ type LoadProfilesFn = () => Promise<ProfilesResponse>;
 interface OnboardingCompletionGateOptions {
   timeoutMs?: number;
   maxAttempts?: number;
+  localProfileId?: string;
 }
 
 export type OnboardingCompletionGateResult =
-  | { kind: 'allow-completion' }
+  | { kind: 'allow-completion'; localProfile?: Profile }
   | { kind: 'require-model-setup'; reason: 'missing-profile' | 'profiles-unavailable' };
 
 async function loadProfilesWithTimeout(
@@ -137,7 +140,17 @@ export async function evaluateOnboardingCompletionGate(
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      const { profiles } = await loadProfilesWithTimeout(loadProfiles, timeoutMs);
+      const { profiles, defaultProfileId } = await loadProfilesWithTimeout(loadProfiles, timeoutMs);
+      // Only a deliberate Local choice from this setup can seed a new tab.
+      // Reuse the completion read, independent of renderer refresh timing.
+      if (options.localProfileId) {
+        const selected = profiles.filter(profile => profile.id === options.localProfileId);
+        if (defaultProfileId !== options.localProfileId || selected.length !== 1
+          || !selected[0].destinationRevision || !matchesNativeLocal(selected[0], defaultProfileId)) {
+          return { kind: 'require-model-setup', reason: 'missing-profile' };
+        }
+        return { kind: 'allow-completion', localProfile: selected[0] };
+      }
       return profiles.length > 0
         ? { kind: 'allow-completion' }
         : { kind: 'require-model-setup', reason: 'missing-profile' };
@@ -168,7 +181,7 @@ const SCREEN_VARIANTS = {
 
 interface OnboardingOverlayContentProps {
   onFirstLocalSelection?: (message: string) => void;
-  onComplete: () => void;
+  onComplete: (localProfile?: Profile) => void;
   simpleMode: boolean;
 }
 
@@ -405,8 +418,11 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
     await newsletterIpc.subscribe(email);
   }, []);
 
+  const localChoice = useRef<string | undefined>(undefined);
   const handleOnboardingComplete = useCallback(async (): Promise<boolean> => {
-    const completionGate = await evaluateOnboardingCompletionGate(getProfiles);
+    const completionGate = await evaluateOnboardingCompletionGate(getProfiles, {
+      localProfileId: simpleMode ? undefined : localChoice.current,
+    });
     if (completionGate.kind === 'require-model-setup') {
       goToStep(STEP_MODEL_SETUP);
       return false;
@@ -431,11 +447,12 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
       completedStepIds: stepIdsForIndices(activeStepIndices),
     });
     completeOnboarding();
-    onComplete();
+    onComplete(completionGate.localProfile);
     return true;
   }, [activeStepIndices, completeOnboarding, goToStep, hostCapabilities.workspace, onComplete, simpleMode]);
 
-  const handleModelSetupComplete = useCallback(async () => {
+  const handleModelSetupComplete = useCallback(async (_packs: string[], localProfileId?: string) => {
+    localChoice.current = localProfileId;
     if (activeStepIndices[activeStepIndices.length - 1] === STEP_MODEL_SETUP) {
       await handleOnboardingComplete();
       return;
@@ -560,7 +577,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
 interface OnboardingOverlayProps {
   onFirstLocalSelection?: (message: string) => void;
   /** Called when onboarding is complete and the overlay should begin its exit */
-  onComplete: () => void;
+  onComplete: (localProfile?: Profile) => void;
   simpleMode?: boolean;
 }
 

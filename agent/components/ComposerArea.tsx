@@ -999,6 +999,14 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     const submission = resolveSubmission(text, submissionArg);
     if (!hasSubmissionContent(submission)) return false;
 
+    // The desktop's loading placeholder has no destination. Return false so
+    // the editor keeps the draft until the user chooses a model and sends.
+    if (!isTerminal && !browserProjectHost && !marketingDemoMode && !compactLayout && messageCount === 0
+      && modelConfig?.provider === 'local' && !modelConfig.modelId && !modelConfig.profileId && !modelConfig.codexProfileId) {
+      showToast(t('onboarding.browserProject.selectModel'), 'error', 7000);
+      return false;
+    }
+
     if (
       !isTerminal
       && submission.attachments.length === 0
@@ -1077,6 +1085,12 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     }
   }, [
     agentId,
+    browserProjectHost,
+    compactLayout,
+    marketingDemoMode,
+    messageCount,
+    modelConfig,
+    t,
     buildComposerMessageText,
     commitContextSnapshot,
     ensureAgentWorkspaceReady,

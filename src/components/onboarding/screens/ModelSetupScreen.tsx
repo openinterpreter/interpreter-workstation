@@ -347,7 +347,7 @@ function UnifiedProviderCard({
 
 interface ModelSetupScreenProps {
   onFirstLocalSelection?: (message: string) => void;
-  onComplete: (selectedPackIds: string[]) => void | Promise<void>;
+  onComplete: (selectedPackIds: string[], localProfileId?: string) => void | Promise<void>;
 }
 
 export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSetupScreenProps) {
@@ -999,7 +999,7 @@ export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSet
               && !existingDefaultId && !enabledProviders.size && !customAddedProfiles.length
               && !customExpanded && !expandedApiProvider && !oauthConnecting && !saving
               ? onFirstLocalSelection : undefined}
-            onSelected={() => onComplete(['native-local'])}
+            onSelected={id => onComplete(['native-local'], id)}
           />}
         </div>
         <div className="space-y-2.5" inert={saving || localBusy}>

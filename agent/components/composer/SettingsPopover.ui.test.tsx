@@ -365,10 +365,17 @@ describe('SettingsPopover', () => {
 
 test('choosing Local opens a fresh tab even if the old tab only contains a draft', async () => {
   const user = userEvent.setup();
-  apiMocks.setDefaultProfile.mockResolvedValueOnce({ success: true, defaultProfileId: native.id, fastProfileId: null });
+  let finish!: () => void;
+  apiMocks.setDefaultProfile.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ success: true, defaultProfileId: native.id, fastProfileId: null });
+  }));
   renderPopover(profileToModelConfig(regularProfile));
   await user.click(screen.getByTestId('agent-settings-button'));
   await user.click(await screen.findByText('Pick native'));
+  expect(apiMocks.setDefaultProfile).toHaveBeenCalledWith(native.id);
+  expect(layoutMocks.openAgentTab).not.toHaveBeenCalled();
+  expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
+  finish();
   await waitFor(() => expect(layoutMocks.openAgentTab).toHaveBeenCalledOnce());
   const [, , options] = layoutMocks.openAgentTab.mock.calls[0];
   expect(Object.keys(options).sort()).toEqual(['modelConfig', 'workspacePath']);

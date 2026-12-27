@@ -14,7 +14,7 @@ import { Button } from './ui/button';
 type Props = {
   onboarding?: boolean;
   onFirstLocalSelection?: (message: string) => void;
-  onSelected: () => void | Promise<void>;
+  onSelected: (profileId: string) => void | Promise<void>;
   onBusy?: (busy: boolean) => void;
 };
 
@@ -154,7 +154,7 @@ function LocalPicker({ ipc, onboarding, onFirstLocalSelection, onSelected, onBus
       const announcement = t('local.selected', { name: localPresentation(verified).name });
       setNotice(announcement);
       if (acquired) onFirstLocalSelection?.(announcement);
-      await onSelected();
+      await onSelected(profile.id);
     } catch {
       if (current.current !== task) return;
       setNotice('');

@@ -52,6 +52,8 @@ import { ACTIVE_APP_BRAND, applyAppBrand, clearAppBrand } from "./branding";
 import { PRIMARY_COLOR_VALUES } from "../shared/types/colors";
 import { DEFAULT_BACKGROUND_OPACITY } from "../shared/uiDefaults";
 import { useApprovalNotifications } from "./hooks/useApprovalNotifications";
+import { applyInitialLocalChoice } from "./utils/initialLocalTab";
+import type { Profile } from "../shared/types/profile";
 import { modelRecoveryNotice } from "./utils/modelRecoveryNotice";
 import { ToastProvider, useToast, type ToastAction } from "./contexts/ToastContext";
 import { useProgrammaticTaskNotifications } from "./hooks/useProgrammaticTaskNotifications";
@@ -201,6 +203,7 @@ function AppContent() {
     setLeftSidebarTab,
     resetToDefaults,
     setLayoutState,
+    updateTabModelConfig,
     getState,
   } = layout;
   const runtimeSystemInfo = getRuntimeSystemInfo();
@@ -337,7 +340,10 @@ function AppContent() {
   }, []);
 
   // Handle onboarding completion: fade out overlay, then fade in app, then nudge the composer.
-  const handleOnboardingComplete = useCallback(() => {
+  const handleOnboardingComplete = useCallback((localProfile?: Profile) => {
+    if (freshSetup && advancedMode === true && !readOnlyWorkstation && localProfile) {
+      applyInitialLocalChoice(getState(), localProfile, updateTabModelConfig);
+    }
     // Phase 1: Fade out the onboarding overlay (AnimatePresence exit animation)
     setShowOnboardingOverlay(false);
 
@@ -350,7 +356,7 @@ function AppContent() {
         window.dispatchEvent(new Event(FIRST_STARTUP_NUDGE_EVENT));
       }, 450);
     }, 350);
-  }, []);
+  }, [advancedMode, freshSetup, getState, readOnlyWorkstation, updateTabModelConfig]);
 
   // Refs for DOM elements we animate directly
   const leftSidebarRef = useRef<HTMLDivElement>(null);
