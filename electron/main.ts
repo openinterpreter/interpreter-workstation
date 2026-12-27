@@ -137,11 +137,10 @@ initErrorReporter({
     const { getTelemetryEnabled } = await import('../server/configStore');
     return getTelemetryEnabled();
   },
-  onBeforeSendTelemetry: (telemetry) => {
-    logBootstrapError('[Main] Unhandled rejection:', telemetry.error);
-    import('../server/telemetry').then(({ trackError }) => {
-      trackError(telemetry.errorType, telemetry.error, telemetry.context);
-    }).catch(() => {});
+  onBeforeSendTelemetry: (telemetry, dispatch, signal) => {
+    return import('../server/telemetry').then(({ sendTelemetry }) =>
+      dispatch(() => sendTelemetry('error', { ...telemetry.context, event: telemetry.errorType }, { signal })),
+    ).catch(() => {});
   },
 });
 

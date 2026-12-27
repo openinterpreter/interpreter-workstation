@@ -49,6 +49,7 @@ import {
   sanitizeInterpreterOverlaySettings,
   type InterpreterOverlaySettings,
 } from "../apps/interpreter-overlay/shared/settings";
+import { cancelAutomaticReports, clearTelemetryCache, profileStamp, trackFeatureUsed } from './telemetry';
 import { migrateConfig, CURRENT_CONFIG_VERSION } from "./configMigrations";
 import type { SettingsSnapshot as SettingsSnapshotShape } from "./configSchema";
 import {
@@ -335,8 +336,11 @@ function stopConfigFileWatcher(): void {
 // macOS) crash the process as uncaught exceptions. Stat-polling fs.watchFile (conf's own
 // v10-v14 macOS behavior) has no fds, no FSEvents, and no 'error' event to leave unhandled.
 function startConfigFileWatcher(): void {
-  watchedConfigFilePath = getConfigFilePath();
-  watchFile(watchedConfigFilePath, { persistent: false, interval: 1000 }, () => {
+  const file = getConfigFilePath();
+  watchedConfigFilePath = file;
+  watchFile(file, { persistent: false, interval: 1000 }, () => {
+    if (file !== watchedConfigFilePath) return;
+    cancelAutomaticReports(file, activeStamp());
     migrationDone = false;
     try { observePrimarySelection(overrideConfig ?? store?.store ?? null); }
     catch { observePrimarySelection(null); }
@@ -350,6 +354,7 @@ function createConfigStore(): Conf<AppConfig> {
     serialize: (value: AppConfig) => JSON.stringify(value, null, 2),
     accessPropertiesByDotNotation: false,
     clearInvalidConfig: true,
+    configFileMode: 0o600,
   });
 
   startConfigFileWatcher();
@@ -365,6 +370,9 @@ function getStore(): Conf<AppConfig> {
 }
 
 function resetConfigStore(): void {
+  if (watchedConfigFilePath) cancelAutomaticReports(watchedConfigFilePath);
+  clearTelemetryCache();
+  privacyRevision = undefined;
   observePrimarySelection(null);
   stopConfigFileWatcher();
   store = null;
@@ -395,8 +403,9 @@ async function pathExists(filePath: string): Promise<boolean> {
   try {
     await configStoreFs.access(filePath);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (isFileNotFoundError(error)) return false;
+    throw error;
   }
 }
 
@@ -415,13 +424,6 @@ function isFileNotFoundError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT');
 }
 
-function trackLegacyConfigFileMigration(): void {
-  import('./telemetry').then(({ clearTelemetryCache, trackFeatureUsed }) => {
-    clearTelemetryCache();
-    trackFeatureUsed('legacy_config_json_file_migrated_to_user_data').catch(() => {});
-  }).catch(() => {});
-}
-
 async function migrateLegacyConfigFile(): Promise<void> {
   const configDir = getInterpreterAppDataDir();
   const configFile = getConfigFilePath();
@@ -430,7 +432,8 @@ async function migrateLegacyConfigFile(): Promise<void> {
     return;
   }
 
-  if (!await pathExists(LEGACY_CONFIG_FILE)) {
+  // The active profile wins even if a stale legacy copy survived an upgrade.
+  if (await pathExists(configFile) || !await pathExists(LEGACY_CONFIG_FILE)) {
     return;
   }
 
@@ -461,21 +464,9 @@ async function migrateLegacyConfigFile(): Promise<void> {
       await deleteLegacyConfigFile();
     }
     console.log('[ConfigStore] Migrated legacy config file.');
-    trackLegacyConfigFileMigration();
-    return;
+    clearTelemetryCache();
+    void trackFeatureUsed('legacy_config_json_file_migrated_to_user_data').catch(() => {});
   }
-
-  try {
-    await configStoreFs.copyFile(LEGACY_CONFIG_FILE, configFile);
-  } catch (err) {
-    if (isFileNotFoundError(err)) {
-      return;
-    }
-    throw err;
-  }
-  console.log('[ConfigStore] Imported legacy config file.');
-  trackLegacyConfigFileMigration();
-  await deleteLegacyConfigFile();
 }
 
 // Old JSON may still contain private profile data. Never inherit its mode,
@@ -528,8 +519,7 @@ async function ensureMigrated(): Promise<void> {
       } catch (error) {
         if (!(error instanceof SyntaxError)) {
           // A transient read failure is not evidence of damage.
-          migrationDone = false;
-          return;
+          throw error;
         }
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
         await backUpLegacySettings(storePath, `${storePath}.invalid-${timestamp}`, false);
@@ -757,34 +747,90 @@ export async function getSettingsSnapshot(): Promise<SettingsSnapshot> {
   return buildSettingsSnapshot(config);
 }
 
+const privacyConflict = 'Reload settings and use the privacy control to change usage sharing.';
+
 export async function saveSettingsSnapshot(snapshot: SettingsSnapshot): Promise<void> {
-  const validatedSnapshot = assertValidSettingsSnapshot(snapshot);
-  const config = await loadConfig();
-  const nextConfig = applySettingsSnapshot(config, validatedSnapshot);
-  await saveConfig(Object.assign(config, assertValidAppConfig(nextConfig)));
+  await updateSettingsSnapshot(() => snapshot);
 }
 
 async function updateSettingsSnapshot(
   updater: (snapshot: SettingsSnapshot) => SettingsSnapshot,
 ): Promise<void> {
-  const currentSnapshot = await getSettingsSnapshot();
-  await saveSettingsSnapshot(updater(currentSnapshot));
+  await updateBaseConfig(config => {
+    const snapshot = assertValidSettingsSnapshot(updater(buildSettingsSnapshot(config)));
+    // A view has no revision and displays an unanswered choice as false.
+    // Change consent explicitly through setTelemetryEnabled.
+    if (snapshot.telemetryEnabled !== (config.telemetryEnabled ?? false)) throw new Error(privacyConflict);
+    const next = applySettingsSnapshot(config, snapshot);
+    // An unrelated preference must not turn the UI default into a saved choice.
+    if (config.telemetryEnabled === undefined) delete next.telemetryEnabled;
+    Object.assign(config, assertValidAppConfig(next));
+  });
+}
+
+// Conf turns ENOENT into an empty object. Once migration has succeeded a
+// settings file must exist, including on first launch.
+function readMigratedConfig(): AppConfig {
+  try {
+    const config = getStore().store;
+    if (config.telemetryEnabled !== true) cancelAutomaticReports(getStore().path);
+    if (Object.keys(config).length === 0) throw new Error('Settings file unavailable');
+    return config;
+  } catch {
+    cancelAutomaticReports(getConfigFilePath());
+    throw new Error('Could not open settings. Check folder access and try again.');
+  }
 }
 
 export async function loadConfig(): Promise<AppConfig> {
   if (overrideConfig) return overrideConfig;
   await ensureMigrated();
-  try {
-    const config = getStore().store;
-    const cleanedConfig = stripLegacyRootFilePermissionFields(config);
-    if (cleanedConfig !== config) {
-      getStore().store = cleanedConfig;
+  const config = readMigratedConfig();
+  const cleanedConfig = stripLegacyRootFilePermissionFields(config);
+  if (cleanedConfig !== config) writeProfile(cleanedConfig);
+  jsonSnapshots.set(cleanedConfig, structuredClone(cleanedConfig));
+  return cleanedConfig;
+}
+
+// Only the opaque revision crosses IPC. It is scoped to this store instance
+// and active file, never persisted or used as an analytics identifier.
+let privacyRevision: { stamp: string; value: string } | undefined;
+
+function activeStamp(): string | undefined {
+  if (overrideConfig) return 'override';
+  try { return profileStamp(getStore().path); }
+  catch { return undefined; }
+}
+
+// Conf atomically replaces the file on ordinary edits too. Carry evidence
+// across our own writes only if the source still matches the observed file.
+function writeProfile(config: AppConfig): void {
+  const previous = privacyRevision;
+  const same = previous && previous.stamp === activeStamp();
+  try { getStore().store = config; }
+  catch (error) {
+    const failure = new Error('Could not save settings. Check folder access and try again.');
+    if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
+      Object.assign(failure, { code: error.code });
     }
-    jsonSnapshots.set(cleanedConfig, structuredClone(cleanedConfig));
-    return cleanedConfig;
-  } catch {
-    return createDefaultConfig();
+    throw failure;
   }
+  if (config.telemetryEnabled !== true) cancelAutomaticReports(getStore().path);
+  if (previous) {
+    const stamp = same && activeStamp();
+    privacyRevision = stamp ? { stamp, value: previous.value } : undefined;
+  }
+}
+
+async function updateBaseConfig<T>(update: (config: AppConfig) => T): Promise<T> {
+  if (overrideConfig) return update(overrideConfig);
+  await ensureMigrated();
+  // One desktop server owns the profile. Do not yield between reading,
+  // validating the revision and publishing the preference change.
+  const config = stripLegacyRootFilePermissionFields(readMigratedConfig());
+  const result = update(config);
+  writeProfile(config);
+  return result;
 }
 
 async function loadConfigForRead(fallbackReason: string): Promise<AppConfig> {
@@ -1092,21 +1138,26 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     return;
   }
 
-  const original = jsonSnapshots.get(config);
+  await ensureMigrated();
   if (isModelSnapshot(config)) {
+    readMigratedConfig();
     // A merged model snapshot is never authority to replace JSON settings.
     await saveModelConfigState(extractModelConfigState(cleanedConfig), { source: config });
     return;
   }
 
+  const current = readMigratedConfig();
+  const original = jsonSnapshots.get(config);
   if (!original && modelConfigMigrationDone && hasLegacyModelConfigFields(cleanedConfig)) {
     // A detached copy has lost the user-layer version that authorized the edit.
     throw new ModelConfigChanged();
   }
 
+  const consent = current.telemetryEnabled;
+  const device = current.deviceId;
   let next = cleanedConfig;
   if (original) {
-    next = getStore().store;
+    next = current;
     const fields = new Set([...Object.keys(original), ...Object.keys(cleanedConfig)] as (keyof AppConfig)[]);
     for (const key of fields) {
       if (isDeepStrictEqual(original[key], cleanedConfig[key])) continue;
@@ -1119,8 +1170,22 @@ export async function saveConfig(config: AppConfig): Promise<void> {
         delete next[key];
       }
     }
+  } else if (next.telemetryEnabled === undefined && consent !== undefined) {
+    // A detached replacement cannot tell us whether a missing field was edited.
+    next = { ...next, telemetryEnabled: consent };
   }
-  getStore().store = next;
+  // Check the merged result so unrelated edits to a tracked object still work.
+  // Accept an explicit opt-out, but never infer a grant from a bulk save.
+  if (next.telemetryEnabled !== consent && next.telemetryEnabled !== false) {
+    throw new Error(privacyConflict);
+  }
+  // A detached replacement has no verifiable identity. An explicit denial
+  // from an older tracked snapshot counts even when already off on disk.
+  if (!original || next.deviceId !== device || next.telemetryEnabled !== consent
+      || (original.telemetryEnabled !== false && cleanedConfig.telemetryEnabled === false)) {
+    privacyRevision = undefined;
+  }
+  writeProfile(next);
   if (original) jsonSnapshots.set(config, structuredClone(cleanedConfig));
   observePrimarySelection(next);
 }
@@ -1209,6 +1274,7 @@ export function getWatchedConfigFilePathForTests(): string | null {
 }
 
 export function setConfigOverride(config: AppConfig | null): void {
+  privacyRevision = undefined;
   observePrimarySelection(config);
   overrideConfig = config;
   migrationDone = false;
@@ -1533,7 +1599,9 @@ export async function setCuaAccessPolicy(policy: CuaAccessPolicy): Promise<CuaAc
 
 // Reset config to default
 export async function resetConfig(): Promise<void> {
-  getStore().store = { agents: {} };
+  await ensureMigrated();
+  privacyRevision = undefined;
+  writeProfile({ agents: {} });
   await saveModelConfigState(createDefaultModelConfigState());
   modelConfigMigrationDone = true;
 }
@@ -2669,25 +2737,36 @@ export async function clearUserName(): Promise<void> {
  */
 export async function getTelemetryEnabled(): Promise<boolean | null> {
   const config = await loadConfig();
-  return config.telemetryEnabled ?? null;
+  return typeof config.telemetryEnabled === 'boolean' ? config.telemetryEnabled : null;
 }
 
-/**
- * Set the telemetry enabled setting
- */
-export async function setTelemetryEnabled(enabled: boolean): Promise<void> {
-  await updateSettingsSnapshot((snapshot) => ({
-    ...snapshot,
-    telemetryEnabled: enabled,
-  }));
+export async function getTelemetryPreference() {
+  if (!overrideConfig) await ensureMigrated();
+  const stamp = activeStamp();
+  const config = overrideConfig ?? readMigratedConfig();
+  if (!stamp || stamp !== activeStamp()) throw new Error(privacyConflict);
+  if (privacyRevision?.stamp !== stamp) privacyRevision = { stamp, value: randomUUID() };
+  const enabled = typeof config.telemetryEnabled === 'boolean' ? config.telemetryEnabled : null;
+  return { enabled, revision: privacyRevision.value };
+}
 
-  // Clear the telemetry cache so the new setting takes effect immediately
-  try {
-    const { clearTelemetryCache } = await import('./telemetry');
-    clearTelemetryCache();
-  } catch {
-    // Telemetry module may not be loaded yet during startup
-  }
+export async function setTelemetryEnabled(enabled: boolean, revision?: string): Promise<string | undefined> {
+  if (typeof enabled !== 'boolean') throw new TypeError('Expected an explicit privacy choice');
+  const receipt = await updateBaseConfig(config => {
+    // Compare and commit in one synchronous turn. A stale or blind denial
+    // still wins, but cannot authorize an opt-in queued behind its reply.
+    const observed = privacyRevision;
+    const matches = observed && observed.value === revision && observed.stamp === activeStamp();
+    if (enabled && !matches) throw Object.assign(new Error(privacyConflict), { status: 409 });
+    if (!enabled) {
+      privacyRevision = matches ? { stamp: observed.stamp, value: randomUUID() } : undefined;
+    }
+    config.telemetryEnabled = enabled;
+    return privacyRevision?.value;
+  });
+
+  clearTelemetryCache();
+  return receipt;
 }
 
 // =============================================================================
@@ -2865,17 +2944,26 @@ export async function getOnboardingState(): Promise<OnboardingState> {
 /**
  * Persist the explicit durable onboarding state.
  */
-export async function setOnboardingState(onboardingState: OnboardingState): Promise<void> {
-  const config = await loadConfig();
-  config.onboardingState = onboardingState;
-  await saveConfig(config);
+export async function setOnboardingState(onboardingState: OnboardingState): Promise<OnboardingState> {
+  return updateBaseConfig(config => {
+    const previous = config.onboardingState;
+    config.onboardingState = {
+      ...onboardingState,
+      completed: previous?.completed === true || onboardingState.completed,
+      completedStepIds: [...new Set([
+        ...(previous?.completedStepIds ?? []),
+        ...onboardingState.completedStepIds,
+      ])],
+    };
+    return config.onboardingState;
+  });
 }
 
 /**
  * Reset onboarding progress to the current default state.
  */
 export async function resetOnboardingState(): Promise<void> {
-  await setOnboardingState(createDefaultOnboardingState());
+  await updateBaseConfig(config => { config.onboardingState = createDefaultOnboardingState(); });
 }
 
 // =============================================================================

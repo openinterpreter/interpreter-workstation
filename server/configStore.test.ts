@@ -229,7 +229,7 @@ describe('loadConfig recovers from unexpected errors', () => {
   // NOTE(victor): chmod 0o000 is a Unix concept -- on Windows it silently succeeds
   // without restricting read access, so conf reads the corrupt content and its
   // debounced onChange handler throws an async SyntaxError outside the test's try/catch.
-  test.skipIf(process.platform === 'win32')('should return in-memory defaults when config file is unreadable (EACCES)', async () => {
+  test.skipIf(process.platform === 'win32')('refuses an unreadable profile instead of writing defaults (EACCES)', async () => {
     const { chmod } = await import('node:fs/promises');
     await writeCorruptConfig('{"this will not parse');
     try {
@@ -247,8 +247,7 @@ describe('loadConfig recovers from unexpected errors', () => {
     }
 
     try {
-      const config = await loadConfig();
-      assertValidConfig(config);
+      await expect(loadConfig()).rejects.toMatchObject({ code: 'EACCES' });
     } finally {
       await chmod(CONFIG_FILE, 0o644).catch(() => {});
     }
@@ -339,97 +338,39 @@ describe('loadConfig migrates config.json to the user data directory', () => {
     }
   });
 
-  test('imports the restored legacy config even when userData config.json already exists', async () => {
-    const existingConfig = {
-      agents: {},
-      userName: 'Branch User',
-      authToken: 'branch-access-token',
-      refreshToken: 'branch-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-    const legacyConfig = {
-      agents: {},
-      userName: 'Legacy User',
-      authToken: 'legacy-access-token',
-      refreshToken: 'legacy-refresh-token',
-      profiles: [
-        {
-          id: 'custom:test',
-          name: 'Legacy Profile',
-          modelId: 'gpt-5.4',
-          provider: 'api',
-          isBuiltin: false,
-        },
-      ],
-      providers: {},
-      defaultProfileId: 'custom:test',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-
-    await writeCorruptConfig(JSON.stringify(existingConfig));
-    await mkdir(LEGACY_CONFIG_DIR, { recursive: true });
-    await writeFile(LEGACY_CONFIG_FILE, JSON.stringify(legacyConfig), 'utf-8');
+  test('a stale legacy grant cannot replace the active profile on restart', async () => {
+    const legacy = JSON.stringify({ agents: {}, telemetryEnabled: true });
+    await writeLegacyConfig(legacy);
+    await writeCorruptConfig(JSON.stringify({ agents: {}, telemetryEnabled: false, theme: 'dark' }));
     clearConfigCache();
-
-    const config = await loadConfig();
-    expect(config.userName).toBe('Legacy User');
-    expect(config.authToken).toBeUndefined();
-    expect(config.refreshToken).toBeUndefined();
-    expect(config.defaultProfileId).toBe('custom:test');
-    expect(config.profiles).toHaveLength(1);
-    expect(config.profiles?.[0]?.name).toBe('Legacy Profile');
-
-    const migratedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(migratedConfig.userName).toBe('Legacy User');
-    expect(migratedConfig.authToken).toBeUndefined();
-    expect(migratedConfig.refreshToken).toBeUndefined();
-
-    await expect(access(LEGACY_CONFIG_FILE)).rejects.toThrow();
-  });
-
-  test('does not fail when the legacy config disappears before import copy runs', async () => {
-    const existingConfig = {
-      agents: {},
-      userName: 'Branch User',
-      authToken: 'branch-access-token',
-      refreshToken: 'branch-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-    const legacyConfig = {
-      agents: {},
-      userName: 'Legacy User',
-      authToken: 'legacy-access-token',
-      refreshToken: 'legacy-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-
-    await writeCorruptConfig(JSON.stringify(existingConfig));
-    await mkdir(LEGACY_CONFIG_DIR, { recursive: true });
-    await writeFile(LEGACY_CONFIG_FILE, JSON.stringify(legacyConfig), 'utf-8');
-    clearConfigCache();
-
-    const originalCopyFile = configStoreFs.copyFile;
-    configStoreFs.copyFile = async (...args: Parameters<typeof originalCopyFile>) => {
-      const [source, destination] = args;
-      if (source === LEGACY_CONFIG_FILE && destination === CONFIG_FILE) {
-        await unlink(LEGACY_CONFIG_FILE).catch(() => {});
-        throw Object.assign(new Error('legacy config disappeared during import'), { code: 'ENOENT' });
-      }
-      return originalCopyFile(...args);
-    };
-
-    try {
-      const config = await loadConfig();
-      expect(config.userName).toBe('Branch User');
-      expect(config.authToken).toBeUndefined();
-      expect(config.refreshToken).toBeUndefined();
-      await expect(access(LEGACY_CONFIG_FILE)).rejects.toThrow();
-    } finally {
-      configStoreFs.copyFile = originalCopyFile;
-      await unlink(LEGACY_CONFIG_FILE).catch(() => {});
-      await unlink(CONFIG_FILE).catch(() => {});
+    for (let restart = 0; restart < 2; restart++) {
+      expect(await loadConfig()).toMatchObject({ telemetryEnabled: false, theme: 'dark' });
+      expect(await readFile(LEGACY_CONFIG_FILE, 'utf8')).toBe(legacy);
       clearConfigCache();
     }
+    await unlink(LEGACY_CONFIG_FILE);
+  });
+
+  test('an unreadable active file is not evidence of a fresh installation', async () => {
+    const legacy = JSON.stringify({ agents: {}, telemetryEnabled: true });
+    await writeLegacyConfig(legacy);
+    const current = JSON.stringify({ agents: {}, telemetryEnabled: false });
+    await writeCorruptConfig(current);
+    clearConfigCache();
+    const accessFile = configStoreFs.access;
+    configStoreFs.access = async path => {
+      if (path === CONFIG_FILE) throw Object.assign(new Error('unavailable'), { code: 'EACCES' });
+      return accessFile(path);
+    };
+    try {
+      await expect(loadConfig()).rejects.toMatchObject({ code: 'EACCES' });
+      expect(await readFile(CONFIG_FILE, 'utf8')).toBe(current);
+      expect(await readFile(LEGACY_CONFIG_FILE, 'utf8')).toBe(legacy);
+    } finally {
+      configStoreFs.access = accessFile;
+      await unlink(LEGACY_CONFIG_FILE);
+    }
+    expect((await loadConfig()).telemetryEnabled).toBe(false);
   });
 
   test('falls back to defaults instead of crashing when migration throws unexpectedly', async () => {

@@ -1,14 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
-
-vi.mock('./configStore', () => ({
-  getTelemetryEnabled: async () => true,
-  loadConfig: async () => ({ deviceId: 'synthetic-device' }),
-  getAppLaunchCount: async () => 1,
-}));
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.doUnmock('../product.json');
   vi.resetModules();
 });
@@ -17,9 +14,13 @@ test.each(['official', 'custom'])('%s distribution gates opted-in workstation ev
   // Model a community product that has a working transport. The official
   // overlay must explicitly clear its URL, even if a key remains available.
   const telemetry = { eventsUrl: 'https://events.invalid', eventsAnonKey: 'synthetic' };
+  vi.stubEnv('INTERPRETER_HOSTED_API_BASE_URL', '');
+  vi.stubEnv('USE_LOCAL_API', '');
   if (id === 'official') {
     const overlay = JSON.parse(readFileSync('distribution/product.official.json', 'utf8'));
-    if (overlay.distribution.telemetry?.eventsUrl === '') telemetry.eventsUrl = '';
+    expect(overlay.distribution.hostedApiBaseUrl === '').toBe(true);
+    expect(overlay.distribution.telemetry?.eventsUrl === '').toBe(true);
+    telemetry.eventsUrl = overlay.distribution.telemetry.eventsUrl;
   }
   vi.doMock('../product.json', () => ({
     default: { distribution: { id, hostedApiBaseUrl: '', telemetry } },
@@ -30,7 +31,29 @@ test.each(['official', 'custom'])('%s distribution gates opted-in workstation ev
     return new Response(null, { status: 201 });
   });
 
-  const { sendTelemetry } = await import('./telemetry');
-  await sendTelemetry('info', { event: 'synthetic' });
-  expect(destinations).toEqual(id === 'official' ? [] : ['/rest/v1/workstation_events']);
+  const dir = mkdtempSync(join(os.tmpdir(), 'distribution-consent-'));
+  vi.spyOn(os, 'homedir').mockReturnValue(dir);
+  vi.stubEnv('INTERPRETER_USER_DATA_DIR', join(dir, 'settings'));
+  vi.stubEnv('INTERPRETER_HOME', join(dir, 'runtime'));
+  const store = await import('./configStore');
+  try {
+    const { sendTelemetry } = await import('./telemetry');
+    const send = () => sendTelemetry('info', { event: 'settings_opened' });
+    await store.loadConfig();
+    await send();
+    expect(destinations).toHaveLength(0);
+    await store.setTelemetryEnabled(true, (await store.getTelemetryPreference()).revision);
+    store.clearConfigCache();
+    expect(await store.getTelemetryEnabled()).toBe(true);
+    await send();
+    expect(destinations).toEqual(id === 'official' ? [] : ['/rest/v1/workstation_events']);
+    destinations.length = 0;
+    await store.setTelemetryEnabled(false);
+    store.clearConfigCache();
+    await send();
+    expect(destinations).toHaveLength(0);
+  } finally {
+    store.clearConfigCache();
+    rmSync(dir, { recursive: true });
+  }
 });

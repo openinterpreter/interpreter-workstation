@@ -367,6 +367,9 @@ export const settingsSetTool: BuiltinToolDefinition = {
         };
       }
 
+      // A delayed approval cannot authorize a grant after a newer revocation.
+      const privacyRevision = path === 'telemetryEnabled' && value === true
+        ? (await configStore.getTelemetryPreference()).revision : undefined;
       const approvalRequirement = getApprovalRequirement(path);
       const effect = getSettingEffect(path);
 
@@ -611,7 +614,7 @@ export const settingsSetTool: BuiltinToolDefinition = {
 
       if (path === 'telemetryEnabled') {
         const nextValue = Boolean(value);
-        await configStore.setTelemetryEnabled(nextValue);
+        await configStore.setTelemetryEnabled(nextValue, privacyRevision);
         return buildSuccessResponse(path, nextValue, effect);
       }
 

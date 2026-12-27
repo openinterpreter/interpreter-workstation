@@ -8,30 +8,11 @@
 
 import { telemetry } from '@/ipc';
 import type { MessageSendSource } from '../../shared/types/messageSendSource';
-import { getEnrichment, noteUserAction } from './telemetryContext';
-
-// Events that are passive/ambient (not triggered by user action) — they still
-// get enriched with screen context but don't count as a "last user action" so
-// error telemetry can still point at the real thing the user did last.
-const PASSIVE_EVENTS = new Set([
-  'screen_viewed',
-  'feature_duration',
-  'settings_section_closed',
-  'split_view_observed',
-  'response_received',
-  'agent_turn_completed',
-  'approval_shown',
-  'update_prompted',
-  'tool_called',
-  'tool_failed',
-]);
+import { getEnrichment } from './telemetryContext';
 
 function track(event: string, data?: Record<string, unknown>) {
   try {
     const enriched = { ...getEnrichment(), ...(data ?? {}) };
-    if (!PASSIVE_EVENTS.has(event)) {
-      noteUserAction(event);
-    }
     void telemetry.track(event, enriched, undefined).catch(() => {});
   } catch {
     // never crash the app for telemetry

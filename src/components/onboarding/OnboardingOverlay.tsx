@@ -11,6 +11,7 @@ import { useTranslation } from 'react-i18next';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 
 import { OnboardingProvider, useOnboarding } from './OnboardingContext';
+import { useOnboardingPrivacyChoice } from '../../hooks/useOnboardingPrivacyChoice';
 import { useEnvironmentDetection } from './hooks/useEnvironmentDetection';
 import { useOnboardingNavigation } from './hooks/useOnboardingNavigation';
 import { NavigationFooter } from './components/NavigationFooter';
@@ -379,15 +380,16 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
     [updateUserChoices, goForward],
   );
 
+  const savePrivacyChoice = useOnboardingPrivacyChoice(currentStep === STEP_PRIVACY);
   const handlePrivacySelect = useCallback(
     async (telemetryEnabled: boolean) => {
-      await telemetryIpc.set(telemetryEnabled);
+      await savePrivacyChoice(telemetryEnabled);
       updateUserChoices({ telemetryEnabled });
       telemetryIpc.trackOnboarding('privacy_completed', { telemetryEnabled }).catch(() => {});
       await delay(300);
       goForward();
     },
-    [updateUserChoices, goForward],
+    [updateUserChoices, goForward, savePrivacyChoice],
   );
 
   const handleEmailSubmit = useCallback(

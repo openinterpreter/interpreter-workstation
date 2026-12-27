@@ -298,8 +298,8 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       return { state };
     },
     set: async ([state]: [import('../../shared/types/onboardingState').OnboardingState]) => {
-      await configStore.setOnboardingState(state);
-      return { success: true, state };
+      const saved = await configStore.setOnboardingState(state);
+      return { success: true, state: saved };
     },
     reset: async () => {
       await configStore.resetOnboardingState();
@@ -433,13 +433,10 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
 
   // ========== Telemetry ==========
   telemetry: {
-    get: async () => {
-      const enabled = await configStore.getTelemetryEnabled();
-      return { enabled };
-    },
-    set: async ([enabled]: [boolean]) => {
-      await configStore.setTelemetryEnabled(enabled);
-      return { success: true, enabled };
+    get: () => configStore.getTelemetryPreference(),
+    set: async ([enabled, revision]: [boolean, string?]) => {
+      const receipt = await configStore.setTelemetryEnabled(enabled, revision);
+      return { success: true, enabled, revision: receipt };
     },
     track: async ([event, data, tag]: [string, Record<string, unknown>, string?]) => {
       // Track telemetry event from frontend (respects telemetryEnabled setting)
@@ -1490,7 +1487,12 @@ router.post('/:namespace/:method', async (req: Request, res: Response) => {
     const result = await handler(args, { deviceId: trustedClientDeviceId(req) });
     res.json(result);
   } catch (error: any) {
-    const message = error?.message || 'Internal server error';
+    const privacySetting = namespace === 'telemetry' && (method === 'get' || method === 'set');
+    const message = privacySetting
+      ? error?.status === 409
+        ? 'Usage sharing changed. Reload settings and choose again.'
+        : 'Could not access the privacy setting. Check folder access and try again.'
+      : error?.message || 'Internal server error';
     const shouldSuppressExpectedError =
       namespace === 'providers'
       && method === 'listOpenAIOAuthModels'
@@ -1503,7 +1505,7 @@ router.post('/:namespace/:method', async (req: Request, res: Response) => {
       ipcErrorRepeatCounts.set(signature, repeatCount);
 
       if (repeatCount === 1) {
-        console.error(`[IPC Router] Error in ${namespace}.${method}:`, error);
+        console.error(`[IPC Router] Error in ${namespace}.${method}:`, privacySetting ? message : error);
       } else if (repeatCount % 25 === 0) {
         console.warn(
           `[IPC Router] Repeated error namespace=${namespace} method=${method} count=${repeatCount} message=${JSON.stringify(message)}`,

@@ -85,13 +85,11 @@ describe('telemetry helpers', () => {
     expect(payload.activeProvider).toBe('hosted');
   });
 
-  test('user actions update lastUserActionEvent but passive events do not', () => {
+  test('does not retain a previous user action for later delivery', () => {
     telemetryModule.trackNewChat();
     telemetryModule.trackFeatureDuration({ feature: 'voice_mode', durationMs: 1000 });
-    // 2nd call is the passive feature_duration event — its enrichment should
-    // still show 'new_chat_created' as the most recent user action.
     const { payload } = trackArgs(1);
-    expect(payload.lastUserActionEvent).toBe('new_chat_created');
+    expect(payload.lastUserActionEvent).toBeNull();
   });
 
   test('tracks inbox search events', () => {

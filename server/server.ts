@@ -5,45 +5,10 @@ import "./logger";
 import dotenv from "dotenv";
 dotenv.config();
 
-import { WORKSTATION_ERROR_REPORTING_URL } from "../shared/constants/errorReporting";
-import { APP_VERSION } from "../shared/version";
-import {
-  buildWireErrorPayload,
-  parseErrorToExceptionValues,
-  postWireErrorEvent,
-} from "../electron/utils/errorReporter";
+import { reportUnhandledExpressError } from "./expressErrorReporter";
 
 const serverErrorEnvironment = process.env.WORKSTATION_ERROR_ENVIRONMENT ||
   (process.env.NODE_ENV === 'production' ? 'production' : 'development');
-
-async function reportUnhandledExpressError(err: unknown): Promise<void> {
-  if (serverErrorEnvironment === 'development' || !WORKSTATION_ERROR_REPORTING_URL) {
-    return;
-  }
-  try {
-    const { getTelemetryEnabled } = await import('./configStore');
-    if ((await getTelemetryEnabled()) !== true) {
-      return;
-    }
-    const { json } = buildWireErrorPayload(
-      {
-        level: 'error',
-        exception: { values: parseErrorToExceptionValues(err, 'auto.http.express') },
-        tags: { process: 'server', environment: serverErrorEnvironment },
-      },
-      {
-        release: `interpreter-workstation@${APP_VERSION}`,
-        platform: process.platform,
-        arch: process.arch,
-        processKind: 'server',
-        environment: serverErrorEnvironment,
-      },
-    );
-    await postWireErrorEvent(WORKSTATION_ERROR_REPORTING_URL, json);
-  } catch {
-    // Error telemetry must never interfere with Express responses.
-  }
-}
 
 import express from "express";
 import { ToolManager } from "./tools/toolManager";
@@ -1048,7 +1013,7 @@ app.use((err: any, _req: express.Request, _res: express.Response, next: express.
     ? err.status
     : (typeof err?.statusCode === 'number' ? err.statusCode : 500);
   if (status >= 500) {
-    void reportUnhandledExpressError(err);
+    void reportUnhandledExpressError(err, serverErrorEnvironment);
   }
   next(err);
 });

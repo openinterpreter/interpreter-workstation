@@ -5,6 +5,9 @@ import { BROWSER_PROJECT_CAPABILITIES } from '../../../shared/types/hostCapabili
 
 const mock = vi.hoisted(() => ({
   completed: false,
+  readPrivacy: vi.fn(async (): Promise<{ enabled: boolean; revision?: string }> => ({ enabled: false })),
+  savePrivacy: vi.fn(async (enabled: boolean, _revision?: string) => ({ success: true, enabled })),
+  privacyChoice: vi.fn(),
   detect: vi.fn(),
   discover: vi.fn(),
   getSimple: vi.fn(),
@@ -29,7 +32,10 @@ vi.mock('../../ipc', async importOriginal => ({
   environmentDetection: { detect: mock.detect },
   workspace: { getSimple: mock.getSimple },
   theme: { get: mock.themeGet },
-  telemetry: { set: async () => ({}), track: async () => ({}), trackOnboarding: async () => ({}) },
+  telemetry: {
+    get: mock.readPrivacy, set: mock.savePrivacy,
+    track: async () => ({}), trackOnboarding: async () => ({}),
+  },
 }));
 vi.mock('./simpleSetupDiscovery', async importOriginal => ({
   ...await importOriginal<typeof import('./simpleSetupDiscovery')>(),
@@ -40,8 +46,12 @@ vi.mock('./screens/NameScreen', () => ({
     <button onClick={() => onNext('Browser user')}>Name screen</button>,
 }));
 vi.mock('./screens/PrivacyScreen', () => ({
-  PrivacyScreen: ({ onNext }: { onNext: (enabled: boolean) => void }) =>
-    <button onClick={() => onNext(false)}>Privacy screen</button>,
+  PrivacyScreen: ({ onNext }: { onNext: (enabled: boolean) => Promise<void> }) => (
+    <>
+      <button onClick={() => onNext(false)}>Privacy screen</button>
+      <button onClick={() => onNext(true).catch(mock.privacyChoice)}>Share</button>
+    </>
+  ),
 }));
 vi.mock('./screens/ModelSetupScreen', () => ({
   ModelSetupScreen: ({ onComplete }: { onComplete: (ids: string[]) => void }) =>
@@ -110,3 +120,24 @@ test.each(['?surface=workstation&access=read-write', '?access=read-only'])(
     }
   },
 );
+
+test('onboarding does not refresh an old grant until another deliberate click', async () => {
+  mock.completed = false;
+  vi.clearAllMocks();
+  mock.readPrivacy.mockResolvedValueOnce({ enabled: false, revision: 'first' })
+    .mockResolvedValueOnce({ enabled: false, revision: 'second' });
+  mock.savePrivacy.mockRejectedValueOnce(new Error('synthetic-private-detail'));
+  render(<OnboardingOverlay simpleMode onComplete={vi.fn()} />);
+  fireEvent.click(await screen.findByText('Name screen'));
+  fireEvent.click(await screen.findByText('Personal'));
+  fireEvent.click(await screen.findByText('Share'));
+  await waitFor(() => expect(mock.readPrivacy).toHaveBeenCalledTimes(2));
+  expect(mock.privacyChoice).toHaveBeenCalledOnce();
+  expect(mock.savePrivacy).toHaveBeenCalledOnce();
+  expect(mock.savePrivacy.mock.calls[0][1] === 'first').toBe(true);
+  expect(mock.privacyChoice.mock.calls[0][0].message).not.toContain('synthetic-private-detail');
+  expect(screen.queryByText('Model setup screen')).toBeNull();
+  fireEvent.click(screen.getByText('Share'));
+  await screen.findByText('Model setup screen');
+  expect(mock.savePrivacy.mock.calls[1][1] === 'second').toBe(true);
+});
