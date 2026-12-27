@@ -940,12 +940,28 @@ describe('forkAgentTaskThread caller carrier', () => {
 });
 
 describe('startAgentTask', () => {
+  const modelConfig = {
+    provider: 'local',
+    modelId: 'test-headed-model',
+    baseURL: 'http://localhost:11434/v1',
+  } as const;
+
+  test('rejects a retired headed destination before dispatching to the renderer', async () => {
+    let calls = 0;
+    await assert.rejects(() => startAgentTask({
+      mode: 'headed',
+      threadId: 'thr_resume',
+      modelConfig: { provider: 'hosted', modelId: 'test-headed-model' },
+      createHeadedTask: async () => {
+        calls++;
+        throw new Error('Unexpected renderer dispatch');
+      },
+    }), /Choose a provider/);
+    assert.equal(calls, 0);
+  });
+
   test('forwards workspace to headed tasks and waits for renderer acknowledgement', async () => {
     let receivedArgs: unknown[] = [];
-    const modelConfig = {
-      provider: 'hosted',
-      modelId: 'test-headed-model',
-    } as const;
     const createHeadedTask = (async (...args) => {
       receivedArgs = args;
       return {
@@ -984,14 +1000,13 @@ describe('startAgentTask', () => {
   });
 
   test('surfaces headed task failures when the renderer never acknowledges the tab', async () => {
-    const createHeadedTask = (async () => {
+    let calls = 0;
+    const createHeadedTask: CreateHeadedTask = async options => {
+      calls++;
+      assert.deepEqual(options.modelConfig, modelConfig);
+      assert.equal(options.timeout, 1000);
       throw new Error('Agent tab creation timed out after 1000ms');
-    }) as CreateHeadedTask;
-
-    const modelConfig = {
-      provider: 'hosted',
-      modelId: 'test-headed-model',
-    } as const;
+    };
 
     await assert.rejects(
       () => startAgentTask({
@@ -1003,6 +1018,7 @@ describe('startAgentTask', () => {
       }),
       /Agent tab creation timed out after 1000ms/,
     );
+    assert.equal(calls, 1);
   });
 
   test('preserves default-profile reasoning effort when deriving the model config', async () => {
@@ -1012,6 +1028,7 @@ describe('startAgentTask', () => {
       profiles: [
         {
           id: 'profile-default',
+          destinationRevision: 'test-default-revision',
           name: 'Programmatic Default',
           provider: 'api',
           modelId: 'gpt-5.4',
@@ -1050,6 +1067,7 @@ describe('startAgentTask', () => {
       workspacePath: '/tmp/programmatic-workspace',
       modelConfig: {
         profileId: 'profile-default',
+        destinationRevision: 'test-default-revision',
         providerId: undefined,
         provider: 'api',
         modelId: 'gpt-5.4',
