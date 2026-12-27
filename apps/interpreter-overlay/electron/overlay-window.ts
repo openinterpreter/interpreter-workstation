@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { documentArgument, linuxSandbox, protectDocument } from '../../../electron/isolatedWindow';
 import { INTERPRETER_OVERLAY_CHANNELS as CHANNELS } from './channels.js';
 import { app, BrowserWindow, ipcMain, screen } from './electron-bridge.js';
 import { WorldOverlayWindow, type WorldPinTarget } from './world-overlay-window.js';
@@ -94,7 +96,11 @@ export class OverlayWindow {
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: linuxSandbox,
+        webSecurity: true,
+        ...(linuxSandbox && {
+          additionalArguments: [documentArgument(isDev ? getOverlayDevUrl() : pathToFileURL(getOverlayHtmlPath(mode)).href)],
+        }),
         backgroundThrottling: false,
         preload: getOverlayPreloadPath(),
       },
@@ -108,6 +114,7 @@ export class OverlayWindow {
     }
 
     const window = new BrowserWindow(windowOptions);
+    if (linuxSandbox) protectDocument(window.webContents);
     this.win = window;
     window.setContentProtection(shouldProtectOverlayContent);
     window.on('focus', () => {

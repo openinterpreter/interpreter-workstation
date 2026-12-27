@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { documentArgument, linuxSandbox, protectDocument } from '../../../electron/isolatedWindow';
 import {
   windowBoundsByCgId,
   type WindowInfo,
@@ -148,7 +150,11 @@ export class WorldOverlayWindow {
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: linuxSandbox,
+        webSecurity: true,
+        ...(linuxSandbox && {
+          additionalArguments: [documentArgument(isDev ? getWorldDevUrl() : pathToFileURL(getWorldHtmlPath()).href)],
+        }),
         backgroundThrottling: false,
         preload: getOverlayPreloadPath(),
       },
@@ -161,6 +167,7 @@ export class WorldOverlayWindow {
     }
 
     const window = new BrowserWindow(windowOptions);
+    if (linuxSandbox) protectDocument(window.webContents);
 
     if (process.platform === 'darwin' && this.addon?.isAvailable()) {
       try {

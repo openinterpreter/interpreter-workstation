@@ -7,7 +7,12 @@
  */
 
 const { contextBridge, ipcRenderer } = require('electron');
-import path from 'node:path';
+import { isSandboxedLinuxPreload } from '../../../electron/preloadDocument';
+
+const linuxSandbox = isSandboxedLinuxPreload();
+const path = linuxSandbox
+  ? (require('../../../electron/preloadPaths') as typeof import('../../../electron/preloadPaths')).preloadPaths('/')
+  : require('node:path') as typeof import('node:path');
 
 import type {
   Bounds,

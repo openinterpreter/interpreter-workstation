@@ -1,5 +1,6 @@
 import { app, BrowserWindow, ipcMain, protocol, nativeTheme, net, nativeImage, dialog, session, Tray, Menu, screen } from 'electron';
 import path from 'node:path';
+import { documentArgument, linuxSandbox, protectDocument } from './isolatedWindow';
 import { pathToFileURL } from 'node:url';
 import http from 'node:http';
 import os from 'node:os';
@@ -314,10 +315,16 @@ killPortProcessSync([3333, 38123, 8089], {
   excludePids: getCurrentProcessPortCleanupExclusions(),
 });
 
-// Built renderer runs load the app from file:// URLs, so Chromium needs explicit
-// permission to fetch sibling JS/CSS assets from the same local dist directory.
 const useBuiltRenderer = process.env.INTERPRETER_USE_BUILT_RENDERER === 'true';
-if (useBuiltRenderer) {
+if (linuxSandbox) {
+  // Keep the renderer sandbox and file origin checks on for all app windows.
+  app.enableSandbox();
+  app.commandLine.removeSwitch('allow-file-access-from-files');
+  for (const flag of ['no-sandbox', 'disable-setuid-sandbox', 'disable-web-security',
+    'allow-file-access-from-files', 'allow-running-insecure-content', 'single-process']) {
+    if (app.commandLine.hasSwitch(flag)) throw new Error('Unsafe desktop switch');
+  }
+} else if (useBuiltRenderer) {
   app.commandLine.appendSwitch('allow-file-access-from-files');
 }
 
@@ -2243,6 +2250,14 @@ async function createWindow(options?: CreateWindowOptions): Promise<CreateWindow
     shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
   });
 
+  const sandboxArgs = linuxSandbox ? [
+    documentArgument(isDev ? await resolveRendererDevUrl()
+      : useBuiltRenderer ? `http://127.0.0.1:${serverPort}/`
+      : pathToFileURL(path.join(__dirname, '../../dist/index.html')).href),
+    '--interpreter-cwd=' + encodeURIComponent(process.cwd()),
+    '--interpreter-os=' + os.release(),
+    ...(app.isPackaged ? ['--interpreter-packaged'] : []),
+  ] : [];
   const window = new BrowserWindow({
     width: initWidth,
     height: initHeight,
@@ -2283,12 +2298,14 @@ async function createWindow(options?: CreateWindowOptions): Promise<CreateWindow
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false, // Disable sandbox to allow ES module preload
-      webSecurity: false, // NOTE(victor): Disabled to allow file:// <-> http://localhost communication for oo-editors iframe on Windows
+      // Other targets retain their existing preload and Office iframe behavior.
+      sandbox: linuxSandbox,
+      webSecurity: linuxSandbox,
       // Use persist partition to ensure localStorage survives app restarts
       partition: WORKSTATION_PARTITION,
       additionalArguments: [
         `--js-flags=--max-old-space-size=${getRendererMaxOldSpaceSizeMb()}`,
+        ...sandboxArgs,
         buildWindowSessionKeyArg(sessionKey),
         ...(buildWindowBootstrapLayoutArg(options?.bootstrapLayout ?? null)
           ? [buildWindowBootstrapLayoutArg(options?.bootstrapLayout ?? null)!]
@@ -2296,6 +2313,7 @@ async function createWindow(options?: CreateWindowOptions): Promise<CreateWindow
       ],
     },
   });
+  if (linuxSandbox) protectDocument(window.webContents);
   const windowId = window.id;
   const webContentsId = window.webContents.id;
   const publishComposerOwner = (owner: BrowserWindow) => {

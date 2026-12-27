@@ -1,8 +1,6 @@
 import { LOCAL_PROGRESS, type LocalProgress } from '../shared/nativeLocal';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import path from 'path';
-import os from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { isSandboxedLinuxPreload } from './preloadDocument';
 import { IPC_CHANNELS } from './ipc/registry';
 import {
   parseWindowBootstrapLayoutArg,
@@ -270,7 +268,19 @@ import type {
   BrowserControlStatus,
 } from '../shared/types/browserControl';
 
-const isPackagedApp = __dirname.includes('app.asar');
+const linuxSandbox = isSandboxedLinuxPreload();
+
+// Leave native path and URL handling on platforms with Node-enabled preloads.
+function linuxPreloadPaths() {
+  const prefix = '--interpreter-cwd=';
+  const cwd = process.argv.find(arg => arg.startsWith(prefix))?.slice(prefix.length);
+  if (!cwd) throw new Error('Missing desktop working directory');
+  const { preloadPaths } = require('./preloadPaths') as typeof import('./preloadPaths');
+  return preloadPaths(decodeURIComponent(cwd));
+}
+const linuxPaths = linuxSandbox ? linuxPreloadPaths() : undefined;
+const path = linuxPaths ?? require('path') as typeof import('path');
+const isPackagedApp = linuxSandbox ? process.argv.includes('--interpreter-packaged') : __dirname.includes('app.asar');
 const preloadGlobal = globalThis as unknown as {
   addEventListener?: (type: string, listener: (event: Record<string, unknown>) => void) => void;
 };
@@ -868,12 +878,14 @@ contextBridge.exposeInMainWorld('electron', {
   getWindowBootstrapLayout: () => windowBootstrapLayout,
   isPackaged: () => isPackagedApp,
   getPlatform: () => process.platform,
-  getOsRelease: () => os.release(),
+  getOsRelease: () => linuxSandbox
+    ? process.argv.find(arg => arg.startsWith('--interpreter-os='))?.slice('--interpreter-os='.length) ?? ''
+    : require('node:os').release(),
   isNativeMacTransparencyEnabled: () => !shouldDisableMacTransparency({
     platform: process.platform,
-    disableMacTransparencyEnv: process.env.INTERPRETER_DISABLE_MAC_TRANSPARENCY,
-    forceMacTransparencyEnv: process.env.INTERPRETER_FORCE_MAC_TRANSPARENCY,
-    machineRunDirEnv: process.env.INTERPRETER_MACHINE_RUN_DIR,
+    disableMacTransparencyEnv: process.env?.INTERPRETER_DISABLE_MAC_TRANSPARENCY,
+    forceMacTransparencyEnv: process.env?.INTERPRETER_FORCE_MAC_TRANSPARENCY,
+    machineRunDirEnv: process.env?.INTERPRETER_MACHINE_RUN_DIR,
   }),
   onNativeLocalProgress: (listener: (update: LocalProgress) => void) => {
     const receive = (_event: Electron.IpcRendererEvent, update: LocalProgress) => listener(update);
@@ -894,7 +906,8 @@ contextBridge.exposeInMainWorld('electron', {
   pathIsAbsolute: (filePath: string) => path.isAbsolute(filePath),
   pathNormalize: (filePath: string) => path.normalize(filePath),
   pathRelative: (fromPath: string, toPath: string) => path.relative(fromPath, toPath),
-  pathToFileURL: (filePath: string) => pathToFileURL(filePath).toString(),
+  pathToFileURL: (filePath: string) => linuxPaths
+    ? linuxPaths.fileURL(filePath) : require('node:url').pathToFileURL(filePath).toString(),
   openFolderDialog: () => ipcRenderer.invoke(IPC_CHANNELS.OPEN_FOLDER_DIALOG),
   openPathDialog: (options?: any) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_PATH_DIALOG, options),
   savePathDialog: (options?: SavePathDialogOptions) => ipcRenderer.invoke(IPC_CHANNELS.SAVE_PATH_DIALOG, options),

@@ -36,6 +36,12 @@ export function parseWindowBootstrapLayoutArg(argv: readonly string[]): LayoutSt
   }
 
   try {
+    // Electron's sandbox Buffer does not support the base64url encoding.
+    if (process.platform === 'linux' && process.sandboxed) {
+      const binary = atob(encodedLayout.replace(/-/g, '+').replace(/_/g, '/'));
+      const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+      return JSON.parse(new TextDecoder().decode(bytes)) as LayoutState;
+    }
     return JSON.parse(Buffer.from(encodedLayout, 'base64url').toString('utf8')) as LayoutState;
   } catch (error) {
     console.error('[WindowSessionArgs] Failed to parse bootstrap layout:', error);
