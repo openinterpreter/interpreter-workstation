@@ -810,6 +810,7 @@ const EditorAgentPane = React.memo(function EditorAgentPane({ agentId, threadId,
             <ComposerArea
               voiceAdapter={nativeComposerVoiceAdapter}
               ref={composerRef}
+              modelConfig={modelConfig}
               isTerminal={false}
               agentId={agentId}
               workspacePath={workspacePath}

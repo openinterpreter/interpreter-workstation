@@ -1,4 +1,5 @@
 import { isRetiredModel } from '../../../shared/retiredModels';
+import { isNativeLocal } from '../../../shared/nativeLocal';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown } from 'lucide-react';
@@ -158,7 +159,8 @@ function shouldOpenNewChatTabForProfileSwitch(params: {
 }): boolean {
   if (isTerminalProfile(params.nextProfile)) return false;
   // An empty retired tab can still own queued input. Never reuse its ID.
-  if (isRetiredModel(params.currentModelConfig)) return true;
+  if (isRetiredModel(params.currentModelConfig) || isNativeLocal(params.currentModelConfig)
+    || isNativeLocal(params.nextProfile)) return true;
   if (!params.hasConversationToPreserve) return false;
 
   const currentProvider = resolveRuntimeModelProviderFromModelConfig(
@@ -189,7 +191,8 @@ export function SettingsPopover({
   const { openAgentTab, openSettings, updateTab, updateTabModelConfig } = useLayout();
   const { isCommandHeld } = useCommandOverlay();
   const [isOpen, setIsOpen] = useState(false);
-  const selectionPending = useRef(false);
+  const selectionPending = useRef<symbol | null>(null);
+  useEffect(() => () => { selectionPending.current = null; }, [agentId, isOpen, modelConfig.profileId, modelConfig.modelId]);
   const [selectionFailed, setSelectionFailed] = useState(false);
   const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
   const [isShortcutWheelVisible, setIsShortcutWheelVisible] = useState(false);
@@ -231,7 +234,7 @@ export function SettingsPopover({
         setAllProfiles(data.profiles);
         if (shouldSyncDefaultProfile) {
           const dp = data.profiles.find((p: Profile) => p.id === data.defaultProfileId);
-          if (dp && !isTerminalProfile(dp)) {
+          if (dp && !isTerminalProfile(dp) && !isNativeLocal(dp) && !isNativeLocal(modelConfig)) {
             const nextModelConfig = profileToModelConfig(dp);
             const preferredReasoningEffort = modelConfig.reasoningEffort ?? getStoredDefaultReasoningEffort();
             updateTabModelConfig(agentId, profileToModelConfig(dp, {
@@ -252,7 +255,7 @@ export function SettingsPopover({
     return unsubscribe;
   }, [
     agentId,
-    modelConfig.reasoningEffort,
+    modelConfig,
     openAiOAuthModels,
     openRouterCatalog,
     shouldSyncDefaultProfile,
@@ -407,7 +410,7 @@ export function SettingsPopover({
     const persistedReasoningEffort = getStoredDefaultReasoningEffort();
     const nextProfileModelConfig = profileToModelConfig(profile);
     const preferredReasoningEffort = modelConfig.reasoningEffort ?? persistedReasoningEffort;
-    const nextModelConfig = {
+    const nextModelConfig = isNativeLocal(profile) ? nextProfileModelConfig : {
       ...nextProfileModelConfig,
       reasoningEffort: resolveReasoningEffort(
         getReasoningCapabilityForModelConfig(nextProfileModelConfig, {
@@ -448,9 +451,11 @@ export function SettingsPopover({
       return;
     }
 
-    selectionPending.current = true;
+    const attempt = Symbol();
+    selectionPending.current = attempt;
     const result = await setDefaultProfile(profile.id).catch(() => null);
-    selectionPending.current = false;
+    if (selectionPending.current !== attempt) return;
+    selectionPending.current = null;
     if (!result?.success || result.defaultProfileId !== profile.id) {
       setSelectionFailed(true);
       setIsOpen(true);

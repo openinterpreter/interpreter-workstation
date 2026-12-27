@@ -1,3 +1,4 @@
+import type { LocalAcquire, LocalCancel, LocalProgress } from '../../../shared/nativeLocal';
 import { execFile, type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { copyFile, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
@@ -644,6 +645,7 @@ export interface JsonRpcTransport {
   onClose(handler: (error?: Error) => void): void;
   stop(): void | Promise<void>;
   getStderrSnapshot?(): string;
+  protectLocalDiagnostics?(): void;
   getSelectedRuntimeVersion?(): Promise<string | null>;
 }
 
@@ -689,6 +691,7 @@ type TransportEvents = {
 };
 
 type ClientEvents = {
+  "local-progress": (update: LocalProgress) => void;
   notification: (notification: AppServerNotification) => void;
   "server-request": (
     request: ServerRequest,
@@ -1555,6 +1558,17 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     return !this.landingPipeLost;
   }
   private readonly events = new EventEmitter<TransportEvents>();
+  // stderr is unframed and late events can outlive a turn. Once a Local
+  // session starts, keep raw diagnostics out of this shared transport's
+  // logs and crash previews. RPC delivery and private OIX history continue.
+  private privateSession = false;
+  protectLocalDiagnostics() {
+    this.privateSession = true;
+    this.stderrBuffer = "";
+    this.recentStdoutDiagnostics = [];
+    this.lastStderrAt = null;
+  }
+
   private stderrBuffer = "";
   // Wall-clock time (ms) of the most recent stderr write. Used at process-exit
   // time to tell a fresh crash line from stale buffered noise. See
@@ -1711,6 +1725,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
+      if (this.privateSession) return;
       const text = chunk.toString();
       this.stderrBuffer += text;
       this.lastStderrAt = Date.now();
@@ -1907,6 +1922,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
   }
 
   private captureStdoutDiagnostic(line: string) {
+    if (this.privateSession || /"modelProvider"\s*:\s*"local"|"interpreter\/local\/progress"/.test(line)) return;
     this.recentStdoutDiagnostics.push(sanitizeStdoutDiagnosticLine(line));
     if (this.recentStdoutDiagnostics.length > STDOUT_DIAGNOSTIC_MAX_LINES) {
       this.droppedStdoutDiagnosticLineCount +=
@@ -2328,7 +2344,13 @@ export class CodexAppServerClient {
           }
         : { sandbox: runtimeAccess.sandboxMode as v2.SandboxMode }),
     };
+    if (modelProvider === 'local') this.transport.protectLocalDiagnostics?.();
     const result = await this.rpcRequest(CLIENT_METHOD.threadStart, request);
+    if (modelProvider === 'local' && (!result.thread?.id || result.modelProvider !== 'local'
+      || result.model !== model || result.thread.modelProvider !== 'local'
+      || (result.thread.model != null && result.thread.model !== model))) {
+      throw new Error('The runtime did not confirm the Local model.');
+    }
     if (workspacePermission) {
       this.workspaceScopedThreads.add(result.thread.id);
     } else {
@@ -2445,6 +2467,7 @@ export class CodexAppServerClient {
       }
       coldDispatch.beforeDispatch();
     }
+    if (modelProvider === 'local') this.transport.protectLocalDiagnostics?.();
     const result = await this.rpcRequest(CLIENT_METHOD.threadResume, request,
       coldDispatch ? this.nativeCustodyReceiptOptions() : undefined);
     if (coldDispatch && this.connectedRuntimeGeneration() !== coldDispatch.generation) {
@@ -2453,6 +2476,9 @@ export class CodexAppServerClient {
     // A malformed or mismatched reply cannot confirm this resume. Do not
     // apply its workspace permissions to the requested or returned thread.
     if (result?.thread?.id !== threadId) throw new Error("Existing thread identity changed");
+    if (modelProvider === 'local' && (result.modelProvider !== 'local' || result.thread.modelProvider !== 'local'
+      || (model != null && result.model !== model)
+      || (result.thread.model != null && result.thread.model !== result.model))) throw new Error('The Local route changed.');
     if (workspacePermission) {
       this.workspaceScopedThreads.add(threadId);
     } else {
@@ -2772,6 +2798,27 @@ export class CodexAppServerClient {
     await this.rpcRequest(CLIENT_METHOD.threadSettingsUpdate, { threadId, model, effort });
   }
   // --- end thread model settings ---
+
+  // Never launch or reconnect a runtime for capability discovery or replay a download.
+  async interpreterLocalList() {
+    if (!this.initialized) throw new Error('Runtime unavailable');
+    return this.rpcRequest(CLIENT_METHOD.interpreterLocalList, {}, { skipEnsureConnected: true, receiptTimeoutMs: 15000 });
+  }
+
+  async interpreterLocalAcquire(input: LocalAcquire) {
+    if (!this.initialized) throw new Error('Runtime unavailable');
+    return this.rpcRequest(CLIENT_METHOD.interpreterLocalAcquire, input, { skipEnsureConnected: true });
+  }
+
+  async interpreterLocalCancel(input: LocalCancel) {
+    if (!this.initialized) throw new Error('Runtime unavailable');
+    return this.rpcRequest(CLIENT_METHOD.interpreterLocalCancel, input, { skipEnsureConnected: true, receiptTimeoutMs: 10000 });
+  }
+
+  onLocalProgress(handler: (update: LocalProgress) => void) {
+    this.events.on("local-progress", handler);
+    return () => { this.events.off("local-progress", handler); };
+  }
 
   async interpreterProviderList(
     params: v2.InterpreterProviderListParams = {},
@@ -3496,6 +3543,10 @@ export class CodexAppServerClient {
         return;
       }
 
+      if (msg.method === 'interpreter/local/progress') {
+        this.events.emit("local-progress", msg.params as LocalProgress);
+        return;
+      }
       this.events.emit("notification", message as AppServerNotification);
     });
 

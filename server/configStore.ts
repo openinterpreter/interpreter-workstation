@@ -1,5 +1,6 @@
 import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../shared/retiredModels';
 import { isDeepStrictEqual } from 'node:util';
+import { isNativeLocal, matchesNativeLocal } from '../shared/nativeLocal';
 import { unwatchFile, watchFile } from "node:fs";
 import { observePrimarySelection } from './utils/primaryPreviewLease';
 import { randomUUID } from "node:crypto";
@@ -1644,6 +1645,12 @@ function validateProfileProviderRefs(profile: Partial<Profile>, config: AppConfi
 // different one that happens to have the same generated profile ID.
 export async function saveSetupSelection(selection: import('../shared/types/setupConnection').SetupSelection) {
   const request = ++selectionRequests.defaultProfileId;
+  const native = selection.profiles.find(isNativeLocal);
+  if (native) {
+    if (selection.profiles.length !== 1 || !matchesNativeLocal(native, native.id)) return null;
+    const { requireNativeLocal } = await import('./handlers/nativeLocal');
+    await requireNativeLocal(native.modelId);
+  }
   const config = await loadConfigWithModelState();
   if (request !== selectionRequests.defaultProfileId) return null;
   if ((config.defaultProfileId ?? null) !== selection.previousDefaultId) return null;
@@ -1655,6 +1662,7 @@ export async function saveSetupSelection(selection: import('../shared/types/setu
     if (!profile.id || !profile.modelId || isRetiredModel(profile) || checked.has(profile.id)) return null;
     checked.add(profile.id);
     const stored = byId.get(profile.id);
+    if (stored && (native || isNativeLocal(stored)) && (!native || !matchesNativeLocal(stored, stored.id))) return null;
     if (existing.has(profile.id) !== Boolean(stored)) return null;
     if (stored) {
       const endpoint = stored.baseURL?.replace(/^http:\/\/localhost:/, 'http://127.0.0.1:');
@@ -1686,6 +1694,7 @@ export async function saveSetupSelection(selection: import('../shared/types/setu
  * Add a new custom profile
  */
 export async function addProfile(profile: Profile): Promise<void> {
+  if (isNativeLocal(profile)) throw new Error('Use Local setup to add a verified model.');
   if (isBuiltinProfile(profile.id)) {
     throw new Error('Cannot add a profile with a built-in ID');
   }
@@ -1723,6 +1732,9 @@ export async function updateProfile(profileId: string, updates: Partial<Profile>
 
   const isBuiltin = isBuiltinProfile(profileId);
   const index = config.profiles.findIndex(p => p.id === profileId);
+  if (updates.codexProfileId === 'local' || (index >= 0 && isNativeLocal(config.profiles[index]))) {
+    throw new Error('Use Local setup to choose a verified model.');
+  }
 
   if (isBuiltin) {
     // For builtin profiles, get the base defaults and merge with updates
@@ -1805,6 +1817,12 @@ async function selectProfile(slot: keyof typeof selectionRequests, profileId: st
   const selected = config.profiles?.find(profile => profile.id === profileId);
   if (!selected) throw new Error(`Profile ${profileId} not found`);
   if (isRetiredModel(selected)) throw new Error(RETIRED_MODEL_MESSAGE);
+  if (isNativeLocal(selected)) {
+    if (!matchesNativeLocal(selected, profileId)) throw new Error('Invalid built-in Local profile.');
+    const { requireNativeLocal } = await import('./handlers/nativeLocal');
+    await requireNativeLocal(selected.modelId);
+    if (request !== selectionRequests[slot]) throw new ModelConfigChanged();
+  }
   config[slot] = profileId;
   await saveConfig(config);
 }

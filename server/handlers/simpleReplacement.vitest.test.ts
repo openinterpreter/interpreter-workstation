@@ -1,10 +1,11 @@
+import { nativeLocalProfile } from '../../shared/nativeLocal';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { buildAppManagedModelProviderId } from '../../src/lib/codex/profiles';
 import { clearSimplePrimaryThread } from './simplePrimaryThread';
 import { destinationRevision } from './profileDestination';
 
-const { load, save, models, configRead } = vi.hoisted(() => ({
-  load: vi.fn(), save: vi.fn(), models: vi.fn(), configRead: vi.fn(),
+const { load, save, models, configRead, interpreterLocalList } = vi.hoisted(() => ({
+  interpreterLocalList: vi.fn(), load: vi.fn(), save: vi.fn(), models: vi.fn(), configRead: vi.fn(),
 }));
 // These routing tests must never load the native desktop input driver.
 vi.mock("@nut-tree-fork/nut-js", () => ({ Key: {} }));
@@ -15,7 +16,7 @@ vi.mock('../configStore', async importOriginal => ({
 }));
 vi.mock('../simpleProjects', () => ({ previewFreshPrimaryProject: () => '/project' }));
 vi.mock('../simpleWorkspace', () => ({ getSimpleWorkspacePath: async () => '/workspace' }));
-vi.mock('../utils/codexServiceBridge', () => ({ getCodexClient: () => ({ configRead }) }));
+vi.mock('../utils/codexServiceBridge', () => ({ getCodexClient: () => ({ configRead, interpreterLocalList }) }));
 
 const profile = { id: 'new', name: 'Replacement', provider: 'api' as const, isBuiltin: false,
   modelId: 'example-model', baseURL: 'https://new.invalid/v1', codexProfileId: 'test-preset', apiKey: 'synthetic' };
@@ -54,3 +55,22 @@ test.each(['retired', 'project collision', 'different', 'unknown', 'stale revisi
     if (kind !== 'other workspace') expect(configRead).toHaveBeenCalledWith({ cwd: '/workspace' });
   },
 );
+
+test.each(['verified', 'gateway', 'missing', 'wrong model'])('checks built-in Local before detaching: %s', async kind => {
+  const model = { id: 'fixture', displayName: 'Example', downloaded: true, sizeBytes: 10 };
+  const local = nativeLocalProfile(model);
+  const state = { agents: {}, profiles: [local], defaultProfileId: local.id };
+  models.mockResolvedValue(state);
+  interpreterLocalList.mockResolvedValue({ engineAvailable: kind !== 'missing',
+    models: [kind === 'wrong model' ? { ...model, id: 'other' } : model] });
+  if (kind === 'gateway') configRead.mockResolvedValue({ config: { model_providers: { local: {} } } });
+  const result = clearSimplePrimaryThread({ ...request, profileId: local.id, destinationRevision: destinationRevision(local, state)! });
+  if (kind === 'verified') {
+    await expect(result).resolves.toEqual({ threadId: null });
+    expect(configRead).toHaveBeenCalledWith({ cwd: '/project' });
+    expect(save).toHaveBeenCalledOnce();
+  } else {
+    await expect(result).rejects.toThrow(/Cannot verify/);
+    expect(save).not.toHaveBeenCalled();
+  }
+});

@@ -24,6 +24,7 @@ const ipcMock = vi.hoisted(() => ({
   })),
   check: vi.fn(async (): Promise<import('../../../../shared/types/setupConnection').SetupCheckResult> => 'ok'),
   cancel: vi.fn(async () => ({ success: true })),
+  native: vi.fn<() => import('../../../../shared/nativeLocal').NativeLocalIpc | null>(() => null),
   download: vi.fn(() => undefined),
   oauth: vi.fn(async (): Promise<import('../../../../shared/types/provider').OAuthStatus> => ({ isConnected: false })),
   env: vi.fn(async () => ({
@@ -65,6 +66,7 @@ vi.mock('../../../ipc', async original => {
   return {
     ...ipc,
     getHostCapabilities: () => DESKTOP_HOST_CAPABILITIES,
+    getNativeLocal: ipcMock.native,
     getBrowserProjectModelDownload: () => ipcMock.download,
     onboardingState: { ...ipc.onboardingState, get: async () => ({ state: createDefaultOnboardingState() }) },
     providers: {
@@ -451,4 +453,25 @@ test('a lost save acknowledgement never completes setup on a late response', asy
   } finally {
     vi.useRealTimers();
   }
+});
+
+test('built-in Local explicitly continues with only the verified choice, without a provider test or login', async () => {
+  const done = vi.fn();
+  const list = vi.fn(async () => ({ engineAvailable: true, models: [
+    { id: 'public/exact', displayName: 'Example', sizeBytes: 1000, downloaded: true },
+  ] }));
+  const acquire = vi.fn();
+  ipcMock.native.mockReturnValue({ list, acquire, cancel: vi.fn(), onProgress: vi.fn() });
+  render(<OnboardingProvider><ModelSetupScreen onComplete={done} /><FooterBtn /></OnboardingProvider>);
+  await screen.findByText('Refresh providers');
+  expect(list).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Check availability'));
+  fireEvent.click(await screen.findByText('Use Local and continue'));
+  await waitFor(() => expect(done).toHaveBeenCalledExactlyOnceWith(['native-local']));
+  expect(ipcMock.save.mock.calls[0][0].profiles).toEqual([expect.objectContaining({
+    modelId: 'public/exact', codexProfileId: 'local', provider: 'local',
+  })]);
+  expect(acquire).not.toHaveBeenCalled();
+  expect(ipcMock.check).not.toHaveBeenCalled();
+  expect(ipcMock.initiate).not.toHaveBeenCalled();
 });

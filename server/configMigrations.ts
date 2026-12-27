@@ -1,3 +1,4 @@
+import { isNativeLocal } from '../shared/nativeLocal';
 import type { AppConfig } from './configStore';
 import { isValidHostedModelId as isKnownHostedModelId } from '../shared/utils/modelIdValidation';
 import { inferProfileIdFromEndpoint } from '../src/lib/codex/profile-options';
@@ -198,7 +199,7 @@ export function migrateConfig(config: AppConfig): boolean {
         }
       }
 
-      if (profile.provider === 'local') {
+      if (profile.provider === 'local' && !isNativeLocal(profile)) {
         if (!profile.baseURL) {
           profile.baseURL = profile.id?.startsWith('onboarding:lmstudio-')
             ? 'http://localhost:1234/v1'

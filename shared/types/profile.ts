@@ -1,3 +1,4 @@
+import { isNativeLocal, matchesNativeLocal } from '../nativeLocal';
 /**
  * Profile types for agent model configuration presets
  *
@@ -246,6 +247,7 @@ export function findProfile(profiles: Profile[], profileId: string): Profile | u
 export function modelConfigMatchesProfile(
   modelConfig: {
     provider: ModelProvider;
+    codexProfileId?: string;
     modelId: string;
     apiKey?: string;
     baseURL?: string;
@@ -253,6 +255,9 @@ export function modelConfigMatchesProfile(
   },
   profile: Profile
 ): boolean {
+  if (isNativeLocal(modelConfig) || isNativeLocal(profile)) {
+    return matchesNativeLocal(profile, profile.id) && matchesNativeLocal(modelConfig, profile.id);
+  }
   // Provider and modelId must match
   if (modelConfig.provider !== profile.provider) return false;
   if (modelConfig.modelId !== profile.modelId) return false;
@@ -284,6 +289,7 @@ export function findMatchingProfile(
   modelConfig: {
     profileId?: string;
     provider: ModelProvider;
+    codexProfileId?: string;
     modelId: string;
     apiKey?: string;
     baseURL?: string;
@@ -293,6 +299,9 @@ export function findMatchingProfile(
   // Fast path: if profileId is set, look it up directly
   if (modelConfig.profileId) {
     const profileById = profiles.find(p => p.id === modelConfig.profileId);
+    if (isNativeLocal(modelConfig) || (profileById && isNativeLocal(profileById))) {
+      return profileById && modelConfigMatchesProfile(modelConfig, profileById) ? profileById : undefined;
+    }
     if (profileById) return profileById;
   }
 
@@ -301,7 +310,8 @@ export function findMatchingProfile(
   if (exactMatch) return exactMatch;
 
   // Last resort: match by provider alone (stale modelId from persisted layout or migration)
-  return profiles.find(p => p.provider === modelConfig.provider);
+  if (isNativeLocal(modelConfig)) return undefined;
+  return profiles.find(p => p.provider === modelConfig.provider && !isNativeLocal(p));
 }
 
 /**

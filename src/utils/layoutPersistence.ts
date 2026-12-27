@@ -1,3 +1,4 @@
+import { isNativeLocal } from '../../shared/nativeLocal';
 /**
  * Layout Persistence Utilities
  *
@@ -26,6 +27,7 @@ function getBootstrapConsumedKey(windowSessionKey: string): string {
 }
 
 function sanitizeLayoutStateForPersistence(state: LayoutState): LayoutState {
+  let privateTabs = false;
   const ephemeralIds = new Set<string>();
   const tabs: LayoutState['tabs'] = {};
 
@@ -34,11 +36,22 @@ function sanitizeLayoutStateForPersistence(state: LayoutState): LayoutState {
       ephemeralIds.add(id);
       continue;
     }
-    tabs[id] = tab;
+    if (tab.agent?.runtime?.modelConfig && isNativeLocal(tab.agent.runtime.modelConfig)) {
+      // OIX owns the private transcript. Layout storage only needs a thread
+      // reference, never a derived label, startup payload or draft to replay.
+      const { callerToken, codexThreadId, conversationId } = tab.agent.session;
+      const { modelConfig, workspacePath } = tab.agent.runtime;
+      tabs[id] = { id, type: tab.type, label: 'Local', agent: {
+        runtime: { modelConfig, workspacePath }, session: { callerToken, codexThreadId, conversationId },
+      } };
+      privateTabs = true;
+    } else {
+      tabs[id] = tab;
+    }
   }
 
   if (ephemeralIds.size === 0) {
-    return state;
+    return privateTabs ? { ...state, tabs } : state;
   }
 
   const nextSidebarPane = state.sidebarPane
@@ -163,7 +176,7 @@ export function loadLayoutState(
       return createDefaultLayoutState();
     }
 
-    return ensureMinimumLayout(parsed as LayoutState);
+    return ensureMinimumLayout(sanitizeLayoutStateForPersistence(parsed as LayoutState));
   } catch (error) {
     console.error('Failed to load layout state, using default:', error);
     return createDefaultLayoutState();

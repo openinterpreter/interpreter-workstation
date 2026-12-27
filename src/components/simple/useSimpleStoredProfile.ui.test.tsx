@@ -1,3 +1,4 @@
+import { nativeLocalProfile } from '../../../shared/nativeLocal';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Profile } from '../../../shared/types/profile';
@@ -110,6 +111,33 @@ describe('useSimpleStoredProfile', () => {
     await waitFor(() => expect(result.current.status).toBe('missing'));
     expect(result.current.modelConfig).toBeNull();
     expect(result.current.availableProfiles).toEqual([]);
+  });
+
+  test('a Local default change does not move an existing Simple conversation or draft', async () => {
+    const local = { ...nativeLocalProfile({ id: 'fixture', displayName: 'Example', sizeBytes: 10, downloaded: true }), destinationRevision: 'verified' };
+    api.getProfiles.mockResolvedValue(response([first, local], first.id));
+    const { result } = renderHook(() => useSimpleStoredProfile(true));
+    await waitFor(() => expect(result.current.profileId).toBe(first.id));
+    api.getProfiles.mockResolvedValue(response([first, local], local.id));
+    await act(async () => { for (const notify of subscribers) notify(); });
+    expect(result.current.profileId).toBe(first.id);
+    await act(async () => { expect(await result.current.selectProfile(local.id)).toBe(false); });
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+    act(() => result.current.startFresh(local.id, 'verified'));
+    expect(result.current.profileId).toBe(local.id);
+    act(() => result.current.startFresh(local.id, 'stale'));
+    expect(result.current.profileId).toBeNull();
+  });
+
+  test('a damaged Local default stays unselected even alongside a usable external choice', async () => {
+    const damaged = { ...nativeLocalProfile({ id: 'fixture', displayName: 'Example', sizeBytes: 10, downloaded: true }),
+      codexProfileId: undefined };
+    api.getProfiles.mockResolvedValue(response([damaged, first], damaged.id));
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(result.current.availableProfiles.map(p => p.id)).toEqual([first.id]);
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
   });
 
   test('reports missing when only terminal profiles are stored', async () => {

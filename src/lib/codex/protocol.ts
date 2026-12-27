@@ -1,3 +1,4 @@
+import type { LocalAcquire, LocalCancel, LocalCancellation, LocalCatalog, LocalReceipt } from '../../../shared/nativeLocal';
 import type {
   ClientNotification,
   ClientRequest,
@@ -14,6 +15,9 @@ import type { ThreadGoalDocumentCreateParams, ThreadGoalDocumentCreateResponse,
 
 type ClientMethod =
   | ClientRequest["method"]
+  | "interpreter/local/list"
+  | "interpreter/local/acquire"
+  | "interpreter/local/cancel"
   | "thread/queue/list"
   | "thread/backgroundTerminals/clean"
   | "thread/backgroundTerminals/status"
@@ -78,6 +82,9 @@ export const CLIENT_METHOD = {
   threadLoadedList: "thread/loaded/list",
   threadUnsubscribe: "thread/unsubscribe",
   modelList: "model/list",
+  interpreterLocalList: "interpreter/local/list",
+  interpreterLocalAcquire: "interpreter/local/acquire",
+  interpreterLocalCancel: "interpreter/local/cancel",
   interpreterProviderList: "interpreter/provider/list",
   interpreterProviderSet: "interpreter/provider/set",
   interpreterModelList: "interpreter/model/list",
@@ -395,6 +402,9 @@ export type RequestMap = {
     params: v2.ModelListParams;
     result: v2.ModelListResponse;
   };
+  [CLIENT_METHOD.interpreterLocalList]: { params: Record<string, never>; result: LocalCatalog };
+  [CLIENT_METHOD.interpreterLocalAcquire]: { params: LocalAcquire; result: LocalReceipt };
+  [CLIENT_METHOD.interpreterLocalCancel]: { params: LocalCancel; result: LocalCancellation };
   [CLIENT_METHOD.interpreterProviderList]: {
     params: v2.InterpreterProviderListParams;
     result: v2.InterpreterProviderListResponse;

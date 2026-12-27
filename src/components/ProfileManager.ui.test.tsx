@@ -51,7 +51,9 @@ const apiMocks = vi.hoisted(() => ({
   resetProfile: vi.fn(async () => undefined),
 }));
 
+const localBridge = vi.hoisted(() => vi.fn<() => import('../../shared/nativeLocal').NativeLocalIpc | null>(() => null));
 const providersMocks = vi.hoisted(() => ({
+  saveSetupSelection: vi.fn(async () => 'saved'),
   getEnvApiKeys: vi.fn(async (): Promise<EnvApiKeysResult> => ({
     openai: { found: false },
     anthropic: { found: false },
@@ -101,6 +103,7 @@ vi.mock('../hooks/useProfileStatuses', () => ({
 }));
 
 vi.mock('@/ipc', () => ({
+  getNativeLocal: localBridge,
   providers: providersMocks,
   openExternal: vi.fn(),
 }));
@@ -379,4 +382,25 @@ describe('ProfileManager', () => {
 
     await screen.findByText('OpenAI API');
   });
+});
+
+test('Settings offers verified built-in Local outside API presets, without account or endpoint setup', async () => {
+  const user = userEvent.setup();
+  const list = vi.fn(async () => ({ engineAvailable: true, models: [
+    { id: 'local-model', displayName: 'Small', downloaded: true, sizeBytes: 1234 },
+  ] }));
+  const acquire = vi.fn();
+  localBridge.mockReturnValue({ list, acquire, onProgress: vi.fn(), cancel: vi.fn() });
+  providersMocks.listInterpreterProviders.mockResolvedValue({ providers: [
+    makeProvider({ id: 'local', name: 'Gateway alias', baseUrl: 'https://example.invalid' }),
+  ] });
+  render(<ProfileManager />);
+  await user.click(await screen.findByText('Check availability'));
+  expect(await screen.findByText(/1,234 bytes/)).toBeVisible();
+  await user.click(screen.getByText('Use for new chats'));
+  await waitFor(() => expect(providersMocks.saveSetupSelection).toHaveBeenCalledOnce());
+  expect(await screen.findByText('Saved for new chats.')).toBeVisible();
+  expect(acquire).not.toHaveBeenCalled();
+  expect(providersMocks.probeResponsesApiSupport).not.toHaveBeenCalled();
+  expect(providersMocks.initiateOAuth).not.toHaveBeenCalled();
 });

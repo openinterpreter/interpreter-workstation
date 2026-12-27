@@ -1104,6 +1104,18 @@ export const mcpDiscovery: McpDiscoveryIpc = (
   isMarketingDemoMode() ? marketingDemoMcpDiscoveryIpc : client.mcpDiscovery
 ) as McpDiscoveryIpc;
 export const subagentTools = client.subagentTools;
+let nativeLocalClient: import('../shared/nativeLocal').NativeLocalIpc | undefined;
+export function getNativeLocal(): import('../shared/nativeLocal').NativeLocalIpc | null {
+  if (!isElectron || isMarketingDemoMode() || isWorkstationReadOnly() || isRemoteWorkstationHost()
+    || getHostCapabilities().modelSetup.runtimeLocalModels || !getHostCapabilities().modelSetup.localRuntimeProbes
+    || typeof window.electron.onNativeLocalProgress !== 'function') return null;
+  const rpc = client.nativeLocal;
+  return nativeLocalClient ??= {
+    list: rpc.list, acquire: rpc.acquire, cancel: rpc.cancel,
+    onProgress: window.electron.onNativeLocalProgress,
+  };
+}
+
 export const providers: ProvidersIpc = isMarketingDemoMode()
   ? marketingDemoProvidersIpc as ProvidersIpc
   : client.providers;

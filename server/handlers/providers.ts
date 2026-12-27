@@ -1,3 +1,5 @@
+import { isNativeLocal, matchesNativeLocal } from '../../shared/nativeLocal';
+import { listNativeLocal } from './nativeLocal';
 /**
  * Provider Handlers
  *
@@ -2516,7 +2518,7 @@ export async function getAllProfileStatuses(): Promise<Record<string, ProfileSet
   const localConfigs = Array.from(
     new Map(
       profiles
-        .filter((profile) => profile.provider === 'local')
+        .filter((profile) => profile.provider === 'local' && !isNativeLocal(profile))
         .map((profile) => {
           const baseURL = (profile.baseURL || '').trim();
           const apiKey = (profile.apiKey || '').trim();
@@ -2537,6 +2539,7 @@ export async function getAllProfileStatuses(): Promise<Record<string, ProfileSet
     profiles = [...profiles, buildAutomaticClaudeCodeTerminalProfile()];
   }
 
+  const native = profiles.some(isNativeLocal) ? await listNativeLocal().catch(() => null) : null;
   const localStatusByConfig = new Map<string, LocalRuntimeStatus>();
   await Promise.all(
     localConfigs.map(async ({ baseURL, apiKey }) => {
@@ -2555,6 +2558,14 @@ export async function getAllProfileStatuses(): Promise<Record<string, ProfileSet
     let ready = false;
     let detail = 'Not configured';
     let badge: string | undefined;
+
+    if (isNativeLocal(profile)) {
+      ready = matchesNativeLocal(profile, id) && !!native?.engineAvailable
+        && native.models.some(m => m.id === profile.modelId && m.downloaded);
+      statuses[id] = { profileId: id, ready,
+        detail: ready ? 'Local · Download verified' : 'Local unavailable · Check Settings' };
+      continue;
+    }
 
     switch (profile.provider) {
       case 'local': {

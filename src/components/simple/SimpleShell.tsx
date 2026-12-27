@@ -38,6 +38,7 @@ import {
   windowIpc,
 } from "@/ipc";
 import { readAgentRuntimeState } from "../../../shared/agentEvents";
+import { isNativeLocal, LOCAL_PROFILE_PREFIX } from "../../../shared/nativeLocal";
 import { setLastSentContext } from "../../../agent/components/composer/ContextPreview";
 import { getAgentPendingInputs, holdRetiredAgentInputs, subscribeAgentPendingInputs } from "../../stores/agentPendingInputStore";
 import { useSimpleStoredProfile } from "./useSimpleStoredProfile";
@@ -162,9 +163,11 @@ export function SimpleShell({
     void refreshApprovals().catch(() => {});
     return unsubscribe;
   }, [threadId]);
-  const storedProfile = useSimpleStoredProfile();
+  const [hasDraft, setHasDraft] = useState(false);
+  const storedProfile = useSimpleStoredProfile(threadId !== null || hasDraft);
   const modelConfig = storedProfile.modelConfig;
   const modelStatus = storedProfile.status;
+  const nativeLocal = !!modelConfig && isNativeLocal(modelConfig);
   const profiles = storedProfile.availableProfiles;
   const selectedProfileId = storedProfile.profileId;
   const modelError = storedProfile.selectionError;
@@ -222,13 +225,14 @@ export function SimpleShell({
       return;
     }
     const prior = lastRoute.current;
-    if (prior && (prior.destinationRevision !== modelConfig.destinationRevision || prior.profileId !== modelConfig.profileId || prior.modelId !== modelConfig.modelId
+    if ((!prior && nativeLocal) || (prior && (prior.destinationRevision !== modelConfig.destinationRevision || prior.profileId !== modelConfig.profileId || prior.modelId !== modelConfig.modelId
         || prior.provider !== modelConfig.provider || prior.providerId !== modelConfig.providerId
-        || prior.baseURL !== modelConfig.baseURL || prior.codexProfileId !== modelConfig.codexProfileId)) {
+        || prior.baseURL !== modelConfig.baseURL || prior.codexProfileId !== modelConfig.codexProfileId))) {
+      setLastSentContext(SIMPLE_PRIMARY_AGENT_ID, null);
       holdRetiredAgentInputs(SIMPLE_PRIMARY_AGENT_ID);
     }
     lastRoute.current = modelConfig;
-  }, [modelConfig, modelStatus]);
+  }, [modelConfig, modelStatus, nativeLocal]);
   const readOnly = isWorkstationReadOnly();
   const browserHost = useBrowserProjectHost();
 
@@ -244,12 +248,20 @@ export function SimpleShell({
   }, []);
 
   useEffect(() => {
+    // The shared overlay draft has no profile identity. Never replay it in Local.
+    if (modelStatus !== "ready") return;
+    if (nativeLocal) {
+      setInitialDraft("");
+      setHasDraft(false);
+      return;
+    }
     let alive = true;
     let changed = false;
     void simpleComposerState
       .get()
       .then(({ draft }) => {
         if (!alive || changed) return;
+        setHasDraft(!!draft);
         setInitialDraft(draft);
         composerRef.current?.setContent(draft);
       })
@@ -261,6 +273,7 @@ export function SimpleShell({
       unsubscribe = simpleComposerState.onChanged(({ draft }) => {
         if (!alive) return;
         changed = true;
+        setHasDraft(!!draft);
         setInitialDraft(draft);
         if (composerRef.current?.getContent() !== draft)
           composerRef.current?.setContent(draft);
@@ -272,13 +285,15 @@ export function SimpleShell({
       alive = false;
       unsubscribe();
     };
-  }, [conversation]);
+  }, [conversation, nativeLocal, modelStatus]);
 
   const persistComposerDraft = useCallback((draft: string) => {
+    setHasDraft(!!draft);
+    if (nativeLocal) return;
     void simpleComposerState.set({ draft }).catch(() => {
       /* Draft syncing is a handoff enhancement; sending locally must remain available. */
     });
-  }, []);
+  }, [nativeLocal]);
 
   useEffect(() => {
     if (settingsOpen) setSurfaceMode("settings");
@@ -461,8 +476,11 @@ export function SimpleShell({
     [threadId, modelPending, owner, onBindThread, onPrimaryChanged],
   );
 
+  const nextProfile = storedProfile.status === "ready" ? storedProfile.nextProfile : undefined;
+  const replacement = nextProfile && nextProfile.id !== selectedProfileId ? nextProfile : undefined;
+  const canStartFresh = canDetach || (!!threadId && (nativeLocal || replacement?.id.startsWith(LOCAL_PROFILE_PREFIX)));
   const startFresh = async () => {
-    if (!threadId || !canDetach || !modelConfig || modelPending || busy.current
+    if (!threadId || !canStartFresh || !modelConfig || modelPending || busy.current
         || currentOwner.current !== owner || isStreaming || readOnly || browserHost) return;
     busy.current = true;
     setStarting(true);
@@ -476,13 +494,15 @@ export function SimpleShell({
         setStartError("Save or remove the current draft before starting a new chat.");
         return;
       }
-      if (!modelConfig.profileId || !modelConfig.destinationRevision) {
+      const profileId = replacement ? replacement.id : modelConfig.profileId;
+      const destinationRevision = replacement ? replacement.destinationRevision : modelConfig.destinationRevision;
+      if (!profileId || !destinationRevision) {
         setStartError("Choose a verified model in Settings before starting a new chat.");
         return;
       }
       const cleared = await simplePrimaryThread.clear({
         expectedThreadId: threadId, expectedWorkspace: workspacePath,
-        profileId: modelConfig.profileId, destinationRevision: modelConfig.destinationRevision,
+        profileId, destinationRevision,
       });
       if (currentOwner.current !== owner || cleared.threadId !== null) {
         if (currentOwner.current) setPersistenceError(true);
@@ -496,6 +516,7 @@ export function SimpleShell({
       setConversation(value => value + 1);
       setThreadId(null);
       setBlocked(null);
+      if (replacement) storedProfile.startFresh(profileId, destinationRevision);
       onPrimaryChanged?.(null);
       setMessageCount(0);
       setActivitySummary("Ready");
@@ -659,7 +680,7 @@ export function SimpleShell({
   const composer = (expanded: boolean) =>
     !readOnly && !persistenceError && modelConfig ? (
       <ComposerArea
-        key={conversation}
+        key={nativeLocal ? `${conversation}:${selectedProfileId}` : conversation}
         voiceAdapter={voiceAdapter}
         ref={composerRef}
         isTerminal={false}
@@ -673,7 +694,7 @@ export function SimpleShell({
         noBorderPadding={true}
         compactLayout={true}
         composerPlaceholder="Ask Interpreter"
-        initialDraft={initialDraft}
+        initialDraft={nativeLocal ? '' : initialDraft}
         onDraftChange={persistComposerDraft}
         conciseStreamingActions={true}
         settingsContent={<></>}
@@ -1209,9 +1230,9 @@ export function SimpleShell({
                             );
                           })}
                         </div>
-                        {!readOnly && !browserHost && canDetach && modelConfig && (
+                        {!readOnly && !browserHost && canStartFresh && modelConfig && (
                           <div className="mt-3 space-y-2 text-ui-sm">
-                            <p>The previous conversation stays in history. Start a separate chat with the selected model.</p>
+                            <p>The previous conversation stays in history. Start a separate chat with {replacement?.name ?? "the selected model"}.</p>
                             <button type="button" className="rounded-lg border px-3 py-2"
                               disabled={starting || modelPending || isStreaming} onClick={() => void startFresh()}>
                               Start new chat

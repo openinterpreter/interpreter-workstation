@@ -1,3 +1,4 @@
+import { isNativeLocal } from '../../shared/nativeLocal';
 /**
  * ProfileCardGrid - Shared component for displaying profiles as a card grid.
  * Used in onboarding surfaces and settings (ProfileManager).
@@ -57,6 +58,7 @@ function getProviderIcon(provider: string, profileName?: string): React.ReactNod
 }
 
 function getSubtitle(profile: Profile, status: ProfileSetupStatus | undefined, t: (key: string, opts?: Record<string, string>) => string, options?: { compact?: boolean }): string {
+  if (isNativeLocal(profile)) return status?.detail || profile.modelId;
   if (profile.name === 'Offline Model') {
     const normalizedBaseURL = (profile.baseURL || '').toLowerCase();
     const runtimeName = normalizedBaseURL.includes(':1234') || normalizedBaseURL.includes('lmstudio') ? t('settings.profiles.card.lmStudio') : t('settings.profiles.card.ollama');
@@ -130,6 +132,7 @@ export function ProfileCardGrid({
             <button
               type="button"
               key={profile.id}
+              disabled={isNativeLocal(profile) && !status?.ready}
               onClick={() => {
                 if (isSelected) return;
                 onCardClick(profile);

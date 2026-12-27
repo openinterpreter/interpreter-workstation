@@ -2,10 +2,14 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useEffect } from "react";
 import { describe, expect, test, vi } from "vitest";
+import { nativeLocalProfile } from "../../../shared/nativeLocal";
+import { addAgentPendingInput, getNextDispatchableAgentPendingInput, resetAgentPendingInputStoreForTests } from "../../stores/agentPendingInputStore";
 import type { ComposerVoiceAdapter } from '../../../agent/components/composerVoiceAdapter';
 
 const ipcMocks = vi.hoisted(() => ({
   assigned: vi.fn(),
+  localProfile: false,
+  getComposerState: vi.fn(async () => ({ draft: "" })),
   openFolderDialog: vi.fn(async () => ({
     canceled: true,
     filePaths: [] as string[],
@@ -105,7 +109,10 @@ vi.mock("../../../agent/contexts/AgentErrorContext", () => ({
   AgentErrorProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 vi.mock("../../api", () => ({
-  getProfiles: async () => ({
+  getProfiles: async () => ipcMocks.localProfile ? {
+    profiles: [nativeLocalProfile({ id: "fixture", displayName: "Example", downloaded: true, sizeBytes: 10 })],
+    defaultProfileId: "onboarding:native-local:fixture",
+  } : ({
     profiles: [
       {
         id: "openai",
@@ -136,7 +143,7 @@ vi.mock("@/ipc", () => ({
     onOverlaySubmit: () => () => {},
   },
   simpleComposerState: {
-    get: async () => ({ draft: "" }),
+    get: ipcMocks.getComposerState,
     set: ipcMocks.setComposerState,
     onChanged: () => () => {},
   },
@@ -529,6 +536,26 @@ describe("Simple shell", () => {
     expect(screen.getByText(/messages in this conversation/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Close drawer' }));
     expect(screen.getByRole('button', { name: 'Open drawer' })).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  test("fresh Local holds pre-existing queued input and never uses the shared draft bridge", async () => {
+    ipcMocks.localProfile = true;
+    ipcMocks.getComposerState.mockClear();
+    ipcMocks.setComposerState.mockClear();
+    addAgentPendingInput({ id: "previous", agentId: SIMPLE_PRIMARY_AGENT_ID, draftText: "held",
+      previewText: "held", messageText: "held", submittedText: null, stage: "endOfTurn",
+      contextSnapshot: null, createdAt: 0, afterNextToolState: null });
+    try {
+      const user = userEvent.setup();
+      render(<SimpleShell {...props} />);
+      await user.click(await screen.findByRole("button", { name: "Change draft" }));
+      expect(getNextDispatchableAgentPendingInput(SIMPLE_PRIMARY_AGENT_ID)).toBeNull();
+      expect(ipcMocks.getComposerState).not.toHaveBeenCalled();
+      expect(ipcMocks.setComposerState).not.toHaveBeenCalled();
+    } finally {
+      ipcMocks.localProfile = false;
+      resetAgentPendingInputStoreForTests();
+    }
   });
 
   test("persists an unfinished draft for the app and overlay to share", async () => {

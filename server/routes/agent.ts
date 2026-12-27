@@ -44,6 +44,7 @@ import {
 } from '../utils/runningAgentRegistry';
 import { taskStore } from '../tools/builtin-tools/tasks/taskStore';
 import { buildAgentTurnErrorTrace } from '../utils/agentTurnErrorTrace';
+import { LOCAL_PROFILE_PREFIX } from '../../shared/nativeLocal';
 import {
   forkAgentTaskThread,
   coldBindAgentTaskThread,
@@ -2086,7 +2087,9 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
   }
   body = req.body;
   request = normalizeStreamRequestBody(body);
-  console.log(
+  const nativeLocal = request.codexProfileId === 'local'
+    || (request.selection === 'stored-profile' && request.profileId.startsWith(LOCAL_PROFILE_PREFIX));
+  if (!nativeLocal) console.log(
     `[AGENT] turn_start selection=${request.selection} profileId=${request.selection === 'stored-profile' ? request.profileId : 'none'} agentId=${request.agentId ?? 'none'} threadId=${request.threadId ?? 'new'} model=${request.model ?? 'default'} attachmentCount=${request.attachments.length} skillCount=${request.skills.length}`,
   );
 
@@ -2184,7 +2187,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
       providerLabel: resolvedRequest.profile.label,
     };
     await ensureOpenAIOAuthAccountReady(service, resolvedRequest.isChatGptProfile);
-    console.log(
+    if (activeProfileProvider !== 'local') console.log(
       `[AGENT] runtime_resolved selection=${request.selection} profileId=${request.selection === 'stored-profile' ? request.profileId : 'none'} agentId=${request.agentId ?? 'none'} threadId=${targetThreadId ?? 'new'} model=${resolvedRequest.requestedModel ?? resolvedRequest.profile.model ?? 'unknown'} provider=${resolvedRequest.profile.modelProvider} workspacePath=${JSON.stringify(workspacePath)}`,
     );
     const runtimeResult = await runCodexAgentTurn({
@@ -2218,7 +2221,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
       // Simple mode is the quick, conversational surface. Codex/OpenAI accepts
       // this as the request-level fast/priority processing tier. Keep Advanced
       // mode on its existing account default unless it opts in separately.
-      config: getAgentServiceTierConfig(request.agentId),
+      config: activeProfileProvider === 'local' ? undefined : getAgentServiceTierConfig(request.agentId),
       signal: abortController.signal,
       turnErrorContext,
       onEvent: (event) => {
@@ -2266,11 +2269,18 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     });
     activeProfileProvider = runtimeResult.profile.modelProvider;
     activeModelId = runtimeResult.resolvedModel;
-    console.log(
+    if (activeProfileProvider !== 'local') console.log(
       `[AGENT] turn_end threadId=${runtimeResult.completion.threadId} turnId=${runtimeResult.completion.turnId} status=${runtimeResult.completion.status} model=${runtimeResult.resolvedModel} durationMs=${Date.now() - streamStartedAt}`,
     );
   } catch (error) {
     const durationMs = Date.now() - streamStartedAt;
+    if (nativeLocal || activeProfileProvider === 'local') {
+      // Runtime errors and traces may echo input. Keep admission metadata for safe recovery.
+      emit('error', createAgentStreamErrorPayload(
+        'Local could not complete this turn. Check the model in Settings and use a fresh chat.', null, error,
+      ));
+      return;
+    }
     const rawMessage = error instanceof Error ? error.message : 'Unknown error';
     const formattedMessage = isLmStudioProviderId(activeProfileProvider) &&
       isLmStudioPromptTemplateFailure(rawMessage, null)

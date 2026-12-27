@@ -1,3 +1,4 @@
+import { isNativeLocal } from '../../shared/nativeLocal';
 import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { tr } from '../../src/i18n';
@@ -267,6 +268,10 @@ export function AgentThread({
   allowConversationRestart = true,
 }: AgentThreadProps) {
   const browserProjectHost = useBrowserProjectHost();
+  const nativeLocal = !browserProjectHost && isNativeLocal(modelConfig);
+  useLayoutEffect(() => {
+    if (nativeLocal) holdRetiredAgentInputs(agentId);
+  }, [nativeLocal, agentId, modelConfig.profileId, modelConfig.modelId, providedConversationId]);
   const runtimeKey = useMemo(
     () => getAgentThreadRuntimeKey({ agentId, conversationId: providedConversationId }),
     [agentId, providedConversationId],
@@ -288,9 +293,9 @@ export function AgentThread({
       onCodexThreadIdAssigned={onCodexThreadIdAssigned}
       onBlockedThread={onBlockedThread}
       workspacePath={workspacePath}
-      startupId={startupId}
-      requestId={requestId}
-      initialMessage={initialMessage}
+      startupId={nativeLocal ? undefined : startupId}
+      requestId={nativeLocal ? undefined : requestId}
+      initialMessage={nativeLocal ? undefined : initialMessage}
       systemPrompt={systemPrompt}
       emptyLabel={emptyLabel}
       isEditorPane={isEditorPane}
@@ -572,8 +577,9 @@ function AgentThreadWithRuntime({
     layoutRef.current?.closeTab(agentId);
   }, [agentId, error, isStreaming, messages, threadId]);
 
+  const nativeLocal = isNativeLocal(modelConfig);
   const enrichMessageWithRuntimeContext = useCallback((text: string) => {
-    if (browserProject) return text;
+    if (browserProject || nativeLocal) return text;
     const ctx = layoutRef.current?.getWorkstationContext();
     if (!ctx) {
       return text;
@@ -581,7 +587,7 @@ function AgentThreadWithRuntime({
 
     const formatted = formatWorkstationContext(ctx);
     return `<${WORKSTATION_CONTEXT_TAG}>\n${formatted}\n</${WORKSTATION_CONTEXT_TAG}>\n${text}`;
-  }, [browserProject]);
+  }, [browserProject, nativeLocal]);
 
   const dispatchRuntimeMessage = useCallback((
     runtimeText: string,
@@ -594,7 +600,6 @@ function AgentThreadWithRuntime({
       return;
     }
     const { enabled, phrase } = voiceResetRef.current;
-    console.log('[VoiceReset] check:', { enabled, phrase, textSnippet: plainText.slice(0, 100), agentId });
     if (enabled && phrase && plainText.toLowerCase().includes(phrase.toLowerCase())) {
       console.log('[VoiceReset] phrase matched — resetting agent tab', agentId);
       layoutRef.current?.resetAgentTab(agentId, { autoStartVoiceMode: true });
@@ -1268,10 +1273,10 @@ function AgentThreadWithRuntime({
 
   useEffect(() => {
     const last = allMessages.length > 0 ? allMessages[allMessages.length - 1] : null;
-    const lastMessagePreview = last
+    const lastMessagePreview = !nativeLocal && last
       ? stripWorkstationContext(textContent(last) || '').trim().slice(0, 200)
       : '';
-    const label = lastMessagePreview ? lastMessagePreview.slice(0, 100) : emptyLabel;
+    const label = nativeLocal ? 'Local' : lastMessagePreview ? lastMessagePreview.slice(0, 100) : emptyLabel;
 
     let updatedAt = lastLiveUpdatedAtRef.current;
     if (historyLoaded) {
@@ -1314,7 +1319,7 @@ function AgentThreadWithRuntime({
 
     if (!onLabelUpdate) return;
     onLabelUpdate(agentId, label, isStreaming);
-  }, [allMessages, agentId, browserProject, emptyLabel, historyLoaded, onLabelUpdate, isStreaming]);
+  }, [allMessages, agentId, browserProject, nativeLocal, emptyLabel, historyLoaded, onLabelUpdate, isStreaming]);
 
   useEffect(() => {
     return () => {

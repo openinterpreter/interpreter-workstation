@@ -1,3 +1,4 @@
+import { LayoutContext } from '../../src/contexts/LayoutContext';
 import { act, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -374,6 +375,28 @@ describe('AgentThread runtime sends', () => {
     });
   });
 
+  test('Local holds unrelated startup, queue and editor selection until a deliberate new send', async () => {
+    useChatState.current = { ...useChatState.current, isStreaming: false, streamingMessage: null, threadId: '' };
+    addAgentPendingInput({ id: 'prior', agentId: 'agent-1', draftText: 'held', messageText: 'held', previewText: 'held',
+      stage: 'endOfTurn', afterNextToolState: null, submittedText: null, contextSnapshot: null, createdAt: 1 });
+    const getWorkstationContext = vi.fn();
+    render(<LayoutContext.Provider value={{ getWorkstationContext } as never}>
+      <AgentThread agentId="agent-1" callerToken="fixture" isVisible startupId="old"
+        initialMessage="held" requestId="prior" onModelConfigUpdate={vi.fn()}
+        modelConfig={{ provider: 'local', modelId: 'exact', profileId: 'onboarding:native-local:exact',
+          codexProfileId: 'local', wireApi: 'chat', useResponsesApi: false }} />
+    </LayoutContext.Provider>);
+    expect(consumeStartup).not.toHaveBeenCalled();
+    expect(rawSendMessage).not.toHaveBeenCalled();
+    expect(getAgentPendingInputs('agent-1')[0]?.heldForRetiredModel).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('agent-runtime:send', { detail: { tabId: 'agent-1', text: 'synthetic' } }));
+    });
+    expect(rawSendMessage).toHaveBeenCalledOnce();
+    expect(rawSendMessage.mock.calls[0][0] === 'synthetic').toBe(true);
+    expect(getWorkstationContext).not.toHaveBeenCalled();
+  });
+
   test('consumes backend-owned startup payloads and sends the startup message', async () => {
     useChatState.current = {
       ...useChatState.current,
@@ -436,6 +459,17 @@ describe('AgentThread runtime sends', () => {
     );
 
     expect(showToast).not.toHaveBeenCalled();
+  });
+
+  test('Local activity reports counts without transcript previews or file-derived labels', async () => {
+    useChatState.current = { ...useChatState.current, isStreaming: false, streamingMessage: null,
+      messages: [{ id: 'private', role: 'user', parts: [{ kind: 'text', content: 'private-fixture.png' }] }] };
+    render(<AgentThread agentId="agent-1" callerToken="fixture" isVisible onModelConfigUpdate={vi.fn()}
+      modelConfig={{ provider: 'local', modelId: 'exact', profileId: 'onboarding:native-local:exact',
+        codexProfileId: 'local', wireApi: 'chat', useResponsesApi: false }} />);
+    await waitFor(() => expect(reportActivity).toHaveBeenCalled());
+    expect(JSON.stringify(reportActivity.mock.calls).includes('private-fixture')).toBe(false);
+    expect(JSON.stringify(reportActivity.mock.calls).includes('Local')).toBe(true);
   });
 
   test('reports compact agent activity through local agent tab IPC', async () => {

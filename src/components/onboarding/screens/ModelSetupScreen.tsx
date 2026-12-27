@@ -60,6 +60,7 @@ import { bindOAuthCancellation, isOAuthBusy } from '../../../utils/oauthCancella
 import { useOAuthPollTimers, useRunOnDeps, withSetupTimeout } from '../../../hooks/useOnboardingModelSetup';
 import { useOnboardingFooter } from '../../../hooks/useOnboardingFooter';
 import { buildLmStudioPack, buildOllamaPack } from './localRuntimeOnboarding';
+import { NativeLocalModels } from '../../NativeLocalModels';
 import { SetupConnectionReview, type SetupGroup, type SetupReview } from './SetupConnectionReview';
 import { GEMINI_BASE_URL, SETUP_LOOPBACK, setupDestinations, setupEndpoint, setupErrors } from '../../../../shared/types/setupConnection';
 
@@ -354,6 +355,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [review, setReview] = useState<SetupReview | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const [localBusy, setLocalBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [existingDefaultId, setExistingDefaultId] = useState<string | null>(null);
@@ -703,7 +705,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
       customAddedProfiles.length > 0;
 
   const handleContinue = useCallback(async () => {
-    if (saving || loadingInitial || oauthConnecting || customExpanded || expandedApiProvider) return;
+    if (localBusy || saving || loadingInitial || oauthConnecting || customExpanded || expandedApiProvider) return;
     setSetupError(null);
     setSaving(true);
 
@@ -886,6 +888,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
     }
   }, [
     saving,
+    localBusy,
     loadingInitial,
     customExpanded,
     expandedApiProvider,
@@ -913,7 +916,7 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   useOnboardingFooter({
     continueLabel: t('onboarding.nav.continue', 'Continue'),
     continueLoading: saving,
-    continueDisabled: saving || loadingInitial || oauthConnecting || customExpanded || !!expandedApiProvider,
+    continueDisabled: localBusy || saving || loadingInitial || oauthConnecting || customExpanded || !!expandedApiProvider,
     onContinue: handleContinue,
   });
 
@@ -966,7 +969,10 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         />
 
         {review && <SetupConnectionReview {...review} />}
-        <div className="space-y-2.5" inert={saving}>
+        <div inert={saving || loadingInitial || oauthConnecting || customExpanded || !!expandedApiProvider}>
+          <NativeLocalModels onboarding onBusy={setLocalBusy} onSelected={() => onComplete(['native-local'])} />
+        </div>
+        <div className="space-y-2.5" inert={saving || localBusy}>
           {capabilities.chatgptSignIn !== 'unavailable' ? (
             <UnifiedProviderCard
               testId="provider-card-chatgpt"

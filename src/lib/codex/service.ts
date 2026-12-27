@@ -407,7 +407,8 @@ function describeTurnActivity(notification: AppServerNotification): string {
     .otherwise((n) => n.method);
 }
 
-export type CodexClient = {
+export type CodexClient = Partial<Pick<CodexAppServerClient,
+  'interpreterLocalList' | 'interpreterLocalAcquire' | 'interpreterLocalCancel' | 'onLocalProgress'>> & {
   ensureConnected(): Promise<void>;
   connectedRuntimeGeneration?(): number | undefined;
   subscribe(handler: (notification: AppServerNotification) => void): () => void;
@@ -849,6 +850,7 @@ function savedRolloutNameMatches(sessionPath: string, threadId: string): boolean
 
 function historyProviderRoute(provider: string, table: unknown): 'eligible' | 'retired' | 'unknown' {
   const entry = isRecord(table) ? table[provider] : undefined;
+  if (provider === 'local') return entry === undefined ? 'eligible' : 'unknown';
   if (entry === undefined && (provider === 'openai' || isReservedLocalProviderId(provider))) return 'eligible';
   if (!isRecord(entry) || typeof entry.base_url !== 'string') return 'unknown';
   if (isRetiredEndpoint(entry.base_url)) return 'retired';
@@ -875,6 +877,16 @@ export async function checkModelRoute(client: CodexClient, options: {
   }
   const { config } = await client.configRead({ cwd: options.cwd ?? thread?.cwd }, generation);
   const selected = requested ?? config.model_provider;
+  if (selected === 'local' || thread?.modelProvider === 'local') {
+    // A configured gateway cannot stand in for the native engine, even on
+    // resume. Never let an implicit default authorize a new Local thread.
+    if (selected !== 'local' || (!thread && requested !== 'local')
+      || (thread && (thread.modelProvider !== 'local' || !thread.model
+        || (options.model != null && thread.model !== options.model)))
+      || [inline?.model_providers, config.model_providers].some(table => isRecord(table) && 'local' in table)) {
+      throw new Error('Local route unavailable. Choose a verified model for a new chat.');
+    }
+  }
   if (isRetiredProvider(selected) || (!requested && !options.model && isRetiredModel({ model: config.model ?? undefined }))) {
     throw new Error(RETIRED_MODEL_MESSAGE);
   }
@@ -884,6 +896,7 @@ export async function checkModelRoute(client: CodexClient, options: {
       ? (await client.configRead({ cwd: thread.cwd }, generation)).config
       : config;
     const route = historyProviderRoute(thread.modelProvider, original.model_providers);
+    if (thread.modelProvider === 'local' && route !== 'eligible') throw new Error('Local route changed.');
     if (route === 'retired') throw new Error(RETIRED_MODEL_MESSAGE);
     if (route === 'unknown' && selected !== thread.modelProvider) {
       throw new Error('Could not verify the original provider. Start a separate chat to change providers.');
@@ -924,7 +937,7 @@ export class CodexService {
         && !notification.params.willRetry
       ) {
         console.error(
-          `[codex-native-turn] terminal stream error threadId=${notification.params.threadId} turnId=${notification.params.turnId} message=${notification.params.error.message}`,
+          `[codex-native-turn] terminal stream error threadId=${notification.params.threadId} turnId=${notification.params.turnId}`,
         );
         return;
       }
@@ -933,7 +946,7 @@ export class CodexService {
         && notification.params.turn.status === "failed"
       ) {
         console.error(
-          `[codex-native-turn] failed threadId=${notification.params.threadId} turnId=${notification.params.turn.id} message=${notification.params.turn.error?.message ?? "unknown turn error"}`,
+          `[codex-native-turn] failed threadId=${notification.params.threadId} turnId=${notification.params.turn.id}`,
         );
       }
     });
@@ -1566,7 +1579,7 @@ export class CodexService {
       return;
     }
 
-    if (isReservedLocalProviderId(profile.modelProvider)) {
+    if (profile.modelProvider === 'local' || isReservedLocalProviderId(profile.modelProvider)) {
       throw new Error(
         `Reserved built-in local provider ID "${profile.modelProvider}" must not be provisioned.`,
       );
@@ -1783,6 +1796,12 @@ export class CodexService {
     const runConfig: Record<string, JsonValue> = {
       ...(options.config ?? {}),
     };
+    if (options.modelProvider === 'local') {
+      if (options.providerConfig || (isRecord(runConfig.model_providers) && 'local' in runConfig.model_providers)) {
+        throw new Error('Built-in Local cannot use a configured gateway.');
+      }
+      runConfig.model_provider = 'local';
+    }
     if (options.modelProvider && options.providerConfig) {
       const existingProviders = isRecord(runConfig.model_providers)
         ? runConfig.model_providers as Record<string, JsonValue>

@@ -2,6 +2,7 @@
 import { loadConfig, saveConfig, type AppConfig } from '../configStore';
 import { claimPrimary, primaryProject } from '../primaryProjects';
 import { getSimpleWorkspacePath } from '../simpleWorkspace';
+import { matchesNativeLocal } from '../../shared/nativeLocal';
 import { destinationRevision } from './profileDestination';
 import { isRetiredEndpoint, isRetiredProvider } from '../../shared/retiredModels';
 import type { ClearPrimaryRequest, ConversationAction, ConversationTarget } from '../../shared/types/primaryPhone';
@@ -167,7 +168,7 @@ async function verifyReplacement(request: ClearPrimaryRequest): Promise<void> {
   const id = profile.modelProvider;
   const endpoint = profile.providerConfig?.base_url;
   const unavailable = () => new Error('Choose a different verified model before starting a new chat.');
-  if (!id || isRetiredProvider(id) || isRetiredEndpoint(endpoint) || (!endpoint && id !== 'openai')) throw unavailable();
+  if (!id || isRetiredProvider(id) || isRetiredEndpoint(endpoint) || (!endpoint && id !== 'openai' && id !== 'local')) throw unavailable();
   const { previewFreshPrimaryProject } = await import('../simpleProjects');
   const state = await loadConfig();
   const project = previewFreshPrimaryProject(state, request.expectedWorkspace);
@@ -178,14 +179,16 @@ async function verifyReplacement(request: ClearPrimaryRequest): Promise<void> {
     if (table === undefined) continue;
     if (!table || typeof table !== 'object' || Array.isArray(table)) throw unavailable();
     const entry = table[id];
-    if (entry !== undefined && (!entry || typeof entry !== 'object' || Array.isArray(entry)
+    if (entry !== undefined && (id === 'local' || !entry || typeof entry !== 'object' || Array.isArray(entry)
         || !endpoint || entry.base_url !== endpoint)) throw unavailable();
   }
   const { loadConfigWithModelState } = await import('../configStore');
   const latest = await loadConfigWithModelState();
   const selected = latest.profiles?.find(candidate => candidate.id === request.profileId);
   if (previewFreshPrimaryProject(latest, request.expectedWorkspace) !== project
-      || !selected || latest.retiredSelections?.default || latest.defaultProfileId !== request.profileId
+      || !selected || (id === 'local' && (!matchesNativeLocal(selected, request.profileId)
+        || selected.modelId !== profile.model || profile.providerConfig))
+      || latest.retiredSelections?.default || latest.defaultProfileId !== request.profileId
       || !request.destinationRevision || destinationRevision(selected, latest) !== request.destinationRevision)
     throw unavailable();
 }

@@ -1,3 +1,4 @@
+import { LOCAL_PROGRESS, type LocalProgress } from '../shared/nativeLocal';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import path from 'path';
 import os from 'node:os';
@@ -322,6 +323,7 @@ export interface ElectronAPI {
   getPlatform: () => NodeJS.Platform;
   getOsRelease: () => string;
   isNativeMacTransparencyEnabled: () => boolean;
+  onNativeLocalProgress: (listener: (update: LocalProgress) => void) => () => void;
   apiRequest: (request: ApiRequestParams) => Promise<ApiRequestResponse>;
   shutdown: () => Promise<ShutdownResponse>;
   getInitialFileTree: () => Promise<CachedFileTree | null>;
@@ -880,6 +882,11 @@ contextBridge.exposeInMainWorld('electron', {
     forceMacTransparencyEnv: process.env.INTERPRETER_FORCE_MAC_TRANSPARENCY,
     machineRunDirEnv: process.env.INTERPRETER_MACHINE_RUN_DIR,
   }),
+  onNativeLocalProgress: (listener: (update: LocalProgress) => void) => {
+    const receive = (_event: Electron.IpcRendererEvent, update: LocalProgress) => listener(update);
+    ipcRenderer.on(LOCAL_PROGRESS, receive);
+    return () => { ipcRenderer.off(LOCAL_PROGRESS, receive); };
+  },
   apiRequest: (request: ApiRequestParams) =>
     ipcRenderer.invoke(IPC_CHANNELS.API_REQUEST, request),
   shutdown: () => ipcRenderer.invoke(IPC_CHANNELS.SHUTDOWN),

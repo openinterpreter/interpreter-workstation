@@ -1,5 +1,6 @@
 import { getAgentPendingInputs, holdRetiredAgentInputs } from '../stores/agentPendingInputStore';
 import { isRetiredModel, isRetiredProfileId } from '../../shared/retiredModels';
+import { isNativeLocal } from '../../shared/nativeLocal';
 import { isAgentTab, type Tab } from '../../shared/types/layout';
 import type { AgentModelConfig } from '../../shared/types/model';
 import type { Profile } from '../../shared/types/profile';
@@ -91,6 +92,11 @@ export function syncAgentProfileTabs({
           || (current.destinationRevision !== undefined && current.destinationRevision !== target.destinationRevision)
           || target.baseURL !== current.baseURL || target.codexProfileId !== current.codexProfileId)) {
       if (queued) holdRetiredAgentInputs(tabId);
+      nextPendingTabIds.delete(tabId);
+      continue;
+    }
+    // A default change must not repurpose a Local tab or its draft.
+    if (isNativeLocal(current) || (target && isNativeLocal(target))) {
       nextPendingTabIds.delete(tabId);
       continue;
     }

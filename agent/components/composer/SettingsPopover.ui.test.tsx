@@ -1,3 +1,4 @@
+import { nativeLocalProfile } from '../../../shared/nativeLocal';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactNode } from 'react';
@@ -14,6 +15,8 @@ const regularProfile: Profile = {
   provider: 'api', baseURL: 'https://openrouter.ai/api/v1',
   codexProfileId: 'openrouter',
 };
+
+const native = nativeLocalProfile({ id: 'vendor/Small', displayName: 'Small', downloaded: true, sizeBytes: 1234 });
 
 const terminalProfile: Profile = {
   id: 'profile-terminal',
@@ -112,6 +115,7 @@ vi.mock('../../../src/components/ModelSelectorPopoverPanel', () => ({
       <button type="button" onClick={() => onProfileSelect(terminalProfile, true)}>
         Pick terminal profile
       </button>
+      <button type="button" onClick={() => onProfileSelect(native, true)}>Pick native</button>
       {children}
     </div>
   ),
@@ -357,4 +361,29 @@ describe('SettingsPopover', () => {
       reasoningEffort: 'high',
     });
   });
+});
+
+test('choosing Local opens a fresh tab even if the old tab only contains a draft', async () => {
+  const user = userEvent.setup();
+  apiMocks.setDefaultProfile.mockResolvedValueOnce({ success: true, defaultProfileId: native.id, fastProfileId: null });
+  renderPopover(profileToModelConfig(regularProfile));
+  await user.click(screen.getByTestId('agent-settings-button'));
+  await user.click(await screen.findByText('Pick native'));
+  await waitFor(() => expect(layoutMocks.openAgentTab).toHaveBeenCalledOnce());
+  const [, , options] = layoutMocks.openAgentTab.mock.calls[0];
+  expect(Object.keys(options).sort()).toEqual(['modelConfig', 'workspacePath']);
+  expect(options.modelConfig.reasoningEffort).toBeUndefined();
+  expect(options.modelConfig).toMatchObject({ profileId: native.id, codexProfileId: 'local', modelId: native.modelId });
+  expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
+});
+
+test('a stale saved Local choice never opens a chat on failure', async () => {
+  const user = userEvent.setup();
+  apiMocks.setDefaultProfile.mockRejectedValueOnce(new Error('unavailable'));
+  renderPopover(profileToModelConfig(regularProfile));
+  await user.click(screen.getByTestId('agent-settings-button'));
+  await user.click(await screen.findByText('Pick native'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not save the selected model');
+  expect(layoutMocks.openAgentTab).not.toHaveBeenCalled();
+  expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
 });

@@ -642,6 +642,11 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   registerHandle(
     IPC_CHANNELS.API_REQUEST,
     async (event, params: ApiRequestParams): Promise<ApiRequestResponse> => {
+      if (params.path.startsWith('/api/ipc/nativeLocal/')) {
+        if (!getWindowSessionKeyForWindowId(getEventWindowId(event))) return { ok: false, status: 403, data: null };
+        const { nativeLocalRequest } = await import('./nativeLocal');
+        return nativeLocalRequest(event, params);
+      }
       // Express accepts query/trailing-slash variants of the same route. Guard
       // the entire channel namespace, rather than only one spelling of PUT.
       if (isWhatsAppApiPath(params.path)) {

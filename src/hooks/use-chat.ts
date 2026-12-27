@@ -38,6 +38,7 @@ import {
   trackToolFailed,
   type AgentTurnEndReason,
 } from "@/utils/telemetry";
+import { LOCAL_PROFILE_PREFIX } from "../../shared/nativeLocal";
 import { setActiveProfile } from "@/utils/telemetryContext";
 import { tr } from "@/i18n";
 import { classifyToolOutcome } from "@/lib/codex/errors";
@@ -1192,6 +1193,9 @@ export function useChat(
 ): UseChatReturn {
   "use no memo";
 
+  const nativeLocal = !options.browserSession
+    && (profileId?.startsWith(LOCAL_PROFILE_PREFIX) || options.codexProfileId === "local");
+
   const marketingDemoMode = isMarketingDemoMode() && !options.browserSession;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streamingMessage, setStreamingMessage] = useState<ChatMessage | null>(
@@ -1268,8 +1272,10 @@ export function useChat(
   // every emitted event is enriched with activeProfileId/activeModel — not
   // just events from screens that mount NewTabComposer.
   useEffect(() => {
-    setActiveProfile({ profileId, model: options?.model ?? undefined });
-  }, [profileId, options?.model]);
+    setActiveProfile(nativeLocal
+      ? { profileId: "", model: "", provider: "" }
+      : { profileId, model: options?.model ?? undefined });
+  }, [nativeLocal, profileId, options?.model]);
   const rendererReloadingRef = useRef(false);
   const marketingDemoTimerIdsRef = useRef<number[]>([]);
   const stoppedForRuntimeRestartRef = useRef(false);
@@ -1291,7 +1297,7 @@ export function useChat(
   ) => {
     const errorDetails = errorOptions?.details ?? null;
     const endpointBaseUrl = errorOptions?.endpointBaseUrl ?? null;
-    logChatError(message, {
+    if (!nativeLocal) logChatError(message, {
       details: errorDetails,
       endpointBaseUrl,
       model: options?.model ?? null,
@@ -1309,7 +1315,7 @@ export function useChat(
       errorDetails,
       retrying: null,
     };
-  }, [options?.model, profileId]);
+  }, [nativeLocal, options?.model, profileId]);
 
   useEffect(() => {
     const handleRendererReload = () => {
@@ -1481,7 +1487,10 @@ export function useChat(
           setHasOlderHistory(historyPage.hasMore);
           setPlanChecklist(null);
           const eligible = !retired && route === 'eligible' && !!payload.thread.modelProvider?.trim()
-            && !!payload.thread.model?.trim();
+            && !!payload.thread.model?.trim()
+            && (nativeLocal
+              ? payload.thread.modelProvider === 'local' && payload.thread.model === options.model
+              : payload.thread.modelProvider !== 'local');
           setAdmission({ generation, id: initialThreadId, eligible, retired });
           setError(eligible || retired ? null : tr('errors.chat.threadHistoryLoadFailed'));
           setErrorDetails(null);
@@ -1513,6 +1522,8 @@ export function useChat(
       cancelled = true;
     };
   }, [
+    nativeLocal,
+    options.model,
     marketingDemoMode,
     generation,
     options.browserSession,
@@ -1693,7 +1704,7 @@ export function useChat(
         }
       }
 
-      if (chunk.event === "tool") {
+      if (!nativeLocal && chunk.event === "tool") {
         const { item, phase } = chunk.payload;
         const rawName =
           item.type === "mcpToolCall"
@@ -1806,7 +1817,7 @@ export function useChat(
         (result.state.error !== prev.error ||
           result.state.errorDetails !== prev.errorDetails)
       ) {
-        logChatError(result.state.error, {
+        if (!nativeLocal) logChatError(result.state.error, {
           details: result.state.errorDetails,
           endpointBaseUrl: requestCustomEndpointRef.current,
           model: options?.model ?? null,
@@ -1831,7 +1842,7 @@ export function useChat(
         }
       }
     },
-    [options?.onCommittedUserMessage, profileId, options?.model, threadId, generation],
+    [nativeLocal, options?.onCommittedUserMessage, profileId, options?.model, threadId, generation],
   );
 
   const sendMessage = useCallback(
@@ -1895,7 +1906,7 @@ export function useChat(
       }
 
       const isFirstMessage = messages.length <= 1;
-      trackMessageSent({
+      if (!nativeLocal) trackMessageSent({
         messageLength: message.length,
         hasAttachments: pendingAttachments.length > 0,
         attachmentCount: pendingAttachments.length,
@@ -2183,7 +2194,7 @@ export function useChat(
       existingThreadStreamRef.current = !!requestBody.threadId;
       streamStopTargetRef.current = null;
 
-      console.log("[useChat] Sending chat stream request", {
+      if (!nativeLocal) console.log("[useChat] Sending chat stream request", {
         profileId: requestBody.profileId ?? null,
         threadId: requestBody.threadId ?? null,
         model: requestBody.model ?? null,
@@ -2263,7 +2274,7 @@ export function useChat(
             }
             handleParsedEvent(event);
           } catch (handlerError) {
-            console.warn("[useChat] SSE handler threw, continuing batch", handlerError);
+            if (!nativeLocal) console.warn("[useChat] SSE handler threw, continuing batch", handlerError);
           }
         }
       };
@@ -2403,6 +2414,7 @@ export function useChat(
           // Closing this stream is not evidence that the input ran or failed.
           if (reportUnconfirmedOutcomeAtStreamEnd()) return;
           playSound("agentFinished");
+          if (nativeLocal) return;
           const toolCallCount = finalDraft
             ? finalDraft.parts.filter((p) => p.kind === "tool-call").length
             : 0;
@@ -2475,7 +2487,7 @@ export function useChat(
 
           // A disconnect before a receipt does not establish a turn outcome.
           if (reportUnconfirmedOutcomeAtStreamEnd()) return;
-          if (abortController.signal.aborted) {
+          if (!nativeLocal && abortController.signal.aborted) {
             trackAgentTurnCompleted({
               reason: "user_stopped",
               durationMs: Date.now() - streamStartTime,
@@ -2498,6 +2510,7 @@ export function useChat(
             showError(finalErrorMsg, {
               endpointBaseUrl: requestEndpointBaseUrl,
             });
+            if (nativeLocal) return;
             console.error("[useChat] Stream failed", {
               threadId: stateRef.current.threadId ?? currentThreadId ?? null,
               durationMs: Date.now() - streamStartTime,
@@ -2542,6 +2555,7 @@ export function useChat(
     },
     [
       input,
+      nativeLocal,
       owner,
       historyBlocked,
       historyLoaded,
@@ -2570,7 +2584,7 @@ export function useChat(
       return;
     }
     window.dispatchEvent(new Event("assistant-tts:stop"));
-    trackResponseStopped();
+    if (!nativeLocal) trackResponseStopped();
     sendInFlightRef.current = false;
 
     const stoppedDraft = draftRef.current
@@ -2633,9 +2647,10 @@ export function useChat(
     setStreamingMessage(null);
     setMessages(nextMessages);
     setIsStreaming(false);
-  }, [clearMarketingDemoTimers, marketingDemoMode, options.browserSession, threadId]);
+  }, [nativeLocal, clearMarketingDemoTimers, marketingDemoMode, options.browserSession, threadId]);
 
   useEffect(() => {
+    if (nativeLocal) return;
     const unsubscribeRestarting = runtime.onRestarting(() => {
       if (!isStreaming || stoppedForRuntimeRestartRef.current) {
         return;
@@ -2679,10 +2694,10 @@ export function useChat(
       unsubscribeRestarting();
       unsubscribeRestarted();
     };
-  }, [isStreaming, stopGeneration, threadId]);
+  }, [nativeLocal, isStreaming, stopGeneration, threadId]);
 
   useEffect(() => {
-    if (retiredThread || historyBlocked || isStreaming || !historyLoaded) {
+    if (nativeLocal || retiredThread || historyBlocked || isStreaming || !historyLoaded) {
       return;
     }
 
@@ -2713,6 +2728,7 @@ export function useChat(
     });
     sendMessage(RUNTIME_RESTART_CONTINUE_MESSAGE, { hideUserMessage: true });
   }, [
+    nativeLocal,
     historyLoaded,
     historyBlocked,
     retiredThread,

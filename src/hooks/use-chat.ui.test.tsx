@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { hasRuntimeRestartContinuation, textContent, useChat } from './use-chat';
+import { rememberRuntimeRestartContinuation, forgetRuntimeRestartContinuation, hasRuntimeRestartContinuation, textContent, useChat } from './use-chat';
 import type { BrowserProjectSession } from '../browser-project/host';
 import { playSound } from '@/utils/sounds';
 
@@ -315,6 +315,49 @@ describe('useChat telemetry', () => {
     expect(posts).toHaveLength(0);
     view.unmount();
   });
+  test.each(['matching', 'retired', 'external', 'changed model'])(
+    'Local retains private history without automatic replay or telemetry (%s)', async kind => {
+      const history = await threadHistoryResponse('prior').json();
+      history.thread.modelProvider = kind === 'external' ? 'openai' : 'local';
+      if (kind === 'changed model') history.thread.model = 'other';
+      if (kind === 'retired') history.historyRoute = 'retired';
+      const profile = 'onboarding:native-local:synthetic';
+      const options = { agentId: 'simple', callerToken: 'fixture', model: 'synthetic', codexProfileId: 'local' };
+      let requests = 0;
+      let clean = false;
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        if (String(url).includes('/threads/')) return Response.json(history);
+        requests++;
+        const body = JSON.parse(String(init?.body));
+        clean = body.profileId === profile && body.codexProfileId === 'local' && body.model === 'synthetic'
+          && !body.threadId && body.message === 'synthetic' && !body.attachments?.length
+          && !/Historical|previous-fixture|queued-input/.test(JSON.stringify(body));
+        return streamResponse([
+          sse('thread', { threadId: 'new-id' }),
+          sse('completed', { turnId: 'new-turn', status: 'completed', error: null }),
+        ]);
+      });
+      rememberRuntimeRestartContinuation('prior');
+      const old = renderHook(() => useChat(profile, { ...options, initialThreadId: 'prior' }));
+      await waitFor(() => expect(old.result.current.messages.length).toBeGreaterThan(0));
+      expect(old.result.current.historyBlocked).toBe(kind !== 'matching');
+      const stale = old.result.current.sendMessage;
+      old.unmount();
+      forgetRuntimeRestartContinuation('prior');
+      const current = renderHook(() => useChat(profile, { ...options, callerToken: 'new' }));
+      act(() => { stale('queued-input', { attachments: [{
+        id: 'held', kind: 'image', name: 'previous-fixture.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==',
+      }] }); });
+      expect(requests).toBe(0);
+      act(() => { current.result.current.sendMessage('synthetic'); });
+      await waitFor(() => expect(current.result.current.threadId).toBe('new-id'));
+      await waitFor(() => expect(current.result.current.isStreaming).toBe(false));
+      expect(requests).toBe(1);
+      expect(clean).toBe(true);
+      expect(Object.values(telemetryMocks).every(mock => !mock.mock.calls.length)).toBe(true);
+      expect(ipcMocks.telemetry.trackError).not.toHaveBeenCalled();
+    },
+  );
 
   test('a deliberate fresh message gets a new thread without retired input or history', async () => {
     const history = await threadHistoryResponse('retired-id').json();

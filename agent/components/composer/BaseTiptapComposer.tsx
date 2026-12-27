@@ -1381,8 +1381,6 @@ export const BaseTiptapComposer = forwardRef<BaseTiptapComposerRef, BaseTiptapCo
         composerAgentId: agentId,
         eventAgentId,
         eventType: event.type,
-        filePath,
-        fileName,
         isDirectory,
       });
       // Only handle events for this agent
@@ -1400,8 +1398,6 @@ export const BaseTiptapComposer = forwardRef<BaseTiptapComposerRef, BaseTiptapCo
           composerAgentId: agentId,
           eventAgentId,
           eventType: event.type,
-          filePath,
-          fileName,
           isDirectory,
           inserted,
         });

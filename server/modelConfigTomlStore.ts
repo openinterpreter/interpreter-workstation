@@ -1,3 +1,4 @@
+import { isNativeLocal } from '../shared/nativeLocal';
 import type { JsonValue } from './handlers/codex-generated-types/serde_json/JsonValue';
 import { isDeepStrictEqual } from 'node:util';
 import type { Profile } from '../shared/types/profile';
@@ -832,7 +833,10 @@ export function recoverLoadedModelConfigState(state: ModelConfigState, issues: s
 
   const repairedProfiles: Profile[] = [];
   for (const profile of state.profiles) {
-    const baseProfile = isProfileValid(profile, state.providers)
+    // Never repair an unavailable native choice into an endpoint-backed service.
+    // Keep the saved identity visible. Selection and use require a fresh catalog match.
+    const baseProfile = isNativeLocal(profile)
+      || isProfileValid(profile, state.providers)
       ? profile
       : repairProfile(profile, state.providers);
     if (!baseProfile) {

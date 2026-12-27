@@ -1,3 +1,5 @@
+import { isNativeLocal } from '../../shared/nativeLocal';
+import { NativeLocalModels } from './NativeLocalModels';
 import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RotateCcw, Check, Key, Server } from 'lucide-react';
@@ -1368,6 +1370,10 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
     }
   }, [buildProfileFromPreset]);
 
+  async function refreshAfterLocalSelection() {
+    setProfiles((await getProfiles()).profiles);
+  }
+
   async function loadData() {
     try {
       setLoading(true);
@@ -1510,6 +1516,16 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
     );
   }
 
+  if (selectedProfile && isNativeLocal(selectedProfile) && !isPopoverMode) {
+    return (
+      <div className="space-y-4">
+        <Button type="button" variant="outline" onClick={() => setSelectedId(null)}>Back to models</Button>
+        <p>{selectedProfile.name} · {selectedProfile.modelId}</p>
+        <NativeLocalModels onSelected={refreshAfterLocalSelection} />
+      </div>
+    );
+  }
+
   if (selectedProfile && !isPopoverMode) {
     return (
       <ProfileDetailView
@@ -1552,6 +1568,7 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
 
   return (
     <div className="space-y-4">
+      <NativeLocalModels onSelected={refreshAfterLocalSelection} />
       <SettingsSection
         title={t('settings.models.availableSection')}
         description={t('settings.models.apiKeyLocationHint')}

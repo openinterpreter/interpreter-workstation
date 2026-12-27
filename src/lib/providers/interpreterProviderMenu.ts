@@ -1,3 +1,4 @@
+import { isNativeLocal, matchesNativeLocal } from '../../../shared/nativeLocal';
 import { isRetiredProvider } from '../../../shared/retiredModels';
 /**
  * interpreterProviderMenu.ts
@@ -216,6 +217,7 @@ export function apiPresetToOixProviderId(preset: ApiPreset): string {
  * do not have an OIX provider lane and return undefined.
  */
 export function profileToOixProviderId(profile: Profile): string | undefined {
+  if (isNativeLocal(profile)) return matchesNativeLocal(profile, profile.id) ? 'local' : undefined;
   if (profile.provider === 'openai-oauth') return 'openai';
   if (profile.provider === 'hosted' || profile.provider === 'terminal' || profile.provider === 'agent') {
     return undefined;
@@ -355,6 +357,8 @@ export function buildProviderMenuEntries(
 ): ProviderMenuEntry[] {
   const mapped = runtimeProviders.flatMap((provider) => {
     if (isRetiredProvider(provider.id)) return [];
+    // Native Local has its own capability check and must never become an API preset.
+    if (provider.id === 'local') return [];
     const entry = mapOixProviderToMenuEntry(provider);
     if (provider.id !== 'openai') return [entry];
 
