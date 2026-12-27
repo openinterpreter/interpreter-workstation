@@ -116,6 +116,8 @@ describe('ThreadErrorDisplay', () => {
     );
 
     const reportBugButton = screen.getByRole('button', { name: 'Report Bug' });
+    expect(reportBugButton).toHaveAttribute('title', 'Open feedback to describe the problem.');
+    expect(reportBugButton).toHaveAttribute('data-help-description', 'Open feedback to describe the problem.');
     expect(reportBugButton.className).toContain('bg-[var(--brand-accent)]');
 
     fireEvent.click(reportBugButton);

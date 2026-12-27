@@ -422,8 +422,8 @@ export function GlobalSettings({
                       sectionId="feedback"
                     >
                       <SettingsRow
-                        label={t("settings.general.sendFeedbackLabel", "Send Feedback")}
-                        description={t("settings.general.sendFeedbackDescription", "Share bug reports or feature ideas with our team anytime.")}
+                        label={t("settings.general.sendFeedbackLabel", "Write feedback")}
+                        description={t("settings.general.sendFeedbackDescription", "Describe a bug or suggest a feature.")}
                       >
                         <Button
                           type="button"
@@ -432,7 +432,7 @@ export function GlobalSettings({
                           data-testid="settings-send-feedback-button"
                           onClick={() => openFeedbackPopover()}
                         >
-                          {t("settings.general.sendFeedback", "Send Feedback")}
+                          {t("settings.general.sendFeedback", "Open feedback")}
                         </Button>
                       </SettingsRow>
                     </SettingsSection>

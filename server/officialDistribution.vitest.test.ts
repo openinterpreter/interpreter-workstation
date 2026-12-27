@@ -48,6 +48,10 @@ test.each(['official', 'custom'])('%s distribution gates opted-in workstation ev
     await send();
     expect(destinations).toEqual(id === 'official' ? [] : ['/rest/v1/workstation_events']);
     destinations.length = 0;
+    for (const event of ['feedback_opened', 'feedback_submitted']) {
+      await sendTelemetry('info', { event });
+    }
+    expect(destinations).toHaveLength(0);
     await store.setTelemetryEnabled(false);
     store.clearConfigCache();
     await send();

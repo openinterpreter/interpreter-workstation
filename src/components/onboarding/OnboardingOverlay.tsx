@@ -210,6 +210,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
   }, [simpleMode, hostCapabilities.onboardingSteps.mcpDiscovery]);
 
   useEffect(() => {
+    if (currentStep === STEP_FEEDBACK) return;
     const stepName = getOnboardingStepTelemetryName(currentStep);
     telemetryIpc.track('onboarding_step_viewed', { step: stepName, stepIndex: currentStep }, undefined).catch(() => {});
   }, [currentStep]);

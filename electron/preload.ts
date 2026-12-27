@@ -220,8 +220,6 @@ import type {
   DesktopSourceListRequest,
   DesktopSourceListResponse,
   CachedFileTree,
-  FeedbackSubmitRequest,
-  FeedbackSubmitResponse,
   GlobalToolsListResponse,
   GlobalToolsGetResponse,
   GlobalToolsSetResponse,
@@ -780,11 +778,6 @@ export interface ElectronAPI {
   simpleInterfaceAgents: {
     start: (request: SimpleInterfaceAgentStartRequest) => Promise<SimpleInterfaceAgentStartResponse>;
     onEvent: (callback: (event: SimpleInterfaceAgentEvent) => void) => () => void;
-  };
-
-  // Feedback IPC methods
-  feedback: {
-    submit: (request: FeedbackSubmitRequest) => Promise<FeedbackSubmitResponse>;
   };
 
   // Global Tools IPC methods
@@ -1897,12 +1890,6 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(IPC_CHANNELS.SIMPLE_INTERFACE_AGENT_EVENT, handler);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.SIMPLE_INTERFACE_AGENT_EVENT, handler);
     },
-  },
-
-  // Feedback IPC
-  feedback: {
-    submit: (request: FeedbackSubmitRequest) =>
-      ipcRenderer.invoke(IPC_CHANNELS.FEEDBACK_SUBMIT, request),
   },
 
   // Global Tools IPC

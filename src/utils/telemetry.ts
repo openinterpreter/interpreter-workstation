@@ -467,16 +467,6 @@ export function trackOnboardingError(meta: {
   });
 }
 
-// -- Feedback --
-
-export function trackFeedbackSubmitted(meta: { hasImages: boolean; includedLogs: boolean; messageLength: number }) {
-  track('feedback_submitted', meta);
-}
-
-export function trackFeedbackOpened() {
-  track('feedback_opened');
-}
-
 // -- Navigation / screens --
 
 export function trackScreenViewed(meta: {

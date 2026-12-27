@@ -79,7 +79,7 @@ const events = new Set([
   'inbox_refreshed', 'inbox_filter_changed', 'inbox_search', 'inbox_thread_opened', 'inbox_message_sent',
   'inbox_message_send_failed', 'inbox_load_failed', 'voice_mode_started', 'voice_mode_stopped',
   'voice_mode_changed', 'stt_backend_changed', 'tts_model_changed', 'tts_voice_changed',
-  'file_opened', 'document_edited', 'workspace_changed', 'feedback_submitted', 'feedback_opened',
+  'file_opened', 'document_edited', 'workspace_changed',
   'screen_viewed', 'feature_duration', 'settings_section_opened', 'settings_section_closed',
   'setting_changed', 'agent_turn_completed', 'tool_called', 'tool_failed', 'tool_completed',
   'model_switched', 'approval_shown', 'approval_resolved', 'shortcut_invoked', 'context_menu_action',
@@ -153,6 +153,7 @@ export async function sendTelemetry(
   options?: TelemetryOptions
 ): Promise<void> {
   try {
+    if (data.event === 'feedback_opened' || data.event === 'feedback_submitted') return;
     if (!TELEMETRY_URL && !(SUPABASE_URL && SUPABASE_ANON_KEY)) return;
     const revision = consentRevision;
     const path = resolveInterpreterConfigFile();

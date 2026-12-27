@@ -388,9 +388,6 @@ export const IPC_CHANNELS = {
   SIMPLE_INTERFACE_AGENT_START: 'simpleInterfaceAgents:start',
   SIMPLE_INTERFACE_AGENT_EVENT: 'simpleInterfaceAgents:event',
 
-  // Feedback
-  FEEDBACK_SUBMIT: 'feedback:submit',
-
   // Global Tools (camelCase namespace for browser proxy: globalTools.onChanged)
   GLOBAL_TOOLS_LIST: 'global-tools:list',
   GLOBAL_TOOLS_GET: 'global-tools:get',
@@ -2084,23 +2081,6 @@ export interface SimpleInterfaceAgentStartResponse {
 // - TOGGLE_EXPLORER: Toggle explorer sidebar (CMD+E)
 // - FOCUS_AGENT: Toggle the right sidebar (CMD+L)
 // - NEW_SIDEBAR_AGENT: Create a new pinned sidebar agent (CMD+Shift+L)
-
-// Feedback
-
-export interface FeedbackSubmitRequest {
-  email: string;
-  message: string;
-  /** Dedicated feedback receiver only; never sent to the legacy endpoint. */
-  reportPasscode?: string;
-  includeLogs: boolean;
-  images?: Array<{ data: string; name: string }>;
-}
-
-export interface FeedbackSubmitResponse {
-  success: boolean;
-  id?: string;
-  error?: string;
-}
 
 // ============================================================================
 // Type Guards
