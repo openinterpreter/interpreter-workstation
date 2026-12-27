@@ -34,6 +34,7 @@ import {
   StdioJsonRpcTransport,
   loadCodexRuntimeAccessSnapshot,
   type NativeInputOptions,
+  type SimpleLocalPrefix,
 } from "./app-server-client";
 import type { Profile } from "./profiles";
 import { providerConfigToJsonValue } from "./profiles";
@@ -285,6 +286,8 @@ type RunTurnOptions = {
   providerConfig?: Profile["providerConfig"];
   cwd?: string;
   baseInstructions?: string;
+  /** Alternative fixed prefix for a verified fresh Simple Local request only. */
+  simpleLocalBaseInstructions?: string;
   developerInstructions?: string;
   config?: Record<string, JsonValue> | null;
   effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
@@ -430,6 +433,7 @@ export type CodexClient = Partial<Pick<CodexAppServerClient,
     developerInstructions?: string | null,
     dynamicTools?: v2.DynamicToolSpec[] | null,
     additionalWritableRoots?: string[],
+    simpleLocal?: SimpleLocalPrefix,
   ): Promise<string>;
   startMcpToolThread(params: {
     model?: string | null;
@@ -869,6 +873,15 @@ export async function checkModelRoute(client: CodexClient, options: {
   modelProvider?: string | null; model?: string | null; cwd?: string | null;
   config?: Record<string, JsonValue> | null;
 }, thread?: v2.Thread, generation?: number): Promise<void> {
+  await readCheckedModelRoute(client, options, thread, generation);
+}
+
+async function readCheckedModelRoute(
+  client: CodexClient,
+  options: Parameters<typeof checkModelRoute>[1],
+  thread?: v2.Thread,
+  generation?: number,
+) {
   const inline = options.config;
   const requested = options.modelProvider
     ?? (typeof inline?.model_provider === 'string' ? inline.model_provider : undefined);
@@ -910,6 +923,17 @@ export async function checkModelRoute(client: CodexClient, options: {
       if (isRecord(entry) && isRetiredEndpoint(entry.base_url)) throw new Error(RETIRED_MODEL_MESSAGE);
     }
   }
+  return config;
+}
+
+// A saved Minimal choice overrides the workspace harness. Without a saved
+// choice, config/read must positively identify Auto (including null) or Minimal.
+function allowsSimpleLocalPrefix(workspace: unknown, saved: unknown): boolean {
+  if (!isRecord(workspace) || workspace.profile != null || workspace.model_instructions_file != null
+    || workspace.personality != null || workspace.instructions != null || workspace.developer_instructions != null
+    || workspace.additional_developer_instructions != null) return false;
+  return saved === 'minimal' || (saved === undefined
+    && (workspace.harness === null || workspace.harness === 'auto' || workspace.harness === 'minimal'));
 }
 
 export class CodexService {
@@ -1822,6 +1846,7 @@ export class CodexService {
       runConfig,
       options.dynamicTools,
       options.additionalWritableRoots,
+      options.simpleLocalBaseInstructions,
     );
     await this.threadAdmissions.admit(threadId, async () => {
       await this.reconcileTerminalTurn(threadId);
@@ -3314,12 +3339,19 @@ export class CodexService {
     config?: Record<string, JsonValue> | null,
     dynamicTools?: v2.DynamicToolSpec[] | null,
     additionalWritableRoots?: string[],
+    simpleLocalBaseInstructions?: string,
   ) {
-    await checkModelRoute(this.client, { model, modelProvider, cwd, config });
+    const generation = simpleLocalBaseInstructions ? this.client.connectedRuntimeGeneration?.() : undefined;
+    const workspace = await readCheckedModelRoute(this.client, { model, modelProvider, cwd, config });
+    const simpleLocal = simpleLocalBaseInstructions && generation !== undefined && modelProvider === 'local'
+      && config?.model_provider === 'local' && !dynamicTools?.length
+      && this.client.connectedRuntimeGeneration?.() === generation
+      && allowsSimpleLocalPrefix(workspace, config.harness)
+      ? { generation, baseInstructions: simpleLocalBaseInstructions } : undefined;
     return this.client.startThreadWithConfig(
       model, modelProvider, baseInstructions, cwd,
       withElectronRunAsNodeConfig(config), developerInstructions,
-      dynamicTools, additionalWritableRoots,
+      dynamicTools, additionalWritableRoots, simpleLocal,
     );
   }
 }

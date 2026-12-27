@@ -139,6 +139,8 @@ async function getConfigMacosScreenshotAccess(): Promise<boolean> {
   }
 }
 
+export type SimpleLocalPrefix = { generation: number; baseInstructions: string };
+
 export type CodexRuntimeAccessSnapshot = {
   sandboxMode: CodexSandboxMode;
   readAccessMode: CodexReadAccessMode;
@@ -2371,6 +2373,7 @@ export class CodexAppServerClient {
     developerInstructions?: string | null,
     dynamicTools?: v2.DynamicToolSpec[] | null,
     additionalWritableRoots?: string[],
+    simpleLocal?: SimpleLocalPrefix,
   ) {
     const threadApprovalPolicy = await getConfigApprovalPolicy();
     const runtimeAccess = await this.getRuntimeAccessSnapshot();
@@ -2386,6 +2389,25 @@ export class CodexAppServerClient {
     const nextConfig = withWorkspacePermissionConfig(config, workspacePermission);
     const harnessGeneration = nextConfig.harness === undefined ? undefined
       : await this.validateThreadHarness(nextConfig, modelProvider, model);
+
+    // Explicit choices already went through the picker's route and owner
+    // checks above. Only inherited settings need a separate advisory lookup.
+    if (simpleLocal && modelProvider === 'local' && !dynamicTools?.length
+      && simpleLocal.generation === this.connectedRuntimeGeneration()) {
+      if (nextConfig.harness === 'minimal' && harnessGeneration === simpleLocal.generation) {
+        baseInstructions = simpleLocal.baseInstructions;
+      } else if (nextConfig.harness === undefined) {
+        try {
+          const { catalog } = await this.discoverHarnesses({ providerId: modelProvider, model }, simpleLocal.generation);
+          if (!catalog.legacy && catalog.choices.length === 3 && offeredHarness(catalog, 'minimal')?.isRecommended
+            && this.connectedRuntimeGeneration() === simpleLocal.generation) {
+            baseInstructions = simpleLocal.baseInstructions;
+          }
+        } catch {
+          // Discovery is optional for inherited settings. Keep the original prefix.
+        }
+      }
+    }
 
     console.log(
       `[interpreter-thread] start model=${model} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode} approvalPolicy=${threadApprovalPolicy}`,

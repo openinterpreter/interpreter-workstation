@@ -16,10 +16,12 @@ import {
 import { getServerPort } from './serverPort';
 import { validateRuntimeModelId } from './runtimeModelValidation';
 import { formatLocalModelToolUseError, resolveLocalModelToolUseSupport, getOllamaVersion } from '../handlers/providers';
+import { workerProfileMetadata } from './workerProfile';
 import { appendCustomInstructionsToPrompt } from './customInstructions';
 import { getCodexService } from './codexSkillsBridge';
 import {
   getMainAgentBaseInstructions,
+  getSimpleLocalBaseInstructions,
   getMainAgentDeveloperPrompt,
   type PromptVisibleSkill,
 } from './mainAgentPrompt';
@@ -830,6 +832,22 @@ function appendTaskSpecificInstructions(
     return developerInstructions;
   }
   return `${developerInstructions}\n\n## Task-Specific Instructions\n${system.trim()}`;
+}
+
+function isFreshSimpleLocal(options: RunCodexAgentTurnOptions, model: string): boolean {
+  const { binding, profile } = options;
+  const saved = binding.modelConfig;
+  return options.threadId == null && options.clientUserMessageId == null
+    && binding.agentId === 'simple-primary-agent' && !binding.parentOwner && !binding.allowedToolNames
+    && binding.workspacePath === options.workspacePath && !!options.workspacePath.trim()
+    && !!saved && saved.profileId === binding.toolProfileId && matchesNativeLocal(saved, binding.toolProfileId)
+    && saved.modelId === model && profile.model === model && profile.id === 'local'
+    && profile.modelProvider === 'local' && !profile.providerConfig && saved.harness === profile.harness
+    && (profile.harness === undefined || profile.harness === 'minimal')
+    && (!options.config || (profile.harness === 'minimal' && options.config.harness === 'minimal'
+      && Object.keys(options.config).length === 1))
+    && !options.usesChatGptAuth && !options.sandboxPolicy
+    && !workerProfileMetadata().profileId;
 }
 
 export async function buildCodexDeveloperInstructions(options: {
@@ -2153,6 +2171,8 @@ export async function runCodexAgentTurn(
           modelProvider: profile.modelProvider,
           providerConfig: profile.providerConfig,
           baseInstructions: getMainAgentBaseInstructions(),
+          ...(threadId == null && interpreterCliPath && isFreshSimpleLocal(options, resolvedModel)
+            ? { simpleLocalBaseInstructions: getSimpleLocalBaseInstructions() } : {}),
           developerInstructions,
           config: threadConfig,
           additionalWritableRoots: options.additionalWritableRoots,

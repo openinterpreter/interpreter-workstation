@@ -327,6 +327,44 @@ function completeInitHandshake(transport: FakeTransport, offset = 0) {
 }
 
 describe("CodexAppServerClient", () => {
+  test('Simple Local reuses explicit validation and falls back on missing inherited evidence', async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null);
+    const connected = client.ensureConnected();
+    await waitFor(() => transport.sent.length > 0);
+    completeInitHandshake(transport);
+    await connected;
+    const generation = client.connectedRuntimeGeneration()!;
+    const modes = ['codex', 'minimal', 'terminus'].map(configName => ({
+      id: configName === 'codex' ? null : configName, configName, label: configName,
+      description: configName, isRecommended: configName === 'minimal',
+    }));
+    try {
+      for (const [harness, data, expected] of [
+        [undefined, modes, 'short'], ['minimal', modes, 'short'], [undefined, [], 'full'],
+        [undefined, modes.map(row => ({ ...row, isRecommended: true })), 'full'],
+        ['codex', modes, 'full'], ['terminus', modes, 'full'],
+      ] as const) {
+        const offset = transport.sent.length;
+        const pending = client.startThreadWithConfig('model', 'local', 'full', '/project',
+          harness ? { harness } : {}, 'keep', undefined, ['/control'], { generation, baseInstructions: 'short' });
+        await waitFor(() => transport.sent.length > offset);
+        const lookup = assertSentRequest(transport, offset, CLIENT_METHOD.interpreterHarnessList);
+        assert.deepEqual(lookup.params, { providerId: 'local', model: 'model' });
+        transport.emitRaw({ id: lookup.id, result: { data } });
+        await waitFor(() => transport.sent.length > offset + 1);
+        const start = assertSentRequest(transport, offset + 1, CLIENT_METHOD.threadStart);
+        assert.equal(start.params.baseInstructions, expected);
+        assert.equal(start.params.developerInstructions, 'keep');
+        assert.equal(start.params.config?.harness, harness);
+        const response = makeThreadStartResponse('new');
+        transport.respond(start, { ...response, model: 'model', modelProvider: 'local',
+          thread: { ...response.thread, modelProvider: 'local' } });
+        assert.equal(await pending, 'new');
+      }
+    } finally { transport.close(); }
+  });
+
   test('a caller timeout leaves one raw Goal read until reply, not a reusable CAS result', async () => {
     const transport = new FakeTransport();
     const client = new CodexAppServerClient(transport, null);
