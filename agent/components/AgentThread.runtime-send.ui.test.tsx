@@ -79,6 +79,11 @@ vi.mock('../../src/ipc', () => ({
   },
 }));
 
+vi.mock('@/stores/approvalsStore', () => {
+  const empty: unknown[] = [];
+  return { subscribeApprovals: () => () => {}, getApprovalsSnapshot: () => empty };
+});
+
 vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({ isAuthenticated: false, user: null }),
 }));

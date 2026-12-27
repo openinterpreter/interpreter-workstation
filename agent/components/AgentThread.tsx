@@ -4,6 +4,9 @@ import { AgentModelConfig } from '../../shared/types/model';
 import { ThreadWakeIndicator } from './ThreadWakeSources';
 import { isMarketingDemoMode } from '../../src/demo/marketingDemo';
 import { BUILTIN_PROVIDER_IDS, findSupportedResponsesApiBaseUrlOption } from '../../shared/types/provider';
+import { getApprovalsSnapshot, subscribeApprovals } from '@/stores/approvalsStore';
+import { isLocalChatModel } from '@/hooks/first-reply';
+import { FirstReplyNotice } from './FirstReplyNotice';
 import { useAuth } from '@/contexts/AuthContext';
 import { useInterpreterTokenUsage } from '@/hooks/useInterpreterTokenUsage';
 import { supabase } from '@/utils/supabase/client';
@@ -340,6 +343,13 @@ function BrowserProjectChatBridge({ browserProjectHost, ...props }: AgentThreadR
 function DesktopChatBridge(props: AgentThreadRuntimeProps) {
   const { isAuthenticated, user } = useAuth();
   const { totalCredits: cachedInterpreterCredits } = useInterpreterTokenUsage();
+  const approvals = useSyncExternalStore(subscribeApprovals, getApprovalsSnapshot);
+  const waitingForApproval = approvals.some(approval => {
+    const owner = approval.owner?.identity;
+    const thread = owner?.threadId ?? approval.context?.threadId;
+    if (thread && props.codexThreadId) return thread === props.codexThreadId;
+    return (owner?.agentId ?? approval.agentId) === props.agentId;
+  });
   const handleCommittedUserMessage = useCallback(({ text }: { text: string }) => {
     const pendingInput = findAgentPendingInputBySubmittedText(
       props.agentId, text, ['afterNextTool', 'interrupting'],
@@ -352,6 +362,8 @@ function DesktopChatBridge(props: AgentThreadRuntimeProps) {
   const chat = useChat(props.modelConfig.profileId || '', {
     agentId: props.agentId,
     callerToken: props.callerToken,
+    localModel: isLocalChatModel(props.modelConfig),
+    waitingForApproval,
     model: props.modelConfig.modelId,
     codexProfileId: props.modelConfig.codexProfileId,
     customEndpoint: props.modelConfig.baseURL,
@@ -431,6 +443,9 @@ function AgentThreadWithRuntime({
     retrying,
     planChecklist,
     showError: showChatError,
+    firstReplyIssue,
+    retryUnsent,
+    stopWaiting,
     sendMessage: rawSendMessage,
     stopGeneration,
     stopBackgroundProcess,
@@ -627,13 +642,12 @@ function AgentThreadWithRuntime({
       return;
     }
 
-    void hasAvailableInterpreterCredits().then((hasCredits) => {
-      if (!hasCredits) {
-        showChatError(INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE);
-        return;
-      }
-
-      rawSendMessage(runtimeText, options);
+    // Hold the synchronous send lock and start the wait budget before
+    // the asynchronous credit check. A late result cannot dispatch a POST.
+    rawSendMessage(runtimeText, {
+      ...options,
+      beforeSubmit: async () => await hasAvailableInterpreterCredits()
+        ? null : INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
     });
   }, [
     agentId,
@@ -1147,7 +1161,7 @@ function AgentThreadWithRuntime({
   }, [agentId, browserProject, isStreaming, queuePendingInput, sendMessage, showToast, steerPendingInput, stopGeneration]);
 
   useEffect(() => {
-    if (isStreaming) {
+    if (isStreaming || firstReplyIssue) {
       return;
     }
 
@@ -1177,6 +1191,7 @@ function AgentThreadWithRuntime({
     agentId,
     dispatchRuntimeMessage,
     enrichMessageWithRuntimeContext,
+    firstReplyIssue,
     isStreaming,
     pendingInputs,
   ]);
@@ -1398,8 +1413,14 @@ function AgentThreadWithRuntime({
         onStopBackgroundProcess={readOnly || browserProject ? undefined : stopBackgroundProcess}
         isEditorPane={isEditorPane}
         openSettings={readOnly ? undefined : openSettings}
-        onStartNewChatWithHistory={readOnly || !allowConversationRestart ? undefined : startNewChatWithHistory}
-        onRetry={readOnly ? undefined : retryWithContinue}
+        onStartNewChatWithHistory={readOnly || firstReplyIssue || !allowConversationRestart ? undefined : startNewChatWithHistory}
+        firstReplyNotice={firstReplyIssue && !readOnly ? (
+          <FirstReplyNotice issue={firstReplyIssue} onStop={stopGeneration}
+            onRetry={retryUnsent} onDetach={stopWaiting} />
+        ) : null}
+        onRetry={!readOnly && !firstReplyIssue && !isStreaming &&
+          (browserProject || messages.some(message => message.role === 'assistant'))
+          ? retryWithContinue : undefined}
         showProfileSwitchWarning={didSwitchRuntimeDuringConversation === true}
         suggestionOverlayHeight={suggestionOverlayHeight}
         onSuggestionOverlayOpacityChange={onSuggestionOverlayOpacityChange}
