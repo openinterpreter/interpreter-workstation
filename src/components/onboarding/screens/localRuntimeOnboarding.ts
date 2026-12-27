@@ -9,6 +9,7 @@ import {
   type OllamaStatus,
 } from '../../../../shared/types/provider';
 import { LM_STUDIO_RECOMMENDED_MODEL_IDS, OLLAMA_RECOMMENDED_MODEL_IDS } from '../../../../shared/types/modelDefaults';
+import { SETUP_LOOPBACK } from '../../../../shared/types/setupConnection';
 import type { Profile } from '../../../../shared/types/profile';
 
 export type LocalOnboardingRuntime = 'ollama' | 'lmstudio';
@@ -23,8 +24,8 @@ export interface LocalPackReviewPlan {
   requiresInstall: boolean;
 }
 
-const OLLAMA_DEFAULT_BASE_URL = 'http://localhost:11434/v1';
-const LM_STUDIO_DEFAULT_BASE_URL = 'http://localhost:1234/v1';
+const OLLAMA_DEFAULT_BASE_URL = SETUP_LOOPBACK.ollama;
+const LM_STUDIO_DEFAULT_BASE_URL = SETUP_LOOPBACK.lmstudio;
 
 const OLLAMA_MODEL_NAMES: Record<string, string> = {
   'qwen3.5:4b': 'Qwen3.5 4B (Local)',

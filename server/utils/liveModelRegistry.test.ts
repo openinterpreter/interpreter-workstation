@@ -89,3 +89,14 @@ describe('createLiveModelRegistryService & getLatestModelsForProvider', () => {
     expect(fromRemote.map((m) => m.id)).toEqual(['gemini-4.1-pro', 'gemini-4-neon']);
   });
 });
+
+test('offline setup can populate the picker without contacting a catalog service', async () => {
+  let fetched = false;
+  const service = createLiveModelRegistryService({
+    readCache: async () => null,
+    fetchRemoteCatalog: async () => { fetched = true; return {}; },
+  });
+  const models = await getLatestModelsForProvider('openai', [], { service, offline: true });
+  expect(models.length).toBeGreaterThan(0);
+  expect(fetched).toBe(false);
+});

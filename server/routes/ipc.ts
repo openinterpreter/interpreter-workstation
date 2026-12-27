@@ -463,6 +463,15 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
 
   // ========== Providers ==========
   providers: {
+    checkSetupConnection: async ([id, input]: [string, import('../../shared/types/setupConnection').SetupConnection]) => {
+      const { checkSetupConnection } = await import('../handlers/setupConnection');
+      return checkSetupConnection(id, input);
+    },
+    cancelSetupConnection: async ([id]: [string]) => {
+      const { cancelSetupConnection } = await import('../handlers/setupConnection');
+      cancelSetupConnection(id);
+      return { success: true };
+    },
     list: async () => {
       const { listProviders } = await import('../handlers/providers');
       return listProviders();
@@ -523,9 +532,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { listInterpreterModels } = await import('../handlers/providers');
       return listInterpreterModels(providerId, includeHidden);
     },
-    listLatestOnboardingModels: async ([providerId, limit]: [string, number?]) => {
+    listLatestOnboardingModels: async ([providerId, limit, offline]: [string, number?, boolean?]) => {
       const { listLatestOnboardingModels } = await import('../handlers/providers');
-      return listLatestOnboardingModels(providerId, limit);
+      return listLatestOnboardingModels(providerId, limit, offline);
     },
     setInterpreterModel: async ([model, reasoningEffort, profile]: [
       string,

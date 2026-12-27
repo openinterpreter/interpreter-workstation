@@ -613,7 +613,11 @@ export async function listInterpreterModels(
 export async function listLatestOnboardingModels(
   providerId: string,
   limit = 4,
+  offline = false,
 ): Promise<{ models: SupportedOpenAIOAuthModel[] }> {
+  if (offline) {
+    return { models: await getLatestModelsForProvider(providerId, [], { limit, offline }) };
+  }
   let oixModels: SupportedOpenAIOAuthModel[] = [];
   try {
     const result = await listInterpreterModels(providerId);
@@ -727,6 +731,8 @@ function buildBearerHeaders(apiKey?: string): Record<string, string> {
 interface OllamaTagEntry {
   name?: string;
   digest?: string;
+  remote_model?: string;
+  remote_host?: string;
   details?: { parameter_size?: string; quantization_level?: string; family?: string };
 }
 
@@ -769,6 +775,7 @@ async function probeOllamaShowBody(
 ): Promise<OllamaShowProbe> {
   try {
     const response = await fetch(showUrl, {
+      redirect: 'error',
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
       body: JSON.stringify(body),
@@ -1000,6 +1007,7 @@ async function fetchOllamaVersion(
   const versionUrl = buildOllamaManagementUrl(baseURL, '/api/version');
   try {
     const response = await fetch(versionUrl, {
+      redirect: 'error',
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(OLLAMA_SHOW_PER_CALL_MS),
@@ -1027,6 +1035,7 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
 
   try {
     const response = await fetch(statusUrl, {
+      redirect: 'error',
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(5000),
@@ -1043,6 +1052,7 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
     for (const entry of data.models || []) {
       const name = typeof entry.name === 'string' ? entry.name.trim() : '';
       if (!name || seen.has(name)) continue;
+      if (entry.remote_model || entry.remote_host || /[:-]cloud$/i.test(name)) continue;
       if (isLikelyEmbeddingModelId(name)) continue;
       seen.add(name);
       const digest = typeof entry.digest === 'string' ? entry.digest.trim() : '';
@@ -1051,6 +1061,7 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
 
     const totalChatModels = chatEntries.length;
 
+    const uncached = new Map<string, string[]>();
     // Identify cache misses by digest -- only probe models we haven't seen before
     const cacheMisses: Array<{ name: string; digest: string; index: number }> = [];
     for (let i = 0; i < chatEntries.length; i++) {
@@ -1070,9 +1081,10 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
         const outcome = await probeOllamaShow(
           showUrl, miss.name, headers, Math.min(OLLAMA_SHOW_PER_CALL_MS, remaining),
         );
-        if (miss.digest && outcome.kind === 'ok') {
+        if (outcome.kind === 'ok') {
           const capabilities = Array.isArray(outcome.body.capabilities) ? outcome.body.capabilities : [];
-          ollamaCapabilityCache.set(miss.digest, capabilities);
+          if (miss.digest) ollamaCapabilityCache.set(miss.digest, capabilities);
+          else uncached.set(miss.name, capabilities);
         }
       }
 
@@ -1083,7 +1095,7 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
     }
 
     const ollamaModels: OllamaModelInfo[] = chatEntries.map(({ name, digest, entry }) => {
-      const capabilities = (digest && ollamaCapabilityCache.get(digest)) || [];
+      const capabilities = (digest ? ollamaCapabilityCache.get(digest) : uncached.get(name)) ?? [];
       const toolUseSupport = capabilitiesSupportTools(capabilities);
       const paramsString = entry.details?.parameter_size || undefined;
       return { id: name, displayName: name, paramsString, toolUseSupport };
@@ -1179,11 +1191,13 @@ export async function getLmStudioStatus(baseURL?: string, apiKey?: string): Prom
   try {
     const [managementResult, inferenceResult] = await Promise.allSettled([
       fetch(managementUrl, {
+        redirect: 'error',
         method: 'GET',
         headers,
         signal: AbortSignal.timeout(5000),
       }),
       fetch(inferenceUrl, {
+        redirect: 'error',
         method: 'GET',
         headers,
         signal: AbortSignal.timeout(3000),
@@ -1288,6 +1302,7 @@ export async function getLmStudioStatus(baseURL?: string, apiKey?: string): Prom
       lmStudioModels,
       totalChatModels,
       inferenceAvailable: inferenceReachable,
+      inferenceModelIds: inferenceModels.map(extractLmStudioModelId).filter(Boolean),
     };
   } catch (error) {
     return { running: false, error: String(error) };
@@ -1344,6 +1359,7 @@ export function getEnvApiKeys(): EnvApiKeysResult {
       masked: deepseekKey ? maskApiKey(deepseekKey) : undefined,
     },
     gemini: {
+      environmentKey: process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY' : 'GOOGLE_API_KEY',
       found: !!geminiKey && geminiKey.length > 0,
       masked: geminiKey ? maskApiKey(geminiKey) : undefined,
     },

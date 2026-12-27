@@ -23,3 +23,17 @@ export function useOAuthPollTimers() {
 export function useRunOnDeps(fn: () => (() => void) | void, deps: readonly unknown[]) {
   useEffect(() => fn(), deps);
 }
+
+export async function withSetupTimeout<T>(operation: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Setup timed out')), 15000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

@@ -3000,6 +3000,8 @@ export const marketingDemoMcpDiscoveryIpc = {
 };
 
 export const marketingDemoProvidersIpc = {
+  checkSetupConnection: async () => 'unavailable' as const,
+  cancelSetupConnection: async () => ({ success: true }),
   initiateOAuth: async (providerType: 'openai' | 'claude') => ({
     authUrl: 'about:blank',
     flowId: `marketing-demo-${providerType}`,

@@ -724,6 +724,8 @@ const client = isMarketingDemoMode()
 type OAuthProviderType = 'openai' | 'claude';
 
 interface ProvidersIpc {
+  checkSetupConnection(id: string, input: import('../shared/types/setupConnection').SetupConnection): Promise<import('../shared/types/setupConnection').SetupCheckResult>;
+  cancelSetupConnection(id: string): Promise<{ success: boolean }>;
   initiateOAuth(providerType: OAuthProviderType): Promise<{ authUrl: string; flowId: string }>;
   completeOAuth(providerType: OAuthProviderType, code: string, flowId: string): Promise<{ success: boolean; email?: string; error?: string }>;
   getOAuthStatus(providerType: OAuthProviderType): Promise<OAuthStatus>;
@@ -733,7 +735,7 @@ interface ProvidersIpc {
   listInterpreterProviders(includeUnconfigured?: boolean): Promise<{ providers: v2.InterpreterProvider[] }>;
   setInterpreterProvider(providerId: string, profile?: string): Promise<{ success: true }>;
   listInterpreterModels(providerId?: string, includeHidden?: boolean): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
-  listLatestOnboardingModels?(providerId: string, limit?: number): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
+  listLatestOnboardingModels?(providerId: string, limit?: number, offline?: boolean): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
   setInterpreterModel(
     model: string,
     reasoningEffort?: v2.InterpreterModelSetParams["reasoningEffort"],
