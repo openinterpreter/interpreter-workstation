@@ -9,7 +9,6 @@ import type { ApiPreset } from './provider';
 import type { ReasoningEffort } from './reasoning';
 import {
   ANTHROPIC_MODEL_OPTIONS,
-  INTERPRETER_MODEL_OPTIONS,
   GROQ_MODEL_OPTIONS,
   OPENAI_MODEL_OPTIONS,
   OPENROUTER_MODEL_OPTIONS,
@@ -26,7 +25,7 @@ const DEEPSEEK_MODEL_OPTIONS = [
 /**
  * Model provider type - what kind of provider is this
  *
- * - 'hosted' = Our hosted service
+ * - 'hosted' = Legacy saved configurations only
  * - 'local' = Local runtime (Ollama or LM Studio)
  * - 'openai-oauth' = OpenAI via OAuth (sign in with ChatGPT)
  * - 'agent' = CLI agent (Claude Code) - modelId selects which
@@ -156,8 +155,7 @@ export const MODEL_OPTIONS: Record<ModelOptionsKey, { id: string; name: string }
   groq: [...GROQ_MODEL_OPTIONS],
   openrouter: [...OPENROUTER_MODEL_OPTIONS],
   deepseek: [...DEEPSEEK_MODEL_OPTIONS],
-  // Our hosted service uses Interpreter aliases plus a curated remote catalog elsewhere.
-  hosted: [...INTERPRETER_MODEL_OPTIONS],
+  hosted: [],
   agent: [
     { id: 'claude-code', name: 'Claude Code' },
     { id: 'codex', name: 'Codex' },

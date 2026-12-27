@@ -8,14 +8,6 @@ vi.mock('../../../src/utils/feedback', () => ({
   openFeedbackPopover: vi.fn(),
 }));
 
-vi.mock('../../../src/hooks/usePaidPlanStatus', () => ({
-  usePaidPlanStatus: () => ({
-    isPaid: false,
-    loading: false,
-    subscription: null,
-  }),
-}));
-
 describe('ThreadErrorDisplay', () => {
   test('renders report bug, retry, and history-preserving new chat in action order', () => {
     const onRetry = vi.fn();

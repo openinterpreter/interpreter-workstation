@@ -506,7 +506,7 @@ describe('selectAgentRuntimeLogEvent', () => {
       `rawMessagePreview="Error running remote compact task: You've hit your usage limit."`,
     );
     expect(turnCompletedLogLine?.message).toContain(
-      `formattedMessagePreview="You've hit your ChatGPT usage limit. This limit is set by your ChatGPT account and is separate from Interpreter plan usage shown in Settings."`,
+      `formattedMessagePreview="You've hit your ChatGPT usage limit. This limit is set by your ChatGPT account."`,
     );
     expect(turnCompletedLogLine?.message).toContain('formattedChanged=true');
   });
@@ -847,6 +847,20 @@ describe('summarizeVisibleRuntimeSkills', () => {
 });
 
 describe('resolveCodexProfileForStreamRequest', () => {
+  test('rejects legacy profiles and aliases before dispatch', async () => {
+    expect(() => resolveCodexProfileFromModelConfig({
+      provider: 'hosted', modelId: 'openai/gpt-5.4',
+    })).toThrow('Choose a provider');
+    for (const selection of [
+      { codexProfileId: 'interpreter', model: 'openai/gpt-5.4' },
+      { codexProfileId: 'openrouter', model: 'interpreter-fast' },
+    ]) {
+      await expect(resolveCodexProfileForStreamRequest({
+        selection: 'explicit', ...selection, message: 'hello', attachments: [], skills: [],
+      })).rejects.toThrow('Choose a provider');
+    }
+  });
+
   test('routes a provider added by OIX without a Workstation profile allowlist', async () => {
     setConfigOverride({
       agents: {},

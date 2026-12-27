@@ -78,6 +78,26 @@ describe('useSimpleStoredProfile', () => {
     expect(result.current.modelConfig?.reasoningEffort).toBe('low');
   });
 
+  test('replaces a retired default with a saved provider and never offers the old model', async () => {
+    const retired: Profile = { ...first, id: 'old', provider: 'hosted', modelId: 'interpreter-smart' };
+    api.getProfiles.mockResolvedValue(response([retired, second], retired.id));
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    expect(result.current.profileId).toBe(second.id);
+    expect(result.current.availableProfiles.map(profile => profile.id)).toEqual([second.id]);
+    expect(await result.current.selectProfile(retired.id)).toBe(false);
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+  });
+
+  test('returns to model selection when only a retired profile remains', async () => {
+    const retired: Profile = { ...first, providerId: 'builtin:hosted' };
+    api.getProfiles.mockResolvedValue(response([retired], retired.id));
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(result.current.availableProfiles).toEqual([]);
+  });
+
   test('reports missing when only terminal profiles are stored', async () => {
     api.getProfiles.mockResolvedValue(response([terminal], terminal.id));
     const { result } = renderHook(() => useSimpleStoredProfile());

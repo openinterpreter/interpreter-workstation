@@ -102,7 +102,6 @@ export interface BuiltinServerDefinition {
 // BUILT-IN SERVERS REGISTRY
 // ============================================================================
 
-import { googleServerDefinition } from './builtin-tools/google/index';
 import { testApprovalServerDefinition } from './builtin-tools/test-approval/index';
 import { testFilesystemServerDefinition } from './builtin-tools/test-filesystem/index';
 import { runAgentServerDefinition } from './builtin-tools/run-agent/index';
@@ -113,7 +112,6 @@ import { whatsappServerDefinition } from './builtin-tools/whatsapp/index';
 import { isConfigured as isWhatsAppConfigured } from './builtin-tools/whatsapp/credentials';
 import { telegramServerDefinition } from './builtin-tools/telegram/index';
 import { utilityServerDefinition } from './builtin-tools/utility/index';
-import { mediaAiServerDefinition } from './builtin-tools/media-ai/index';
 import { mcpManagementServerDefinition } from './builtin-tools/mcp-management/index';
 import { askUserServerDefinition } from './builtin-tools/ask-user/index';
 import { tasksServerDefinition } from './builtin-tools/tasks/index';
@@ -233,7 +231,6 @@ const HEADLESS_BROWSER_TOOL_NAMES = new Set([
  * All built-in servers (internal - includes hidden)
  */
 const ALL_BUILTIN_SERVERS: BuiltinServerDefinition[] = [
-  ...(googleServerDefinition ? [googleServerDefinition] : []),
   ...(testApprovalServerDefinition ? [testApprovalServerDefinition] : []),
   ...(process.env.NODE_ENV === 'test' ? [testFilesystemServerDefinition] : []),
   ...(runAgentServerDefinition ? [runAgentServerDefinition] : []),
@@ -246,7 +243,6 @@ const ALL_BUILTIN_SERVERS: BuiltinServerDefinition[] = [
   ...(remotionServerDefinition ? [remotionServerDefinition] : []),
   ...(utilityServerDefinition ? [utilityServerDefinition] : []),
   jsReplServerDefinition,
-  ...(mediaAiServerDefinition ? [mediaAiServerDefinition] : []),
   ...(transcribeServerDefinition ? [transcribeServerDefinition] : []),
   // Browser relay tools work in headless sidecars. The full tool set is
   // reserved for Electron (or the explicit deterministic smoke-test opt-in).

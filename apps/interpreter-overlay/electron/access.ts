@@ -47,20 +47,10 @@ export function getOverlayUnavailableDialog(
         message: 'Interpreter Overlay is unavailable on this platform.',
         detail: accessState.detail ?? 'This feature is currently unavailable on this platform.',
       };
-    case 'signed-out':
-      return {
-        message: 'Please sign in to use Interpreter Overlay.',
-        detail: 'Sign in to a paid account to access the overlay.',
-      };
-    case 'unpaid':
-      return {
-        message: 'Interpreter Overlay is available on paid plans.',
-        detail: 'Upgrade your plan to use the overlay.',
-      };
     case 'error':
       return {
         message: 'Interpreter Overlay is unavailable right now.',
-        detail: accessState.detail ?? 'Unable to verify your subscription status.',
+        detail: accessState.detail ?? 'Unable to start the overlay.',
       };
     case 'allowed':
       return {

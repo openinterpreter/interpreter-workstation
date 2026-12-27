@@ -16,7 +16,6 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from './ui/field';
 import { InterpreterLogoMark } from './InterpreterLogoMark';
 import { HostedProviderIcon } from './icons/HostedProviderIcon';
 import { ExpensiveModelBadge } from './ModelSignalBadges';
-import { PROVIDER_MODEL_DEFAULTS } from '../../shared/types/modelDefaults';
 import {
   filterHostedToolCapableModels,
   fuzzySearchHostedModels,
@@ -48,8 +47,6 @@ interface RecommendedModel {
 }
 
 const RECOMMENDED_MODELS: RecommendedModel[] = [
-  { id: PROVIDER_MODEL_DEFAULTS.hosted.main, name: 'Smart', subtitle: 'Best quality', iconType: 'interpreter' },
-  { id: PROVIDER_MODEL_DEFAULTS.hosted.fast, name: 'Fast', subtitle: 'Quick responses', iconType: 'interpreter' },
   { id: 'openai/gpt-5.4', name: 'GPT-5.4', subtitle: 'OpenAI', iconType: 'hosted', provider: 'OpenAI' },
   { id: 'openai/gpt-5.4-mini', name: 'GPT-5.4-mini', subtitle: 'OpenAI', iconType: 'hosted', provider: 'OpenAI' },
   { id: 'anthropic/claude-sonnet-4.6', name: 'Claude Sonnet 4.6', subtitle: 'Anthropic', iconType: 'hosted', provider: 'Anthropic' },
@@ -101,7 +98,7 @@ export function HostedModelPicker({
   const [visibleCount, setVisibleCount] = useState(24);
   const deferredQuery = useDeferredValue(query);
 
-  const selectedModelId = modelId || (showRecommendedGrid ? PROVIDER_MODEL_DEFAULTS.hosted.main : '');
+  const selectedModelId = modelId || '';
   const recommendedModels = useMemo(
     () => RECOMMENDED_MODELS.filter((model) => !(hideInterpreterRecommended && model.iconType === 'interpreter')),
     [hideInterpreterRecommended],

@@ -199,7 +199,6 @@ export type ElectronAppLifecycleDependencies = {
   getMainWindowLaunchState: () => Record<string, unknown> | null;
   getQuitState: () => QuitState;
   getUserSuppliedArgv: (argv: string[]) => string[];
-  handleDeepLink: (url: string) => void;
   handleExternalAskPaths: (paths: string[]) => Promise<void> | void;
   handleExternalOpenPath: (path: string) => Promise<void> | void;
   isOverlayVisible: () => boolean;
@@ -687,16 +686,11 @@ function createLifecycleHandlers(
     'open-url': (event, url) => {
       const defaultPreventedBefore = getEventDefaultPrevented(event);
       const defaultPreventedAfter = preventDefault(event);
-      deps.logger.log('[Main] Received deep link (open-url):', url);
       addLifecycleBreadcrumb(deps, 'open-url', 'info', {
         defaultPreventedAfter,
         defaultPreventedBefore,
         url: typeof url === 'string' ? serializeUrl(url) : serializeUnknown(url),
       });
-
-      if (typeof url === 'string') {
-        deps.handleDeepLink(url);
-      }
 
       const mainWindow = deps.getMainWindow();
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -792,11 +786,6 @@ function createLifecycleHandlers(
       });
 
       deps.noteSecondInstanceHandoff();
-
-      if (deepLink) {
-        deps.logger.log('[Main] Received deep link (second-instance):', deepLink);
-        deps.handleDeepLink(deepLink);
-      }
 
       if (externalOpenTarget) {
         deps.logger.log(

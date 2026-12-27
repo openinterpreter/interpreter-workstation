@@ -6,8 +6,6 @@ import { MODEL_OPTIONS } from '../shared/types/model';
 import {
   API_PROVIDER_MODEL_DEFAULTS,
   getDefaultApiProviderModelId,
-  getHostedOnboardingFastProfileId,
-  getOnboardingModelPack,
   LOCAL_MODEL_DEFAULTS,
 } from '../shared/types/modelDefaults';
 import {
@@ -20,7 +18,7 @@ import {
   type Provider,
 } from '../shared/types/provider';
 import { isBuiltinProfile } from '../shared/types/profile';
-import { isValidHostedModelId } from '../shared/utils/modelIdValidation';
+import { isRetiredModel, isRetiredProvider } from '../shared/retiredModels';
 import { inferProfileIdFromEndpoint } from '../src/lib/codex/profile-options';
 import { getCodexClient } from './utils/codexServiceBridge';
 
@@ -59,19 +57,6 @@ export function createDefaultModelConfigState(): ModelConfigState {
     providers: createBuiltinProviderRecord(),
     defaultProfileId: null,
     fastProfileId: null,
-  };
-}
-
-export function createHostedFallbackModelConfigState(): ModelConfigState {
-  const hostedPack = getOnboardingModelPack('hosted');
-  return {
-    profiles: hostedPack.profiles.map((profile) => ({
-      ...profile,
-      isBuiltin: false,
-    })),
-    providers: createBuiltinProviderRecord(),
-    defaultProfileId: hostedPack.defaultProfileId,
-    fastProfileId: getHostedOnboardingFastProfileId(hostedPack),
   };
 }
 
@@ -116,10 +101,6 @@ function cloneModelConfigState(state: ModelConfigState): ModelConfigState {
 function createUsableInMemoryModelConfigState(state: ModelConfigState): ModelConfigState {
   const nextState = cloneModelConfigState(state);
   repairModelConfigState(nextState);
-
-  if (nextState.profiles.length === 0) {
-    return createHostedFallbackModelConfigState();
-  }
 
   const profileIds = new Set(nextState.profiles.map((profile) => profile.id));
   if (!nextState.defaultProfileId || !profileIds.has(nextState.defaultProfileId)) {
@@ -300,10 +281,6 @@ function isNestedModelValid(model: ModelConfig | undefined, providers: Record<st
   const providerType = referencedProvider?.type ?? model.provider;
 
   switch (providerType) {
-    case 'hosted': {
-      const modelId = trimToUndefined(model.modelId);
-      return Boolean(modelId && isValidHostedModelId(modelId));
-    }
     case 'openai-oauth':
       return Boolean(trimToUndefined(model.modelId));
     case 'local': {
@@ -334,10 +311,6 @@ function isProfileValid(profile: Profile, providers: Record<string, Provider>): 
   const referencedProvider = profile.providerId ? providers[profile.providerId] : undefined;
 
   switch (profile.provider) {
-    case 'hosted': {
-      const modelId = trimToUndefined(profile.modelId);
-      return Boolean(modelId && isValidHostedModelId(modelId));
-    }
     case 'openai-oauth':
       return Boolean(trimToUndefined(profile.modelId));
     case 'local': {
@@ -398,17 +371,6 @@ function repairNestedModel(
   const providerType = referencedProvider?.type ?? model.provider;
 
   switch (providerType) {
-    case 'hosted': {
-      const modelId = trimToUndefined(model.modelId);
-      if (!modelId || !isValidHostedModelId(modelId)) {
-        return undefined;
-      }
-      return {
-        provider: 'hosted',
-        providerId: BUILTIN_PROVIDER_IDS.HOSTED,
-        modelId,
-      };
-    }
     case 'openai-oauth': {
       const modelId = trimToUndefined(model.modelId);
       if (!modelId) {
@@ -498,32 +460,9 @@ function repairTerminalProfile(profile: Profile, referencedProvider: Provider | 
 
 function repairProfile(profile: Profile, providers: Record<string, Provider>): Profile | null {
   const referencedProvider = profile.providerId ? providers[profile.providerId] : undefined;
-  const providerType = referencedProvider?.type
-    ?? ((profile.provider === 'hosted' && (trimToUndefined(profile.baseURL) || trimToUndefined(profile.apiKey)))
-      ? 'api'
-      : profile.provider);
+  const providerType = referencedProvider?.type ?? profile.provider;
 
   switch (providerType) {
-    case 'hosted': {
-      const modelId = trimToUndefined(profile.modelId);
-      if (!modelId || !isValidHostedModelId(modelId)) {
-        return null;
-      }
-
-      return {
-        ...profile,
-        provider: 'hosted',
-        providerId: BUILTIN_PROVIDER_IDS.HOSTED,
-        modelId,
-        apiKey: undefined,
-        baseURL: undefined,
-        apiFormat: undefined,
-        codexProfileId: undefined,
-        providerConfig: undefined,
-        wireApi: undefined,
-        useResponsesApi: undefined,
-      };
-    }
     case 'openai-oauth': {
       const modelId = trimToUndefined(profile.modelId);
       if (!modelId) {
@@ -716,6 +655,45 @@ export function repairModelConfigState(state: ModelConfigState, issues?: string[
     addIssue('Cleared a malformed provider store.');
   }
 
+  // Apply on JSON migration, TOML reads and writes, and in-memory recovery.
+  // Do not remove conversations or invent credentials for a replacement model.
+  const retired = (model: ModelConfig) => {
+    const retiredReference = isRetiredProvider(model.providerId)
+      || (model.providerId !== undefined && isRetiredProvider(state.providers[model.providerId]?.type));
+    // Older editors could leave the previous provider reference on a direct profile.
+    if (retiredReference && (model.provider === 'local' || model.provider === 'api') && model.baseURL) {
+      delete model.providerId;
+      modified = true;
+      addIssue('Cleared a stale Interpreter provider reference.');
+    }
+    return isRetiredModel(model) || (retiredReference && model.providerId !== undefined);
+  };
+  const removed = new Set<string>();
+  state.profiles = state.profiles.filter((profile) => {
+    if (retired(profile)) {
+      removed.add(profile.id);
+      modified = true;
+      return false;
+    }
+    for (const key of ['fastModel', 'visionModel'] as const) {
+      if (profile[key] && retired(profile[key])) {
+        delete profile[key];
+        modified = true;
+        addIssue('Removed a retired Interpreter model override.');
+      }
+    }
+    return true;
+  });
+  if (removed.size) {
+    addIssue('Removed retired Interpreter profiles. Choose a provider in Settings > Models.');
+    if (state.defaultProfileId && removed.has(state.defaultProfileId)) {
+      state.defaultProfileId = state.profiles[0]?.id ?? null;
+    }
+    if (state.fastProfileId && removed.has(state.fastProfileId)) {
+      state.fastProfileId = state.defaultProfileId;
+    }
+  }
+
   for (let i = 0; i < state.profiles.length; i++) {
     const profile = state.profiles[i];
     const shouldBeBuiltin = isBuiltinProfile(profile.id);
@@ -752,7 +730,8 @@ export function repairModelConfigState(state: ModelConfigState, issues?: string[
     }
 
     const providerType = (provider as { type?: unknown }).type;
-    if (typeof providerType === 'string' && REMOVED_PROVIDER_TYPES.has(providerType)) {
+    if (isRetiredProvider(providerId) || (typeof providerType === 'string'
+      && (isRetiredProvider(providerType) || REMOVED_PROVIDER_TYPES.has(providerType)))) {
       delete state.providers[providerId];
       modified = true;
       addIssue(`Removed unsupported provider "${providerId}".`);
@@ -797,7 +776,7 @@ export function recoverLoadedModelConfigState(state: ModelConfigState, issues: s
 
   const repairedProfiles: Profile[] = [];
   for (const profile of state.profiles) {
-    const baseProfile = isProfileValid(profile, state.providers)
+    const baseProfile = isRetiredModel(profile) ? null : isProfileValid(profile, state.providers)
       ? profile
       : repairProfile(profile, state.providers);
     if (!baseProfile) {
@@ -844,15 +823,7 @@ export function recoverLoadedModelConfigState(state: ModelConfigState, issues: s
     modified = true;
   }
 
-  if (state.profiles.length === 0 && issues.length > 0) {
-    const fallbackState = createHostedFallbackModelConfigState();
-    state.profiles = fallbackState.profiles;
-    state.defaultProfileId = fallbackState.defaultProfileId;
-    state.fastProfileId = fallbackState.fastProfileId;
-    modified = true;
-    addIssue('Restored Interpreter hosted fallback profiles so the app remains usable.');
-    return modified;
-  }
+  if (state.profiles.length === 0) return modified;
 
   if (!state.defaultProfileId && (modified || issues.some((issue) => issue.includes('default profile selection')))) {
     state.defaultProfileId = state.profiles[0]?.id ?? null;
@@ -975,6 +946,18 @@ export async function loadModelConfigStateWithIssues(): Promise<LoadedModelConfi
   const userLayer = response.layers?.find((layer) => layer.name.type === 'user');
   const root = isRecord(userLayer?.config) ? userLayer.config : {};
   const issues: string[] = [];
+  // Only remove the generated proxy entry. Leave user-defined endpoints and
+  // explicitly selected runtime providers alone, even when their names collide.
+  const legacy = isRecord(root.model_providers) ? root.model_providers.interpreter : undefined;
+  if (isRecord(legacy) && legacy.name === 'Interpreter' && root.model_provider !== 'interpreter'
+    && typeof legacy.base_url === 'string' && /\/v0\/openrouter\/?$/.test(legacy.base_url)) {
+    try {
+      await getCodexClient().configValueWrite('model_providers.interpreter', null);
+    } catch {
+      // Dispatch is blocked independently. A read-only config can still be used.
+      issues.push('Could not remove the retired Interpreter provider from the runtime configuration.');
+    }
+  }
   const state = parseModelConfigState(root[MODEL_CONFIG_SECTION_KEY], issues);
   recoverLoadedModelConfigState(state, issues);
   const authCredentialsMissing = root.cli_auth_credentials_store !== 'file'

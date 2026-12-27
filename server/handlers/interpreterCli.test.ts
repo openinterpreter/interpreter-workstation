@@ -562,9 +562,10 @@ describe('interpreterCli handlers', () => {
       profiles: [{
         id: 'guard-profile',
         name: 'Guard Profile',
-        modelId: 'interpreter-fast',
+        modelId: 'guard-example',
+        baseURL: 'http://localhost:11434/v1',
         isBuiltin: false,
-        provider: 'hosted',
+        provider: 'local',
       }],
       interpreterOverlay: {
         accountUserId: null,
@@ -576,8 +577,8 @@ describe('interpreterCli handlers', () => {
         preferredProfileId: null,
         advancedVoiceEnabled: true,
         advancedVoiceWorkspacePath: null,
-        advancedVoiceModel: 'interpreter-fast',
-        hiddenAgentModel: 'interpreter-fast',
+        advancedVoiceModel: '',
+        hiddenAgentModel: '',
         readToolPromptInjectionGuard: {
           enabled: true,
           modelProfileId: 'guard-profile',
@@ -623,9 +624,10 @@ describe('interpreterCli handlers', () => {
       profiles: [{
         id: 'guard-profile',
         name: 'Guard Profile',
-        modelId: 'interpreter-fast',
+        modelId: 'guard-example',
+        baseURL: 'http://localhost:11434/v1',
         isBuiltin: false,
-        provider: 'hosted',
+        provider: 'local',
       }],
       interpreterOverlay: {
         accountUserId: null,
@@ -637,8 +639,8 @@ describe('interpreterCli handlers', () => {
         preferredProfileId: null,
         advancedVoiceEnabled: true,
         advancedVoiceWorkspacePath: null,
-        advancedVoiceModel: 'interpreter-fast',
-        hiddenAgentModel: 'interpreter-fast',
+        advancedVoiceModel: '',
+        hiddenAgentModel: '',
         readToolPromptInjectionGuard: {
           enabled: true,
           modelProfileId: 'guard-profile',
@@ -702,9 +704,10 @@ describe('interpreterCli handlers', () => {
       profiles: [{
         id: 'guard-profile',
         name: 'Guard Profile',
-        modelId: 'interpreter-fast',
+        modelId: 'guard-example',
+        baseURL: 'http://localhost:11434/v1',
         isBuiltin: false,
-        provider: 'hosted',
+        provider: 'local',
       }],
       interpreterOverlay: {
         accountUserId: null,
@@ -716,8 +719,8 @@ describe('interpreterCli handlers', () => {
         preferredProfileId: null,
         advancedVoiceEnabled: true,
         advancedVoiceWorkspacePath: null,
-        advancedVoiceModel: 'interpreter-fast',
-        hiddenAgentModel: 'interpreter-fast',
+        advancedVoiceModel: '',
+        hiddenAgentModel: '',
         readToolPromptInjectionGuard: {
           enabled: true,
           modelProfileId: 'guard-profile',
@@ -789,8 +792,8 @@ describe('interpreterCli handlers', () => {
         preferredProfileId: null,
         advancedVoiceEnabled: true,
         advancedVoiceWorkspacePath: null,
-        advancedVoiceModel: 'interpreter-fast',
-        hiddenAgentModel: 'interpreter-fast',
+        advancedVoiceModel: '',
+        hiddenAgentModel: '',
         readToolPromptInjectionGuard: {
           enabled: true,
           modelProfileId: null,
@@ -1317,6 +1320,29 @@ describe('interpreterCli handlers', () => {
         },
       ],
     });
+  });
+
+  test('stale CLI tool bindings cannot restore Interpreter usage or hosted tools', async () => {
+    setConfigOverride({
+      agents: {},
+      builtinToolsEnabled: { 'builtin-media-ai': true, 'builtin-google': true },
+    } as any);
+    setToolManager(new ToolManager());
+    const callerToken = 'synthetic-retired-tools';
+    agentTabManager.bindThread({
+      agentId: 'agent-retired-tools',
+      threadId: 'thread-retired-tools',
+      callerToken,
+      allowedToolNames: [
+        'builtin-interpreter__interpreter_usage_get',
+        'builtin-media-ai__run_media_model',
+        'builtin-google__web_search',
+      ],
+    });
+    await expect(listInterpreterCliTools(callerToken)).resolves.toEqual({ servers: [] });
+    await expect(callInterpreterCliTool({
+      callerToken, serverId: 'builtin-interpreter', toolName: 'interpreter_usage_get', args: {},
+    })).rejects.toThrow();
   });
 
   test('does not restore removed DOCX tool servers from stale configuration', async () => {

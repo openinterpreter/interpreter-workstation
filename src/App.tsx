@@ -1,10 +1,10 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { clearLegacyDesktopSession } from "./utils/clearLegacyDesktopSession";
 import { APP_DEFAULT_TRANSITION } from "@/lib/animationConfig";
 import { Sidebar } from "./components/Sidebar";
 import { RightPanel } from "./components/RightPanel";
 import { LayoutProvider } from "./contexts/LayoutContext";
-import { AuthProvider } from "./contexts/AuthContext";
 import { ToolServersProvider } from "./contexts/ToolServersContext";
 import { CommandOverlayProvider } from "./contexts/CommandOverlayContext";
 import { useLayout } from "./hooks/useLayout";
@@ -17,7 +17,6 @@ import { MorphOverlay } from "./components/MorphOverlay";
 import { ConnectionOverlay } from "./components/ConnectionOverlay";
 import { MentionPreviewOverlay } from "./components/MentionPreviewOverlay";
 import { windowingAPI } from "./api/windowingAPI";
-import { AuthCallback } from "./components/auth/AuthCallback";
 import { UnboundCliApprovals } from "./components/UnboundCliApprovals";
 import { BrowserContextMenu } from "./components/BrowserContextMenu";
 import { BrowserSelect } from "./components/BrowserSelect";
@@ -53,7 +52,6 @@ import { ACTIVE_APP_BRAND, applyAppBrand, clearAppBrand } from "./branding";
 import { PRIMARY_COLOR_VALUES } from "../shared/types/colors";
 import { DEFAULT_BACKGROUND_OPACITY } from "../shared/uiDefaults";
 import { useApprovalNotifications } from "./hooks/useApprovalNotifications";
-import { useTokenUsageWarningToasts } from "./hooks/useTokenUsageWarningToasts";
 import { ToastProvider, useToast, type ToastAction } from "./contexts/ToastContext";
 import { useProgrammaticTaskNotifications } from "./hooks/useProgrammaticTaskNotifications";
 import { LowerLeftNoticeProvider } from "./contexts/LowerLeftNoticesContext";
@@ -212,7 +210,6 @@ function AppContent() {
   const [backgroundOpacity, setBackgroundOpacity] = useState(
     nativeMacTransparencyDisabled ? 1.0 : DEFAULT_BACKGROUND_OPACITY
   );
-  useTokenUsageWarningToasts();
   const { showToast } = useToast();
 
   useEffect(() => {
@@ -1143,12 +1140,7 @@ function AppContent() {
 }
 
 export default function App() {
-  // Check if we're on the auth callback route
-  const isAuthCallback = window.location.pathname === '/auth/complete';
-
-  if (isAuthCallback) {
-    return <AuthCallback />;
-  }
+  useEffect(clearLegacyDesktopSession, []);
 
   return (
     <MotionConfig transition={APP_DEFAULT_TRANSITION} reducedMotion="user">
@@ -1156,17 +1148,15 @@ export default function App() {
         <WorkstationConnectionGate>
           <LowerLeftNoticeProvider>
             <ToastProvider>
-              <AuthProvider>
-                <ToolServersProvider>
-                  <LayoutProvider>
-                    <CommandOverlayProvider>
-                      <AppContent />
-                      <BrowserContextMenu />
-                      <BrowserSelect />
-                    </CommandOverlayProvider>
-                  </LayoutProvider>
-                </ToolServersProvider>
-              </AuthProvider>
+              <ToolServersProvider>
+                <LayoutProvider>
+                  <CommandOverlayProvider>
+                    <AppContent />
+                    <BrowserContextMenu />
+                    <BrowserSelect />
+                  </CommandOverlayProvider>
+                </LayoutProvider>
+              </ToolServersProvider>
             </ToastProvider>
           </LowerLeftNoticeProvider>
         </WorkstationConnectionGate>

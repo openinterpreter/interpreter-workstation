@@ -3,11 +3,10 @@ import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
 
-import { MODEL_OPTIONS } from '../shared/types/model';
 import { BUILTIN_PROVIDERS, type Provider } from '../shared/types/provider';
 import { resolveInterpreterConfigFile, resolveLegacyInterpreterConfigFile } from '../shared/interpreterConfigPaths';
 import { resolveInterpreterHome } from '../shared/interpreterHome';
-import { createHostedFallbackModelConfigState } from './modelConfigTomlStore';
+import { createDefaultModelConfigState } from './modelConfigTomlStore';
 
 declare const Bun: {
   TOML: {
@@ -457,14 +456,46 @@ beforeEach(() => {
 });
 
 describe('configStore model config TOML migration', () => {
+  test('removes only the generated hosted runtime entry on upgrade', async () => {
+    const external = { name: 'External', base_url: 'https://api.example.test/v1' };
+    userLayerConfig.model_providers = {
+      interpreter: { name: 'Interpreter', base_url: 'https://example.test/v0/openrouter' },
+      external,
+    };
+    await configStore.loadConfigWithModelState();
+    expect(userLayerConfig.model_providers).toEqual({ external });
+    configStore.clearConfigCache();
+    userLayerConfig.model_providers = { interpreter: external };
+    await configStore.loadConfigWithModelState();
+    expect(userLayerConfig.model_providers).toEqual({ interpreter: external });
+  });
+
+  test('rejects hosted creations and updates without changing a working profile', async () => {
+    const profile = {
+      id: 'custom:existing', name: 'Local', provider: 'local' as const,
+      baseURL: 'http://localhost:11434/v1', modelId: 'existing-model', isBuiltin: false,
+    };
+    await writeConfig({ agents: {}, profiles: [profile], defaultProfileId: profile.id });
+    const before = await configStore.getAllProfiles();
+    expect(before.map(p => p.id)).toEqual([profile.id]);
+    await expect(configStore.addProfile({
+      ...profile, id: 'custom:retired', provider: 'hosted', modelId: 'openai/gpt-5.4',
+    })).rejects.toThrow('Choose a provider');
+    await expect(configStore.updateProfile(profile.id, {
+      fastModel: { provider: 'hosted', modelId: 'interpreter-fast' },
+    })).rejects.toThrow('Choose a provider');
+    expect(await configStore.getAllProfiles()).toEqual(before);
+    expect(await configStore.getDefaultProfileId()).toBe(profile.id);
+  });
+
   test('moves legacy profile/provider data out of config.json on first read', async () => {
     const providers = buildProviders();
     const profile = {
-      id: 'custom:hosted-profile',
-      name: 'Hosted Profile',
-      modelId: 'interpreter-smart',
-      provider: 'hosted',
-      providerId: 'builtin:hosted',
+      id: 'custom:oauth-profile',
+      name: 'OAuth Profile',
+      modelId: 'test-model',
+      provider: 'openai-oauth',
+      providerId: 'builtin:openai-oauth',
       isBuiltin: false,
     };
 
@@ -505,7 +536,6 @@ describe('configStore model config TOML migration', () => {
       name: 'API Profile',
       modelId: 'gpt-5.4',
       provider: 'api',
-      providerId: 'builtin:hosted',
       baseURL: 'https://api.openai.com/v1',
       apiKey: 'sk-test',
       apiFormat: 'openai',
@@ -553,8 +583,8 @@ describe('configStore model config TOML migration', () => {
     expect(persistedJson.providers).toBeUndefined();
   });
 
-  test('recovers unreadable model config into hosted fallback profiles', async () => {
-    const expectedFallbackState = createHostedFallbackModelConfigState();
+  test('recovers unreadable model config into empty model selection', async () => {
+    const expectedFallbackState = createDefaultModelConfigState();
     const invalidModelConfig = '[interpreter_app\nprofiles = [';
 
     await writeConfig({
@@ -572,19 +602,17 @@ describe('configStore model config TOML migration', () => {
 
     expect(fullConfig.theme).toBe('dark');
     expect(fullConfig.profiles).toEqual(expectedFallbackState.profiles);
-    expect(fullConfig.defaultProfileId).toBe(expectedFallbackState.defaultProfileId);
-    expect(fullConfig.fastProfileId).toBe(expectedFallbackState.fastProfileId);
+    expect(fullConfig.defaultProfileId).toBeUndefined();
+    expect(fullConfig.fastProfileId).toBeUndefined();
     expect((userLayerConfig as any).interpreter_app).toEqual({
       storage_version: 1,
       profiles: expectedFallbackState.profiles,
       providers: expectedFallbackState.providers,
-      default_profile_id: expectedFallbackState.defaultProfileId,
-      fast_profile_id: expectedFallbackState.fastProfileId,
     });
   });
 
-  test('recovers reserved model_providers collisions into hosted fallback profiles', async () => {
-    const expectedFallbackState = createHostedFallbackModelConfigState();
+  test('recovers reserved model_providers collisions into empty model selection', async () => {
+    const expectedFallbackState = createDefaultModelConfigState();
 
     await writeConfig({
       agents: {},
@@ -599,19 +627,17 @@ describe('configStore model config TOML migration', () => {
 
     expect(fullConfig.theme).toBe('dark');
     expect(fullConfig.profiles).toEqual(expectedFallbackState.profiles);
-    expect(fullConfig.defaultProfileId).toBe(expectedFallbackState.defaultProfileId);
-    expect(fullConfig.fastProfileId).toBe(expectedFallbackState.fastProfileId);
+    expect(fullConfig.defaultProfileId).toBeUndefined();
+    expect(fullConfig.fastProfileId).toBeUndefined();
     expect((userLayerConfig as any).interpreter_app).toEqual({
       storage_version: 1,
       profiles: expectedFallbackState.profiles,
       providers: expectedFallbackState.providers,
-      default_profile_id: expectedFallbackState.defaultProfileId,
-      fast_profile_id: expectedFallbackState.fastProfileId,
     });
   });
 
-  test('recovers model_providers validation errors without config.toml path into hosted fallback profiles', async () => {
-    const expectedFallbackState = createHostedFallbackModelConfigState();
+  test('recovers model_providers validation errors without config.toml path into empty model selection', async () => {
+    const expectedFallbackState = createDefaultModelConfigState();
 
     await writeConfig({
       agents: {},
@@ -631,14 +657,12 @@ describe('configStore model config TOML migration', () => {
 
     expect(fullConfig.theme).toBe('dark');
     expect(fullConfig.profiles).toEqual(expectedFallbackState.profiles);
-    expect(fullConfig.defaultProfileId).toBe(expectedFallbackState.defaultProfileId);
-    expect(fullConfig.fastProfileId).toBe(expectedFallbackState.fastProfileId);
+    expect(fullConfig.defaultProfileId).toBeUndefined();
+    expect(fullConfig.fastProfileId).toBeUndefined();
     expect((userLayerConfig as any).interpreter_app).toEqual({
       storage_version: 1,
       profiles: expectedFallbackState.profiles,
       providers: expectedFallbackState.providers,
-      default_profile_id: expectedFallbackState.defaultProfileId,
-      fast_profile_id: expectedFallbackState.fastProfileId,
     });
   });
 
@@ -701,8 +725,8 @@ describe('configStore model config TOML migration', () => {
   ];
 
   for (const testCase of recoverableModelProviderValidationErrors) {
-    test(`recovers ${testCase.name} into hosted fallback profiles`, async () => {
-      const expectedFallbackState = createHostedFallbackModelConfigState();
+    test(`recovers ${testCase.name} into empty model selection`, async () => {
+      const expectedFallbackState = createDefaultModelConfigState();
 
       await writeConfig({
         agents: {},
@@ -717,20 +741,18 @@ describe('configStore model config TOML migration', () => {
 
       expect(fullConfig.theme).toBe('dark');
       expect(fullConfig.profiles).toEqual(expectedFallbackState.profiles);
-      expect(fullConfig.defaultProfileId).toBe(expectedFallbackState.defaultProfileId);
-      expect(fullConfig.fastProfileId).toBe(expectedFallbackState.fastProfileId);
+      expect(fullConfig.defaultProfileId).toBeUndefined();
+      expect(fullConfig.fastProfileId).toBeUndefined();
       expect((userLayerConfig as any).interpreter_app).toEqual({
         storage_version: 1,
         profiles: expectedFallbackState.profiles,
         providers: expectedFallbackState.providers,
-        default_profile_id: expectedFallbackState.defaultProfileId,
-        fast_profile_id: expectedFallbackState.fastProfileId,
       });
     });
   }
 
   test('falls back when reserved provider repair exposes a second model_providers validation error', async () => {
-    const expectedFallbackState = createHostedFallbackModelConfigState();
+    const expectedFallbackState = createDefaultModelConfigState();
 
     await writeConfig({
       agents: {},
@@ -771,14 +793,12 @@ wire_api = "responses"
 
     expect(fullConfig.theme).toBe('dark');
     expect(fullConfig.profiles).toEqual(expectedFallbackState.profiles);
-    expect(fullConfig.defaultProfileId).toBe(expectedFallbackState.defaultProfileId);
-    expect(fullConfig.fastProfileId).toBe(expectedFallbackState.fastProfileId);
+    expect(fullConfig.defaultProfileId).toBeUndefined();
+    expect(fullConfig.fastProfileId).toBeUndefined();
     expect((userLayerConfig as any).interpreter_app).toEqual({
       storage_version: 1,
       profiles: expectedFallbackState.profiles,
       providers: expectedFallbackState.providers,
-      default_profile_id: expectedFallbackState.defaultProfileId,
-      fast_profile_id: expectedFallbackState.fastProfileId,
     });
   });
 
@@ -883,7 +903,7 @@ trust_level = "trusted"
   });
 
   test('falls back safely when reserved local provider repair write fails', async () => {
-    const expectedFallbackState = createHostedFallbackModelConfigState();
+    const expectedFallbackState = createDefaultModelConfigState();
 
     await writeConfig({
       agents: {},
@@ -916,14 +936,12 @@ base_url = "http://localhost:11434/v1"
 
     expect(fullConfig.theme).toBe('dark');
     expect(fullConfig.profiles).toEqual(expectedFallbackState.profiles);
-    expect(fullConfig.defaultProfileId).toBe(expectedFallbackState.defaultProfileId);
-    expect(fullConfig.fastProfileId).toBe(expectedFallbackState.fastProfileId);
+    expect(fullConfig.defaultProfileId).toBeUndefined();
+    expect(fullConfig.fastProfileId).toBeUndefined();
     expect((userLayerConfig as any).interpreter_app).toEqual({
       storage_version: 1,
       profiles: expectedFallbackState.profiles,
       providers: expectedFallbackState.providers,
-      default_profile_id: expectedFallbackState.defaultProfileId,
-      fast_profile_id: expectedFallbackState.fastProfileId,
     });
   });
 
@@ -934,7 +952,6 @@ base_url = "http://localhost:11434/v1"
       name: 'API Profile',
       modelId: 'gpt-5.4',
       provider: 'api',
-      providerId: 'builtin:hosted',
       baseURL: 'https://api.openai.com/v1',
       apiKey: 'sk-test',
       apiFormat: 'openai',
@@ -980,7 +997,6 @@ base_url = "http://localhost:11434/v1"
       name: 'OpenAI Profile',
       modelId: 'gpt-5.4',
       provider: 'api',
-      providerId: 'builtin:hosted',
       isBuiltin: false,
     };
 
@@ -1184,7 +1200,9 @@ web_search = "disabled"
   });
 
   test('does not rewrite the exact LM Studio config fixture when builtin providers only differ by key order', async () => {
-    userLayerConfig = { ...AUTH_CREDENTIAL_DEFAULTS, ...parseExactRepeatedRecoveryConfigToml() };
+    const current = parseExactRepeatedRecoveryConfigToml();
+    Reflect.deleteProperty((current.interpreter_app as { providers: object }).providers, 'builtin:hosted');
+    userLayerConfig = { ...AUTH_CREDENTIAL_DEFAULTS, ...current };
 
     await writeConfig({
       agents: {},
@@ -1198,7 +1216,7 @@ web_search = "disabled"
     expect(mockConfigBatchWrite).not.toHaveBeenCalled();
   });
 
-  test('repairs corrupted hosted model IDs from the exact broken config fixture', async () => {
+  test('removes retired hosted model IDs from the exact broken config fixture', async () => {
     userLayerConfig = { ...AUTH_CREDENTIAL_DEFAULTS, ...await parseCorruptedRecoveryConfigFixture() };
 
     await writeConfig({
@@ -1207,11 +1225,10 @@ web_search = "disabled"
     });
 
     const fullConfig = await configStore.loadConfigWithModelState();
-    const validHostedModelIds = new Set(MODEL_OPTIONS.hosted.map((option) => option.id));
     const hostedProfiles = (fullConfig.profiles ?? []).filter((profile) => profile.provider === 'hosted');
 
-    expect(hostedProfiles.length).toBeGreaterThan(0);
-    expect(hostedProfiles.every((profile) => validHostedModelIds.has(profile.modelId))).toBe(true);
+    expect(hostedProfiles).toEqual([]);
+    expect(fullConfig.providers?.['builtin:hosted']).toBeUndefined();
   });
 
   test('backs up repaired model config as config.<timestamp>.toml', async () => {
@@ -1234,7 +1251,7 @@ web_search = "disabled"
     expect(entries.some((entry) => /^config\.toml\.invalid-/.test(entry))).toBe(false);
   });
 
-  test('restores hosted fallback profiles when recovery issues leave no saved profiles', async () => {
+  test('requires model selection when recovery issues leave no saved profiles', async () => {
     userLayerConfig = {
       ...AUTH_CREDENTIAL_DEFAULTS,
       interpreter_app: {
@@ -1290,22 +1307,9 @@ web_search = "disabled"
 
     const fullConfig = await configStore.loadConfigWithModelState();
 
-    expect(fullConfig.profiles).toMatchObject([
-      {
-        id: 'onboarding:interpreter-smart',
-        name: 'Interpreter Smart',
-        provider: 'hosted',
-        modelId: 'interpreter-smart',
-      },
-      {
-        id: 'onboarding:interpreter-fast',
-        name: 'Interpreter Fast',
-        provider: 'hosted',
-        modelId: 'interpreter-fast',
-      },
-    ]);
-    expect(fullConfig.defaultProfileId).toBe('onboarding:interpreter-smart');
-    expect(fullConfig.fastProfileId).toBe('onboarding:interpreter-fast');
+    expect(fullConfig.profiles).toEqual([]);
+    expect(fullConfig.defaultProfileId).toBeUndefined();
+    expect(fullConfig.fastProfileId).toBeUndefined();
   });
 
   // NOTE(victor): On Windows, antivirus and search indexers briefly hold file
@@ -1317,9 +1321,9 @@ web_search = "disabled"
     const profile = {
       id: 'custom:retry-test',
       name: 'Retry Test',
-      modelId: 'interpreter-smart',
-      provider: 'hosted',
-      providerId: 'builtin:hosted',
+      modelId: 'test-model',
+      provider: 'openai-oauth',
+      providerId: 'builtin:openai-oauth',
       isBuiltin: false,
     };
 
@@ -1340,9 +1344,9 @@ web_search = "disabled"
     const profile = {
       id: 'custom:no-retry-test',
       name: 'No Retry Test',
-      modelId: 'interpreter-smart',
-      provider: 'hosted',
-      providerId: 'builtin:hosted',
+      modelId: 'test-model',
+      provider: 'openai-oauth',
+      providerId: 'builtin:openai-oauth',
       isBuiltin: false,
     };
 
@@ -1361,9 +1365,9 @@ web_search = "disabled"
     const profile = {
       id: 'custom:auth-cred-test',
       name: 'Auth Credentials Test',
-      modelId: 'interpreter-smart',
-      provider: 'hosted',
-      providerId: 'builtin:hosted',
+      modelId: 'test-model',
+      provider: 'openai-oauth',
+      providerId: 'builtin:openai-oauth',
       isBuiltin: false,
     };
 
@@ -1396,9 +1400,9 @@ web_search = "disabled"
     const profile = {
       id: 'custom:auth-write-fail',
       name: 'Auth Write Fail Test',
-      modelId: 'interpreter-smart',
-      provider: 'hosted',
-      providerId: 'builtin:hosted',
+      modelId: 'test-model',
+      provider: 'openai-oauth',
+      providerId: 'builtin:openai-oauth',
       isBuiltin: false,
     };
 
@@ -1427,9 +1431,9 @@ web_search = "disabled"
     const profile = {
       id: 'custom:batch-auth-test',
       name: 'Batch Auth Test',
-      modelId: 'interpreter-smart',
-      provider: 'hosted',
-      providerId: 'builtin:hosted',
+      modelId: 'test-model',
+      provider: 'openai-oauth',
+      providerId: 'builtin:openai-oauth',
       isBuiltin: false,
     };
 

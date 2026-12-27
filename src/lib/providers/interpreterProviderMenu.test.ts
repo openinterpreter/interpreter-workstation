@@ -44,6 +44,14 @@ describe('profileToOixProviderId', () => {
 });
 
 describe('buildProviderMenuEntries', () => {
+  test('retired service entries stay absent even with stale runtime providers', () => {
+    const providers = ['interpreter', 'hosted', 'builtin:hosted', '__app:hosted'].map(id => ({
+      id, name: id, description: '', isCurrent: true, configured: true, isDefault: true,
+    }));
+    const menu = buildProviderMenuEntries(providers);
+    expect(menu.map(entry => entry.appProviderType).sort()).toEqual(['agent', 'api']);
+  });
+
   test('presents both OpenAI auth experiences over the unified OIX provider', () => {
     const provider: v2.InterpreterProvider = {
       id: 'openai',

@@ -1,3 +1,4 @@
+import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../shared/retiredModels';
 import { unwatchFile, watchFile } from "node:fs";
 import { observePrimarySelection } from './utils/primaryPreviewLease';
 import { access, copyFile, mkdir, readFile, rename, unlink } from "node:fs/promises";
@@ -60,7 +61,6 @@ import {
 import { normalizeCustomInstructions } from './utils/customInstructions';
 import {
   clearInMemoryModelConfigState,
-  createHostedFallbackModelConfigState,
   createDefaultModelConfigState,
   extractModelConfigState,
   getBuiltinProvider,
@@ -144,13 +144,6 @@ export interface AppConfig {
   whatsappOutboundMessageIds?: string[]; // Bounded sent-message IDs, suppress late Baileys history replay
   recentFolders?: RecentFolder[]; // Recent workspace folders
 
-  // Auth tokens for CI/test bootstrapping
-  // Primary auth is handled by Supabase localStorage in the frontend.
-  // These tokens are written here as a fallback for:
-  // 1. CI environments that pre-populate config before running tests
-  // 2. Sharing auth between different Electron instances (main app vs test app)
-  // On startup, if no Supabase session exists in localStorage, the app
-  // will attempt to bootstrap from these tokens.
   authToken?: string;
   refreshToken?: string;
 
@@ -631,6 +624,13 @@ function repairModelConfigFields(config: AppConfig): boolean {
 function repairBuiltins(config: AppConfig): boolean {
   let modified = false;
 
+  // Retire legacy Interpreter sessions without touching provider credentials.
+  if (config.authToken !== undefined || config.refreshToken !== undefined) {
+    delete config.authToken;
+    delete config.refreshToken;
+    modified = true;
+  }
+
   if (!config.agents) {
     config.agents = {};
     modified = true;
@@ -949,7 +949,7 @@ async function buildRecoveredModelConfigLoadResult(error: unknown): Promise<Mode
   const filePath = resolveModelConfigTomlPath();
   const backupPath = await moveInvalidModelConfigFileAside(filePath);
   const issue = `Reset an unreadable model configuration file: ${getErrorMessage(error)}`;
-  const state = createHostedFallbackModelConfigState();
+  const state = createDefaultModelConfigState();
   const persistenceIssue = await persistRecoveredModelConfigState(state, 'recovered');
   const issues = persistenceIssue ? [issue, persistenceIssue] : [issue];
 
@@ -1574,6 +1574,9 @@ export async function getProfile(profileId: string): Promise<Profile | undefined
  * Checks both profile.providerId and profile.visionModel.providerId
  */
 function validateProfileProviderRefs(profile: Partial<Profile>, config: AppConfig): void {
+  if ([profile, profile.visionModel, profile.fastModel].some((model) => model && isRetiredModel(model))) {
+    throw new Error(RETIRED_MODEL_MESSAGE);
+  }
   const storedProviders = config.providers || {};
 
   // Helper to check if a provider exists
@@ -2209,67 +2212,6 @@ export async function addRecentFolder(folderPath: string): Promise<void> {
 export async function clearRecentFolders(): Promise<void> {
   const config = await loadConfig();
   config.recentFolders = [];
-  await saveConfig(config);
-}
-
-// =============================================================================
-// Auth Token Functions (for CI/test bootstrapping)
-// =============================================================================
-//
-// These functions provide a way to store/retrieve auth tokens from the config
-// file. This is NOT the primary auth mechanism - Supabase localStorage is.
-//
-// Use cases:
-// 1. CI: Pre-populate config file with tokens before running tests
-// 2. Test isolation: Share auth between main app and test Electron instances
-// 3. Bootstrap: If no Supabase session in localStorage, try config file
-//
-// The frontend writes tokens here on auth change (write-through) so that
-// other processes (tests, CI) can access them.
-
-/**
- * Get auth tokens from config file (for bootstrapping)
- */
-export async function getAuthTokens(): Promise<{ access_token: string | null; refresh_token: string | null }> {
-  const config = await loadConfig();
-  return {
-    access_token: config.authToken ?? null,
-    refresh_token: config.refreshToken ?? null,
-  };
-}
-
-export function getAuthTokensSync(): { access_token: string | null; refresh_token: string | null } {
-  if (overrideConfig) {
-    return {
-      access_token: overrideConfig.authToken ?? null,
-      refresh_token: overrideConfig.refreshToken ?? null,
-    };
-  }
-
-  const config = readStoreConfigSync();
-  return {
-    access_token: config.authToken ?? null,
-    refresh_token: config.refreshToken ?? null,
-  };
-}
-
-/**
- * Save auth tokens to config file (write-through for sharing)
- */
-export async function setAuthTokens(access_token: string | null, refresh_token: string | null): Promise<void> {
-  const config = await loadConfig();
-  config.authToken = access_token ?? undefined;
-  config.refreshToken = refresh_token ?? undefined;
-  await saveConfig(config);
-}
-
-/**
- * Clear auth tokens from config file
- */
-export async function clearAuthTokens(): Promise<void> {
-  const config = await loadConfig();
-  config.authToken = undefined;
-  config.refreshToken = undefined;
   await saveConfig(config);
 }
 

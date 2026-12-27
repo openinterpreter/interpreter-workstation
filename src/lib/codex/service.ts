@@ -1,3 +1,4 @@
+import { isRetiredModel, isRetiredProvider, RETIRED_MODEL_MESSAGE } from '../../../shared/retiredModels';
 import { match } from "ts-pattern";
 import { createHash, randomUUID } from 'node:crypto';
 import { nativeTerminalOwnerObserved } from '../../../server/utils/nativeTurnOwnership';
@@ -1424,15 +1425,20 @@ export class CodexService {
   }
   // --- end thread model settings ---
   async listInterpreterProviders(params?: v2.InterpreterProviderListParams) {
-    return this.client.interpreterProviderList(params ?? {});
+    const response = await this.client.interpreterProviderList(params ?? {});
+    return { ...response, data: response.data.filter(provider => !isRetiredProvider(provider.id)) };
   }
   async setInterpreterProvider(params: v2.InterpreterProviderSetParams) {
+    if (isRetiredProvider(params.providerId)) throw new Error(RETIRED_MODEL_MESSAGE);
     return this.client.interpreterProviderSet(params);
   }
   async listInterpreterModels(params?: v2.InterpreterModelListParams) {
-    return this.client.interpreterModelList(params ?? {});
+    if (isRetiredProvider(params?.modelProvider)) throw new Error(RETIRED_MODEL_MESSAGE);
+    const response = await this.client.interpreterModelList(params ?? {});
+    return { ...response, data: response.data.filter(model => !isRetiredModel(model)) };
   }
   async setInterpreterModel(params: v2.InterpreterModelSetParams) {
+    if (isRetiredModel(params)) throw new Error(RETIRED_MODEL_MESSAGE);
     return this.client.interpreterModelSet(params);
   }
   async listInterpreterHarnesses(params: v2.InterpreterHarnessListParams) {
@@ -1482,6 +1488,7 @@ export class CodexService {
   }
 
   async ensureProvider(profile: Profile, force?: boolean): Promise<void> {
+    if (isRetiredProvider(profile.modelProvider)) throw new Error(RETIRED_MODEL_MESSAGE);
     if (!profile.modelProvider || !profile.providerConfig) {
       return;
     }
@@ -3294,7 +3301,7 @@ export function getCodexClient(): CodexClient {
   if (!sharedClient) {
     // Keep the shared app-server runtime profile-driven:
     // - OpenAI OAuth uses persisted ChatGPT auth in CODEX_HOME
-    // - API/local/hosted profiles inject credentials through provider config
+    // - API/local profiles inject credentials through provider config
     // Do not let a global OPENAI_API_KEY hijack the shared runtime's account
     // mode, or switching/restarting can wipe ChatGPT auth for openai-oauth.
     sharedClient = new CodexAppServerClient(

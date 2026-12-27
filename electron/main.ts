@@ -1269,17 +1269,6 @@ if (!gotTheLock) {
   app.exit(0);
 }
 
-function handleDeepLink(url: string) {
-  console.log('[Main] Handling deep link:', url);
-
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    console.warn('[Main] Cannot handle deep link - no main window');
-    return;
-  }
-
-  mainWindow.webContents.send(IPC_CHANNELS.AUTH_DEEP_LINK, { url });
-}
-
 function getUserSuppliedArgv(argv: string[]): string[] {
   return argv.slice(process.defaultApp ? 2 : 1);
 }
@@ -1580,7 +1569,6 @@ registerElectronAppLifecycle({
     isUpdating,
   }),
   getUserSuppliedArgv,
-  handleDeepLink,
   handleExternalAskPaths: (paths) => {
     queueExternalAskPaths(paths);
   },
@@ -2299,7 +2287,6 @@ async function createWindow(options?: CreateWindowOptions): Promise<CreateWindow
       sandbox: false, // Disable sandbox to allow ES module preload
       webSecurity: false, // NOTE(victor): Disabled to allow file:// <-> http://localhost communication for oo-editors iframe on Windows
       // Use persist partition to ensure localStorage survives app restarts
-      // This is CRITICAL for auth token persistence
       partition: WORKSTATION_PARTITION,
       additionalArguments: [
         `--js-flags=--max-old-space-size=${getRendererMaxOldSpaceSizeMb()}`,

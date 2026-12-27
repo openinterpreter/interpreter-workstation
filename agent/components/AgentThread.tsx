@@ -3,10 +3,7 @@ import { tr } from '../../src/i18n';
 import { AgentModelConfig } from '../../shared/types/model';
 import { ThreadWakeIndicator } from './ThreadWakeSources';
 import { isMarketingDemoMode } from '../../src/demo/marketingDemo';
-import { BUILTIN_PROVIDER_IDS, findSupportedResponsesApiBaseUrlOption } from '../../shared/types/provider';
-import { useAuth } from '@/contexts/AuthContext';
-import { useInterpreterTokenUsage } from '@/hooks/useInterpreterTokenUsage';
-import { supabase } from '@/utils/supabase/client';
+import { findSupportedResponsesApiBaseUrlOption } from '../../shared/types/provider';
 import { LayoutContext } from '../../src/contexts/LayoutContext';
 import { useToast } from '../../src/contexts/ToastContext';
 import { formatWorkstationContext, WORKSTATION_CONTEXT_TAG } from '../../shared/utils/formatWorkstationContext';
@@ -50,10 +47,6 @@ import { extractSkillMentionsFromText } from '../../shared/utils/skillMentions';
 import type { MessageSendSource } from '../../shared/types/messageSendSource';
 import type { StreamImageAttachment } from '../../src/lib/codex/api-types';
 import {
-  INSUFFICIENT_INTERPRETER_TOKENS_KEY,
-  INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
-} from '../../src/lib/codex/errors';
-import {
   AGENT_SEED_COMPOSER_EVENT,
   enqueuePendingAgentComposerSeed,
   type AgentSeedComposerDetail,
@@ -81,11 +74,6 @@ interface AgentRuntimeSendDetail {
 interface AgentRuntimeSteerDetail {
   tabId: string;
   pendingInputId: string;
-}
-
-interface DesktopUserTokensRow {
-  monthly_tokens: number | null;
-  purchased_tokens: number | null;
 }
 
 // NOTE(victor): Extracted from the inline useEffect guard for unit testability
@@ -305,11 +293,6 @@ export function AgentThread({
 }
 
 const AgentThreadChatContext = createContext<UseChatReturn | null>(null);
-const AgentThreadCreditsContext = createContext<{
-  isAuthenticated: boolean;
-  userId: string | null;
-  cachedInterpreterCredits: number | null;
-}>({ isAuthenticated: false, userId: null, cachedInterpreterCredits: null });
 type AgentThreadRuntimeProps = Parameters<typeof AgentThreadWithRuntime>[0];
 
 function AgentThreadRuntimeBridge({ browserProjectHost, ...props }: AgentThreadRuntimeProps & {
@@ -338,8 +321,6 @@ function BrowserProjectChatBridge({ browserProjectHost, ...props }: AgentThreadR
 }
 
 function DesktopChatBridge(props: AgentThreadRuntimeProps) {
-  const { isAuthenticated, user } = useAuth();
-  const { totalCredits: cachedInterpreterCredits } = useInterpreterTokenUsage();
   const handleCommittedUserMessage = useCallback(({ text }: { text: string }) => {
     const pendingInput = findAgentPendingInputBySubmittedText(
       props.agentId, text, ['afterNextTool', 'interrupting'],
@@ -362,11 +343,9 @@ function DesktopChatBridge(props: AgentThreadRuntimeProps) {
     system: props.systemPrompt,
     onCommittedUserMessage: handleCommittedUserMessage,
   });
-  return <AgentThreadCreditsContext.Provider value={{
-    isAuthenticated, userId: user?.id ?? null, cachedInterpreterCredits,
-  }}><AgentThreadChatContext.Provider value={chat}>
+  return <AgentThreadChatContext.Provider value={chat}>
       <AgentThreadWithRuntime {...props} />
-    </AgentThreadChatContext.Provider></AgentThreadCreditsContext.Provider>;
+    </AgentThreadChatContext.Provider>;
 }
 
 function AgentThreadWithRuntime({
@@ -437,7 +416,6 @@ function AgentThreadWithRuntime({
     threadId,
     observedActiveTurnId,
   } = useContext(AgentThreadChatContext)!;
-  const previousErrorForToastRef = useRef<string | null>(null);
   const reportedAssistantMessageRef = useRef<string | null>(null);
   const pendingInputs = useSyncExternalStore(
     subscribeAgentPendingInputs,
@@ -456,7 +434,6 @@ function AgentThreadWithRuntime({
 
   const layout = useContext(LayoutContext);
   const layoutRef = useRef(layout);
-  const { isAuthenticated, userId, cachedInterpreterCredits } = useContext(AgentThreadCreditsContext);
 
   const voiceResetRef = useRef<{ enabled: boolean; phrase: string }>({
     enabled: false,
@@ -549,58 +526,6 @@ function AgentThreadWithRuntime({
     return `<${WORKSTATION_CONTEXT_TAG}>\n${formatted}\n</${WORKSTATION_CONTEXT_TAG}>\n${text}`;
   }, [browserProject]);
 
-  const isHostedInterpreterProfile = modelConfig.provider === 'hosted'
-    && modelConfig.providerId === BUILTIN_PROVIDER_IDS.HOSTED;
-
-  const hasAvailableInterpreterCredits = useCallback(async (): Promise<boolean> => {
-    if (!isHostedInterpreterProfile) {
-      return true;
-    }
-
-    if (browserProject || !isAuthenticated || !userId) {
-      return true;
-    }
-
-    if (typeof cachedInterpreterCredits === 'number' && cachedInterpreterCredits > 0) {
-      return true;
-    }
-
-    let tokens: DesktopUserTokensRow | null = null;
-    try {
-      const { data, error } = await supabase
-        .from('desktop_user_tokens')
-        .select('monthly_tokens, purchased_tokens')
-        .eq('user_id', userId)
-        .maybeSingle();
-
-      if (error) {
-        return true;
-      }
-      if (!data) {
-        return true;
-      }
-      tokens = data as DesktopUserTokensRow;
-    } catch (checkError) {
-      console.warn('[AgentThread] Failed to preflight Interpreter token balance', {
-        agentId,
-        error: checkError,
-      });
-      return true;
-    }
-
-    const remainingCredits = Math.max(
-      0,
-      Number(tokens.monthly_tokens ?? 0) + Number(tokens.purchased_tokens ?? 0),
-    );
-    return remainingCredits > 0;
-  }, [
-    agentId,
-    cachedInterpreterCredits,
-    isAuthenticated,
-    isHostedInterpreterProfile,
-    userId,
-  ]);
-
   const dispatchRuntimeMessage = useCallback((
     runtimeText: string,
     plainText: string,
@@ -622,25 +547,10 @@ function AgentThreadWithRuntime({
       return;
     }
 
-    if (browserProject || !isHostedInterpreterProfile || (typeof cachedInterpreterCredits === 'number' && cachedInterpreterCredits > 0)) {
       rawSendMessage(runtimeText, options);
-      return;
-    }
-
-    void hasAvailableInterpreterCredits().then((hasCredits) => {
-      if (!hasCredits) {
-        showChatError(INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE);
-        return;
-      }
-
-      rawSendMessage(runtimeText, options);
-    });
   }, [
     agentId,
     browserProject,
-    cachedInterpreterCredits,
-    hasAvailableInterpreterCredits,
-    isHostedInterpreterProfile,
     rawSendMessage,
     showChatError,
   ]);
@@ -1200,19 +1110,6 @@ function AgentThreadWithRuntime({
     if (!threadId || !onCodexThreadIdAssigned) return;
     onCodexThreadIdAssigned(agentId, threadId);
   }, [agentId, onCodexThreadIdAssigned, threadId]);
-
-  useEffect(() => {
-    // This effect re-runs on every render where `error` is set, but we only want
-    // to show the toast once per error. previousErrorForToastRef remembers the
-    // last error we already toasted; if it hasn't changed, do nothing this time.
-    if (error === previousErrorForToastRef.current) {
-      return;
-    }
-    previousErrorForToastRef.current = error;
-    if (error === INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE) {
-      showToast(tr(INSUFFICIENT_INTERPRETER_TOKENS_KEY), 'error', 8000);
-    }
-  }, [error, showToast]);
 
   useEffect(() => {
     const recoveredThreadId = getRecoveredStaleThreadIdForToast({

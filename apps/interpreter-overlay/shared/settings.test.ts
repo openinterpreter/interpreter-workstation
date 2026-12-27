@@ -19,8 +19,8 @@ describe('interpreter overlay settings', () => {
       preferredProfileId: null,
       advancedVoiceEnabled: true,
       advancedVoiceWorkspacePath: null,
-      advancedVoiceModel: 'interpreter-fast',
-      hiddenAgentModel: 'interpreter-fast',
+      advancedVoiceModel: '',
+      hiddenAgentModel: '',
       readToolPromptInjectionGuard: {
         enabled: false,
         modelProfileId: null,
@@ -40,8 +40,8 @@ describe('interpreter overlay settings', () => {
       preferredProfileId: null,
       advancedVoiceEnabled: true,
       advancedVoiceWorkspacePath: null,
-      advancedVoiceModel: 'interpreter-fast',
-      hiddenAgentModel: 'interpreter-fast',
+      advancedVoiceModel: '',
+      hiddenAgentModel: '',
       readToolPromptInjectionGuard: {
         enabled: false,
         modelProfileId: null,
@@ -55,13 +55,26 @@ describe('interpreter overlay settings', () => {
     expect(sanitizeInterpreterOverlaySettings({ mode: 'other' as any }).mode).toBe('simple');
   });
 
+  test('clears obsolete hosted selections without changing unrelated settings', () => {
+    const settings = sanitizeInterpreterOverlaySettings({
+      hotkey: 'Control+Space',
+      preferredProfileId: 'onboarding:hosted-legacy',
+      advancedVoiceModel: 'interpreter-fast',
+      hiddenAgentModel: 'onboarding:interpreter-smart',
+    });
+    expect(settings.hotkey).toBe('Control+Space');
+    expect(settings.preferredProfileId).toBeNull();
+    expect(settings.advancedVoiceModel).toBe('');
+    expect(settings.hiddenAgentModel).toBe('');
+  });
+
   test('sanitizes the hidden-agent model setting', () => {
     expect(sanitizeInterpreterOverlaySettings({
       hiddenAgentModel: '  profile-fast  ',
     }).hiddenAgentModel).toBe('profile-fast');
     expect(sanitizeInterpreterOverlaySettings({
       hiddenAgentModel: '   ',
-    }).hiddenAgentModel).toBe('interpreter-fast');
+    }).hiddenAgentModel).toBe('');
   });
 
   test('sanitizes the read-tool prompt-injection guard setting', () => {
@@ -72,7 +85,7 @@ describe('interpreter overlay settings', () => {
       },
     }).readToolPromptInjectionGuard).toEqual({
       enabled: true,
-      modelProfileId: 'interpreter-smart',
+      modelProfileId: null,
     });
 
     expect(sanitizeInterpreterOverlaySettings({
@@ -96,7 +109,7 @@ describe('interpreter overlay settings', () => {
         modelProfileId: '  interpreter-guard  ',
       },
     })).toEqual({
-      preferredTextProfileId: 'interpreter-smart',
+      preferredTextProfileId: null,
       advancedVoiceProfileId: 'interpreter-voice',
       hiddenAgentProfileId: 'interpreter-hidden',
       readToolGuardProfileId: 'interpreter-guard',

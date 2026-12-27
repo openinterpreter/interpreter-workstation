@@ -3792,17 +3792,28 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurn, 0);
   });
 
+  test("rejects retired providers before provisioning or changing the runtime", async () => {
+    const fake = createFakeClient();
+    const service = new CodexService(fake.client);
+    await assert.rejects(service.ensureProvider({
+      id: "interpreter", label: "Legacy", modelProvider: "interpreter",
+    }), /Choose a provider/);
+    await assert.rejects(service.setInterpreterProvider({ providerId: "interpreter" }), /Choose a provider/);
+    await assert.rejects(service.setInterpreterModel({ model: "interpreter-fast" }), /Choose a provider/);
+    assert.equal(fake.calls.configValueWrite.length, 0);
+  });
+
   test("ensureProvider writes config on first call and skips on second", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
 
     const profile: Profile = {
-      id: "interpreter",
-      label: "Interpreter",
-      modelProvider: "interpreter",
+      id: "external",
+      label: "External",
+      modelProvider: "external",
       providerConfig: {
         base_url: "https://example.com",
-        name: "Interpreter",
+        name: "External",
         requires_openai_auth: false,
       },
     };
@@ -3811,7 +3822,7 @@ describe("CodexService", () => {
     assert.equal(fake.calls.configValueWrite.length, 1);
     assert.equal(
       fake.calls.configValueWrite[0]?.keyPath,
-      "model_providers.interpreter",
+      "model_providers.external",
     );
 
     await service.ensureProvider(profile);

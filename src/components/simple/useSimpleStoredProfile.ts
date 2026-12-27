@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentModelConfig } from '../../../shared/types/model';
+import { isRetiredModel } from '../../../shared/retiredModels';
 import { profileToModelConfig, type Profile } from '../../../shared/types/profile';
 import { getProfiles, setDefaultProfile } from '../../api';
 import { profiles as profilesIpc } from '@/ipc';
@@ -50,7 +51,7 @@ export function useSimpleStoredProfile(): SimpleStoredProfile {
 
       void getProfiles().then(({ profiles, defaultProfileId }) => {
         if (!live.current || generation.current !== request) return;
-        const eligible = profiles.filter((profile) => profile.provider !== 'terminal');
+        const eligible = profiles.filter((profile) => profile.provider !== 'terminal' && !isRetiredModel(profile));
         storedProfiles.current = eligible;
         const availableProfiles = eligible.map(({ id, name, modelId }) => ({ id, name, modelId }));
         const selected = eligible.find((profile) => profile.id === defaultProfileId) ?? eligible[0];

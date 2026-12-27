@@ -39,8 +39,8 @@ export const DEFAULT_INTERPRETER_OVERLAY_SETTINGS: InterpreterOverlaySettings = 
   preferredProfileId: null,
   advancedVoiceEnabled: true,
   advancedVoiceWorkspacePath: null,
-  advancedVoiceModel: 'interpreter-fast',
-  hiddenAgentModel: 'interpreter-fast',
+  advancedVoiceModel: '',
+  hiddenAgentModel: '',
   readToolPromptInjectionGuard: {
     enabled: false,
     modelProfileId: null,
@@ -65,6 +65,12 @@ export function sanitizeInterpreterOverlaySettings(
   settings?: Partial<InterpreterOverlaySettings> | null,
 ): InterpreterOverlaySettings {
   const guard = settings?.readToolPromptInjectionGuard;
+  const profileId = (id?: string | null) => {
+    const value = id?.trim();
+    if (!value || /^(?:onboarding:)?interpreter-(?:smart|fast)$/.test(value)) return null;
+    if (/^(?:onboarding|auto|builtin):hosted(?:-|$)/.test(value)) return null;
+    return value;
+  };
 
   return {
     accountUserId: typeof settings?.accountUserId === 'string' ? settings.accountUserId : null,
@@ -78,24 +84,16 @@ export function sanitizeInterpreterOverlaySettings(
       ? settings.preferredWorkspacePath
       : null,
     preferredNoWorkspace: settings?.preferredNoWorkspace === true,
-    preferredProfileId: typeof settings?.preferredProfileId === 'string' && settings.preferredProfileId.trim()
-      ? settings.preferredProfileId.trim()
-      : null,
+    preferredProfileId: profileId(settings?.preferredProfileId),
     advancedVoiceEnabled: settings?.advancedVoiceEnabled !== false,
     advancedVoiceWorkspacePath: typeof settings?.advancedVoiceWorkspacePath === 'string'
       ? settings.advancedVoiceWorkspacePath
       : null,
-    advancedVoiceModel: typeof settings?.advancedVoiceModel === 'string' && settings.advancedVoiceModel.trim()
-      ? settings.advancedVoiceModel.trim()
-      : DEFAULT_INTERPRETER_OVERLAY_SETTINGS.advancedVoiceModel,
-    hiddenAgentModel: typeof settings?.hiddenAgentModel === 'string' && settings.hiddenAgentModel.trim()
-      ? settings.hiddenAgentModel.trim()
-      : DEFAULT_INTERPRETER_OVERLAY_SETTINGS.hiddenAgentModel,
+    advancedVoiceModel: profileId(settings?.advancedVoiceModel) ?? DEFAULT_INTERPRETER_OVERLAY_SETTINGS.advancedVoiceModel,
+    hiddenAgentModel: profileId(settings?.hiddenAgentModel) ?? DEFAULT_INTERPRETER_OVERLAY_SETTINGS.hiddenAgentModel,
     readToolPromptInjectionGuard: {
       enabled: guard?.enabled === true,
-      modelProfileId: typeof guard?.modelProfileId === 'string' && guard.modelProfileId.trim()
-        ? guard.modelProfileId.trim()
-        : null,
+      modelProfileId: profileId(guard?.modelProfileId),
     },
   };
 }

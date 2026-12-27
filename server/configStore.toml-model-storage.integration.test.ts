@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, mock, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +26,7 @@ import {
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE_FILE = join(ROOT, 'server', 'test-fixtures', 'configStore.legacy-complex.json');
-const TEST_CODEX_HOME = '/tmp/test-config-store-migration-codex-home';
+const TEST_CODEX_HOME = join(tmpdir(), 'test-config-store-migration-' + process.pid);
 
 const CONFIG_FILE = resolveInterpreterConfigFile();
 const LEGACY_CONFIG_FILE = resolveLegacyInterpreterConfigFile();
@@ -97,6 +98,8 @@ async function writeCurrentAndLegacyConfig(currentContent: string, legacyContent
 
 function normalizeExpectedMigratedConfig(config: Record<string, unknown>): Record<string, unknown> {
   const normalized = modelConfigTomlStore.stripLegacyModelConfigFields(config as any) as Record<string, unknown>;
+  delete normalized.authToken;
+  delete normalized.refreshToken;
   delete normalized.filePermissions;
   delete normalized.permissions;
   if (
@@ -163,10 +166,12 @@ describeIf('configStore model config TOML migration (integration)', () => {
     );
 
     const persistedModelState = await modelConfigTomlStore.loadModelConfigState();
-    assert.deepEqual(
-      persistedModelState,
-      modelConfigTomlStore.extractModelConfigState(legacyConfig as any),
-    );
+    const original = modelConfigTomlStore.extractModelConfigState(legacyConfig as any);
+    const retained = original.profiles.filter(profile => profile.provider !== 'hosted');
+    assert.deepEqual(persistedModelState.profiles.map(profile => profile.id), retained.map(profile => profile.id));
+    assert.equal(persistedModelState.providers['builtin:hosted'], undefined);
+    modelConfigTomlStore.repairModelConfigState(original);
+    assert.deepEqual(persistedModelState, original);
 
     const expectedConfig = modelConfigTomlStore.mergeModelConfigState(
       normalizedConfig,
@@ -205,10 +210,12 @@ describeIf('configStore model config TOML migration (integration)', () => {
     );
 
     const persistedModelState = await modelConfigTomlStore.loadModelConfigState();
-    assert.deepEqual(
-      persistedModelState,
-      modelConfigTomlStore.extractModelConfigState(legacyConfig as any),
-    );
+    const original = modelConfigTomlStore.extractModelConfigState(legacyConfig as any);
+    const retained = original.profiles.filter(profile => profile.provider !== 'hosted');
+    assert.deepEqual(persistedModelState.profiles.map(profile => profile.id), retained.map(profile => profile.id));
+    assert.equal(persistedModelState.providers['builtin:hosted'], undefined);
+    modelConfigTomlStore.repairModelConfigState(original);
+    assert.deepEqual(persistedModelState, original);
 
     const expectedConfig = modelConfigTomlStore.mergeModelConfigState(
       normalizedConfig,

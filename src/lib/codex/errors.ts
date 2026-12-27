@@ -30,7 +30,7 @@ const TRY_AGAIN_AT_RE = /\btry again at\s+([^.]+)(?:\.|$)/i;
 const REQUEST_TOO_LARGE_RE =
   /\b(?:payload too large|request too large|tokens per minute|TPM)\b/i;
 const CHATGPT_USAGE_LIMIT_CLARIFIER =
-  "This limit is set by your ChatGPT account and is separate from Interpreter plan usage shown in Settings.";
+  "This limit is set by your ChatGPT account.";
 const OPENAI_API_USAGE_LIMIT_CLARIFIER =
   "ChatGPT Pro and Plus do not include OpenAI API usage.";
 const GENERIC_PROVIDER_LABELS = new Set([
@@ -290,7 +290,7 @@ function formatAuthError(additionalDetails?: string | null): string {
   ) {
     return "Authentication failed. Your session expired. Please sign in again.";
   }
-  return "Authentication failed. Check your API key, or sign in again if using hosted models.";
+  return "Authentication failed. Check your API key or reconnect your provider.";
 }
 
 function isRefreshTokenAuthError(message: string): boolean {
@@ -1317,7 +1317,7 @@ const EXACT_TURN_ERROR_KEYS = new Map<string, LocaleKey>([
     "errors.turn.authSessionExpired",
   ],
   [
-    "Authentication failed. Check your API key, or sign in again if using hosted models.",
+    "Authentication failed. Check your API key or reconnect your provider.",
     "errors.turn.authGeneric",
   ],
   [
@@ -1504,7 +1504,7 @@ function describeUsageLimitMessage(message: string): TurnErrorDescriptor | null 
 function describeLmStudioPromptTemplateMessage(message: string): TurnErrorDescriptor | null {
   const guidance = [
     "The selected model from LM Studio doesn't support Interpreter tools.",
-    "Choose a tool-capable model in LM Studio, or switch to an Interpreter hosted model, then retry.",
+    "Choose a tool-capable model in LM Studio, then retry.",
   ].join("\n");
   if (message === guidance) {
     return key("errors.turn.lmStudioToolUnsupported");

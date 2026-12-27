@@ -204,6 +204,7 @@ async function launchSharedFormTab(testInfo: TestInfo): Promise<{
 }
 
 test('live Electron app can fill an accessible Chromium form through browser-control js_repl', async ({ page }) => {
+  test.skip(!process.env.OPENROUTER_API_KEY, 'Requires a configured direct OpenRouter provider.');
   test.setTimeout(300_000);
 
   const profileId = `test-live-js-repl-${Date.now()}`;
@@ -219,8 +220,11 @@ test('live Electron app can fill an accessible Chromium form through browser-con
       name: profileName,
       modelId: LIVE_MODEL_ID,
       isBuiltin: false,
-      provider: 'hosted',
-      providerId: 'builtin:hosted',
+      provider: 'api',
+      apiFormat: 'openai',
+      baseURL: 'https://openrouter.ai/api/v1',
+      codexProfileId: 'openrouter',
+      environmentKey: 'OPENROUTER_API_KEY',
     });
     expect(createProfileResponse.ok).toBe(true);
     profileCreated = true;

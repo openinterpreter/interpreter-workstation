@@ -1,3 +1,4 @@
+import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
 import { nanoid } from 'nanoid';
 import type { v2 } from '../handlers/codex-generated-types/index';
 import type { ServerNotification } from '../handlers/codex-generated-types/index';
@@ -9,7 +10,6 @@ import {
   getCustomInstructions,
   getProfile as getStoredProfile,
 } from '../configStore';
-import { getServerJWT } from '../lib/jwtStore';
 import { getServerPort } from './serverPort';
 import { validateRuntimeModelId } from './runtimeModelValidation';
 import { formatLocalModelToolUseError, resolveLocalModelToolUseSupport, getOllamaVersion } from '../handlers/providers';
@@ -39,7 +39,6 @@ import {
   isCustomPreset,
   isProfileId,
   type Profile as CodexProfile,
-  withAuthToken,
 } from '../../src/lib/codex/profiles';
 import { inferProfileIdFromEndpoint } from '../../src/lib/codex/profile-options';
 import type {
@@ -67,7 +66,6 @@ import {
   isDeepSeekApiBaseURL,
   resolveLocalRuntimeModelId,
 } from '../../shared/types/provider';
-import { hasHostedApi } from '../../shared/productConfig';
 import { getProvider as getStoredProvider } from '../services/providerStore';
 import {
   formatTurnError,
@@ -80,7 +78,6 @@ const PROMPT_BUNDLED_SKILL_NAMES = [
   'doc',
   'spreadsheets',
   'slides',
-  ...(hasHostedApi() ? ['media-creation'] : []),
   'pdf',
   'transcribe',
   'playwright',
@@ -485,7 +482,12 @@ async function hydrateStoredProfileProviderConfig(profile: AppProfile): Promise<
   };
 }
 
+function assertAvailableModel(config: Parameters<typeof isRetiredModel>[0]): void {
+  if (isRetiredModel(config)) throw new Error(RETIRED_MODEL_MESSAGE);
+}
+
 function codexProfileFromStoredProfile(profile: AppProfile): CodexProfile {
+  assertAvailableModel(profile);
   if (profile.provider === 'api' && isDeepSeekApiBaseURL(profile.baseURL)) {
     const preset = getCustomPreset('deepseek');
     if (!preset) {
@@ -563,10 +565,6 @@ function codexProfileFromStoredProfile(profile: AppProfile): CodexProfile {
     };
   }
 
-  if (profile.provider === 'hosted') {
-    return getCodexProfile('interpreter');
-  }
-
   if (profile.provider === 'openai-oauth') {
     return getCodexProfile('default');
   }
@@ -609,6 +607,7 @@ export async function resolveCodexProfileForStreamRequest(
   requestedModel?: string;
   isChatGptProfile: boolean;
 }> {
+  if (request.selection === 'explicit') assertAvailableModel(request);
   if (request.selection === 'stored-profile') {
     const storedProfile = await getStoredProfile(request.profileId);
     if (!storedProfile) {
@@ -659,21 +658,13 @@ export async function resolveCodexProfileForStreamRequest(
     };
   }
 
-  if (request.model?.startsWith('interpreter-')) {
-    const profile = getCodexProfile('interpreter');
-    return {
-      profile,
-      requestedModel: selectRequestedRuntimeModel(request, profile.model),
-      isChatGptProfile: false,
-    };
-  }
-
   throw new Error(buildProfileSyncResetMessage('No resolvable profile was provided for this request.'));
 }
 
 export async function resolveAgentModelConfigForStreamRequest(
   request: NormalizedStreamRequest,
 ): Promise<AgentModelConfig | undefined> {
+  if (request.selection === 'explicit') assertAvailableModel(request);
   if (request.selection === 'stored-profile') {
     const storedProfile = await getStoredProfile(request.profileId);
     if (!storedProfile) {
@@ -697,14 +688,6 @@ export async function resolveAgentModelConfigForStreamRequest(
       codexProfileId: request.codexProfileId ?? presetId,
       wireApi: presetId === 'deepseek' ? 'chat' : undefined,
       useResponsesApi: presetId === 'deepseek' ? false : undefined,
-      reasoningEffort: request.reasoningEffort,
-    };
-  }
-
-  if (request.model?.startsWith('interpreter-')) {
-    return {
-      provider: 'hosted',
-      modelId: request.model,
       reasoningEffort: request.reasoningEffort,
     };
   }
@@ -733,6 +716,7 @@ function withModelConfigHarness(
 export function resolveCodexProfileFromModelConfig(
   modelConfig: AgentModelConfig,
 ): CodexProfile {
+  assertAvailableModel(modelConfig);
   if (modelConfig.codexProfileId && isProfileId(modelConfig.codexProfileId)) {
     const explicit = isDeepSeekApiBaseURL(modelConfig.baseURL)
       ? 'deepseek'
@@ -786,10 +770,6 @@ export function resolveCodexProfileFromModelConfig(
           }
         : {}),
     }, modelConfig);
-  }
-
-  if (modelConfig.provider === 'hosted') {
-    return withModelConfigHarness(getCodexProfile('interpreter'), modelConfig);
   }
 
   if (modelConfig.provider === 'openai-oauth') {
@@ -1959,13 +1939,6 @@ export async function runCodexAgentTurn(
   resolvedModel: string;
 }> {
   let profile = routeGroqThroughProxy(options.profile);
-  if (profile.modelProvider === 'interpreter') {
-    const jwt = getServerJWT();
-    if (jwt) {
-      profile = withAuthToken(profile, jwt);
-    }
-  }
-
   const requestedModel = options.requestedModel ?? profile.model;
   if (!requestedModel) {
     throw new Error('Model is required.');

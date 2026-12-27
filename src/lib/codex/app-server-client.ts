@@ -223,7 +223,6 @@ const CODEX_CLI_TIMEOUT_MS = 30_000;
 const DISABLE_INTERPRETER_AUTO_UPDATE_CONFIG = "check_for_update_on_startup=false";
 const CODEX_CONFIG_HEADER_PREFIX = [
   "# Interpreter user configuration",
-  "# Hosted model IDs must be \"interpreter-smart\", \"interpreter-fast\", or <provider>/<model_id>.",
   "# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.",
   "# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.",
   "# For API profiles, set base_url to the API root.",
@@ -3038,6 +3037,12 @@ export class CodexAppServerClient {
       await mkdir(path.dirname(filePath), { recursive: true });
     }
 
+    // Upgrade the old generated header in place without duplicating it or changing user settings.
+    const upgraded = content.replace(/^(# Interpreter user configuration\n)# Hosted model IDs must be [^\n]+\n/, "$1");
+    if (upgraded !== content && upgraded.startsWith(CODEX_CONFIG_HEADER_PREFIX)) {
+      await writeFile(filePath, upgraded, "utf-8");
+      return;
+    }
     if (content.startsWith(CODEX_CONFIG_HEADER_PREFIX)) {
       return;
     }

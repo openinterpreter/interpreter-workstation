@@ -48,7 +48,6 @@ async function listOverlayProfilesWithFallback(): Promise<{
 }
 import { getSkills } from '../../../server/handlers/skills';
 import { callTool as callInterpreterTool } from '../../../server/handlers/toolServers';
-import { onServerAuthChanged } from '../../../server/lib/auth-events';
 import { onBooleanUISettingChanged } from '../../../server/lib/boolean-ui-setting-events';
 import {
   overlaySessionManager,
@@ -61,10 +60,6 @@ import {
   getInterpreterOverlayAccessState,
   type InterpreterOverlayAccessState,
 } from '../../../server/lib/subscriptionStatus';
-import {
-  getCurrentServerAccessTokenSync,
-  getCurrentServerAccessTokenUserIdSync,
-} from '../../../server/lib/authTokens';
 import { getCurrentWorkspace } from '../../../server/utils/workspace';
 import {
   getBrowserControlPageElementInventory,
@@ -409,14 +404,14 @@ const OVERLAY_FILE_CONTEXT_MIME_BY_EXTENSION = new Map<string, string>([
   ['.xlsm', 'application/vnd.ms-excel.sheet.macroEnabled.12'],
   ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
 ]);
-const FORM_TESTS_OVERLAY_AGENT_PROFILE_ID = 'form-tests:interpreter-smart';
+const FORM_TESTS_OVERLAY_AGENT_PROFILE_ID = 'form-tests:local';
 const FORM_TESTS_OVERLAY_AGENT_PROFILE: Profile = {
   id: FORM_TESTS_OVERLAY_AGENT_PROFILE_ID,
-  name: 'Interpreter Smart',
-  modelId: 'interpreter-smart',
+  name: 'Local test model',
+  modelId: 'test-model',
   isBuiltin: false,
-  provider: 'hosted',
-  providerId: 'builtin:hosted',
+  provider: 'local',
+  providerId: 'builtin:local',
   reasoningEffort: 'medium',
 };
 const FORM_TESTS_ADVANCED_VOICE_AGENT_PROFILE_ID = 'form-tests:advanced-voice-agent';
@@ -596,12 +591,7 @@ export function getInterpreterOverlayAccessToken(): string {
   if (FORM_TESTS_MODE) {
     return 'form-tests-local-overlay-token';
   }
-
-  const accessToken = getCurrentServerAccessTokenSync();
-  if (!accessToken) {
-    throw new Error('Please sign in to use Interpreter Overlay.');
-  }
-  return accessToken;
+  throw new Error('Overlay voice and remote inference are unavailable. Select a configured text profile.');
 }
 
 function addFormTestsOverlayAgentProfile(profiles: Profile[]): Profile[] {
@@ -769,10 +759,6 @@ export interface InterpreterOverlayTrayState {
     label: string;
     latestAction: string | null;
   }>;
-}
-
-function getCurrentOverlayAccountUserId(): string | null {
-  return getCurrentServerAccessTokenUserIdSync();
 }
 
 function classifyOverlayRunFailure(message: string): string {
@@ -1836,11 +1822,10 @@ export class InterpreterOverlayService {
   private registeredHotkey: string | null = null;
   private inputOpeningInFlight = false;
   private settingsListenerCleanup: (() => void) | null = null;
-  private authListenerCleanup: (() => void) | null = null;
   private experienceModeListenerCleanup: (() => void) | null = null;
   private currentSettings: InterpreterOverlaySettings = { ...DEFAULT_INTERPRETER_OVERLAY_SETTINGS };
   private effectiveSettings: InterpreterOverlaySettings = { ...DEFAULT_INTERPRETER_OVERLAY_SETTINGS };
-  private accessState: InterpreterOverlayAccessState = { allowed: false, reason: 'signed-out' };
+  private accessState: InterpreterOverlayAccessState = { allowed: false, reason: 'error' };
   private overlayHiddenForExecution = false;
   private tracePrimaryColor = chooseTracePrimaryColor();
   private activeOverlayDrawingIds = new Set<string>();
@@ -2004,11 +1989,6 @@ export class InterpreterOverlayService {
     this.agentTabCompletionCleanup ??= agentTabManager.onCompletion((event) => {
       this.advancedVoice.handleAgentTabCompletion(event);
     });
-    this.authListenerCleanup = onServerAuthChanged(() => {
-      void this.applySettings(this.currentSettings).catch((error) => {
-        console.error('[InterpreterOverlay] Failed to refresh auth state:', error);
-      });
-    });
     this.experienceModeListenerCleanup = onBooleanUISettingChanged('advancedMode', () => {
       void this.applySettings(this.currentSettings).catch((error) => {
         console.error('[InterpreterOverlay] Failed to apply the experience mode:', error);
@@ -2030,8 +2010,6 @@ export class InterpreterOverlayService {
 
     this.settingsListenerCleanup?.();
     this.settingsListenerCleanup = null;
-    this.authListenerCleanup?.();
-    this.authListenerCleanup = null;
     this.experienceModeListenerCleanup?.();
     this.experienceModeListenerCleanup = null;
     this.agentTabCompletionCleanup?.();
@@ -2055,7 +2033,7 @@ export class InterpreterOverlayService {
     return {
       started: this.started,
       runtimeActive: this.runtimeActive,
-      authenticated: Boolean(getCurrentServerAccessTokenSync()),
+      authenticated: false,
       overlayWindowCount: overlayWindows.length,
       visibleOverlayWindowCount: overlayWindows.filter((window) => window.visible).length,
       overlayCaptureSuppressed: this.overlay.isCaptureSuppressed(),
@@ -5855,10 +5833,9 @@ ${promptBody}
           enabled: true,
         }
       : settings;
-    const currentAccountUserId = getCurrentOverlayAccountUserId();
     const accountScopedSettings = resolveOverlaySettingsForCurrentAccount(
       this.currentSettings,
-      currentAccountUserId,
+      null,
     );
     this.accessState = await getInterpreterOverlayAccessState();
     if (
@@ -5876,7 +5853,7 @@ ${promptBody}
 
     const effectiveAccountScopedSettings = resolveOverlaySettingsForCurrentAccount(
       this.currentSettings,
-      currentAccountUserId,
+      null,
     );
     this.effectiveSettings = resolveEffectiveOverlaySettings(
       effectiveAccountScopedSettings,
@@ -5895,8 +5872,6 @@ ${promptBody}
     console.log('[InterpreterOverlay] applySettings', {
       configuredEnabled: this.currentSettings.enabled,
       effectiveEnabled: this.effectiveSettings.enabled,
-      accountUserId: this.currentSettings.accountUserId,
-      currentAccountUserId,
       accessAllowed: this.accessState.allowed,
       accessReason: this.accessState.reason,
       hotkey: this.effectiveSettings.hotkey,

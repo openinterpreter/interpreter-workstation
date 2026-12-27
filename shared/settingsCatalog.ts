@@ -11,8 +11,6 @@ export type SettingsTabId =
 
 export type SettingsSectionId =
   | 'preferences'
-  | 'account'
-  | 'plan'
   | 'privacy'
   | 'telemetry'
   | 'onboarding'
@@ -116,8 +114,6 @@ export const SETTINGS_TABS: readonly SettingsTabCatalogEntry[] = [
 
 export const SETTINGS_SECTIONS: readonly SettingsSectionCatalogEntry[] = [
   { id: 'preferences', tabId: 'general', defaultLabel: 'Preferences' },
-  { id: 'account', tabId: 'general', defaultLabel: 'Account' },
-  { id: 'plan', tabId: 'general', defaultLabel: 'Plan' },
   { id: 'privacy', tabId: 'general', defaultLabel: 'Privacy' },
   { id: 'telemetry', tabId: 'general', defaultLabel: 'Telemetry' },
   { id: 'onboarding', tabId: 'general', defaultLabel: 'Onboarding' },

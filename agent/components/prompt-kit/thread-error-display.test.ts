@@ -9,8 +9,6 @@ import {
 import i18n from "../../../src/i18n";
 import { DEFAULT_OPENAI_RESPONSES_CUSTOM_TOOL_MODEL_ID } from "../../../shared/utils/openAiResponsesTools";
 import {
-  buildInterpreterCreditsExhaustedMessage,
-  buildInterpreterCreditsExhaustedSuggestion,
   parseError,
   shouldShowProfileSwitchWarning,
   splitTextIntoLinkParts,
@@ -31,13 +29,13 @@ function assertShape(result: ReturnType<typeof parseError>) {
 
 function assertInterpreterCreditsExhausted(
   result: ReturnType<typeof parseError>,
-  planStatus: Parameters<typeof buildInterpreterCreditsExhaustedMessage>[0] = "unknown",
+  _legacyPlan?: string,
 ) {
   assertShape(result);
   assert.equal(result.type, "interpreter_credits_exhausted");
-  assert.equal(result.title, "Interpreter tokens exhausted");
-  assert.equal(result.message, buildInterpreterCreditsExhaustedMessage(planStatus));
-  assert.equal(result.suggestion, buildInterpreterCreditsExhaustedSuggestion(planStatus));
+  assert.equal(result.title, "Interpreter hosted models temporarily unavailable");
+  assert.doesNotMatch(result.message + result.suggestion, /upgrade|buy|plan|sign in/i);
+  assert.match(result.suggestion!, /provider/i);
 }
 
 function assertNoOllamaCopy(result: ReturnType<typeof parseError>) {
@@ -540,7 +538,7 @@ describe("parseError / string patterns", () => {
     );
     assert.equal(
       r.suggestion,
-      "Open Settings > Profiles and switch to Interpreter, OpenRouter, OpenAI, or another provider with Responses API custom tool support.",
+      "Open Settings > Profiles and switch to OpenRouter, OpenAI, or another provider with Responses API custom tool support.",
     );
   });
 
@@ -965,7 +963,7 @@ describe("parseError / string patterns", () => {
     assert.equal(r.message, "Groq has reached its usage limit.");
     assert.equal(
       r.suggestion,
-      "Wait for Groq limits to reset, or switch to a profile that does not use Groq. Groq limits are separate from Interpreter credits shown in Settings > Plan.",
+      "Wait for Groq limits to reset, or switch to a profile that does not use Groq.",
     );
   });
 
@@ -982,7 +980,7 @@ describe("parseError / string patterns", () => {
       assert.equal(r.title, `${name} usage limit reached`);
       assert.equal(
         r.suggestion,
-        `Wait for ${name} limits to reset, or switch to a profile that does not use ${name}. ${name} limits are separate from Interpreter credits shown in Settings > Plan.`,
+        `Wait for ${name} limits to reset, or switch to a profile that does not use ${name}.`,
       );
     });
   }
@@ -995,7 +993,7 @@ describe("parseError / string patterns", () => {
       assert.equal(r.title, "Interpreter usage limit reached");
       assert.equal(
         r.suggestion,
-        "Wait for Interpreter limits to reset, or switch to a profile that does not use Interpreter. Interpreter provider limits are separate from external provider account limits.",
+        "Interpreter hosted models are unavailable. Choose a provider in Settings > Models.",
       );
     });
   }
@@ -1009,7 +1007,7 @@ describe("parseError / string patterns", () => {
     assert.equal(r.message, detailedMessage);
     assert.equal(
       r.suggestion,
-      "Wait for ChatGPT limits to reset, or switch to a profile that does not use ChatGPT. ChatGPT limits are separate from Interpreter credits shown in Settings > Plan.",
+      "Wait for ChatGPT limits to reset, or switch to a profile that does not use ChatGPT.",
     );
   });
 
@@ -1022,7 +1020,7 @@ describe("parseError / string patterns", () => {
     assert.equal(r.message, "You've hit your ChatGPT usage limit. Try again at: May 31st, 2026 8:34 AM.");
     assert.equal(
       r.suggestion,
-      "Wait for ChatGPT limits to reset, or switch to a profile that does not use ChatGPT. ChatGPT limits are separate from Interpreter credits shown in Settings > Plan.",
+      "Wait for ChatGPT limits to reset, or switch to a profile that does not use ChatGPT.",
     );
   });
 
@@ -1245,13 +1243,9 @@ describe("parseError / string patterns", () => {
     assert.equal(r.suggestion, "This may be temporary. Try again, or switch provider/profile.");
   });
 
-  test("payment_required_openrouter_generic_402_returns_provider_specific_copy_when_provider_is_present", () => {
+  test("retired_hosted_402_suggests_provider_setup", () => {
     const r = parseError("unexpected status 402 Payment Required, url: https://hosted.example.test/v0/openrouter/responses", "hosted");
-    assertShape(r);
-    assert.equal(r.type, "provider_error");
-    assert.equal(r.title, "Interpreter payment error");
-    assert.equal(r.message, "Interpreter returned a payment-required response.");
-    assert.equal(r.suggestion, "This may be temporary. Try again, or switch to a profile that does not use Interpreter.");
+    assertInterpreterCreditsExhausted(r);
   });
 
   test("payment_required_openrouter_with_explicit_user_credit_signal_returns_interpreter_credits_exhausted", () => {
@@ -1690,7 +1684,7 @@ describe("parseError / edge cases", () => {
 
   test("generic_authentication_error_with_openai_oauth_provider_returns_auth", () => {
     const r = parseError(
-      "Authentication failed. Check your API key, or sign in again if using hosted models.",
+      "Authentication failed. Check your API key or reconnect your provider.",
       "openai-oauth",
     );
     assertShape(r);
@@ -1803,52 +1797,18 @@ describe("parseError / edge cases", () => {
 // 4. Interpreter token exhaustion copy
 // ---------------------------------------------------------------------------
 
-describe("interpreter token exhaustion copy", () => {
-  test("free plan message is specific", () => {
-    const message = buildInterpreterCreditsExhaustedMessage("free");
-    assert.equal(
-      message,
-      "You've exhausted your free Interpreter tokens.",
-    );
+describe("retired Interpreter service errors", () => {
+  test("old credit errors offer provider setup independently of the previous plan", () => {
+    for (const paid of [true, false, null]) {
+      assertInterpreterCreditsExhausted(parseError('[not_enough_tokens]', 'hosted', undefined, paid));
+    }
   });
 
-  test("paid plan message is specific", () => {
-    const message = buildInterpreterCreditsExhaustedMessage("paid");
-    assert.equal(
-      message,
-      "You've exhausted the Interpreter tokens included with this plan.",
-    );
-  });
-
-  test("paid plan message includes refresh date when available", () => {
-    const message = buildInterpreterCreditsExhaustedMessage("paid", "April 30, 2026");
-    assert.equal(
-      message,
-      "You've exhausted the Interpreter tokens included with this plan. Your included usage refreshes on April 30, 2026.",
-    );
-  });
-
-  test("suggestion stays focused on upgrade or custom provider", () => {
-    const suggestion = buildInterpreterCreditsExhaustedSuggestion("paid");
-    assert.equal(
-      suggestion,
-      "Upgrade for more included usage, or switch to a custom provider to keep using Interpreter.",
-    );
-  });
-
-  test("card copy follows active locale while parser receives stable error", async () => {
+  test("the recovery message follows the active locale", async () => {
     await i18n.changeLanguage("ru");
-
     try {
-      const result = parseError("Insufficient interpreter tokens. Add tokens in billing settings.");
-
-      assert.equal(result.type, "interpreter_credits_exhausted");
-      assert.equal(result.title, "Токены Interpreter исчерпаны");
-      assert.equal(result.message, "Вы исчерпали токены Interpreter, доступные для этой учётной записи.");
-      assert.equal(
-        result.suggestion,
-        "Перейдите на план с большим включённым использованием или переключитесь на пользовательского провайдера, чтобы продолжить использовать Interpreter.",
-      );
+      const result = parseError("[not_enough_tokens]");
+      assert.equal(result.message, i18n.t('errors.turn.insufficientTokens'));
     } finally {
       await i18n.changeLanguage("en");
     }
@@ -1914,7 +1874,7 @@ describe("parseError / invalid model ID", () => {
     assert.equal(r.message, "qwen3.5:9b is not a valid model ID");
     assert.equal(
       r.suggestion,
-      "Check the model ID in Settings > Models for your Interpreter profile. Hosted model IDs must be `interpreter-smart`, `interpreter-fast`, or `<provider>/<model_id>`.",
+      "Interpreter hosted models are unavailable. Choose a provider in Settings > Models.",
     );
   });
 

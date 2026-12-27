@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { verifyAccountFreeProduct } from './account-free-product.mjs';
 import { macUnpackedDirectory } from './mac-unpacked-directory.mjs';
 
 const workflow = await readFile('.github/workflows/release.yml', 'utf8');
@@ -23,6 +24,32 @@ test('release notes are written for the version being released', async () => {
   assert.equal(notes.split('\n')[0], `<!-- release-notes-for: ${publicVersion} -->`);
   assert.match(notes, /^## What's new\n\n- \S/m);
 });
+
+test('both desktop verifiers enforce the account-free policy on the packaged product', async () => {
+  for (const path of ['scripts/verify-official-release-candidate.mjs', 'scripts/verify-internal-release.mjs']) {
+    const source = await readFile(path, 'utf8');
+    assert.match(source, /import \{ verifyAccountFreeProduct \} from '\.\/ci\/account-free-product\.mjs'/);
+    assert.match(source, /^verifyAccountFreeProduct\(product\);$/m);
+  }
+});
+
+for (const file of ['product.json', 'distribution/product.official.json']) {
+  const product = JSON.parse(await readFile(file, 'utf8'));
+  test(file + ' disables account, billing and hosted services', () => {
+    verifyAccountFreeProduct(product);
+  });
+
+  for (const field of ['provider', 'url', 'anonKey', 'hostedApiBaseUrl', 'billingApiBaseUrl']) {
+    test(file + ' rejects a restored or missing ' + field, () => {
+      const copy = structuredClone(product);
+      const target = field.endsWith('BaseUrl') ? copy.distribution : copy.distribution.auth;
+      target[field] = field === 'provider' ? 'supabase' : 'synthetic';
+      assert.throws(() => verifyAccountFreeProduct(copy), /Expected disabled/);
+      delete target[field];
+      assert.throws(() => verifyAccountFreeProduct(copy), /Expected disabled/);
+    });
+  }
+}
 
 test('each packaging verifier requires every reviewed license notice', async () => {
   for (const scriptPath of [

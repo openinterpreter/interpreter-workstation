@@ -1,3 +1,4 @@
+import { isRetiredProvider } from '../../../shared/retiredModels';
 /**
  * interpreterProviderMenu.ts
  *
@@ -10,7 +11,7 @@
  *   1. Classifies the few app-owned UI lanes. Every other runtime provider
  *      passes through as a generic OIX API provider.
  *   2. Merges app-special entries for the documented gaps the app-server does
- *      not yet cover (Interpreter-hosted service and CLI-agent harnesses). Those
+ *      not yet cover (custom endpoints and CLI-agent harnesses). Those
  *      entries are flagged with `isDocumentedFallback` + a `fallbackReason`
  *      string and carry a synthetic id that is NEVER passed back to the
  *      app-server.
@@ -36,7 +37,7 @@ import type { v2 } from '../../../server/handlers/codex-generated-types/index';
  *
  * - Concrete brand icons that already exist in src/components/icons/BrandIcons:
  *   'openai' | 'anthropic' | 'groq' | 'openrouter' | 'deepseek' | 'claude'
- * - App concepts: 'interpreter' (hosted), 'server' (local runtime),
+ * - App concepts: 'server' (local runtime),
  *   'terminal' (CLI agent), 'custom' (generic API endpoint with no brand icon)
  */
 export type ProviderIconKey =
@@ -64,7 +65,6 @@ export const OIX_CUSTOM_ENDPOINT_PROVIDER_ID = 'openinterpreter_add_compatible_p
  * from any oix id) makes accidental misuse easy to grep for and assert against.
  */
 export const APP_SPECIAL_PROVIDER_IDS = {
-  HOSTED: '__app:hosted',
   AGENT: '__app:agent',
   CUSTOM: '__app:custom',
 } as const;
@@ -271,19 +271,6 @@ function mapOixProviderToMenuEntry(
  * them here, flagged with isDocumentedFallback + fallbackReason, and carrying a
  * synthetic '__app:' id that must never be passed back to the app-server.
  *
- * GAP-HOSTED: Interpreter-hosted service.
- *   - What the app-server does NOT provide: the Interpreter-hosted provider and
- *     its models (interpreter-smart / interpreter-fast) are not returned by
- *     listInterpreterProviders() and not enumerated by listInterpreterModels().
- *   - Fallback datum lives in: shared/types/provider.ts (BUILTIN_PROVIDER_IDS
- *     .HOSTED / BUILTIN_PROVIDERS hosted entry) and the hosted model picker
- *     (src/hooks/use-hosted-model-catalog.ts + src/components/HostedModelPicker
- *     .tsx) for the hosted model list.
- *   - How to remove: once the app-server returns the Interpreter-hosted provider
- *     from listInterpreterProviders() and its models from listInterpreterModels(),
- *     delete the HOSTED entry from buildAppSpecialProviderEntries() and let the
- *     mapped entry flow through OIX_TO_APP_PROVIDER_MAPPING instead.
- *
  * GAP-AGENTS: CLI-agent harnesses (Claude Code, Codex CLI).
  *   - What the app-server does NOT provide: CLI agents are HARNESSES
  *     (interpreter/harness/list), not providers; they never appear in
@@ -300,24 +287,6 @@ function mapOixProviderToMenuEntry(
  */
 function buildAppSpecialProviderEntries(): ProviderMenuEntry[] {
   return [
-    {
-      oixProviderId: APP_SPECIAL_PROVIDER_IDS.HOSTED,
-      appProviderType: 'hosted',
-      displayName: 'Hosted',
-      description: 'Use the Interpreter-hosted AI service.',
-      iconKey: 'interpreter',
-      // Placeholder runtime state: the real hosted readiness/config is resolved
-      // by the app's hosted account/session logic, not the app-server list.
-      isCurrent: false,
-      configured: true,
-      isDefault: false,
-      isDocumentedFallback: true,
-      fallbackReason:
-        'GAP-HOSTED: Interpreter-hosted provider and its models '
-        + '(interpreter-smart / interpreter-fast) are not returned by '
-        + 'listInterpreterProviders() / listInterpreterModels(). App-only entry; '
-        + 'remove once the app-server enumerates the hosted provider.',
-    },
     {
       oixProviderId: APP_SPECIAL_PROVIDER_IDS.AGENT,
       appProviderType: 'agent',
@@ -378,13 +347,14 @@ function sortProviderMenuEntries(a: ProviderMenuEntry, b: ProviderMenuEntry): nu
  *
  * @param runtimeProviders - v2.InterpreterProvider[] from
  *   providersIpc.listInterpreterProviders(includeUnconfigured?). The documented
- *   fallback hosted + CLI-agent entries are merged in.
+ *   fallback custom + CLI-agent entries are merged in.
  * @returns ProviderMenuEntry[] sorted with sortProviderMenuEntries.
  */
 export function buildProviderMenuEntries(
   runtimeProviders: v2.InterpreterProvider[],
 ): ProviderMenuEntry[] {
   const mapped = runtimeProviders.flatMap((provider) => {
+    if (isRetiredProvider(provider.id)) return [];
     const entry = mapOixProviderToMenuEntry(provider);
     if (provider.id !== 'openai') return [entry];
 

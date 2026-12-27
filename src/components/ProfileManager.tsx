@@ -4,7 +4,6 @@ import { RotateCcw, Check, Key, Server } from 'lucide-react';
 import type { Profile } from '../../shared/types/profile';
 import type { v2 } from '../../server/handlers/codex-generated-types/index';
 import { OpenAIIcon, GroqIcon, OpenRouterIcon, ClaudeIcon, DeepSeekIcon } from './icons/BrandIcons';
-import { InterpreterLogoMark } from './InterpreterLogoMark';
 import type { AgentModelConfig, ModelConfig, ModelProvider, TerminalConfig } from '../../shared/types/model';
 import {
   getProfiles,
@@ -38,7 +37,6 @@ import { ResponsesApiBaseUrlPicker } from './ResponsesApiBaseUrlPicker';
 import {
   API_PROVIDER_MODEL_DEFAULTS,
   getDefaultOpenAIOAuthModelId,
-  PROVIDER_MODEL_DEFAULTS,
 } from '../../shared/types/modelDefaults';
 import {
   BUILTIN_PROVIDER_IDS,
@@ -54,7 +52,6 @@ import { validateProfileModelId } from '../../shared/utils/modelIdValidation';
 import { getMissingProfileFields } from '../../shared/utils/profileValidation';
 import {
   getDefaultLocalModelId,
-  getDefaultHostedOverrideModelId,
   normalizeModelOverrideConfig,
   type ModelOverrideKind,
 } from '../lib/profileManagerModelOverrides';
@@ -158,7 +155,6 @@ function AgentHarnessEditor({
 // These are app-only ProviderType lanes, NOT oix runtime provider ids, so the
 // list stays static and is never sent to listInterpreterProviders. Each lane's
 // MODEL list is already sourced where the app-server supports it:
-//   - hosted -> useHostedModelCatalog (hosted model picker)
 //   - api    -> useInterpreterModels(<endpoint>) / deepseek hook (ProfileProviderConfig)
 //   - openai-oauth -> listOpenAIOAuthModels (app-server)
 //   - local  -> app runtime detection (GAP-LOCAL-ENUM, see ProfileProviderConfig)
@@ -167,7 +163,6 @@ function AgentHarnessEditor({
 // ============================================================================
 
 const MODEL_OVERRIDE_PROVIDERS: { value: ModelProvider; label: string }[] = [
-  { value: 'hosted', label: 'Hosted' },
   { value: 'local', label: 'Local (Ollama)' },
   { value: 'api', label: 'API' },
   { value: 'openai-oauth', label: 'OpenAI' },
@@ -225,7 +220,6 @@ interface ProfilePreset {
 // used only to look up scaffolding (never sent to the app-server).
 // ========================================================================
 type PresetKey =
-  | 'hosted'
   | 'openai-oauth'
   | 'local'
   | 'claude-code-terminal'
@@ -237,17 +231,6 @@ type PresetKey =
   | 'custom-api';
 
 const PRESET_SCAFFOLDING: Record<PresetKey, ProfilePreset> = {
-  hosted: {
-    id: 'hosted',
-    title: 'Interpreter Models',
-    description: 'Access top models with no setup required.',
-    icon: <InterpreterLogoMark fitSquare size={20} segmentClassName="bg-current" className="text-muted-foreground" />,
-    group: 'recommended',
-    defaultName: 'Smart',
-    provider: 'hosted',
-    providerId: BUILTIN_PROVIDER_IDS.HOSTED,
-    modelId: PROVIDER_MODEL_DEFAULTS.hosted.main,
-  },
   'openai-oauth': {
     id: 'openai-oauth',
     title: 'OpenAI (ChatGPT)',
@@ -386,7 +369,7 @@ const PRESET_KEY_BY_API_PRESET: Partial<Record<ApiPreset, PresetKey>> = {
  * The app-server (via buildProviderMenuEntries) is the source of truth for WHICH
  * providers are offered. Each runtime entry is mapped back to its app-side
  * scaffolding in PRESET_SCAFFOLDING; entries with no scaffolding key are dropped.
- * The documented app-server gaps (hosted, CLI-agent terminals, custom endpoint)
+ * The documented app-server gaps (CLI-agent terminals, custom endpoint)
  * are merged in explicitly below. Ordering follows PROFILE_PRESET_ORDER so the
  * existing grouped layout, icons, and branding are preserved exactly.
  */
@@ -432,21 +415,6 @@ function buildVisibleProfilePresets(runtimeProviders: v2.InterpreterProvider[]):
     // expand it so Claude Code and Codex terminal presets render together.
     if (entry.appProviderType === 'agent') keys.add('codex-terminal');
   }
-
-  /*
-   * GAP(app-server): hosted Interpreter preset (interpreter-smart / interpreter-fast)
-   *
-   * The Interpreter-hosted provider and its models are NOT returned by
-   * listInterpreterProviders() / listInterpreterModels(); they are an
-   * account/auth-managed app service. buildProviderMenuEntries() surfaces this as
-   * the synthetic '__app:hosted' fallback entry (appProviderType 'hosted'), which
-   * presetKeyFromMenuEntry maps to the hardcoded 'hosted' scaffolding above.
-   *
-   * Fallback datum: PRESET_SCAFFOLDING.hosted here, plus the hosted model picker
-   * (src/components/HostedModelPicker.tsx + src/hooks/use-hosted-model-catalog.ts)
-   * for the model list. Remove this once the app-server enumerates the hosted
-   * provider in listInterpreterProviders() and its models in listInterpreterModels().
-   */
 
   /*
    * GAP(app-server): Claude Code / Codex CLI terminal presets
@@ -504,9 +472,6 @@ function buildVisibleProfilePresets(runtimeProviders: v2.InterpreterProvider[]):
  */
 function presetKeyFromMenuEntry(entry: ProviderMenuEntry): PresetKey | null {
   switch (entry.appProviderType) {
-    case 'hosted':
-      // Documented GAP-HOSTED fallback entry ('__app:hosted').
-      return 'hosted';
     case 'agent':
       // Documented GAP-AGENTS fallback entry ('__app:agent'); expanded into the
       // two terminal presets by buildVisibleProfilePresets via PROFILE_PRESET_ORDER.
@@ -522,6 +487,7 @@ function presetKeyFromMenuEntry(entry: ProviderMenuEntry): PresetKey | null {
       // Bundled cloud catalog providers (no first-class preset) are not rendered
       // as settings preset cards; they remain reachable via the Custom API preset.
       return null;
+    case 'hosted':
     case 'terminal':
       return null;
   }
@@ -532,7 +498,6 @@ function presetKeyFromMenuEntry(entry: ProviderMenuEntry): PresetKey | null {
 // fallback entry resolves to claude-code-terminal; codex-terminal is paired here
 // so both terminal presets always render together when CLI agents are offered.
 const PROFILE_PRESET_ORDER: PresetKey[] = [
-  'hosted',
   'openai-oauth',
   'local',
   'claude-code-terminal',
@@ -587,8 +552,8 @@ function ModelOverrideEditor({
   const { t } = useTranslation();
   const enabled = value !== undefined;
   const config = normalizeModelOverrideConfig(value, kind) || {
-    provider: 'hosted' as ModelProvider,
-    modelId: getDefaultHostedOverrideModelId(kind),
+    provider: 'local' as ModelProvider,
+    modelId: getDefaultLocalModelId('ollama'),
   };
   const providerOptions = MODEL_OVERRIDE_PROVIDERS;
   const [localStatus, setLocalStatus] = useState<LocalRuntimeStatus>(null);
@@ -659,7 +624,7 @@ function ModelOverrideEditor({
           checked={enabled}
           onCheckedChange={(checked) => {
             if (checked) {
-              onChange({ provider: 'hosted', modelId: getDefaultHostedOverrideModelId(kind) });
+              onChange(config);
             } else {
               onChange(undefined);
             }
@@ -690,9 +655,7 @@ function ModelOverrideEditor({
                   apiFormat: undefined,
                 };
 
-                if (newProvider === 'hosted') {
-                  nextConfig.modelId = getDefaultHostedOverrideModelId(kind);
-                } else if (newProvider === 'local') {
+                if (newProvider === 'local') {
                   nextConfig.modelId = getDefaultLocalModelId('ollama');
                   nextConfig.baseURL = getLocalDefaultBaseURL('ollama');
                 } else if (newProvider === 'api') {
@@ -705,7 +668,6 @@ function ModelOverrideEditor({
               }}
               items={providerOptions.map((p) => ({
                 label: ({
-                  hosted: t('settings.profiles.overrideProviders.hosted'),
                   local: t('settings.profiles.overrideProviders.local'),
                   api: t('settings.profiles.overrideProviders.api'),
                   'openai-oauth': t('settings.profiles.overrideProviders.openai'),

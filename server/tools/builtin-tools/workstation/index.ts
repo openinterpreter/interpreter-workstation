@@ -22,7 +22,6 @@ import { threadInventoryTool } from './threadInventoryTool';
 import { threadArtifactCreateTool, threadArtifactReadTool } from './threadArtifactTool';
 import { settingsGetTool } from './settingsGetTool';
 import { settingsSetTool } from './settingsSetTool';
-import { usageGetTool } from './usageGetTool';
 import { showInFolderTool } from './showInFolderTool';
 import {
   customInstructionsGetTool,
@@ -89,7 +88,6 @@ export const interpreterServerDefinition: BuiltinServerDefinition = {
     browserPageSelectTool,
     browserPageScrollTool,
     browserPageEvalTool,
-    usageGetTool,
     deviceConnectionCreateTool,
     deviceConnectionsListTool,
     deviceConnectionRevokeTool,

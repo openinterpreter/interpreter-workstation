@@ -7,7 +7,7 @@
  * Telemetry failures are silently caught - they should never crash the app.
  */
 
-import { createHash, randomUUID } from 'crypto';
+import { randomUUID } from 'crypto';
 import { getInterpreterTelemetryUrl } from '../shared/hostedApi';
 import { distributionProductConfig } from '../shared/productConfig';
 import * as configStore from './configStore';
@@ -25,17 +25,6 @@ let sessionId: string | null = null;
 let telemetryEnabledCache: boolean | null = null;
 let hasWarnedAboutLegacyTelemetryFailure = false;
 let hasWarnedAboutWorkstationEventsFailure = false;
-
-const ADS_IMPORTABLE_EVENTS = new Set([
-  'signed_in',
-  'first_successful_interaction',
-  'pdf_form_saved',
-]);
-
-type DecodedAuthClaims = {
-  sub?: string;
-  email?: string;
-};
 
 /**
  * Get or generate a persistent device ID for anonymous tracking
@@ -144,20 +133,7 @@ export async function sendTelemetry(
         }
       : data;
 
-    // Extract userId/email from auth token if available
-    let userId = options?.userId;
-    let authClaims: DecodedAuthClaims | undefined;
-    if (!userId) {
-      const { getAuthTokens } = await import('./configStore');
-      const { access_token } = await getAuthTokens();
-      if (access_token) {
-        try {
-          authClaims = JSON.parse(Buffer.from(access_token.split('.')[1], 'base64url').toString()) as DecodedAuthClaims;
-          userId = authClaims.sub;
-        } catch {}
-      }
-    }
-
+    const userId = options?.userId;
     const eventName = typeof enrichedData.event === 'string' ? enrichedData.event : 'unknown';
     const { event: _event, ...properties } = enrichedData;
 
@@ -181,14 +157,6 @@ export async function sendTelemetry(
     };
 
     const url = `${TELEMETRY_URL}?tag=${encodeURIComponent(tag)}`;
-    const normalizedEmail = typeof authClaims?.email === 'string' ? authClaims.email.trim().toLowerCase() : '';
-    const emailHash =
-      normalizedEmail && ADS_IMPORTABLE_EVENTS.has(eventName)
-        ? createHash('sha256').update(normalizedEmail).digest('hex')
-        : undefined;
-    const workstationProperties = emailHash
-      ? { ...properties, email_hash: emailHash }
-      : properties;
 
     const withTimeout = (p: Promise<unknown>) =>
       Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))]);
@@ -202,7 +170,7 @@ export async function sendTelemetry(
       })));
     }
     if (SUPABASE_URL && SUPABASE_ANON_KEY) {
-      writes.push(withTimeout(writeWorkstationEvent(eventName, workstationProperties, {
+      writes.push(withTimeout(writeWorkstationEvent(eventName, properties, {
         deviceId,
         sessionId: getSessionId(),
         userId,

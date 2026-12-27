@@ -1,11 +1,9 @@
 import { useState, useEffect } from 'react';
 import type { ProfileSetupStatus } from '../../shared/types/profile';
 import { profiles, providers } from '@/ipc';
-import { useAuth } from '../contexts/AuthContext';
 import { isMarketingDemoMode } from '../demo/marketingDemo';
 
 let cachedStatuses: Record<string, ProfileSetupStatus> = {};
-let cachedAuthState: boolean | null = null;
 let cacheReady = false;
 let cacheLoading = false;
 let inflightRefresh: Promise<void> | null = null;
@@ -21,31 +19,21 @@ function subscribe(listener: () => void) {
   return () => listeners.delete(listener);
 }
 
-function getSnapshot(isAuthenticated: boolean) {
-  const hasMatchingCache = cachedAuthState === isAuthenticated;
+function getSnapshot() {
   return {
-    statuses: hasMatchingCache ? cachedStatuses : {},
-    loading: hasMatchingCache ? cacheLoading || !cacheReady : true,
+    statuses: cachedStatuses,
+    loading: cacheLoading || !cacheReady,
   };
 }
 
 async function refreshProfileStatuses(
-  isAuthenticated: boolean,
   options?: { force?: boolean; background?: boolean },
 ) {
-  const authChanged = cachedAuthState !== isAuthenticated;
-  const shouldReuse = !options?.force && !authChanged && (cacheReady || cacheLoading);
+  const shouldReuse = !options?.force && (cacheReady || cacheLoading);
 
   if (shouldReuse) {
     return inflightRefresh ?? Promise.resolve();
   }
-
-  if (authChanged) {
-    cachedStatuses = {};
-    cacheReady = false;
-  }
-
-  cachedAuthState = isAuthenticated;
 
   if (!options?.background || !cacheReady) {
     cacheLoading = true;
@@ -53,7 +41,7 @@ async function refreshProfileStatuses(
   }
 
   const request = providers
-    .getAllProfileStatuses(isAuthenticated)
+    .getAllProfileStatuses()
     .then((result) => {
       cachedStatuses = result;
       cacheReady = true;
@@ -74,8 +62,7 @@ async function refreshProfileStatuses(
 
 export function useProfileStatuses() {
   const isDemoMode = isMarketingDemoMode();
-  const { isAuthenticated } = useAuth();
-  const [state, setState] = useState(() => getSnapshot(isAuthenticated));
+  const [state, setState] = useState(() => getSnapshot());
 
   useEffect(() => {
     if (isDemoMode) {
@@ -83,20 +70,20 @@ export function useProfileStatuses() {
     }
 
     const syncState = () => {
-      setState(getSnapshot(isAuthenticated));
+      setState(getSnapshot());
     };
 
-    const hasMatchingCache = cacheReady && cachedAuthState === isAuthenticated;
+    const hasMatchingCache = cacheReady;
     const unsubscribeCache = subscribe(syncState);
     const unsubscribeProfiles = profiles.onChanged(() => {
-      void refreshProfileStatuses(isAuthenticated, {
+      void refreshProfileStatuses({
         force: true,
-        background: cacheReady && cachedAuthState === isAuthenticated,
+        background: cacheReady,
       });
     });
 
     syncState();
-    void refreshProfileStatuses(isAuthenticated, {
+    void refreshProfileStatuses({
       force: true,
       background: hasMatchingCache,
     });
@@ -105,7 +92,7 @@ export function useProfileStatuses() {
       unsubscribeCache();
       unsubscribeProfiles();
     };
-  }, [isAuthenticated, isDemoMode]);
+  }, [isDemoMode]);
 
   if (isDemoMode) {
     return {

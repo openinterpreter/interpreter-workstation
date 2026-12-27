@@ -1,6 +1,5 @@
 import { type ComponentProps, type FC, type ReactElement, useMemo } from 'react';
 import { ERROR_MESSAGE_ID } from '../../../shared/element-ids';
-import { usePaidPlanStatus } from '../../../src/hooks/usePaidPlanStatus';
 import {
   extractNestedErrorMessage,
   getResponsesToolCallingContractError,
@@ -8,6 +7,7 @@ import {
   formatChatGptUsageLimitMessage,
   isHostedHighDemandMessage,
   isChatGptUsageLimitSentence,
+  INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
   INTERPRETER_HOSTED_ACCOUNT_INACTIVE_MESSAGE,
   isLocalRuntimeUpdateMessage,
   IMAGE_INPUT_ROUTE_UNAVAILABLE_MESSAGE,
@@ -15,7 +15,7 @@ import {
   OPENAI_CUSTOM_TOOL_MODEL_MESSAGE,
   TOOL_USE_ROUTE_UNAVAILABLE_MESSAGE,
 } from '../../../src/lib/codex/errors';
-import i18n, { tr } from '../../../src/i18n';
+import { tr } from '../../../src/i18n';
 import { openFeedbackPopover } from '../../../src/utils/feedback';
 import { Button } from '../../../src/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../../src/components/ui/tooltip';
@@ -393,63 +393,23 @@ function isContentFilterError(errorStr: string): boolean {
 }
 
 function hasExplicitUserCreditsExhaustedSignal(errorStr: string): boolean {
-  return errorStr.includes('user_credits_exhausted')
+  return errorStr === INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE.toLowerCase()
+    || errorStr.includes('user_credits_exhausted')
     || errorStr.includes('[not_enough_tokens]')
     || errorStr.includes('insufficient interpreter token');
 }
 
-export type InterpreterPlanStatus = 'free' | 'paid' | 'unknown';
-
-function resolveInterpreterPlanStatus(isPaidPlan?: boolean | null): InterpreterPlanStatus {
-  if (isPaidPlan === true) return 'paid';
-  if (isPaidPlan === false) return 'free';
-  return 'unknown';
-}
-
-export function buildInterpreterCreditsExhaustedMessage(
-  planStatus: InterpreterPlanStatus = 'unknown',
-  usageRefreshDate?: string | null,
-): string {
-  switch (planStatus) {
-    case 'free':
-      return tr('threadError.interpreterCreditsExhausted.freeMessage');
-    case 'paid':
-      return usageRefreshDate
-        ? tr('threadError.interpreterCreditsExhausted.paidMessageWithRefresh', { date: usageRefreshDate })
-        : tr('threadError.interpreterCreditsExhausted.paidMessage');
-    default:
-      return tr('threadError.interpreterCreditsExhausted.unknownMessage');
-  }
-}
-
-export function buildInterpreterCreditsExhaustedSuggestion(
-  _planStatus: InterpreterPlanStatus = 'unknown',
-): string {
-  return tr('threadError.interpreterCreditsExhausted.suggestion');
-}
-
-function interpreterCreditsExhaustedError(isPaidPlan?: boolean | null): ParsedThreadError {
-  const planStatus = resolveInterpreterPlanStatus(isPaidPlan);
+function retiredProfileError(): ParsedThreadError {
   return {
     type: 'interpreter_credits_exhausted',
-    title: tr('threadError.interpreterCreditsExhausted.title'),
-    message: buildInterpreterCreditsExhaustedMessage(planStatus),
-    suggestion: buildInterpreterCreditsExhaustedSuggestion(planStatus),
+    title: tr('threadError.hostedUnavailable.title'),
+    message: tr('errors.turn.insufficientTokens'),
+    suggestion: tr('threadError.action.setupProvider'),
   };
 }
 
-function formatInterpreterUsageRefreshDate(rawDate: string | null | undefined): string | null {
-  if (!rawDate) return null;
-  const parsed = new Date(rawDate);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.toLocaleDateString(i18n.language || 'en-US', {
-    month: 'long',
-    day: 'numeric',
-    year: 'numeric',
-  });
-}
-
 function providerPaymentRequiredError(provider?: string): ParsedThreadError {
+  if (isInterpreterHostedProvider(provider)) return retiredProfileError();
   if (!provider) {
     return {
       type: 'provider_error',
@@ -551,7 +511,7 @@ function providerAuthSuggestion(provider?: string): string {
     case 'claude-oauth':
       return tr('threadError.auth.claudeSuggestion');
     case 'hosted':
-      return tr('threadError.auth.hostedSuggestion');
+      return tr('threadError.action.setupProvider');
     default:
       return tr('threadError.auth.genericSuggestion');
   }
@@ -750,7 +710,7 @@ export function parseError(
   rawError: string | object | null,
   provider?: string,
   errorDetails?: string | null,
-  isPaidPlan?: boolean | null,
+  _legacyPlan?: boolean | null,
   requestEndpointBaseUrl?: string | null,
 ): ParsedThreadError {
   const rawErrorStr = typeof rawError === 'string' ? rawError.toLowerCase() : JSON.stringify(rawError).toLowerCase();
@@ -784,7 +744,7 @@ export function parseError(
         if (!hasExplicitUserCreditsSignal) {
           return providerPaymentRequiredError(provider);
         }
-        return interpreterCreditsExhaustedError(isPaidPlan);
+        return retiredProfileError();
       }
       if (status === 429) return { type: 'rate_limit', title: providerRateLimitTitle(provider), message: tr('threadError.rateLimit.message'), suggestion: tr('threadError.rateLimit.suggestion') };
       if (status === 401 || status === 403) return { type: 'auth', title: providerAuthTitle(provider), message: tr('threadError.auth.message'), suggestion: providerAuthSuggestion(provider) };
@@ -794,7 +754,7 @@ export function parseError(
     if (typeof errorType === 'string') {
       const et = errorType.toLowerCase();
       if (et === 'user_credits_exhausted' || (et === 'payment_required' && hasExplicitUserCreditsSignal)) {
-        return interpreterCreditsExhaustedError(isPaidPlan);
+        return retiredProfileError();
       }
       if (et === 'payment_required') {
         return providerPaymentRequiredError(provider);
@@ -956,7 +916,7 @@ export function parseError(
     return { type: 'auth', title: providerAuthTitle(provider), message: tr('threadError.auth.message'), suggestion: providerAuthSuggestion(provider) };
   }
   if (hasExplicitUserCreditsSignal) {
-    return interpreterCreditsExhaustedError(isPaidPlan);
+    return retiredProfileError();
   }
   if (
     isAccountInactiveBillingError(errorStr) ||
@@ -1219,7 +1179,6 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
   showProfileSwitchWarning = false,
   providerLabel,
 }) => {
-  const { isPaid, loading: paidPlanLoading, subscription } = usePaidPlanStatus();
   const parsedError = useMemo(
     () => (
       rawError
@@ -1227,26 +1186,15 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
           rawError,
           providerLabel,
           errorDetails,
-          paidPlanLoading ? null : isPaid,
+          undefined,
           requestEndpointBaseUrl,
         )
         : null
     ),
-    [rawError, providerLabel, errorDetails, paidPlanLoading, isPaid, requestEndpointBaseUrl],
+    [rawError, providerLabel, errorDetails, requestEndpointBaseUrl],
   );
-  const usageRefreshDate = useMemo(
-    () => (isPaid ? formatInterpreterUsageRefreshDate(subscription?.current_period_end) : null),
-    [isPaid, subscription?.current_period_end],
-  );
-
   if (!parsedError) return null;
-  const resolvedError = parsedError.type === 'interpreter_credits_exhausted' && isPaid
-    ? {
-      ...parsedError,
-      message: buildInterpreterCreditsExhaustedMessage('paid', usageRefreshDate),
-    }
-    : parsedError;
-  const { type, title, message, suggestion } = resolvedError;
+  const { type, title, message, suggestion } = parsedError;
   const profileSwitchWarning = shouldShowProfileSwitchWarning(showProfileSwitchWarning, type);
 
   const actions: ErrorAction[] = [];
@@ -1295,14 +1243,10 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
       if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'providers') });
       break;
     case 'session_expired':
-      if (openSettings) actions.push({ label: tr('threadError.action.signOutAndSignIn'), onClick: () => openSettings(undefined, 'account') });
-      break;
     case 'auth':
-      if (openSettings) actions.push({ label: tr('threadError.action.signIn'), onClick: () => openSettings(undefined, 'account') });
       if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'providers') });
       break;
     case 'interpreter_credits_exhausted':
-      if (openSettings) actions.push({ label: tr('threadError.action.upgradePlan'), onClick: () => openSettings(undefined, 'account') });
       if (openSettings) actions.push({ label: tr('threadError.action.useCustomProvider'), onClick: () => openSettings(undefined, 'providers') });
       break;
     case 'provider_stream_disconnected':

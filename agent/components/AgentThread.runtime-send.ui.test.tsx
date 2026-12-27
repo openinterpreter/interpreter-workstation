@@ -2,9 +2,7 @@ import { act, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { ChatMessage } from '../../src/hooks/use-chat';
-import i18n, { tr } from '../../src/i18n';
 import {
-  INSUFFICIENT_INTERPRETER_TOKENS_KEY,
   INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
 } from '../../src/lib/codex/errors';
 import {
@@ -76,20 +74,6 @@ vi.mock('../../src/ipc', () => ({
       },
     })),
     onSettingsChanged: vi.fn(() => () => undefined),
-  },
-}));
-
-vi.mock('@/contexts/AuthContext', () => ({
-  useAuth: () => ({ isAuthenticated: false, user: null }),
-}));
-
-vi.mock('@/hooks/useInterpreterTokenUsage', () => ({
-  useInterpreterTokenUsage: () => ({ totalCredits: null }),
-}));
-
-vi.mock('@/utils/supabase/client', () => ({
-  supabase: {
-    from: vi.fn(),
   },
 }));
 
@@ -366,7 +350,7 @@ describe('AgentThread runtime sends', () => {
     );
   });
 
-  test('shows a toast when the thread reports exhausted Interpreter tokens', async () => {
+  test('does not prompt for payment when a saved chat contains a legacy credit error', async () => {
     useChatState.current = {
       ...useChatState.current,
       isStreaming: false,
@@ -384,13 +368,7 @@ describe('AgentThread runtime sends', () => {
       />,
     );
 
-    await waitFor(() => {
-      expect(showToast).toHaveBeenCalledWith(
-        INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
-        'error',
-        8000,
-      );
-    });
+    expect(showToast).not.toHaveBeenCalled();
   });
 
   test('reports compact agent activity through local agent tab IPC', async () => {
@@ -434,39 +412,6 @@ describe('AgentThread runtime sends', () => {
         unreadCount: 0,
       },
     });
-  });
-
-  test('localizes the insufficient-tokens toast to the active UI locale', async () => {
-    useChatState.current = {
-      ...useChatState.current,
-      isStreaming: false,
-      error: INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
-    };
-
-    await i18n.changeLanguage('ru');
-    try {
-      const localized = tr(INSUFFICIENT_INTERPRETER_TOKENS_KEY);
-      // Guard: the detection key still resolves to a non-English string under ru,
-      // so a passing assertion below proves the toast follows the UI locale.
-      expect(localized).not.toBe(INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE);
-
-      render(
-        <AgentThread
-          agentId="agent-1"
-          callerToken="caller-token"
-          workspacePath="/workspace"
-          isVisible={true}
-          modelConfig={modelConfig}
-          onModelConfigUpdate={vi.fn()}
-        />,
-      );
-
-      await waitFor(() => {
-        expect(showToast).toHaveBeenCalledWith(localized, 'error', 8000);
-      });
-    } finally {
-      await i18n.changeLanguage('en');
-    }
   });
 
 });

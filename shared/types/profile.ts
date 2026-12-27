@@ -205,8 +205,8 @@ export function profileToModelConfig(
  */
 export function getDefaultModelConfig(): AgentModelConfig {
   return {
-    provider: 'hosted',
-    modelId: 'interpreter-smart',
+    provider: 'local',
+    modelId: '',
   };
 }
 
