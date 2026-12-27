@@ -63,6 +63,7 @@ import {
 import {
   resolveBundledResourceCandidates,
 } from "../../../server/utils/bundledRuntimePaths";
+import { resolvePackagedOixAppServer } from "../../../server/utils/packagedOixAppServer";
 import {
   linkOixRuntimeCommandDir,
   resolveOrInstallOixRuntime,
@@ -1580,9 +1581,11 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
   private startPromise: Promise<void> | null = null;
   private oixRuntimeResolutionPromise: Promise<OixRuntimeResolution> | null = null;
 
+  private standaloneVersion?: string;
+
   async getSelectedRuntimeVersion(): Promise<string | null> {
     // Never resolve/install a new runtime just to inspect a native process.
-    return (await this.oixRuntimeResolutionPromise)?.version ?? null;
+    return this.standaloneVersion ?? (await this.oixRuntimeResolutionPromise)?.version ?? null;
   }
 
   constructor(
@@ -1594,6 +1597,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     private readonly codexHome?: string,
     private readonly runtimeAccessSnapshotLoader: () => Promise<CodexRuntimeAccessSnapshot> = loadCodexRuntimeAccessSnapshot,
     private readonly oixRuntimeResolver: () => Promise<OixRuntimeResolution> = resolveOrInstallOixRuntime,
+    private readonly resolveAppServer = resolvePackagedOixAppServer,
   ) {}
 
   async start(landing?: AbortSignal) {
@@ -1627,26 +1631,27 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       await this.installBundledSkills(codexHomeSkillsDir);
     });
 
-    const appServerBinary = await this.resolveInterpreterCliBinary();
+    const interpreterBinary = await this.resolveInterpreterCliBinary();
+    const standalone = await this.resolveAppServer(await this.oixRuntimeResolutionPromise);
+    const appServerBinary = standalone?.binaryPath ?? interpreterBinary;
     const disabledSystemSkillsConfig = formatDisabledSystemSkillsConfig(codeHome);
-    console.log(`[interpreter-server] resolved app-server binary path: ${appServerBinary}`);
+    console.log("[interpreter-server] resolved app-server binary path:", standalone ? "bundled component" : "unified CLI");
     // Agent shells resolve `interpreter` through this stable directory (see
     // buildInterpreterCliShellEnvironmentPolicy). Refresh it before the
     // runtime starts so it always names the runtime that is running.
     try {
-      linkOixRuntimeCommandDir(codeHome, appServerBinary);
+      linkOixRuntimeCommandDir(codeHome, interpreterBinary);
     } catch (error) {
       console.warn(
         `[interpreter-server] could not link runtime command directory: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
 
-    // Start Workstation's pinned OIX `interpreter app-server` runtime with an empty MCP table so no
+    // Start the selected OIX app-server with an empty MCP table so no
     // ~/.codex MCP config leaks into the runtime and no unscoped Interpreter
     // tool surface is exposed globally. Per-thread config can inject a scoped
     // Interpreter MCP URL when a turn starts.
     //
-    // NOTE(oix-runtime): The spawned binary is OIX's unified `interpreter` CLI.
     // Existing close/error strings intentionally keep "codex app-server" so
     // support-log classifiers and transport recovery tests keep matching during
     // the runtime migration.
@@ -1657,7 +1662,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     // has no "disable timeout" option -- Duration is always Some on ManagedClient
     // (mcp_connection_manager.rs:1311). Set to 1 hour as a practical ceiling.
     // Ref: https://github.com/openinterpreter/codex/blob/main/codex-rs/core/src/mcp_connection_manager.rs
-    const args: string[] = ["app-server"];
+    const args: string[] = standalone ? [] : ["app-server"];
 
     const configuredApprovalPolicy = await getConfigApprovalPolicy();
     const runtimeAccess = await this.runtimeAccessSnapshotLoader();
@@ -1699,7 +1704,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     const spawnEnv = buildCodexSpawnEnv({
       baseEnv: process.env,
       codeHome,
-      codexBinary: appServerBinary,
+      codexBinary: interpreterBinary,
     });
 
     if (landing) {
@@ -1708,6 +1713,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     }
     const child = this.spawnProcess(appServerBinary, args, spawnEnv);
 
+    this.standaloneVersion = standalone?.version;
     this.process = child;
     this.landingPipeLost = false;
     this.landingSignal = landing;
