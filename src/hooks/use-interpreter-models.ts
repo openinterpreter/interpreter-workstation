@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { legacyWireAllows, readHarnessCatalog, type HarnessCatalog } from '../../shared/interpreterHarness';
 import { providers as providersIpc } from '../ipc';
 import type { SupportedOpenAIOAuthModel } from '../../shared/types/provider';
 import type { v2 } from '../../server/handlers/codex-generated-types/index';
@@ -33,7 +34,7 @@ export interface InterpreterModelsState {
 }
 
 export interface InterpreterHarnessesState {
-  data: v2.InterpreterHarness[] | null;
+  data: HarnessCatalog | null;
   loading: boolean;
   error: string | null;
   refresh: () => void;
@@ -130,57 +131,34 @@ export function useInterpreterModels(
   return { data, loading, error, refresh: () => void load() };
 }
 
-/**
- * Fetch harnesses compatible with a concrete OIX provider/model pair. Passing
- * no provider keeps the hook idle for app-only providers such as Hosted and
- * terminal agents.
- */
-export function useInterpreterHarnesses(
-  providerId?: string,
-  model?: string,
-): InterpreterHarnessesState {
-  const [data, setData] = useState<v2.InterpreterHarness[] | null>(null);
-  const [loading, setLoading] = useState(Boolean(providerId));
-  const [error, setError] = useState<string | null>(null);
-  const requestIdRef = useRef(0);
+export async function fetchHarnesses(providerId: string, model?: string, wireApi?: string): Promise<HarnessCatalog> {
+  const { harnesses, source } = await providersIpc.listInterpreterHarnesses(providerId, model?.trim() || undefined);
+  if (!source) throw new Error('Missing runtime identity for harness discovery.');
+  const catalog = readHarnessCatalog(harnesses, source);
+  if (providerId === 'local' && catalog.legacy) throw new Error('Built-in Local is unavailable.');
+  if (!catalog.legacy || !wireApi) return catalog;
+  return { ...catalog, choices: catalog.choices.filter(row => legacyWireAllows(row.configName, wireApi)) };
+}
 
-  const load = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    if (!providerId) {
-      setData(null);
-      setLoading(false);
-      setError(null);
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    const requestedModel = model?.trim() || undefined;
-    try {
-      const { harnesses } = await providersIpc.listInterpreterHarnesses(
-        providerId,
-        requestedModel,
-      );
-      if (requestId !== requestIdRef.current) return;
-      setData(harnesses);
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      const message = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `[interpreter-models] listInterpreterHarnesses(${providerId}) failed: ${message}`,
-      );
-      setData(null);
-      setError(message);
-    }
-
-    if (requestId === requestIdRef.current) {
-      setLoading(false);
-    }
-  }, [providerId, model]);
-
+/** Never expose the previous model's choices, even before the next effect runs. */
+export function useInterpreterHarnesses(providerId?: string, model?: string, wireApi?: string): InterpreterHarnessesState {
+  const [revision, setRevision] = useState(0);
+  const key = JSON.stringify([providerId, model, wireApi, revision]);
+  const [result, setResult] = useState<{ key: string; data: HarnessCatalog | null }>();
   useEffect(() => {
-    void load();
-  }, [load]);
-
-  return { data, loading, error, refresh: () => void load() };
+    if (!providerId) return;
+    let current = true;
+    setResult(undefined);
+    void fetchHarnesses(providerId, model, wireApi).then(
+      data => { if (current) setResult({ key, data }); },
+      () => { if (current) setResult({ key, data: null }); },
+    );
+    return () => { current = false; };
+  }, [key, providerId, model, wireApi]);
+  return {
+    data: result?.key === key ? result.data : null,
+    loading: !!providerId && result?.key !== key,
+    error: result?.key === key && !result.data ? 'Compatible harnesses could not be verified.' : null,
+    refresh: () => setRevision(value => value + 1),
+  };
 }

@@ -8,6 +8,7 @@ import { listNativeLocal } from './nativeLocal';
  */
 
 import { isRetiredEndpoint, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
+import type { HarnessSource } from '../../shared/interpreterHarness';
 import * as providerStore from '../services/providerStore';
 import type { v2 } from './codex-generated-types/index';
 import { openRouterModelCatalog } from '../utils/openRouterModelCatalog';
@@ -664,13 +665,13 @@ export async function setInterpreterModel(
 export async function listInterpreterHarnesses(
   providerId: string,
   model?: string,
-): Promise<{ harnesses: v2.InterpreterHarness[] }> {
+): Promise<{ harnesses: v2.InterpreterHarness[]; source: HarnessSource }> {
   const service = getCodexService();
   const response = await service.listInterpreterHarnesses({
     providerId,
     ...(model == null ? {} : { model }),
   });
-  return { harnesses: response.data };
+  return { harnesses: response.data, source: response.source };
 }
 
 export async function setInterpreterHarness(

@@ -27,8 +27,8 @@ export type Profile = {
   readonly modelProvider: string | null;
   readonly model?: string;
   /**
-   * Undefined lets OIX select its recommended provider/model harness. Null
-   * explicitly requests native Codex.
+   * Omitted inherits runtime settings. Null and the stored empty string
+   * explicitly request Native until the client validates the wire value.
    */
   readonly harness?: string | null;
   readonly providerConfig?: ProviderConfig;

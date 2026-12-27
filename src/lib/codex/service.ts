@@ -1,4 +1,5 @@
 import { isRetiredEndpoint, isRetiredModel, isRetiredProvider, RETIRED_MODEL_MESSAGE } from '../../../shared/retiredModels';
+import type { HarnessSource } from '../../../shared/interpreterHarness';
 import { match } from "ts-pattern";
 import { createHash, randomUUID } from 'node:crypto';
 import { nativeTerminalOwnerObserved } from '../../../server/utils/nativeTurnOwnership';
@@ -519,7 +520,7 @@ export type CodexClient = Partial<Pick<CodexAppServerClient,
   ): Promise<v2.InterpreterModelSetResponse>;
   interpreterHarnessList(
     params: v2.InterpreterHarnessListParams,
-  ): Promise<v2.InterpreterHarnessListResponse>;
+  ): Promise<v2.InterpreterHarnessListResponse & { source: HarnessSource }>;
   interpreterHarnessSet(
     params: v2.InterpreterHarnessSetParams,
   ): Promise<v2.InterpreterHarnessSetResponse>;

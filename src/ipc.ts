@@ -9,6 +9,7 @@
  * - Browser mode: HTTP for requests, SSE for events
  */
 
+import type { HarnessSource } from '../shared/interpreterHarness';
 import { organizationOrigin } from '../shared/organizationOrigin';
 import type {
   OAuthStatus,
@@ -743,7 +744,7 @@ interface ProvidersIpc {
     reasoningEffort?: v2.InterpreterModelSetParams["reasoningEffort"],
     profile?: string,
   ): Promise<{ success: true }>;
-  listInterpreterHarnesses(providerId: string, model?: string): Promise<{ harnesses: v2.InterpreterHarness[] }>;
+  listInterpreterHarnesses(providerId: string, model?: string): Promise<{ harnesses: v2.InterpreterHarness[]; source?: HarnessSource }>;
   setInterpreterHarness(harness?: string, profile?: string): Promise<{ success: true }>;
   disconnectOAuth(providerType: OAuthProviderType): Promise<{ success: boolean }>;
   getOllamaStatus(baseURL?: string, apiKey?: string): Promise<OllamaStatus>;

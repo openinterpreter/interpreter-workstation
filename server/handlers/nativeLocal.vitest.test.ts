@@ -89,6 +89,12 @@ class Wire implements JsonRpcTransport {
     switch (method) {
       case 'initialize': return this.reply(id, {});
       case 'initialized': return;
+      case 'interpreter/harness/list':
+        expect(params).toEqual({ providerId: 'local', model: model.id });
+        return this.reply(id, { data: ['codex', 'minimal', 'terminus'].map(configName => ({
+          configName, id: configName === 'codex' ? null : configName, label: configName,
+          description: 'Fixture', isRecommended: configName === 'minimal',
+        })) });
       case 'interpreter/local/list':
         expect(params).toEqual({});
         return this.legacy ? this.error(id, -32601) : this.reply(id, this.catalog);
@@ -455,4 +461,13 @@ test('Local preflight distinguishes a missing engine, absent download and restri
   await expect(requireNativeLocal(model.id)).rejects.toMatchObject({ category: 'local.notInstalled' });
   wire.catalog = { engineAvailable: true, models: [] };
   await expect(requireNativeLocal(model.id)).rejects.not.toHaveProperty('category');
+});
+
+test.each(['codex', 'minimal', 'terminus'])('a saved Local %s choice reaches the exact verified start route', async harness => {
+  wire.catalog = { ...offer, models: [verified] };
+  const saved = { ...local, harness };
+  expect(resolveCodexProfileFromModelConfig(profileToModelConfig(saved)).harness).toBe(harness);
+  expect(await fresh(saved)).toContain('event: turn');
+  expect(wire.startFields).toEqual({ model: model.id, provider: 'local', override: 'local', provisioned: false, harness });
+  expect(wire.methods).not.toContain('interpreter/local/acquire');
 });

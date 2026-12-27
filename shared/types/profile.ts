@@ -40,8 +40,9 @@ export interface Profile {
   apiFormat?: ApiFormat; // API format for 'api' providers
   codexProfileId?: string; // Explicit codex runtime profile ID (e.g. 'ollama', 'lmstudio')
   /**
-   * OIX agent harness override. Undefined means automatic/recommended; null
-   * explicitly selects the native Codex harness.
+   * Omitted inherits runtime settings. Legacy Native uses an empty string in
+   * TOML. Rebuilt choices store their verified configName. A profile update
+   * with 'auto' clears the override without overriding a global preference.
    */
   harness?: string | null;
   wireApi?: WireApi; // OIX wire protocol. Defaults to Responses when omitted.

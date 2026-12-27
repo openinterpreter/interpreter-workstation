@@ -23,6 +23,7 @@ import {
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
 import { boundedSupervisorThread } from "../../../server/utils/boundedSupervisorThread";
 import { workerInstructions } from "../../../server/utils/workerProfile";
+import { legacyWireAllows, offeredHarness, readHarnessCatalog, type HarnessSource } from "../../../shared/interpreterHarness";
 import { GoalRevisionReads } from "./goal-revision-reads";
 import { GoalRevisionDeferredError } from "./goal-revision";
 import type { JsonValue } from "../../../server/handlers/codex-generated-types/serde_json/JsonValue";
@@ -2301,6 +2302,58 @@ export class CodexAppServerClient {
     );
   }
 
+  // Validate against the exact session route at dispatch, including after a model
+  // change. A saved string from a different runtime is not proof of support.
+  private async validateThreadHarness(
+    config: Record<string, JsonValue>,
+    modelProvider?: string | null,
+    model?: string | null,
+    requiredGeneration?: number,
+  ): Promise<number | undefined> {
+    const choice = config.harness;
+    if (choice === undefined) return;
+    if (!modelProvider || (choice !== null && typeof choice !== "string")) {
+      throw new Error("Cannot verify this profile's harness for the selected provider.");
+    }
+    if (requiredGeneration === undefined) await this.ensureConnected();
+    const generation = this.connectedRuntimeGeneration();
+    if (generation === undefined || (requiredGeneration !== undefined && requiredGeneration !== generation)) {
+      throw new Error("Harness selection requires the original runtime connection.");
+    }
+    const { catalog } = await this.discoverHarnesses({ providerId: modelProvider, model }, generation);
+    if (modelProvider === 'local' && catalog.legacy) {
+      throw new Error("Built-in Local is unavailable on this runtime.");
+    }
+    const selected = offeredHarness(catalog, choice);
+    if (!selected) {
+      throw new Error("The saved harness is unavailable for this model. Review the profile's harness setting.");
+    }
+    const native = selected.configName === "";
+    // The pinned catalog assumes Chat for unknown IDs and lists Native even
+    // for Messages. Check the effective transport before dispatch.
+    if (catalog.legacy && (native || choice === "minimal")) {
+      const routes = config.model_providers;
+      const route = isJsonObject(routes) ? routes[modelProvider] : undefined;
+      const wire = (isJsonObject(route) ? route.wire_api : undefined)
+        ?? (await this.rpcRequest(CLIENT_METHOD.interpreterProviderList, {}, { skipEnsureConnected: true }))
+          .data.find(row => row.id === modelProvider)?.wireApi;
+      if (!legacyWireAllows(selected.configName, wire)) {
+        throw new Error("The saved harness is incompatible with this provider's transport.");
+      }
+    }
+    if (this.connectedRuntimeGeneration() !== generation) {
+      throw new Error("The runtime changed while checking the harness.");
+    }
+    config.harness = selected.configName;
+    return generation;
+  }
+
+  private checkHarnessOwner(generation: number | undefined) {
+    if (generation !== undefined && generation !== this.connectedRuntimeGeneration()) {
+      throw new Error("The runtime changed before harness dispatch.");
+    }
+  }
+
   async startThreadWithConfig(
     model: string,
     modelProvider?: string | null,
@@ -2323,6 +2376,8 @@ export class CodexAppServerClient {
       additionalWritableRoots: [...getInterpreterCliSandboxWritableRoots(), ...(additionalWritableRoots ?? [])],
     });
     const nextConfig = withWorkspacePermissionConfig(config, workspacePermission);
+    const harnessGeneration = nextConfig.harness === undefined ? undefined
+      : await this.validateThreadHarness(nextConfig, modelProvider, model);
 
     console.log(
       `[interpreter-thread] start model=${model} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode} approvalPolicy=${threadApprovalPolicy}`,
@@ -2345,7 +2400,9 @@ export class CodexAppServerClient {
         : { sandbox: runtimeAccess.sandboxMode as v2.SandboxMode }),
     };
     if (modelProvider === 'local') this.transport.protectLocalDiagnostics?.();
-    const result = await this.rpcRequest(CLIENT_METHOD.threadStart, request);
+    this.checkHarnessOwner(harnessGeneration);
+    const result = await this.rpcRequest(CLIENT_METHOD.threadStart, request,
+      nextConfig.harness === undefined ? undefined : { skipEnsureConnected: true });
     if (modelProvider === 'local' && (!result.thread?.id || result.modelProvider !== 'local'
       || result.model !== model || result.thread.modelProvider !== 'local'
       || (result.thread.model != null && result.thread.model !== model))) {
@@ -2437,6 +2494,8 @@ export class CodexAppServerClient {
       additionalWritableRoots: [...getInterpreterCliSandboxWritableRoots(), ...(additionalWritableRoots ?? [])],
     });
     const nextConfig = withWorkspacePermissionConfig(config, workspacePermission);
+    const harnessGeneration = nextConfig.harness === undefined ? undefined
+      : await this.validateThreadHarness(nextConfig, modelProvider, model, coldDispatch?.generation);
 
     console.log(
       `[interpreter-thread] resume threadId=${threadId} model=${model ?? ""} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode}`,
@@ -2468,8 +2527,10 @@ export class CodexAppServerClient {
       coldDispatch.beforeDispatch();
     }
     if (modelProvider === 'local') this.transport.protectLocalDiagnostics?.();
+    this.checkHarnessOwner(harnessGeneration);
     const result = await this.rpcRequest(CLIENT_METHOD.threadResume, request,
-      coldDispatch ? this.nativeCustodyReceiptOptions() : undefined);
+      coldDispatch ? this.nativeCustodyReceiptOptions()
+        : nextConfig.harness === undefined ? undefined : { skipEnsureConnected: true });
     if (coldDispatch && this.connectedRuntimeGeneration() !== coldDispatch.generation) {
       throw new Error('Cold caller resume crossed a native disconnect');
     }
@@ -2507,6 +2568,8 @@ export class CodexAppServerClient {
       additionalWritableRoots: getInterpreterCliSandboxWritableRoots(),
     });
     const nextConfig = withWorkspacePermissionConfig(config, workspacePermission);
+    const harnessGeneration = nextConfig.harness === undefined ? undefined
+      : await this.validateThreadHarness(nextConfig, modelProvider, model);
 
     console.log(
       `[interpreter-thread] fork threadId=${threadId} lastTurnId=${lastTurnId} model=${model ?? ""} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode}`,
@@ -2527,7 +2590,9 @@ export class CodexAppServerClient {
           }
         : { sandbox: runtimeAccess.sandboxMode as v2.SandboxMode }),
     };
-    const result = await this.rpcRequest(CLIENT_METHOD.threadFork, request);
+    this.checkHarnessOwner(harnessGeneration);
+    const result = await this.rpcRequest(CLIENT_METHOD.threadFork, request,
+      nextConfig.harness === undefined ? undefined : { skipEnsureConnected: true });
     if (workspacePermission) {
       this.workspaceScopedThreads.add(result.thread.id);
     } else {
@@ -2844,10 +2909,32 @@ export class CodexAppServerClient {
     return this.rpcRequest(CLIENT_METHOD.interpreterModelSet, params);
   }
 
+  // Local metadata binds a picker to this client and its exact connection.
+  // Do not accept proof of a legacy spelling from the RPC payload.
+  private readonly harnessOwner = randomUUID();
+
+  private async discoverHarnesses(params: v2.InterpreterHarnessListParams, generation: number) {
+    const { data } = await this.rpcRequest(CLIENT_METHOD.interpreterHarnessList, params,
+      { skipEnsureConnected: true });
+    const version = await this.transport.getSelectedRuntimeVersion?.();
+    if (this.connectedRuntimeGeneration() !== generation) {
+      throw new Error("The runtime changed while checking the harness.");
+    }
+    const source = {
+      owner: this.harnessOwner + "/" + generation,
+      legacy: version === "0.0.70" || version === "0.0.71",
+    };
+    return { data, source, catalog: readHarnessCatalog(data, source) };
+  }
+
   async interpreterHarnessList(
     params: v2.InterpreterHarnessListParams,
-  ): Promise<v2.InterpreterHarnessListResponse> {
-    return this.rpcRequest(CLIENT_METHOD.interpreterHarnessList, params);
+  ): Promise<v2.InterpreterHarnessListResponse & { source: HarnessSource }> {
+    await this.ensureConnected();
+    const generation = this.connectedRuntimeGeneration();
+    if (generation === undefined) throw new Error("Harness discovery requires a connected runtime.");
+    const { data, source } = await this.discoverHarnesses(params, generation);
+    return { data, source };
   }
 
   async interpreterHarnessSet(

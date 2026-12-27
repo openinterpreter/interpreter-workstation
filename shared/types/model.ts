@@ -95,8 +95,8 @@ export interface AgentModelConfig extends ModelConfig {
   profileId?: string; // Reference to a saved profile
   codexProfileId?: string; // Explicit codex runtime profile ID (e.g. 'ollama', 'lmstudio')
   /**
-   * OIX agent harness override. Undefined lets OIX choose the recommended
-   * harness for the provider/model; null explicitly selects native Codex.
+   * Omitted inherits runtime settings. Both legacy null and a stored empty
+   * string represent an explicit Native choice until session dispatch.
    */
   harness?: string | null;
   reasoningEffort?: ReasoningEffort; // Per-chat reasoning effort override/default

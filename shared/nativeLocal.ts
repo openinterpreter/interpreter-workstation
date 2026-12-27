@@ -1,3 +1,4 @@
+import { isRebuiltHarnessName } from './interpreterHarness';
 import type { Profile } from './types/profile';
 import type { AgentModelConfig } from './types/model';
 
@@ -62,7 +63,8 @@ export function matchesNativeLocal(profile: AgentModelConfig, id?: string): bool
   return profile.provider === 'local' && profile.codexProfileId === 'local' && validLocalModelId(profile.modelId)
     && id === LOCAL_PROFILE_PREFIX + encodeURIComponent(profile.modelId)
     && !profile.providerId && !profile.baseURL && !profile.apiKey && !profile.environmentKey
-    && !profile.providerConfig && !profile.apiFormat && profile.harness === undefined
+    && !profile.providerConfig && !profile.apiFormat
+    && (profile.harness === undefined || isRebuiltHarnessName(profile.harness))
     && !profile.visionModel && !profile.fastModel
     && profile.wireApi === 'chat' && profile.useResponsesApi === false;
 }

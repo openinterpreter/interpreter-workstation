@@ -1,9 +1,10 @@
 import { savedLocalPresentation } from '../utils/nativeLocalPresentation';
 import { isNativeLocal } from '../../shared/nativeLocal';
 import { NativeLocalModels } from './NativeLocalModels';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RotateCcw, Check, Key, Server } from 'lucide-react';
+import { offeredHarness } from '../../shared/interpreterHarness';
 import type { Profile } from '../../shared/types/profile';
 import type { v2 } from '../../server/handlers/codex-generated-types/index';
 import { OpenAIIcon, GroqIcon, OpenRouterIcon, ClaudeIcon, DeepSeekIcon } from './icons/BrandIcons';
@@ -19,7 +20,9 @@ import { ProfileProviderConfig } from './ProfileProviderConfig';
 import { ProfileCardGrid } from './ProfileCardGrid';
 import { useProfileStatuses } from '../hooks/useProfileStatuses';
 import {
+  fetchHarnesses,
   useInterpreterHarnesses,
+  type InterpreterHarnessesState,
   useInterpreterProviders,
 } from '../hooks/use-interpreter-models';
 import {
@@ -78,73 +81,68 @@ const AUTOMATIC_HARNESS_VALUE = '__automatic_harness__';
 const NATIVE_HARNESS_VALUE = '__native_harness__';
 
 function AgentHarnessEditor({
-  profile,
-  onChange,
+  profile, discovery, disabled, onChange,
 }: {
   profile: Profile;
-  onChange: (harness: string | null | undefined) => void;
+  discovery: InterpreterHarnessesState;
+  disabled: boolean;
+  onChange: (harness: string | undefined) => void;
 }) {
-  const providerId = profileToOixProviderId(profile);
-  const { data, loading, error } = useInterpreterHarnesses(
-    providerId,
-    profile.modelId,
-  );
+  const { data, loading, error, refresh } = discovery;
+  const current = useRef(data);
+  useEffect(() => {
+    current.current = data;
+    return () => { current.current = null; };
+  }, [data]);
+  const explicit = profile.harness !== undefined;
+  const provider = profileToOixProviderId(profile);
+  if (!provider && !explicit) return null;
 
-  if (!providerId) return null;
-
-  const selectedValue = profile.harness === undefined
-    ? AUTOMATIC_HARNESS_VALUE
-    : profile.harness === null
-      ? NATIVE_HARNESS_VALUE
-      : profile.harness;
-  const runtimeItems = (data ?? []).map((harness) => ({
-    value: harness.id ?? NATIVE_HARNESS_VALUE,
-    label: harness.label,
+  const selected = data && offeredHarness(data, profile.harness);
+  const recommendation = data?.choices.find(choice => choice.isRecommended);
+  const items = (data?.choices ?? []).map(choice => ({
+    value: choice.configName || NATIVE_HARNESS_VALUE,
+    label: choice.label,
   }));
-  const items = [
-    { value: AUTOMATIC_HARNESS_VALUE, label: 'Automatic (recommended)' },
-    ...runtimeItems,
-  ];
-  if (
-    typeof profile.harness === 'string'
-    && !items.some((item) => item.value === profile.harness)
-  ) {
-    items.push({ value: profile.harness, label: profile.harness });
-  }
-  const selectedRuntimeHarness = data?.find(
-    (harness) => (harness.id ?? NATIVE_HARNESS_VALUE) === selectedValue,
-  );
-
+  if (data?.legacy) items.unshift({ value: AUTOMATIC_HARNESS_VALUE, label: 'Automatic (runtime default)' });
+  const inherited = recommendation && !data?.legacy
+    ? 'Runtime settings (' + recommendation.label + ' recommended)'
+    : 'Runtime settings';
+  const value = selected ? selected.configName || NATIVE_HARNESS_VALUE
+    : !explicit && data?.legacy ? AUTOMATIC_HARNESS_VALUE : undefined;
   return (
     <SettingsRow
       label="Agent harness"
       description={
-        selectedRuntimeHarness?.description
-        ?? 'Controls how OIX formats tools and messages for this model. Automatic follows OIX’s compatible recommended harness.'
+        (explicit && !selected && !loading
+          ? 'Saved choice unavailable. Choose another harness or reset to runtime settings.'
+          : 'Runtime settings inherit any global preference.')
+        + ' Start a new chat to use changes. Loaded chats keep their harness. A reopened chat may use the saved choice.'
       }
     >
       <div className="w-[320px] max-w-full space-y-1.5">
         <NativeSelect
-          value={selectedValue}
-          onValueChange={(value) => {
-            if (value === AUTOMATIC_HARNESS_VALUE) {
-              onChange(undefined);
-            } else if (value === NATIVE_HARNESS_VALUE) {
-              onChange(null);
-            } else {
-              onChange(value);
-            }
+          value={value}
+          placeholder={loading ? 'Checking harnesses…' : explicit ? 'Unavailable' : inherited}
+          onValueChange={(next) => {
+            // A native menu can resolve after a model change or unmount.
+            if (!data || data !== current.current) return;
+            if (data.legacy && next === AUTOMATIC_HARNESS_VALUE) return onChange(undefined);
+            const choice = data.choices.find(row => (row.configName || NATIVE_HARNESS_VALUE) === next);
+            if (choice) onChange(choice.configName);
           }}
           items={items}
-          disabled={loading}
+          disabled={disabled || loading || !items.length}
           className="w-full"
         />
-        {loading && (
-          <p className="text-ui-xs text-muted-foreground">Loading compatible harnesses…</p>
+        {explicit && !data?.legacy && (
+          <Button type="button" size="sm" variant="utility" disabled={disabled} onClick={() => onChange(undefined)}>
+            Use runtime settings
+          </Button>
         )}
         {error && (
           <p className="text-ui-xs text-muted-foreground">
-            Compatible harnesses could not be loaded. Automatic selection will still work.
+            {error} <button type="button" disabled={disabled} onClick={refresh}>Retry</button>
           </p>
         )}
       </div>
@@ -1039,8 +1037,16 @@ function ProfileDetailView({
   const { t } = useTranslation();
   const isNew = profile.id.startsWith('new:');
   const isBuiltin = profile.isBuiltin;
+  const native = isNativeLocal(profile);
 
   const [formData, setFormData] = useState<Profile>(profile);
+  const providerId = profileToOixProviderId(formData);
+  const discovery = useInterpreterHarnesses(providerId, formData.modelId, formData.wireApi);
+  const draft = useRef<Profile | null>(formData);
+  useEffect(() => {
+    draft.current = formData;
+    return () => { draft.current = null; };
+  }, [formData]);
 
   const breadcrumbs: BreadcrumbItem[] = [
     { label: t('settings.profiles.detail.breadcrumbModels'), onClick: onBack },
@@ -1048,7 +1054,9 @@ function ProfileDetailView({
   ];
 
   const handleProviderChange = useCallback((updates: Partial<Profile>) => {
-    setFormData(prev => ({ ...prev, ...updates }));
+    // Provider forms clear provider-specific fields. Only an explicit reset
+    // in the harness editor should clear a deliberate profile preference.
+    setFormData(prev => ({ ...prev, ...updates, harness: prev.harness }));
   }, []);
 
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -1056,7 +1064,9 @@ function ProfileDetailView({
 
   const modelIdError = validateProfileModelId(formData.provider, formData.modelId);
   const missingFields = getMissingProfileFields(formData, envApiKeys);
-  const cannotSave = missingFields.length > 0 || !!modelIdError || isSaving || isProbing || saved;
+  const unavailable = formData.harness !== undefined
+    && (!discovery.data || !offeredHarness(discovery.data, formData.harness));
+  const cannotSave = (native && formData.harness === profile.harness) || unavailable || missingFields.length > 0 || !!modelIdError || isSaving || isProbing || saved;
 
   const handleSaveWithProbe = useCallback(async (data: Profile): Promise<Profile | null> => {
     setProbeError(null);
@@ -1074,15 +1084,38 @@ function ProfileDetailView({
         setIsProbing(false);
       }
     }
-    return onSave(data);
-  }, [onSave]);
+    if (data.harness !== undefined) {
+      if (!providerId || !discovery.data) return null;
+      setIsProbing(true);
+      try {
+        const fresh = await fetchHarnesses(providerId, data.modelId, data.wireApi);
+        if (fresh.owner !== discovery.data.owner || fresh.legacy !== discovery.data.legacy
+          || !offeredHarness(fresh, data.harness)) {
+          throw new Error('Harness choices changed');
+        }
+      } catch {
+        discovery.refresh();
+        setProbeError('Harness choices changed or could not be verified. Review the selection before saving.');
+        return null;
+      } finally {
+        setIsProbing(false);
+      }
+    }
+    if (draft.current !== data) return null;
+    // JSON drops undefined. Send a deliberate reset only when clearing an existing choice.
+    const result = await onSave(data.harness === undefined && profile.harness !== undefined
+      ? { ...data, harness: 'auto' }
+      : data);
+    if (!result) setProbeError('Could not save this profile. Check your settings and try again.');
+    return result;
+  }, [onSave, profile.harness, providerId, discovery]);
 
   return (
     <div className="space-y-5">
       <DetailListHeader title={isNew ? t('settings.profiles.detail.newModel') : profile.name} onBack={onBack} breadcrumbs={breadcrumbs} />
 
       <SettingsPane>
-        {!isBuiltin && (
+        {!native && !isBuiltin && (
           <SettingsSection variant="plain" title={t('settings.profiles.detail.modelNameSection')}>
             <Input
               id="profile-name"
@@ -1097,11 +1130,17 @@ function ProfileDetailView({
         )}
 
         <SettingsSection variant="plain" title={t('settings.profiles.detail.providerSection')}>
-          <ProfileProviderConfig
-            profile={formData}
-            onChange={handleProviderChange}
-          />
+          {native ? (
+            <div>
+              <p>{savedLocalPresentation(profile).name}</p>
+              <details><summary>{t('local.details')}</summary>{profile.modelId}</details>
+            </div>
+          ) : (
+            <ProfileProviderConfig profile={formData} onChange={handleProviderChange} />
+          )}
           <AgentHarnessEditor
+            discovery={discovery}
+            disabled={isProbing || isSaving || saved}
             profile={formData}
             onChange={(harness) => setFormData((prev) => ({ ...prev, harness }))}
           />
@@ -1109,7 +1148,7 @@ function ProfileDetailView({
 
         {/* Model overrides only apply to providers where we control the model routing.
             Self-managed providers (terminal) handle their own models. */}
-        {!SELF_MANAGED_PROVIDERS.has(formData.provider) && (
+        {!native && !SELF_MANAGED_PROVIDERS.has(formData.provider) && (
           <SettingsSection variant="plain" title={t('settings.profiles.detail.modelOverridesSection')}>
             <div className="space-y-5">
               <ModelOverrideEditor
@@ -1153,7 +1192,7 @@ function ProfileDetailView({
             <p className="w-full text-ui-xs text-destructive">{modelIdError}</p>
           )}
           {probeError && (
-            <p className="w-full text-ui-xs text-destructive">{probeError}</p>
+            <p role="alert" className="w-full text-ui-xs text-destructive">{probeError}</p>
           )}
         </div>
       ) : (
@@ -1193,7 +1232,7 @@ function ProfileDetailView({
               {confirmingReset === profile.id ? t('settings.profiles.detail.confirmReset') : t('settings.profiles.detail.resetToDefault')}
             </Button>
           )}
-          {!isNew && !isBuiltin && (
+          {!native && !isNew && !isBuiltin && (
             <Button
               type="button"
               onClick={() => onDelete(profile.id)}
@@ -1208,7 +1247,7 @@ function ProfileDetailView({
             <p className="w-full text-ui-xs text-destructive">{modelIdError}</p>
           )}
           {probeError && (
-            <p className="w-full text-ui-xs text-destructive">{probeError}</p>
+            <p role="alert" className="w-full text-ui-xs text-destructive">{probeError}</p>
           )}
         </div>
       )}
@@ -1421,17 +1460,16 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
   const handleSaveProfile = async (updatedProfile: Profile): Promise<Profile | null> => {
     setIsSaving(true);
     try {
-      // TOML has no null value. Form controls use null for a few explicit
-      // "automatic/native" selections, so remove those before the profile is
-      // sent to OIX instead of making every new API profile fail to save.
+      // Normalize older nullable Native preferences before stripping other TOML nulls.
       const withoutNulls = JSON.parse(JSON.stringify(
-        updatedProfile,
+        updatedProfile.harness === null ? { ...updatedProfile, harness: '' } : updatedProfile,
         (_key, value) => value === null ? undefined : value,
       )) as Profile;
       const normalizedProfile: Profile = {
         ...withoutNulls,
         apiKey: withoutNulls.apiKey?.trim() || undefined,
       };
+      const expectedHarness = normalizedProfile.harness === 'auto' ? undefined : normalizedProfile.harness;
       let savedProfile: Profile | null = null;
       if (normalizedProfile.id.startsWith('new:')) {
         let modelId = normalizedProfile.modelId;
@@ -1446,13 +1484,15 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
           modelId,
         };
         const result = await createProfile(newProfile);
-        savedProfile = result.profile || newProfile;
+        if (!result.success || !result.profile || result.profile.harness !== expectedHarness) return null;
+        savedProfile = result.profile;
       } else {
-        const result = await updateProfile(normalizedProfile.id, normalizedProfile);
-        savedProfile = result.profile || normalizedProfile;
-        if (onProfileUpdate) {
-          onProfileUpdate(normalizedProfile);
-        }
+        const result = await updateProfile(normalizedProfile.id, isNativeLocal(normalizedProfile)
+          ? { harness: normalizedProfile.harness }
+          : normalizedProfile);
+        if (!result.success || !result.profile || result.profile.harness !== expectedHarness) return null;
+        savedProfile = result.profile;
+        onProfileUpdate?.(savedProfile);
       }
 
       setSaved(true);
@@ -1464,8 +1504,8 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
         setSaved(false);
       }, 300);
       return savedProfile;
-    } catch (e) {
-      console.error('[ProfileManager] Failed to save profile:', e);
+    } catch {
+      // Keep the draft open. A storage exception can contain private config.
       return null;
     } finally {
       setIsSaving(false);
@@ -1517,34 +1557,26 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
     );
   }
 
-  if (selectedProfile && isNativeLocal(selectedProfile) && !isPopoverMode) {
-    return (
-      <div className="space-y-4">
-        <Button type="button" variant="outline" onClick={() => setSelectedId(null)}>Back to models</Button>
-        <p>{savedLocalPresentation(selectedProfile).name}</p>
-        <details><summary>{t('local.details')}</summary>{selectedProfile.modelId}</details>
-        <NativeLocalModels onSelected={refreshAfterLocalSelection} />
-      </div>
-    );
-  }
-
   if (selectedProfile && !isPopoverMode) {
     return (
-      <ProfileDetailView
-        key={selectedProfile.id}
-        profile={selectedProfile}
-        envApiKeys={envApiKeys}
-        onBack={() => setSelectedId(null)}
-        onSave={handleSaveProfile}
-        onReset={handleReset}
-        onDelete={handleDelete}
-        confirmingReset={confirmingReset}
-        confirmingDelete={confirmingDelete}
-        isSaving={isSaving}
-        saved={saved}
-        onboardingMode={onboardingMode}
-        onSetDefaultAndContinue={onSetDefaultAndContinue}
-      />
+      <>
+        <ProfileDetailView
+          key={selectedProfile.id}
+          profile={selectedProfile}
+          envApiKeys={envApiKeys}
+          onBack={() => setSelectedId(null)}
+          onSave={handleSaveProfile}
+          onReset={handleReset}
+          onDelete={handleDelete}
+          confirmingReset={confirmingReset}
+          confirmingDelete={confirmingDelete}
+          isSaving={isSaving}
+          saved={saved}
+          onboardingMode={onboardingMode}
+          onSetDefaultAndContinue={onSetDefaultAndContinue}
+        />
+        {isNativeLocal(selectedProfile) && <NativeLocalModels onSelected={refreshAfterLocalSelection} />}
+      </>
     );
   }
 

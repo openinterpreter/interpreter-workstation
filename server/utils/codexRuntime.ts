@@ -2,6 +2,7 @@ import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModel
 import { isNativeLocal, LOCAL_PROFILE_PREFIX, matchesNativeLocal } from '../../shared/nativeLocal';
 import { requireNativeLocal } from '../handlers/nativeLocal';
 import { nanoid } from 'nanoid';
+import { profileHarnessOverride } from '../../shared/interpreterHarness';
 import type { v2 } from '../handlers/codex-generated-types/index';
 import type { ServerNotification } from '../handlers/codex-generated-types/index';
 import type { JsonValue } from '../handlers/codex-generated-types/serde_json/JsonValue';
@@ -493,7 +494,7 @@ function assertAvailableModel(config: Parameters<typeof isRetiredModel>[0]): voi
 
 function nativeRuntimeProfile(config: AgentModelConfig, id?: string): CodexProfile {
   if (!matchesNativeLocal(config, id)) throw new Error('Invalid built-in Local profile.');
-  return { id: 'local', label: 'Local', modelProvider: 'local', model: config.modelId };
+  return { id: 'local', label: 'Local', modelProvider: 'local', model: config.modelId, harness: config.harness };
 }
 
 function codexProfileFromStoredProfile(profile: AppProfile): CodexProfile {
@@ -1966,6 +1967,7 @@ export async function runCodexAgentTurn(
   profile: CodexProfile;
   resolvedModel: string;
 }> {
+  const harnessOverride = profileHarnessOverride(options.profile.harness, options.config?.harness);
   let profile = routeGroqThroughProxy(options.profile);
   const requestedModel = options.requestedModel ?? profile.model;
   if (!requestedModel) {
@@ -2052,8 +2054,8 @@ export async function runCodexAgentTurn(
   const callerConfig = { ...(options.config ?? {}) };
   delete callerConfig.mcp_servers;
   const threadConfig = {
-    ...(profile.harness !== undefined ? { harness: profile.harness } : {}),
     ...callerConfig,
+    ...harnessOverride,
     ...(options.reasoningEffort ? { model_reasoning_effort: options.reasoningEffort } : {}),
     ...(options.usesChatGptAuth ? { forced_login_method: 'chatgpt' } : {}),
     // App tools are discovered and executed through the shell-visible

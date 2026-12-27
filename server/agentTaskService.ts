@@ -227,6 +227,7 @@ export async function resumeAgentTaskThread(
       providerConfig: profile.providerConfig,
       cwd: workspace,
       config: {
+        ...(profile.harness !== undefined ? { harness: profile.harness } : {}),
         ...(modelConfig.reasoningEffort
           ? { model_reasoning_effort: modelConfig.reasoningEffort }
           : {}),
@@ -670,6 +671,7 @@ export async function forkAgentTaskThread(
     providerConfig: profile.providerConfig,
     cwd: workspace,
     config: {
+      ...(profile.harness !== undefined ? { harness: profile.harness } : {}),
       ...(modelConfig.reasoningEffort
         ? { model_reasoning_effort: modelConfig.reasoningEffort }
         : {}),

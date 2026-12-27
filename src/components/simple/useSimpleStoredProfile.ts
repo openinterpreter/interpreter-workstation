@@ -141,7 +141,7 @@ export function useSimpleStoredProfile(hasConversation = false): SimpleStoredPro
     // Use only the destination the host just checked when detaching.
     const selected = storedProfiles.current.find(profile => profile.id === id && profile.destinationRevision === revision);
     if (!selected) {
-      setState({ ...INITIAL_STATE, status: 'error' });
+      setState({ status: 'error', profileId: null, modelConfig: null, availableProfiles: [] });
       return;
     }
     lastProfile.current = selected;

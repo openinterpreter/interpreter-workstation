@@ -1647,7 +1647,7 @@ export async function saveSetupSelection(selection: import('../shared/types/setu
   const request = ++selectionRequests.defaultProfileId;
   const native = selection.profiles.find(isNativeLocal);
   if (native) {
-    if (selection.profiles.length !== 1 || !matchesNativeLocal(native, native.id)) return null;
+    if (selection.profiles.length !== 1 || native.harness !== undefined || !matchesNativeLocal(native, native.id)) return null;
     const { requireNativeLocal } = await import('./handlers/nativeLocal');
     await requireNativeLocal(native.modelId);
   }
@@ -1694,6 +1694,11 @@ export async function saveSetupSelection(selection: import('../shared/types/setu
   return { defaultProfileId, fastProfileId: fastProfileId ?? null };
 }
 
+// The reset marker is IPC-only. Native must survive TOML's lack of nulls.
+function storedHarness(value: Profile['harness']): string | undefined {
+  return value === 'auto' ? undefined : value === null ? '' : value;
+}
+
 /**
  * Add a new custom profile
  */
@@ -1716,7 +1721,11 @@ export async function addProfile(profile: Profile): Promise<void> {
     throw new Error(`Profile with ID ${profile.id} already exists`);
   }
 
-  config.profiles.push({ ...profile, isBuiltin: false });
+  config.profiles.push({
+    ...profile,
+    harness: storedHarness(profile.harness),
+    isBuiltin: false,
+  });
   await saveConfig(config);
 }
 
@@ -1736,9 +1745,33 @@ export async function updateProfile(profileId: string, updates: Partial<Profile>
 
   const isBuiltin = isBuiltinProfile(profileId);
   const index = config.profiles.findIndex(p => p.id === profileId);
-  if (updates.codexProfileId === 'local' || (index >= 0 && isNativeLocal(config.profiles[index]))) {
+  const current = config.profiles[index];
+  if (current && matchesNativeLocal(current, profileId) && updates.harness !== undefined
+    && Object.keys(updates).length === 1) {
+    // Only a preference on an existing verified profile. Setup still owns the route.
+    const next = { ...current, harness: storedHarness(updates.harness) };
+    if (!matchesNativeLocal(next, profileId)) throw new Error('Invalid Local harness.');
+    if (next.harness !== undefined) {
+      const { requireNativeLocal } = await import('./handlers/nativeLocal');
+      await requireNativeLocal(current.modelId);
+      const { getCodexClient } = await import('./utils/codexServiceBridge');
+      const { data, source } = await getCodexClient().interpreterHarnessList({ providerId: 'local', model: current.modelId });
+      const { readHarnessCatalog, offeredHarness } = await import('../shared/interpreterHarness');
+      if (source.legacy || !offeredHarness(readHarnessCatalog(data, source), next.harness)) {
+        throw new Error('Local harness unavailable.');
+      }
+    }
+    config.profiles[index] = next;
+    await saveConfig(config);
+    return;
+  }
+  if (updates.codexProfileId === 'local' || (current && isNativeLocal(current))) {
     throw new Error('Use Local setup to choose a verified model.');
   }
+  // Only an explicit reset clears an override. JSON partial edits can omit it.
+  const harness = updates.harness === undefined
+    ? config.profiles[index]?.harness
+    : storedHarness(updates.harness);
 
   if (isBuiltin) {
     // For builtin profiles, get the base defaults and merge with updates
@@ -1750,6 +1783,7 @@ export async function updateProfile(profileId: string, updates: Partial<Profile>
     const updatedProfile = {
       ...defaults,
       ...updates,
+      harness,
       id: profileId, // Prevent ID from being changed
       isBuiltin: true, // Keep builtin flag
     };
@@ -1770,6 +1804,7 @@ export async function updateProfile(profileId: string, updates: Partial<Profile>
     config.profiles[index] = {
       ...config.profiles[index],
       ...updates,
+      harness,
       id: profileId, // Prevent ID from being changed
       isBuiltin: false, // Ensure it stays non-builtin
     };
