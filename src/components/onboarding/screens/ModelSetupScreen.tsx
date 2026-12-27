@@ -360,7 +360,7 @@ export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSet
   const [refresh, setRefresh] = useState(0);
   const [localBusy, setLocalBusy] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setupError, setSetupError] = useState<ReactNode>(null);
   const [existingDefaultId, setExistingDefaultId] = useState<string | null>(null);
   const [existingProfiles, setExistingProfiles] = useState<Profile[]>([]);
 
@@ -443,8 +443,11 @@ export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSet
             const models = await fetchProviderModels(browserProvider.id);
             if (!active) return;
             setBrowserModels(models);
-            const firstDefault = models.find((m) => m.isDefault) ?? models[0];
-            if (firstDefault) setBrowserSelectedModelId(firstDefault.id);
+            const saved = currentProfiles.find((p) => p.id === profilesResp.defaultProfileId);
+            const initial = currentProfiles.length
+              ? models.find((m) => m.id === saved?.modelId)
+              : models.find((m) => m.isDefault) ?? models[0];
+            setBrowserSelectedModelId(initial?.id ?? '');
           }
           return;
         }
@@ -711,10 +714,11 @@ export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSet
     if (localBusy || saving || loadingInitial || oauthConnecting || customExpanded || expandedApiProvider) return;
     setSetupError(null);
     setSaving(true);
-
+    let browserStep: 'download' | 'profile' | 'completion' | undefined;
     try {
       if (capabilities.runtimeLocalModels) {
-        const selectedModel = browserModels.find((m) => m.id === browserSelectedModelId) ?? browserModels[0];
+        browserStep = 'download';
+        const selectedModel = browserModels.find((m) => m.id === browserSelectedModelId);
         if (!selectedModel) {
           setSetupError('Please select a model to continue.');
           return;
@@ -736,13 +740,15 @@ export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSet
           modelId: selectedModel.id,
           isBuiltin: false,
         };
-        const { profiles: current } = await getProfiles().catch(() => ({ profiles: [] as Profile[] }));
+        browserStep = 'profile';
+        const { profiles: current } = await getProfiles();
         if (current.some((p) => p.id === profile.id)) {
           await updateProfile(profile.id, profile);
         } else {
           await createProfile(profile);
         }
         await setDefaultProfile(profile.id);
+        browserStep = 'completion';
         await onComplete(['browser:local']);
         return;
       }
@@ -883,8 +889,21 @@ export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSet
       }
 
       await onComplete(Array.from(enabledProviders));
-    } catch {
-      setSetupError('Could not save model settings. Check the connection and retry.');
+    } catch (error) {
+      if (browserStep && error instanceof DOMException && error.name === 'QuotaExceededError') {
+        setSetupError(t('onboarding.browserProject.storageFull'));
+      } else if (browserStep === 'profile' || browserStep === 'completion') {
+        setSetupError(<>
+          <span className="block">{browserStep === 'profile'
+            ? t('onboarding.browserProject.profileStorage')
+            : t('onboarding.browserProject.completionStorage')}</span>
+          {t('onboarding.browserProject.storageHelp')}
+        </>);
+      } else if (browserStep === 'download') {
+        setSetupError(t('onboarding.browserProject.downloadFailed'));
+      } else {
+        setSetupError('Could not save model settings. Check the connection and retry.');
+      }
     } finally {
       setSaving(false);
       setBrowserDownloadProgress(null);
@@ -953,7 +972,7 @@ export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSet
             ))}
           </div>
 
-          {setupError ? <p className="text-center text-ui-xs text-destructive">{setupError}</p> : null}
+          {setupError ? <p role="alert" className="text-center text-ui-xs text-destructive">{setupError}</p> : null}
         </div>
       </OnboardingScreenShell>
     );

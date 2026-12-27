@@ -237,6 +237,7 @@ export function SimpleShell({
   }, [modelConfig, modelStatus, nativeLocal]);
   const readOnly = isWorkstationReadOnly();
   const browserHost = useBrowserProjectHost();
+  const browserDraft = !!browserHost && hasDraft;
 
   useEffect(() => {
     setThreadId(initialThreadId);
@@ -1200,7 +1201,9 @@ export function SimpleShell({
                             Model
                           </h2>
                           <p className="mt-1 text-ui-sm text-muted-foreground">
-                            Choose the model used by your Simple conversation.
+                            {browserHost && profiles.length > 1
+                              ? browserDraft ? tr('onboarding.browserProject.draft') : tr('onboarding.browserProject.separate')
+                              : "Choose the model used by your Simple conversation."}
                           </p>
                         </div>
                         <div
@@ -1217,7 +1220,7 @@ export function SimpleShell({
                                 type="button"
                                 role="radio"
                                 aria-checked={selected}
-                                disabled={modelPending || starting || isStreaming}
+                                disabled={modelPending || starting || isStreaming || browserDraft}
                                 onClick={() => { if (!busy.current) void storedProfile.selectProfile(profile.id); }}
                                 className={`flex min-w-0 items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-[background-color,border-color,scale] duration-150 active:scale-[0.99] ${selected ? "bg-foreground/[0.07]" : "hover:bg-foreground/[0.04]"}`}
                                 style={{
@@ -1271,6 +1274,7 @@ export function SimpleShell({
                         )}
                         <button
                           type="button"
+                          disabled={browserDraft}
                           onClick={() => setSettingsView("models")}
                           className="mt-3 rounded-full px-3 py-1.5 text-ui-sm font-medium text-foreground transition-[background-color,scale] duration-150 hover:bg-foreground/[0.06] active:scale-[0.98]"
                           style={{

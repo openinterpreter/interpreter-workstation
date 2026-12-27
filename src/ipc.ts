@@ -1000,9 +1000,11 @@ const browserProjectProfiles = {
     const all = profile && saved.length === 0
       ? [structuredClone(profile), ...saved] : saved;
     const requestedDefault = browserProjectStored<string | null>('defaultProfileId', null);
-    return { profiles: all,
-      defaultProfileId: all.some(item => item.id === requestedDefault)
-        ? requestedDefault : all[0]?.id ?? null, fastProfileId: null };
+    // A saved profile may be the first half of an interrupted setup. Only a
+    // host with no saved profiles can supply its already-bound local model.
+    const defaultProfileId = saved.length === 0 ? profile?.id ?? null
+      : saved.some(item => item.id === requestedDefault) ? requestedDefault : null;
+    return { profiles: all, defaultProfileId, fastProfileId: null };
   },
   get: async (id: string) => {
     const stored = browserProjectStored<Profile[]>('profiles', [])
