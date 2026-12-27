@@ -2,7 +2,9 @@
 import { loadConfig, saveConfig, type AppConfig } from '../configStore';
 import { claimPrimary, primaryProject } from '../primaryProjects';
 import { getSimpleWorkspacePath } from '../simpleWorkspace';
-import type { ConversationAction, ConversationTarget } from '../../shared/types/primaryPhone';
+import { destinationRevision } from './profileDestination';
+import { isRetiredEndpoint, isRetiredProvider } from '../../shared/retiredModels';
+import type { ClearPrimaryRequest, ConversationAction, ConversationTarget } from '../../shared/types/primaryPhone';
 import { getWorkstationHostPolicy } from '../workstationConnection';
 
 export type SimplePrimaryThreadBinding = { threadId: string | null };
@@ -154,15 +156,62 @@ export function openConversation(request: ConversationAction, deps: Conversation
   });
 }
 
+async function verifyReplacement(request: ClearPrimaryRequest): Promise<void> {
+  // Resolve with the same preset and managed ID rules as a real fresh send,
+  // without resuming, provisioning a provider or creating a thread.
+  const { resolveCodexProfileForStreamRequest } = await import('../utils/codexRuntime');
+  const { getCodexClient } = await import('../utils/codexServiceBridge');
+  const { profile } = await resolveCodexProfileForStreamRequest({
+    selection: 'stored-profile', profileId: request.profileId, attachments: [], skills: [],
+  });
+  const id = profile.modelProvider;
+  const endpoint = profile.providerConfig?.base_url;
+  const unavailable = () => new Error('Choose a different verified model before starting a new chat.');
+  if (!id || isRetiredProvider(id) || isRetiredEndpoint(endpoint) || (!endpoint && id !== 'openai')) throw unavailable();
+  const { previewFreshPrimaryProject } = await import('../simpleProjects');
+  const state = await loadConfig();
+  const project = previewFreshPrimaryProject(state, request.expectedWorkspace);
+  for (const cwd of new Set([request.expectedWorkspace, primaryProject(state), project])) {
+    if (!cwd) continue;
+    const { config } = await getCodexClient().configRead({ cwd });
+    const table = config.model_providers;
+    if (table === undefined) continue;
+    if (!table || typeof table !== 'object' || Array.isArray(table)) throw unavailable();
+    const entry = table[id];
+    if (entry !== undefined && (!entry || typeof entry !== 'object' || Array.isArray(entry)
+        || !endpoint || entry.base_url !== endpoint)) throw unavailable();
+  }
+  const { loadConfigWithModelState } = await import('../configStore');
+  const latest = await loadConfigWithModelState();
+  const selected = latest.profiles?.find(candidate => candidate.id === request.profileId);
+  if (previewFreshPrimaryProject(latest, request.expectedWorkspace) !== project
+      || !selected || latest.retiredSelections?.default || latest.defaultProfileId !== request.profileId
+      || !request.destinationRevision || destinationRevision(selected, latest) !== request.destinationRevision)
+    throw unavailable();
+}
+
 /** Clear the durable binding before intentionally changing model providers. */
 export async function clearSimplePrimaryThread(
-  request: { expectedThreadId: string },
-  deps: Persistence = persistence,
+  request: ClearPrimaryRequest,
+  deps: Persistence & { verifyReplacement: typeof verifyReplacement } = { ...persistence, verifyReplacement },
 ): Promise<SimplePrimaryThreadBinding> {
   const expectedThreadId = validateThreadId(request?.expectedThreadId);
   return serialize(async () => {
     const workspace = await deps.workspace();
+    if (request.expectedWorkspace !== workspace || !request.profileId || !request.destinationRevision)
+      throw new Error('Workspace or model changed. Reload and retry.');
+    try {
+      await deps.verifyReplacement(request);
+    } catch {
+      // Do not forward provider details or raw native diagnostics over IPC.
+      throw new Error('Cannot verify the replacement model. Reload or choose a different model.');
+    }
+    // Use a fresh JSON snapshot after all native reads. Never save the
+    // merged model snapshot or an old copy of the primary binding.
+    if (await deps.workspace() !== workspace) throw new Error('Workspace changed. Reload and retry.');
     const config = await deps.load();
+    if (config.simpleWorkspacePath && config.simpleWorkspacePath !== workspace)
+      throw new Error('Workspace changed. Reload and retry.');
     const current = config.simplePrimaryThreads?.[workspace] ?? null;
     if (current === null) return { threadId: null };
     if (current !== expectedThreadId) throw new Error('Primary conversation changed in another window; reload and retry.');

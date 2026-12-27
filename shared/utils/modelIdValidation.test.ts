@@ -34,16 +34,11 @@ describe('isValidHostedModelId', () => {
 });
 
 describe('validateProfileModelId', () => {
-  test('returns error for invalid hosted model ID', () => {
-    const error = validateProfileModelId('hosted', 'qwen3.5:9b');
-    assert.ok(error);
-    assert.match(error!, /Invalid model ID/);
-  });
-
-  test('returns null for valid hosted model ID', () => {
-    assert.equal(validateProfileModelId('hosted', 'interpreter-smart'), null);
-    assert.equal(validateProfileModelId('hosted', 'anthropic/claude-opus-4.7'), null);
-    assert.equal(validateProfileModelId('hosted', OPENROUTER_MODEL_OPTIONS[0]?.id), null);
+  test('recognizes old model IDs for migration but prevents using retired profiles', () => {
+    for (const id of ['qwen3.5:9b', 'interpreter-smart', OPENROUTER_MODEL_OPTIONS[0]?.id, '', undefined]) {
+      assert.match(validateProfileModelId('hosted', id)!, /Choose a provider/);
+    }
+    assert.match(validateProfileModelId('api', 'interpreter-fast')!, /Choose a provider/);
   });
 
   test('does not validate non-hosted providers', () => {
@@ -53,7 +48,7 @@ describe('validateProfileModelId', () => {
   });
 
   test('returns null for empty model ID', () => {
-    assert.equal(validateProfileModelId('hosted', ''), null);
-    assert.equal(validateProfileModelId('hosted', undefined), null);
+    assert.equal(validateProfileModelId('api', ''), null);
+    assert.equal(validateProfileModelId('api', undefined), null);
   });
 });

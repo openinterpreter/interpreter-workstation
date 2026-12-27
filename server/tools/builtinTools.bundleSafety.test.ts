@@ -14,7 +14,8 @@ describe('builtinTools bundler visibility', () => {
     expect(builtinToolsSource).toContain("import { tasksServerDefinition } from './builtin-tools/tasks/index';");
     expect(builtinToolsSource).toContain("import { askUserServerDefinition } from './builtin-tools/ask-user/index';");
     expect(builtinToolsSource).toContain("import { mcpManagementServerDefinition } from './builtin-tools/mcp-management/index';");
-    expect(builtinToolsSource).toContain("import { mediaAiServerDefinition } from './builtin-tools/media-ai/index';");
+    expect(builtinToolsSource).not.toContain('builtin-tools/media-ai');
+    expect(builtinToolsSource).not.toContain('builtin-tools/google');
   });
 
   test('does not hide builtin server entrypoints behind joined require paths', () => {

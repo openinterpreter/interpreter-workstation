@@ -5,13 +5,11 @@ import {
   chooseOpenAIModelRoles,
   getDefaultApiProviderModelId,
   getDefaultOpenAIOAuthModelId,
-  getHostedOnboardingFastProfileId,
   getOpenAIOAuthInitialSelectedProfileIds,
   getOpenAIOAuthFastProfileId,
   inferPreferredProfileIdFromOnboardingText,
   inferPreferredModelPackIdsFromOnboardingText,
   LOCAL_MODEL_DEFAULTS,
-  ONBOARDING_MODEL_PACKS,
   ONBOARDING_OPTIONAL_MODEL_PACK_ORDER,
 } from './modelDefaults';
 
@@ -80,15 +78,6 @@ describe('ONBOARDING_MODEL_PACKS', () => {
       { id: 'gpt-5.4', name: 'GPT 5.4', isDefault: false },
       { id: 'gpt-5.3-codex', name: 'GPT 5.3 Codex', isDefault: false },
     ])).toBe('gpt-5.4');
-  });
-
-  test('includes the Interpreter hosted model pack with Smart/Fast', () => {
-    const pack = ONBOARDING_MODEL_PACKS.hosted;
-    expect(pack.profiles.length).toBe(2);
-    expect(pack.profiles.map(profile => profile.name)).toEqual(['Interpreter Smart', 'Interpreter Fast']);
-    expect(pack.profiles[0].helpDescription).toContain('smartest model');
-    expect(pack.profiles[1].helpDescription).toContain('fastest model');
-    expect(getHostedOnboardingFastProfileId(pack)).toBe('onboarding:interpreter-fast');
   });
 
   test('keeps local and API preferred defaults in one shared source', () => {

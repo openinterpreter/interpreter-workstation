@@ -58,7 +58,6 @@ export const FEEDBACK_POPOVER_ID = 'feedback-popover' as const;
 // =============================================================================
 // AUTH
 // =============================================================================
-export const AUTH_SIGN_IN_ID = 'auth-sign-in' as const;
 export const ONBOARDING_CONTINUE_BUTTON_ID = 'onboarding-continue-button' as const;
 
 // =============================================================================
@@ -541,7 +540,6 @@ export const ELEMENT_IDS = {
   codexTab: CODEX_TAB_ID,
 
   // === AUTH ===
-  authSignIn: AUTH_SIGN_IN_ID,
   onboardingContinueButton: ONBOARDING_CONTINUE_BUTTON_ID,
 
   // === FEEDBACK ===

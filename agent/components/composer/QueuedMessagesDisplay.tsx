@@ -21,6 +21,9 @@ interface QueuedMessagesDisplayProps {
 }
 
 function getStageLabel(pendingInput: AgentPendingInput): string {
+  if (pendingInput.heldForRetiredModel && !isAgentPendingInputSteerLocked(pendingInput)) {
+    return 'Model retired. Edit to review before sending.';
+  }
   switch (pendingInput.stage) {
     case 'afterNextTool':
       if (pendingInput.afterNextToolState === 'unconfirmed') return 'Admission unconfirmed';
@@ -73,7 +76,7 @@ function PendingMessageActions({
     color: 'var(--oa-text-muted, var(--text-muted))',
   };
 
-  if (pendingInput.stage === 'interrupting') {
+  if (!pendingInput.heldForRetiredModel && pendingInput.stage === 'interrupting') {
     return (
       <div className="flex flex-wrap items-center justify-end gap-2 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
         <button
@@ -88,7 +91,7 @@ function PendingMessageActions({
     );
   }
 
-  if (pendingInput.stage === 'afterNextTool') {
+  if (!pendingInput.heldForRetiredModel && pendingInput.stage === 'afterNextTool') {
     return (
       <div className="flex flex-wrap items-center justify-end gap-2 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
         <button
@@ -113,7 +116,7 @@ function PendingMessageActions({
 
   return (
     <div className="flex flex-wrap items-center justify-end gap-2 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-      {isStreaming ? (
+      {isStreaming && !pendingInput.heldForRetiredModel ? (
         <button
           type="button"
           className={actionClassName}

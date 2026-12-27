@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, test } from "bun:test";
+import { afterEach, beforeEach, describe, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
+import * as fsPromises from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -2493,7 +2494,7 @@ describe("CodexAppServerClient", () => {
     await writePromise;
 
     const contents = await readFile(configPath, "utf-8");
-    assert.ok(contents.startsWith("# Interpreter user configuration\n# Hosted model IDs must be \"interpreter-smart\", \"interpreter-fast\", or <provider>/<model_id>.\n# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.\n# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.\n# For API profiles, set base_url to the API root.\n# Responses is the default API wire format. API profiles use wire_api = \"chat\" only when Chat Completions is explicitly enabled in Settings.\n\n"));
+    assert.ok(contents.startsWith("# Interpreter user configuration\n# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.\n# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.\n# For API profiles, set base_url to the API root.\n# Responses is the default API wire format. API profiles use wire_api = \"chat\" only when Chat Completions is explicitly enabled in Settings.\n\n"));
   });
 
   test("drops invalid lifecycle notification with console.warn", async () => {
@@ -2628,7 +2629,28 @@ describe("CodexAppServerClient", () => {
     assert.equal(result.layers?.[0]?.name.type, "user");
 
     const contents = await readFile(configPath, "utf-8");
-    assert.ok(contents.startsWith("# Interpreter user configuration\n# Hosted model IDs must be \"interpreter-smart\", \"interpreter-fast\", or <provider>/<model_id>.\n# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.\n# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.\n# For API profiles, set base_url to the API root.\n# Responses is the default API wire format. API profiles use wire_api = \"chat\" only when Chat Completions is explicitly enabled in Settings.\n\n"));
+    assert.ok(contents.startsWith("# Interpreter user configuration\n# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.\n# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.\n# For API profiles, set base_url to the API root.\n# Responses is the default API wire format. API profiles use wire_api = \"chat\" only when Chat Completions is explicitly enabled in Settings.\n\n"));
+  });
+
+  test("configRead leaves the original model configuration intact for damage recovery", async () => {
+    const transport = new FakeTransport();
+    const client = new CodexAppServerClient(transport, null);
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "codex-config-read-"));
+    const configPath = path.join(tempDir, "config.toml");
+    const original = '# synthetic\n[interpreter_app]\nprofiles = "malformed"\n';
+    await writeFile(configPath, original);
+    const read = client.configRead({ includeLayers: true });
+    await waitFor(() => transport.sent.length >= 1);
+    completeInitHandshake(transport);
+    await waitFor(() => transport.sent.length >= 3);
+    transport.respond(assertSentRequest(transport, 2, CLIENT_METHOD.configRead), {
+      config: {}, origins: {}, layers: [{
+        name: { type: "user", file: configPath }, version: "1",
+        config: { interpreter_app: { profiles: "malformed" } }, disabledReason: null,
+      }],
+    });
+    await read;
+    assert.equal(await readFile(configPath, "utf8"), original);
   });
 
   test("configRead creates the header comment block when the user config file is missing", async () => {
@@ -2663,16 +2685,51 @@ describe("CodexAppServerClient", () => {
     assert.equal(result.layers?.[0]?.name.type, "user");
 
     const contents = await readFile(configPath, "utf-8");
-    assert.ok(contents.startsWith("# Interpreter user configuration\n# Hosted model IDs must be \"interpreter-smart\", \"interpreter-fast\", or <provider>/<model_id>.\n# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.\n# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.\n# For API profiles, set base_url to the API root.\n# Responses is the default API wire format. API profiles use wire_api = \"chat\" only when Chat Completions is explicitly enabled in Settings.\n"));
+    assert.ok(contents.startsWith("# Interpreter user configuration\n# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.\n# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.\n# For API profiles, set base_url to the API root.\n# Responses is the default API wire format. API profiles use wire_api = \"chat\" only when Chat Completions is explicitly enabled in Settings.\n"));
   });
+
+  for (const scenario of ["read failure", "write failure", "intervening edit"]) {
+    test(`configBatchWrite leaves acknowledged model commits alone on ${scenario}`, async () => {
+      const transport = new FakeTransport();
+      const client = new CodexAppServerClient(transport, null);
+      const dir = await mkdtemp(path.join(os.tmpdir(), "model-commit-"));
+      const configPath = path.join(dir, "config.toml");
+      const pending = client.configBatchWrite({
+        edits: [{ keyPath: "interpreter_app", value: { default_profile_id: "remote" }, mergeStrategy: "replace" }],
+      });
+      await waitFor(() => transport.sent.length >= 1);
+      completeInitHandshake(transport);
+      await waitFor(() => transport.sent.length >= 3);
+      const request = assertSentRequest(transport, 2, CLIENT_METHOD.configBatchWrite);
+      const committed = '[interpreter_app]\ndefault_profile_id = "remote"\n';
+      await writeFile(configPath, committed);
+      const latest = scenario === "intervening edit" ? committed.replace("remote", "local") : committed;
+      if (latest !== committed) await writeFile(configPath, latest);
+      const read = spyOn(fsPromises, "readFile");
+      const write = spyOn(fsPromises, "writeFile");
+      if (scenario === "read failure") read.mockRejectedValue(new Error("read denied"));
+      if (scenario === "write failure") write.mockRejectedValue(new Error("write denied"));
+      try {
+        transport.respond(request, { status: "ok", version: "2", filePath: configPath, overriddenMetadata: null });
+        assert.equal((await pending).version, "2");
+        assert.equal(read.mock.calls.length, 0);
+        assert.equal(write.mock.calls.length, 0);
+      } finally {
+        read.mockRestore();
+        write.mockRestore();
+      }
+      assert.equal(await readFile(configPath, "utf8"), latest);
+    });
+  }
 
   test("configBatchWrite sends config/batchWrite RPC", async () => {
     const transport = new FakeTransport();
     const client = new CodexAppServerClient(transport, null);
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "codex-config-batch-"));
     const configPath = path.join(tempDir, "config.toml");
-    const header = "# Interpreter user configuration\n# Hosted model IDs must be \"interpreter-smart\", \"interpreter-fast\", or <provider>/<model_id>.\n# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.\n# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.\n# For API profiles, set base_url to the API root.\n# Responses is the default API wire format. API profiles use wire_api = \"chat\" only when Chat Completions is explicitly enabled in Settings.\n\n";
-    await writeFile(configPath, `${header}web_search = \"disabled\"\n`, "utf-8");
+    const header = "# Interpreter user configuration\n# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.\n# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.\n# For API profiles, set base_url to the API root.\n# Responses is the default API wire format. API profiles use wire_api = \"chat\" only when Chat Completions is explicitly enabled in Settings.\n\n";
+    const oldHeader = header.replace("# Interpreter may repair", "# Hosted model IDs must be legacy aliases.\n# Interpreter may repair");
+    await writeFile(configPath, `${oldHeader}web_search = \"disabled\"\n`, "utf-8");
 
     const writePromise = client.configBatchWrite({
       edits: [

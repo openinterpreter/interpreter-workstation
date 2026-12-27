@@ -1,7 +1,8 @@
 "use client";
 
+import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
 import { createParser, type EventSourceMessage } from "eventsource-parser";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   StreamImageAttachment,
   StreamSkillReference,
@@ -480,6 +481,8 @@ export type ChatMessage = {
 };
 
 export type SendMessageOverrides = {
+  /** Local only. Keep queued text until the stream transport takes ownership. */
+  pendingDelivery?: { validate(): Promise<boolean>; finish(delivered: boolean): void };
   workspacePath?: string | null;
   attachments?: StreamImageAttachment[];
   messageSource?: MessageSendSource | null;
@@ -788,6 +791,8 @@ export type UseChatReturn = {
   streamingMessage: ChatMessage | null;
   planChecklist: PlanChecklistState | null;
   historyLoaded: boolean;
+  retiredThread?: boolean;
+  historyBlocked?: boolean;
   hasOlderHistory: boolean;
   loadingOlderHistory: boolean;
   loadOlderHistory: () => Promise<void>;
@@ -805,7 +810,7 @@ export type UseChatReturn = {
   sendMessage: (
     messageOverride?: string,
     overrides?: SendMessageOverrides,
-  ) => void;
+  ) => void | false;
   stopGeneration: () => void;
   stopBackgroundProcess: (toolCallIds?: string[]) => Promise<void>;
   threadId: string | null;
@@ -817,10 +822,12 @@ export type UseChatReturn = {
 export type UseChatOptions = {
   /** Optional browser-local implementation of the existing app-server SSE contract. */
   browserSession?: BrowserProjectSession;
+  retiredModel?: boolean;
   agentId: string;
   callerToken: string;
   model?: string;
   codexProfileId?: string;
+  destinationRevision?: string | null;
   customEndpoint?: string;
   customApiKey?: string;
   reasoningEffort?: import("../../shared/types/reasoning").ReasoningEffort;
@@ -1123,6 +1130,7 @@ export function buildStreamRequestBody(params: {
     callerToken?: string;
   };
 }): StreamRequestBody {
+  if (params.options?.retiredModel) throw new Error(RETIRED_MODEL_MESSAGE);
   if (
     (params.options?.agentId && !params.options.callerToken) ||
     (!params.options?.agentId && params.options?.callerToken)
@@ -1203,7 +1211,26 @@ export function useChat(
   const [threadId, setThreadId] = useState<string | null>(
     options?.initialThreadId ?? null,
   );
+  // A saved thread owns its route independently of today's selected profile.
+  const generation = useMemo(() => ({}), [options.agentId, options.callerToken, options.workspacePath,
+    profileId, options.model, options.codexProfileId, options.customEndpoint, options.destinationRevision]);
+  const [admission, setAdmission] = useState<{
+    generation: object; id: string; eligible: boolean; retired: boolean;
+  } | null>(null);
+  const settled = admission?.generation === generation && admission.id === threadId;
+  const retiredThread = !!options.retiredModel || (settled && admission.retired);
   const [historyLoaded, setHistoryLoaded] = useState(!options.initialThreadId || !!options.browserSession);
+  // A finished read (including a failure) is not permission to send.
+  const requiresHistory = !options.browserSession && !marketingDemoMode && options.initialThreadId !== undefined;
+  const historyBlocked = requiresHistory && (!settled || options.initialThreadId !== threadId || !admission.eligible);
+  const owner = useMemo(() => ({}), [options.agentId, options.callerToken, options.initialThreadId,
+    profileId, options.model, options.codexProfileId, options.customEndpoint, options.workspacePath, options.destinationRevision,
+    historyBlocked, retiredThread]);
+  const activeOwner = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    activeOwner.current = owner;
+    return () => { activeOwner.current = null; };
+  }, [owner]);
   const [hasOlderHistory, setHasOlderHistory] = useState(false);
   const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const [observedActiveTurnId, setObservedActiveTurnId] = useState<string | null>(null);
@@ -1343,6 +1370,7 @@ export function useChat(
     }
     const initialThreadId = options?.initialThreadId?.trim();
     if (!initialThreadId) {
+      if (options.initialThreadId !== undefined) showError(tr('errors.chat.threadHistoryLoadFailed'));
       setHistoryLoaded(true);
       return;
     }
@@ -1382,13 +1410,20 @@ export function useChat(
 
     if (
       (messages.length > 0 || sendInFlightRef.current)
-      && (threadId === initialThreadId || stateRef.current.threadId === initialThreadId)
+      && settled && stateRef.current.threadId === initialThreadId
     ) {
       setThreadId(initialThreadId);
       setHistoryLoaded(true);
       return;
     }
 
+    setAdmission(null);
+    if (stateRef.current.threadId !== initialThreadId) {
+      historyEpochRef.current += 1;
+      stateRef.current = createInitialChatState();
+      if (messages.length) setMessages([]);
+      setHasOlderHistory(false);
+    }
     setHistoryLoaded(false);
     setThreadId(initialThreadId);
 
@@ -1405,21 +1440,6 @@ export function useChat(
           ),
           { credentials: 'include' },
         );
-        if (response.status === 404) {
-          if (!cancelled) {
-            // Stale thread ids should transparently recover to a fresh conversation.
-            draftRef.current = null;
-            stateRef.current = createInitialChatState();
-            setThreadId(null);
-            setMessages([]);
-            setPlanChecklist(null);
-            setError(null);
-            setErrorDetails(null);
-            setErrorEndpointBaseUrl(null);
-            setRetrying(null);
-          }
-          return;
-        }
         if (!response.ok) {
           throw new Error(
             tr("errors.chat.threadHistoryLoadHttp", { status: response.status }),
@@ -1427,11 +1447,14 @@ export function useChat(
         }
 
         const payload: unknown = await response.json();
-        if (!isThreadReadResponse(payload)) {
+        if (!isThreadReadResponse(payload) || payload.thread.id !== initialThreadId) {
           throw new Error("Invalid thread history response shape.");
         }
 
         if (!cancelled) {
+          const route = 'historyRoute' in payload ? payload.historyRoute : undefined;
+          const retired = route === 'retired'
+            || isRetiredModel({ provider: payload.thread.modelProvider, model: payload.thread.model ?? undefined });
           const historyPage = readThreadHistoryPageMetadata(payload);
           const nextMessages = mapThreadToChatMessages(payload.thread).filter(
             (message) => !isHiddenRuntimeContinuationMessage(message),
@@ -1457,13 +1480,17 @@ export function useChat(
           olderHistoryCursorRef.current = historyPage.nextCursor;
           setHasOlderHistory(historyPage.hasMore);
           setPlanChecklist(null);
-          setError(null);
+          const eligible = !retired && route === 'eligible' && !!payload.thread.modelProvider?.trim()
+            && !!payload.thread.model?.trim();
+          setAdmission({ generation, id: initialThreadId, eligible, retired });
+          setError(eligible || retired ? null : tr('errors.chat.threadHistoryLoadFailed'));
           setErrorDetails(null);
           setErrorEndpointBaseUrl(null);
           setRetrying(null);
         }
       } catch (loadError) {
         if (!cancelled) {
+          setAdmission({ generation, id: initialThreadId, eligible: false, retired: false });
           draftRef.current = null;
           stateRef.current = {
             ...createInitialChatState(),
@@ -1487,6 +1514,7 @@ export function useChat(
     };
   }, [
     marketingDemoMode,
+    generation,
     options.browserSession,
     messages.length,
     options?.initialThreadId,
@@ -1515,7 +1543,7 @@ export function useChat(
         throw new Error(tr('errors.chat.threadHistoryLoadHttp', { status: response.status }));
       }
       const payload: unknown = await response.json();
-      if (!isThreadReadResponse(payload)) {
+      if (!isThreadReadResponse(payload) || payload.thread.id !== activeThreadId) {
         throw new Error('Invalid thread history response shape.');
       }
       // The shown window was replaced while this page loaded; its cursor no
@@ -1570,7 +1598,7 @@ export function useChat(
         );
         if (!response.ok || cancelled) return null;
         const payload: unknown = await response.json();
-        if (!isThreadReadResponse(payload) || cancelled) return null;
+        if (!isThreadReadResponse(payload) || payload.thread.id !== activeThreadId || cancelled) return null;
         return { thread: payload.thread, historyPage: readThreadHistoryPageMetadata(payload) };
       };
       try {
@@ -1761,6 +1789,9 @@ export function useChat(
         );
       }
 
+      if (!prev.threadId && result.state.threadId) {
+        setAdmission({ generation, id: result.state.threadId, eligible: true, retired: false });
+      }
       setThreadId(result.state.threadId);
       setError(result.state.error);
       setErrorDetails(result.state.errorDetails);
@@ -1800,7 +1831,7 @@ export function useChat(
         }
       }
     },
-    [options?.onCommittedUserMessage, profileId, options?.model, threadId],
+    [options?.onCommittedUserMessage, profileId, options?.model, threadId, generation],
   );
 
   const sendMessage = useCallback(
@@ -1815,7 +1846,9 @@ export function useChat(
         (!message && pendingAttachments.length === 0)
         || isStreaming
         || sendInFlightRef.current
-      ) return;
+        || retiredThread || historyBlocked || activeOwner.current !== owner
+        || !historyLoaded
+      ) return false as const;
       sendInFlightRef.current = true;
 
       window.dispatchEvent(new Event("assistant-tts:stop"));
@@ -2258,8 +2291,13 @@ export function useChat(
           let response: Response;
           if (options.browserSession) {
             response = options.browserSession.stream(requestBody, abortController.signal);
+            overrides?.pendingDelivery?.finish(true);
           } else {
             const url = await getApiUrl("/api/agent/chat/stream");
+            const delivery = overrides?.pendingDelivery;
+            if ((delivery && !await delivery.validate()) || activeOwner.current !== owner || abortController.signal.aborted) {
+              throw new Error("Conversation changed before sending.");
+            }
             const body = JSON.stringify(requestBody);
             nativeAdmissionMayBePending = true;
             response = await fetch(url, {
@@ -2269,6 +2307,7 @@ export function useChat(
               signal: abortController.signal,
               body,
             });
+            delivery?.finish(response.ok);
             if (!response.ok) {
               nativeAdmissionMayBePending = false;
               const expectedCode = response.status === 409 ? "submission_already_recorded"
@@ -2492,6 +2531,7 @@ export function useChat(
             });
           }
         } finally {
+          overrides?.pendingDelivery?.finish(false);
           abortRef.current = null;
           sendInFlightRef.current = false;
           existingThreadStreamRef.current = false;
@@ -2502,6 +2542,10 @@ export function useChat(
     },
     [
       input,
+      owner,
+      historyBlocked,
+      historyLoaded,
+      retiredThread,
       isStreaming,
       threadId,
       profileId,
@@ -2638,7 +2682,7 @@ export function useChat(
   }, [isStreaming, stopGeneration, threadId]);
 
   useEffect(() => {
-    if (isStreaming || !historyLoaded) {
+    if (retiredThread || historyBlocked || isStreaming || !historyLoaded) {
       return;
     }
 
@@ -2670,6 +2714,8 @@ export function useChat(
     sendMessage(RUNTIME_RESTART_CONTINUE_MESSAGE, { hideUserMessage: true });
   }, [
     historyLoaded,
+    historyBlocked,
+    retiredThread,
     isStreaming,
     options.initialThreadId,
     runtimeContinuationNonce,
@@ -2719,12 +2765,14 @@ export function useChat(
     messages,
     streamingMessage,
     planChecklist,
-    historyLoaded,
+    historyLoaded: historyLoaded && (!requiresHistory || (settled && options.initialThreadId === threadId)),
+    historyBlocked,
+    retiredThread,
     hasOlderHistory,
     loadingOlderHistory,
     loadOlderHistory,
     isStreaming,
-    error,
+    error: retiredThread ? RETIRED_MODEL_MESSAGE : error,
     errorDetails,
     errorEndpointBaseUrl,
     retrying,

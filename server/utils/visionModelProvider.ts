@@ -5,8 +5,8 @@
  * Used by the read_image tool to support configurable vision models.
  */
 
+import { isRetiredModel } from '../../shared/retiredModels';
 import type { ModelConfig } from '../../shared/types/model';
-import { getServerJWT } from '../lib/jwtStore';
 import { getCodexService } from '../../src/lib/codex/service';
 import type { StreamImageAttachment } from '../../src/lib/codex/api-types';
 import { getServerPort } from './serverPort';
@@ -16,16 +16,13 @@ import {
   getCustomPreset,
   getProfile as getCodexProfile,
   type Profile as CodexProfile,
-  withAuthToken,
 } from '../../src/lib/codex/profiles';
 import { inferProfileIdFromEndpoint } from '../../src/lib/codex/profile-options';
 import { getCurrentWorkspace } from './workspace';
 
 function resolveVisionCodexProfile(config: ModelConfig): CodexProfile {
-  if (config.provider === 'hosted') {
-    const profile = getCodexProfile('interpreter');
-    const jwt = getServerJWT();
-    return jwt ? withAuthToken(profile, jwt) : profile;
+  if (isRetiredModel(config)) {
+    throw new Error('Select a vision model in Settings > Models.');
   }
   if (config.provider === 'openai-oauth') {
     return getCodexProfile('default');

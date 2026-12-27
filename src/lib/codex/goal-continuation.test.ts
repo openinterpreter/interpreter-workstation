@@ -31,6 +31,7 @@ function runtime(options: { state?: ThreadState | 'unreadable'; cas?: 'ok' | 'co
   let generation = 2;
   const client = {
     subscribe: () => () => {},
+    configRead: async () => ({ config: {}, origins: {}, layers: null }),
     connectedRuntimeGeneration: () => options.disconnected ? undefined : generation,
     threadGoalRevisionSet: async (params: unknown) => {
       calls.push(['goal/set', params]);

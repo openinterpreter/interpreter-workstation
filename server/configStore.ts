@@ -1,6 +1,9 @@
+import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../shared/retiredModels';
+import { isDeepStrictEqual } from 'node:util';
 import { unwatchFile, watchFile } from "node:fs";
 import { observePrimarySelection } from './utils/primaryPreviewLease';
-import { access, copyFile, mkdir, readFile, rename, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, copyFile, lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join as pathJoin, resolve } from "node:path";
 import Conf from 'conf';
 import { primaryProject, setPrimaryProject } from './primaryProjects';
@@ -59,12 +62,14 @@ import {
 } from "./settingsSnapshot";
 import { normalizeCustomInstructions } from './utils/customInstructions';
 import {
+  assertCurrentModelConfig,
+  ModelConfigChanged,
   clearInMemoryModelConfigState,
-  createHostedFallbackModelConfigState,
   createDefaultModelConfigState,
   extractModelConfigState,
   getBuiltinProvider,
   hasLegacyModelConfigFields,
+  isModelSnapshot,
   loadModelConfigStateWithIssues,
   mergeModelConfigState,
   repairModelConfigState,
@@ -73,7 +78,7 @@ import {
   type ModelConfigState,
 } from './modelConfigTomlStore';
 import { broadcastEvent } from './handlers/broadcast';
-import { IPC_CHANNELS } from '../electron/ipc/registry';
+import { IPC_CHANNELS, type ProfilesConfigRecoveredEvent } from '../electron/ipc/registry';
 import {
   DEFAULT_BROWSER_ACCESS_POLICY,
   normalizeBrowserAccessPolicy,
@@ -122,6 +127,7 @@ export interface AppConfig {
   mcpServers?: Record<string, McpServerConfig>; // serverId -> config
   builtinToolsEnabled?: Record<string, boolean>; // builtinServerId -> enabled state
   profiles?: Profile[]; // Merged model profiles view (persisted in ~/.openinterpreter/config.toml)
+  retiredSelections?: import('../shared/retiredModels').RetiredSelections;
   defaultProfileId?: string; // Last selected profile for new agents (persisted in ~/.openinterpreter/config.toml)
   fastProfileId?: string; // Global fast profile used by subagent tooling (persisted in ~/.openinterpreter/config.toml)
   providers?: Record<string, Provider>; // Merged provider view (persisted in ~/.openinterpreter/config.toml)
@@ -144,13 +150,6 @@ export interface AppConfig {
   whatsappOutboundMessageIds?: string[]; // Bounded sent-message IDs, suppress late Baileys history replay
   recentFolders?: RecentFolder[]; // Recent workspace folders
 
-  // Auth tokens for CI/test bootstrapping
-  // Primary auth is handled by Supabase localStorage in the frontend.
-  // These tokens are written here as a fallback for:
-  // 1. CI environments that pre-populate config before running tests
-  // 2. Sharing auth between different Electron instances (main app vs test app)
-  // On startup, if no Supabase session exists in localStorage, the app
-  // will attempt to bootstrap from these tokens.
   authToken?: string;
   refreshToken?: string;
 
@@ -281,6 +280,8 @@ const LEGACY_CONFIG_FILE = resolveLegacyInterpreterConfigFile();
 export const configStoreFs = {
   access,
   copyFile,
+  writeFile,
+  open,
   mkdir,
   rename,
   unlink,
@@ -292,6 +293,10 @@ let watchedConfigFilePath: string | null = null;
 let overrideConfig: AppConfig | null = null; // For testing
 let migrationDone = false;
 let modelConfigMigrationDone = false;
+let modelMigration: Promise<void> | null = null;
+// Track the original JSON fields separately from versioned TOML snapshots.
+// A delayed binding update must not reapply earlier consent (or vice versa).
+const jsonSnapshots = new WeakMap<AppConfig, AppConfig>();
 
 function stripLegacyRootFilePermissionFields(config: AppConfig): AppConfig {
   const nextConfig = config as AppConfig & {
@@ -365,6 +370,7 @@ function resetConfigStore(): void {
   migrationDone = false;
   migrationPromise = null;
   modelConfigMigrationDone = false;
+  modelMigration = null;
   clearInMemoryModelConfigState();
 }
 
@@ -396,10 +402,10 @@ async function pathExists(filePath: string): Promise<boolean> {
 async function deleteLegacyConfigFile(): Promise<void> {
   try {
     await configStoreFs.unlink(LEGACY_CONFIG_FILE);
-    console.log(`[ConfigStore] Deleted legacy config file at ${LEGACY_CONFIG_FILE}`);
+    console.log('[ConfigStore] Deleted legacy config file.');
   } catch (err: any) {
     if (err?.code !== 'ENOENT') {
-      console.warn(`[ConfigStore] Could not delete legacy config file: ${err.message}`);
+      console.warn('[ConfigStore] Could not delete legacy config file.');
     }
   }
 }
@@ -453,7 +459,7 @@ async function migrateLegacyConfigFile(): Promise<void> {
       }
       await deleteLegacyConfigFile();
     }
-    console.log(`[ConfigStore] Migrated config file to ${configFile}`);
+    console.log('[ConfigStore] Migrated legacy config file.');
     trackLegacyConfigFileMigration();
     return;
   }
@@ -466,18 +472,42 @@ async function migrateLegacyConfigFile(): Promise<void> {
     }
     throw err;
   }
-  console.log(`[ConfigStore] Imported legacy config file into ${configFile}`);
+  console.log('[ConfigStore] Imported legacy config file.');
   trackLegacyConfigFileMigration();
   await deleteLegacyConfigFile();
 }
 
+// Old JSON may still contain private profile data. Never inherit its mode,
+// replace another recovery copy, or persist the path in shared settings.
+async function backUpLegacySettings(source: string, destination: string, allowMissing: boolean): Promise<void> {
+  try {
+    const entry = await lstat(source).catch(error => {
+      if (allowMissing && isFileNotFoundError(error)) return null;
+      throw error;
+    });
+    if (!entry) return;
+    if (!entry.isFile() || entry.nlink !== 1) throw new Error();
+    const bytes = await readFile(source);
+    const create = (path: string) => configStoreFs.writeFile(path, bytes, { flag: 'wx', mode: 0o600, flush: true });
+    try {
+      await create(destination);
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+      await create(`${destination}-${randomUUID()}`);
+    }
+    if (!(await readFile(source)).equals(bytes)) throw new Error();
+  } catch {
+    throw new Error('Could not safely back up settings. Check folder access and free space, then retry.');
+  }
+}
+
 async function ensureMigrated(): Promise<void> {
-  if (migrationDone) return;
   if (migrationPromise) {
     await migrationPromise;
     return;
   }
 
+  if (migrationDone) return;
   migrationDone = true;
 
   migrationPromise = (async () => {
@@ -494,44 +524,32 @@ async function ensureMigrated(): Promise<void> {
         if (!config || typeof config !== 'object' || Array.isArray(config)) {
           throw new SyntaxError('Config file does not contain a valid JSON object');
         }
-      } catch (err: any) {
-        if (err?.code !== 'ENOENT') {
-          const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-          const backupPath = `${storePath}.invalid-${timestamp}`;
-          try {
-            await configStoreFs.copyFile(storePath, backupPath);
-            console.warn(`[ConfigStore] Config invalid JSON: ${err.message}. Backup saved to: ${backupPath}`);
-          } catch {
-            console.warn(`[ConfigStore] Config invalid JSON: ${err.message}. Could not create backup.`);
-          }
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) {
+          // A transient read failure is not evidence of damage.
+          migrationDone = false;
+          return;
         }
-        try {
-          if (currentStore) {
-            currentStore.store = createDefaultConfig();
-          }
-        } catch (writeErr: any) {
-          console.warn(`[ConfigStore] Could not write new config file: ${writeErr.message}. Using in-memory defaults.`);
-        }
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        await backUpLegacySettings(storePath, `${storePath}.invalid-${timestamp}`, false);
+        console.warn('[ConfigStore] Invalid settings. Saved a private recovery copy.');
+        if (currentStore) currentStore.store = createDefaultConfig();
         return;
       }
 
-      const needsMigration = (config.configVersion ?? 0) < CURRENT_CONFIG_VERSION;
-      let migrationBackupPath: string | undefined;
-      if (needsMigration) {
-        migrationBackupPath = `${storePath}.pre-migration-v${CURRENT_CONFIG_VERSION}`;
-        try {
-          await configStoreFs.copyFile(storePath, migrationBackupPath);
-          console.log(`[ConfigStore] Pre-migration backup: ${migrationBackupPath}`);
-        } catch { /* best-effort */ }
+      const original = structuredClone(config);
+      if ((config.configVersion ?? 0) < CURRENT_CONFIG_VERSION) {
+        await backUpLegacySettings(storePath, `${storePath}.pre-migration-v${CURRENT_CONFIG_VERSION}`,
+          Object.keys(config).length === 0);
       }
 
       const wasMigrated = migrateConfig(config);
       const mcpOAuthMigration = await migrateLegacyMcpOAuthToCodex(config as AppConfig & { mcpOAuth?: unknown });
-      if (wasMigrated && migrationBackupPath) {
-        config.lastMigrationBackupPath = migrationBackupPath;
-      }
       const wasRepaired = repairBuiltins(config);
       if (wasMigrated || wasRepaired || mcpOAuthMigration.changed) {
+        if (currentStore !== store || !isDeepStrictEqual({ ...currentStore.store }, { ...original })) {
+          throw new ModelConfigChanged();
+        }
         currentStore.store = config;
         if (mcpOAuthMigration.changed && mcpOAuthMigration.migratedLegacyUrls.length > 0) {
           console.log(
@@ -603,6 +621,8 @@ function hasValidTtsSettings(settings: TtsSettings | undefined): settings is Tts
 function applyModelConfigState(config: AppConfig, state: ReturnType<typeof extractModelConfigState>): void {
   config.profiles = state.profiles;
   config.providers = state.providers;
+  if (state.retiredSelections) config.retiredSelections = state.retiredSelections;
+  else delete config.retiredSelections;
 
   if (state.defaultProfileId) {
     config.defaultProfileId = state.defaultProfileId;
@@ -630,6 +650,13 @@ function repairModelConfigFields(config: AppConfig): boolean {
  */
 function repairBuiltins(config: AppConfig): boolean {
   let modified = false;
+
+  // Retire legacy Interpreter sessions without touching provider credentials.
+  if (config.authToken !== undefined || config.refreshToken !== undefined) {
+    delete config.authToken;
+    delete config.refreshToken;
+    modified = true;
+  }
 
   if (!config.agents) {
     config.agents = {};
@@ -733,7 +760,7 @@ export async function saveSettingsSnapshot(snapshot: SettingsSnapshot): Promise<
   const validatedSnapshot = assertValidSettingsSnapshot(snapshot);
   const config = await loadConfig();
   const nextConfig = applySettingsSnapshot(config, validatedSnapshot);
-  await saveConfig(assertValidAppConfig(nextConfig));
+  await saveConfig(Object.assign(config, assertValidAppConfig(nextConfig)));
 }
 
 async function updateSettingsSnapshot(
@@ -752,6 +779,7 @@ export async function loadConfig(): Promise<AppConfig> {
     if (cleanedConfig !== config) {
       getStore().store = cleanedConfig;
     }
+    jsonSnapshots.set(cleanedConfig, structuredClone(cleanedConfig));
     return cleanedConfig;
   } catch {
     return createDefaultConfig();
@@ -761,25 +789,40 @@ export async function loadConfig(): Promise<AppConfig> {
 async function loadConfigForRead(fallbackReason: string): Promise<AppConfig> {
   try {
     return await loadConfig();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.warn(`[ConfigStore] Could not load config for ${fallbackReason}: ${message}. Using in-memory defaults.`);
+  } catch {
+    console.warn(`[ConfigStore] Could not load config for ${fallbackReason}. Using in-memory defaults.`);
     return createDefaultConfig();
   }
 }
 
-async function ensureModelConfigMigrated(baseConfig?: AppConfig): Promise<void> {
+async function ensureModelConfigMigrated(): Promise<void> {
   if (overrideConfig || modelConfigMigrationDone) return;
-
-  const config = baseConfig ?? await loadConfig();
+  if (modelMigration) return modelMigration;
+  const currentStore = getStore();
+  const config = currentStore.store;
   if (!hasLegacyModelConfigFields(config)) {
     modelConfigMigrationDone = true;
     return;
   }
 
-  await saveModelConfigState(extractModelConfigState(config));
-  getStore().store = stripLegacyModelConfigFields(config);
-  modelConfigMigrationDone = true;
+  const migration = (async () => {
+    const original = extractModelConfigState(config);
+    await saveModelConfigState(original);
+    // Other settings (including consent and primary bindings) may have
+    // changed during the RPC. Remove only the fields we actually migrated.
+    const latest = currentStore.store;
+    if (store !== currentStore || !isDeepStrictEqual(extractModelConfigState(latest), original)) {
+      throw new ModelConfigChanged();
+    }
+    currentStore.store = stripLegacyModelConfigFields(latest);
+    modelConfigMigrationDone = true;
+  })();
+  modelMigration = migration;
+  try {
+    await migration;
+  } finally {
+    if (modelMigration === migration) modelMigration = null;
+  }
 }
 
 function resolveModelConfigTomlPath(): string {
@@ -816,13 +859,11 @@ function isModelProvidersValidationError(error: unknown): boolean {
     && message.includes('in `model_providers');
 }
 
-function isLikelyInvalidModelConfigFileError(error: unknown): boolean {
-  const message = getErrorMessage(error).toLowerCase();
-  return message.includes('failed to read configuration layers')
-    || (message.includes('config.toml') && message.includes('invalid configuration'))
-    || (message.includes('config.toml') && message.includes('toml'))
-    || isModelProvidersValidationError(error)
-    || isReservedLocalProviderCollisionError(error);
+function isModelConfigSyntaxError(error: unknown): boolean {
+  // The filename alone (even in a layer-read error) says nothing about damage.
+  const message = getErrorMessage(error);
+  return /config\.toml:\d+:\d+:|toml parse error/i.test(message)
+    && !/timed? ?out|permission denied|access denied|disconnect|temporar/i.test(message);
 }
 
 async function repairReservedLocalProviderOverrides(filePath: string): Promise<boolean> {
@@ -845,180 +886,164 @@ async function repairReservedLocalProviderOverrides(filePath: string): Promise<b
     return false;
   }
 
-  let modified = false;
+  const reserved = [...RESERVED_LOCAL_PROVIDER_IDS].filter(id => Object.prototype.hasOwnProperty.call(modelProviders, id));
+  if (!reserved.length) return false;
+  await backupModelConfigFile(filePath);
+  if (await readFile(filePath, 'utf8') !== content) throw new ModelConfigChanged();
   try {
-    for (const providerId of RESERVED_LOCAL_PROVIDER_IDS) {
-      if (Object.prototype.hasOwnProperty.call(modelProviders, providerId)) {
-        await getCodexClient().configValueWrite(`model_providers.${providerId}`, null);
-        modified = true;
-      }
+    for (const providerId of reserved) {
+      await getCodexClient().configValueWrite(`model_providers.${providerId}`, null);
     }
   } catch {
-    return false;
-  }
-
-  if (!modified) {
-    return false;
+    throw new Error('Could not repair reserved model settings. Check folder access and retry.');
   }
   return true;
 }
 
-async function backupModelConfigFile(filePath: string): Promise<string | null> {
+// Only damaged configurations need full recovery data. Never inherit wide
+// source permissions or replace a previous copy, even on simultaneous reads.
+async function backupModelConfigFile(filePath: string, invalidSyntax = false, state?: ModelConfigState): Promise<boolean> {
   try {
-    await access(filePath);
-  } catch {
-    return null;
-  }
-
-  const backupPath = buildTimestampedModelConfigBackupPath(filePath);
-  try {
-    await copyFile(filePath, backupPath);
-    return backupPath;
-  } catch {
-    return null;
+    const entry = await lstat(filePath).catch(error => {
+      if (isFileNotFoundError(error)) return null;
+      throw error;
+    });
+    if (!entry) {
+      if (invalidSyntax) throw new ModelConfigChanged();
+      return false;
+    }
+    if (!entry.isFile() || entry.nlink !== 1) throw new Error();
+    const original = await readFile(filePath);
+    if (invalidSyntax) {
+      // Cross-check a parser diagnostic against the actual file. A stale
+      // error, transport failure or other invalid layer must not reset it.
+      let malformed = false;
+      try { parseToml(original.toString('utf8')); } catch { malformed = true; }
+      if (!malformed) throw new ModelConfigChanged();
+    }
+    if (state) await assertCurrentModelConfig(state);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const extension = extname(filePath);
+    const name = basename(filePath, extension);
+    const backup = pathJoin(dirname(filePath), `${name}.${timestamp}-${randomUUID()}${extension}`);
+    const file = await configStoreFs.open(backup, 'wx', 0o600);
+    try {
+      try {
+        await file.writeFile(original);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      await unlink(backup).catch(() => {});
+      throw error;
+    }
+    if (!(await readFile(filePath)).equals(original)) throw new ModelConfigChanged();
+    if (invalidSyntax) {
+      // OIX cannot perform a versioned edit of unparseable TOML. Only reset
+      // the verified, backed-up inode, never unlink a replaceable pathname.
+      const source = await configStoreFs.open(filePath, 'r+');
+      try {
+        const current = await source.stat();
+        if (entry.dev !== current.dev || entry.ino !== current.ino
+          || !(await source.readFile()).equals(original)) throw new ModelConfigChanged();
+        await source.truncate(0);
+        await source.sync();
+      } finally {
+        await source.close();
+      }
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof ModelConfigChanged) throw error;
+    throw new Error('Could not safely back up model settings. Check folder access and free space, then retry.');
   }
 }
-
-function buildTimestampedModelConfigBackupPath(filePath: string): string {
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const extension = extname(filePath);
-  const fileName = basename(filePath, extension);
-  return pathJoin(dirname(filePath), `${fileName}.${timestamp}${extension}`);
-}
-
-async function moveInvalidModelConfigFileAside(filePath: string): Promise<string | null> {
-  try {
-    await access(filePath);
-  } catch {
-    return null;
-  }
-
-  const backupPath = buildTimestampedModelConfigBackupPath(filePath);
-
-  try {
-    await rename(filePath, backupPath);
-    return backupPath;
-  } catch {}
-
-  try {
-    await copyFile(filePath, backupPath);
-    await unlink(filePath);
-    return backupPath;
-  } catch {
-    return null;
-  }
-}
-
-function emitModelConfigRecoveryEvent(filePath: string, backupPath: string | null, issues: string[]): void {
-  broadcastEvent(IPC_CHANNELS.PROFILES_CONFIG_RECOVERED, {
-    filePath,
-    backupPath,
-    issues,
-  });
-}
-
-type ModelConfigLoadRecoveryEvent = {
-  filePath: string;
-  backupPath: string | null;
-  issues: string[];
-};
 
 type ModelConfigLoadResult = {
   state: ModelConfigState;
-  recoveryEvent: ModelConfigLoadRecoveryEvent | null;
+  recoveryEvent: ProfilesConfigRecoveredEvent | null;
   authCredentialsMissing: boolean;
 };
 
-async function persistRecoveredModelConfigState(
+async function recoverModelConfig(
   state: ModelConfigState,
-  label: 'recovered' | 'repaired',
-): Promise<string | null> {
-  try {
-    await saveModelConfigState(state);
-    return null;
-  } catch (error) {
-    const message = getErrorMessage(error);
-    console.warn(
-      `[ConfigStore] Could not persist ${label} model configuration during read recovery: ${message}. Using in-memory state for this session.`,
-    );
-    return `Could not persist the ${label} model configuration during read recovery: ${message}. Using in-memory state for this session.`;
+  filePath: string,
+  invalidSyntax: boolean,
+): Promise<ModelConfigLoadResult> {
+  const backupSaved = await backupModelConfigFile(filePath, invalidSyntax, invalidSyntax ? undefined : state);
+  if (invalidSyntax) {
+    const fresh = await loadModelConfigStateWithIssues();
+    if (fresh.issues.length || fresh.retirementPending || fresh.state.profiles.length
+      || !isDeepStrictEqual(fresh.state, state)) throw new ModelConfigChanged();
+    state = fresh.state;
+  } else {
+    await assertCurrentModelConfig(state);
   }
+  let persisted = false;
+  try {
+    await saveModelConfigState(state, { readRecovery: true });
+    persisted = true;
+  } catch (error) {
+    if (error instanceof ModelConfigChanged) throw error;
+    console.warn('Could not save repaired model settings. Using in-memory settings for this session.');
+  }
+  // The event also reaches browser clients. Keep filenames, profile details
+  // and runtime errors in the main process.
+  return { state, recoveryEvent: { backupSaved, persisted }, authCredentialsMissing: false };
 }
 
-async function buildRecoveredModelConfigLoadResult(error: unknown): Promise<ModelConfigLoadResult> {
-  const filePath = resolveModelConfigTomlPath();
-  const backupPath = await moveInvalidModelConfigFileAside(filePath);
-  const issue = `Reset an unreadable model configuration file: ${getErrorMessage(error)}`;
-  const state = createHostedFallbackModelConfigState();
-  const persistenceIssue = await persistRecoveredModelConfigState(state, 'recovered');
-  const issues = persistenceIssue ? [issue, persistenceIssue] : [issue];
-
-  return {
-    state,
-    recoveryEvent: {
-      filePath,
-      backupPath,
-      issues,
-    },
-    authCredentialsMissing: persistenceIssue !== null,
-  };
+function buildRecoveredModelConfigLoadResult(): Promise<ModelConfigLoadResult> {
+  return recoverModelConfig(createDefaultModelConfigState(), resolveModelConfigTomlPath(), true);
 }
 
 async function buildLoadedModelConfigResult(): Promise<ModelConfigLoadResult> {
   const loadedModelConfig = await loadModelConfigStateWithIssues();
   if (loadedModelConfig.issues.length === 0) {
+    // Expected account retirement is a migration. Sending it through damage
+    // recovery would duplicate the full TOML file, including provider secrets.
+    if (loadedModelConfig.retirementPending) {
+      try {
+        await saveModelConfigState(loadedModelConfig.state);
+      } catch (error) {
+        if (error instanceof ModelConfigChanged) throw error;
+        throw new Error('Could not save updated model settings. Check folder access and try again.');
+      }
+    }
     return {
       state: loadedModelConfig.state,
       recoveryEvent: null,
-      authCredentialsMissing: loadedModelConfig.authCredentialsMissing,
+      authCredentialsMissing: !loadedModelConfig.retirementPending && loadedModelConfig.authCredentialsMissing,
     };
   }
 
-  const filePath = loadedModelConfig.filePath ?? resolveModelConfigTomlPath();
-  const backupPath = await backupModelConfigFile(filePath);
-  const persistenceIssue = await persistRecoveredModelConfigState(loadedModelConfig.state, 'repaired');
-  const issues = persistenceIssue
-    ? [...loadedModelConfig.issues, persistenceIssue]
-    : loadedModelConfig.issues;
-  return {
-    state: loadedModelConfig.state,
-    recoveryEvent: {
-      filePath,
-      backupPath,
-      issues,
-    },
-    authCredentialsMissing: persistenceIssue !== null && loadedModelConfig.authCredentialsMissing,
-  };
+  return recoverModelConfig(
+    loadedModelConfig.state,
+    loadedModelConfig.filePath ?? resolveModelConfigTomlPath(),
+    false,
+  );
 }
 
 async function loadModelConfigResultWithRecovery(): Promise<ModelConfigLoadResult> {
   try {
     return await buildLoadedModelConfigResult();
   } catch (error) {
-    if (isReservedLocalProviderCollisionError(error) && await repairReservedLocalProviderOverrides(resolveModelConfigTomlPath())) {
-      try {
-        return await buildLoadedModelConfigResult();
-      } catch (retryError) {
-        if (!isLikelyInvalidModelConfigFileError(retryError)) {
-          throw retryError;
-        }
-        return await buildRecoveredModelConfigLoadResult(retryError);
-      }
+    // A runtime diagnostic alone does not prove the user file is damaged.
+    // Re-read provider schema failures without resetting unrelated settings.
+    if (isModelProvidersValidationError(error) && !isReservedLocalProviderCollisionError(error)) {
+      return buildLoadedModelConfigResult();
     }
-
-    if (!isLikelyInvalidModelConfigFileError(error)) {
-      throw error;
-    }
-    return await buildRecoveredModelConfigLoadResult(error);
+    if (isModelConfigSyntaxError(error)) return buildRecoveredModelConfigLoadResult();
+    throw error;
   }
 }
 
-async function buildConfigWithModelState(baseConfig: AppConfig): Promise<AppConfig> {
-  await ensureModelConfigMigrated(baseConfig);
+async function buildConfigWithModelState(): Promise<AppConfig> {
+  await ensureModelConfigMigrated();
   const { state: modelState, recoveryEvent, authCredentialsMissing } = await loadModelConfigResultWithRecovery();
 
   const mergedConfig = mergeModelConfigState(
-    baseConfig as unknown as Record<string, unknown>,
+    getStore().store as unknown as Record<string, unknown>,
     modelState,
   ) as unknown as AppConfig;
 
@@ -1026,13 +1051,14 @@ async function buildConfigWithModelState(baseConfig: AppConfig): Promise<AppConf
     try {
       await saveConfig(mergedConfig);
     } catch (error) {
+      if (error instanceof ModelConfigChanged) throw error;
       // NOTE(victor): write during config load is best-effort; file may be locked or unwritable
-      console.warn('configStore: best-effort save during config load failed, ok=false', error instanceof Error ? error.message : error);
+      console.warn('Could not save model settings during configuration load.');
     }
   }
 
   if (recoveryEvent) {
-    emitModelConfigRecoveryEvent(recoveryEvent.filePath, recoveryEvent.backupPath, recoveryEvent.issues);
+    broadcastEvent(IPC_CHANNELS.PROFILES_CONFIG_RECOVERED, recoveryEvent);
   }
 
   return mergedConfig;
@@ -1040,54 +1066,62 @@ async function buildConfigWithModelState(baseConfig: AppConfig): Promise<AppConf
 
 export async function loadConfigWithModelState(): Promise<AppConfig> {
   if (overrideConfig) return overrideConfig;
-  const baseConfig = await loadConfig();
-
-  try {
-    return await buildConfigWithModelState(baseConfig);
-  } catch (error) {
-    if (isReservedLocalProviderCollisionError(error)) {
-      if (await repairReservedLocalProviderOverrides(resolveModelConfigTomlPath())) {
-        return await buildConfigWithModelState(baseConfig);
+  await ensureMigrated();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await buildConfigWithModelState();
+    } catch (error) {
+      if (attempt >= 2) throw error;
+      // Start a fresh read on conflict, never replay a stale legacy import.
+      if (error instanceof ModelConfigChanged && modelConfigMigrationDone) continue;
+      if (isReservedLocalProviderCollisionError(error)) {
+        await repairReservedLocalProviderOverrides(resolveModelConfigTomlPath());
+        continue;
       }
-      const { state: modelState, recoveryEvent } = await buildRecoveredModelConfigLoadResult(error);
-      const mergedConfig = mergeModelConfigState(
-        baseConfig as unknown as Record<string, unknown>,
-        modelState,
-      ) as unknown as AppConfig;
-
-      if (repairModelConfigFields(mergedConfig)) {
-        await saveConfig(mergedConfig);
-      }
-
-      if (recoveryEvent) {
-        emitModelConfigRecoveryEvent(recoveryEvent.filePath, recoveryEvent.backupPath, recoveryEvent.issues);
-      }
-
-      return mergedConfig;
+      throw error;
     }
-    throw error;
   }
 }
 
 export async function saveConfig(config: AppConfig): Promise<void> {
   const cleanedConfig = stripLegacyRootFilePermissionFields(config);
-  observePrimarySelection(cleanedConfig);
-
   if (overrideConfig) {
+    observePrimarySelection(cleanedConfig);
     overrideConfig = cleanedConfig;
     return;
   }
 
-  const hasModelFields = hasLegacyModelConfigFields(cleanedConfig);
-  if (!hasModelFields || !modelConfigMigrationDone) {
-    getStore().store = cleanedConfig;
+  const original = jsonSnapshots.get(config);
+  if (isModelSnapshot(config)) {
+    // A merged model snapshot is never authority to replace JSON settings.
+    await saveModelConfigState(extractModelConfigState(cleanedConfig), { source: config });
     return;
   }
 
-  getStore().store = stripLegacyModelConfigFields(cleanedConfig);
+  if (!original && modelConfigMigrationDone && hasLegacyModelConfigFields(cleanedConfig)) {
+    // A detached copy has lost the user-layer version that authorized the edit.
+    throw new ModelConfigChanged();
+  }
 
-  await saveModelConfigState(extractModelConfigState(cleanedConfig));
-  modelConfigMigrationDone = true;
+  let next = cleanedConfig;
+  if (original) {
+    next = getStore().store;
+    const fields = new Set([...Object.keys(original), ...Object.keys(cleanedConfig)] as (keyof AppConfig)[]);
+    for (const key of fields) {
+      if (isDeepStrictEqual(original[key], cleanedConfig[key])) continue;
+      if (key === 'simplePrimaryThreads' && !isDeepStrictEqual(next[key], original[key])) {
+        throw new Error('Primary conversation changed. Reload and try again.');
+      }
+      if (Object.prototype.hasOwnProperty.call(cleanedConfig, key)) {
+        Object.defineProperty(next, key, { value: cleanedConfig[key], enumerable: true, configurable: true, writable: true });
+      } else {
+        delete next[key];
+      }
+    }
+  }
+  getStore().store = next;
+  if (original) jsonSnapshots.set(config, structuredClone(cleanedConfig));
+  observePrimarySelection(next);
 }
 
 export function getConfigPath(): string {
@@ -1116,6 +1150,7 @@ export async function reloadConfig(): Promise<AppConfig> {
   migrationDone = false;
   migrationPromise = null;
   modelConfigMigrationDone = false;
+  modelMigration = null;
   clearInMemoryModelConfigState();
   return loadConfig();
 }
@@ -1178,6 +1213,7 @@ export function setConfigOverride(config: AppConfig | null): void {
   migrationDone = false;
   migrationPromise = null;
   modelConfigMigrationDone = false;
+  modelMigration = null;
 }
 
 export function clearConfigCache(): void {
@@ -1574,6 +1610,9 @@ export async function getProfile(profileId: string): Promise<Profile | undefined
  * Checks both profile.providerId and profile.visionModel.providerId
  */
 function validateProfileProviderRefs(profile: Partial<Profile>, config: AppConfig): void {
+  if ([profile, profile.visionModel, profile.fastModel].some((model) => model && isRetiredModel(model))) {
+    throw new Error(RETIRED_MODEL_MESSAGE);
+  }
   const storedProviders = config.providers || {};
 
   // Helper to check if a provider exists
@@ -1714,19 +1753,22 @@ export async function getDefaultProfileId(): Promise<string | null> {
   return config.defaultProfileId ?? null;
 }
 
-/**
- * Set the selected profile ID for new agents.
- */
-export async function setDefaultProfileId(profileId: string): Promise<void> {
-  // Verify the profile exists
-  const profile = await getProfile(profileId);
-  if (!profile) {
-    throw new Error(`Profile ${profileId} not found`);
-  }
-
+// A slow initial read can be retried after a newer selection committed.
+// Never turn that fresh read into authorization for the earlier request.
+const selectionRequests = { defaultProfileId: 0, fastProfileId: 0 };
+async function selectProfile(slot: keyof typeof selectionRequests, profileId: string): Promise<void> {
+  const request = ++selectionRequests[slot];
   const config = await loadConfigWithModelState();
-  config.defaultProfileId = profileId;
+  if (request !== selectionRequests[slot]) throw new ModelConfigChanged();
+  const selected = config.profiles?.find(profile => profile.id === profileId);
+  if (!selected) throw new Error(`Profile ${profileId} not found`);
+  if (isRetiredModel(selected)) throw new Error(RETIRED_MODEL_MESSAGE);
+  config[slot] = profileId;
   await saveConfig(config);
+}
+
+export async function setDefaultProfileId(profileId: string): Promise<void> {
+  return selectProfile('defaultProfileId', profileId);
 }
 
 /**
@@ -1752,14 +1794,7 @@ export async function getFastProfileId(): Promise<string | null> {
  * Set the global fast profile ID used by subagent tooling.
  */
 export async function setFastProfileId(profileId: string): Promise<void> {
-  const profile = await getProfile(profileId);
-  if (!profile) {
-    throw new Error(`Profile ${profileId} not found`);
-  }
-
-  const config = await loadConfigWithModelState();
-  config.fastProfileId = profileId;
-  await saveConfig(config);
+  return selectProfile('fastProfileId', profileId);
 }
 
 /**
@@ -2209,67 +2244,6 @@ export async function addRecentFolder(folderPath: string): Promise<void> {
 export async function clearRecentFolders(): Promise<void> {
   const config = await loadConfig();
   config.recentFolders = [];
-  await saveConfig(config);
-}
-
-// =============================================================================
-// Auth Token Functions (for CI/test bootstrapping)
-// =============================================================================
-//
-// These functions provide a way to store/retrieve auth tokens from the config
-// file. This is NOT the primary auth mechanism - Supabase localStorage is.
-//
-// Use cases:
-// 1. CI: Pre-populate config file with tokens before running tests
-// 2. Test isolation: Share auth between main app and test Electron instances
-// 3. Bootstrap: If no Supabase session in localStorage, try config file
-//
-// The frontend writes tokens here on auth change (write-through) so that
-// other processes (tests, CI) can access them.
-
-/**
- * Get auth tokens from config file (for bootstrapping)
- */
-export async function getAuthTokens(): Promise<{ access_token: string | null; refresh_token: string | null }> {
-  const config = await loadConfig();
-  return {
-    access_token: config.authToken ?? null,
-    refresh_token: config.refreshToken ?? null,
-  };
-}
-
-export function getAuthTokensSync(): { access_token: string | null; refresh_token: string | null } {
-  if (overrideConfig) {
-    return {
-      access_token: overrideConfig.authToken ?? null,
-      refresh_token: overrideConfig.refreshToken ?? null,
-    };
-  }
-
-  const config = readStoreConfigSync();
-  return {
-    access_token: config.authToken ?? null,
-    refresh_token: config.refreshToken ?? null,
-  };
-}
-
-/**
- * Save auth tokens to config file (write-through for sharing)
- */
-export async function setAuthTokens(access_token: string | null, refresh_token: string | null): Promise<void> {
-  const config = await loadConfig();
-  config.authToken = access_token ?? undefined;
-  config.refreshToken = refresh_token ?? undefined;
-  await saveConfig(config);
-}
-
-/**
- * Clear auth tokens from config file
- */
-export async function clearAuthTokens(): Promise<void> {
-  const config = await loadConfig();
-  config.authToken = undefined;
-  config.refreshToken = undefined;
   await saveConfig(config);
 }
 

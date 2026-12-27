@@ -772,7 +772,7 @@ interface ProvidersIpc {
     claude: { found: boolean; path?: string };
     codex: { found: boolean; path?: string };
   }>;
-  getAllProfileStatuses(isAuthenticated?: boolean): Promise<Record<string, ProfileSetupStatus>>;
+  getAllProfileStatuses(): Promise<Record<string, ProfileSetupStatus>>;
 }
 
 interface RuntimeIpc {
@@ -938,7 +938,7 @@ export const primaryDesktop = isElectron ? window.electron.primaryDesktop : unde
 export const simplePrimaryThread: {
   get: () => Promise<{ threadId: string | null }>;
   bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }>;
-  clear: (request: { expectedThreadId: string }) => Promise<{ threadId: null }>;
+  clear: (request: import('../shared/types/primaryPhone').ClearPrimaryRequest) => Promise<{ threadId: null }>;
   onOverlaySubmit: (callback: (event: { text: string; interfacePath?: string }) => void) => () => void;
 } = client.simplePrimaryThread;
 export const simpleComposerState: {
@@ -1127,7 +1127,6 @@ export const telemetry = isMarketingDemoMode() || isWorkstationReadOnly()
   : client.telemetry;
 export const globalTools = isMarketingDemoMode() ? marketingDemoGlobalToolsIpc : client.globalTools;
 export const nativeTools: NativeToolsIpc = client.nativeTools;
-export const auth = client.auth;
 export const terminal = client.terminal;
 // Codex Server IPC removed - Codex Server profile removed in model system redesign
 // export const codex = client.codex;

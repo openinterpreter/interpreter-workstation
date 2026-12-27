@@ -1,11 +1,11 @@
 {
   "distribution": {
     "id": "official",
-    "hostedApiBaseUrl": "https://oi-new-api.fly.dev",
+    "hostedApiBaseUrl": "",
     "auth": {
-      "provider": "supabase",
-      "url": "https://neyguovvcjxfzhqpkicj.supabase.co/",
-      "anonKey": "sb_publishable_3zeX1uSC1M3C3pLuv7_F-Q_wNVRQfJU",
+      "provider": "none",
+      "url": "",
+      "anonKey": "",
       "storageKey": "sb-workstation-auth-token"
     },
     "telemetry": {
@@ -15,7 +15,7 @@
     },
     "newsletterUrl": "",
     "interviewBookingUrl": "https://cal.com/killianlucas/30min",
-    "billingApiBaseUrl": "https://oi-new-server.fly.dev",
+    "billingApiBaseUrl": "",
     "updates": {
       "provider": "s3",
       "bucket": "workstationupdater",

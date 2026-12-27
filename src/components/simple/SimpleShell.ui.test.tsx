@@ -5,6 +5,7 @@ import { describe, expect, test, vi } from "vitest";
 import type { ComposerVoiceAdapter } from '../../../agent/components/composerVoiceAdapter';
 
 const ipcMocks = vi.hoisted(() => ({
+  assigned: vi.fn(),
   openFolderDialog: vi.fn(async () => ({
     canceled: true,
     filePaths: [] as string[],
@@ -38,8 +39,9 @@ vi.mock("../../../agent/components/AgentThread", () => ({
     agentId: string;
     codexThreadId?: string;
     onCodexThreadIdAssigned: (agentId: string, threadId: string) => void;
-  }) => (
-    <div>
+  }) => {
+    ipcMocks.assigned(onCodexThreadIdAssigned);
+    return <div>
       Thread {agentId} {codexThreadId ?? "new"}
       <button
         type="button"
@@ -47,8 +49,8 @@ vi.mock("../../../agent/components/AgentThread", () => ({
       >
         Assign thread
       </button>
-    </div>
-  ),
+    </div>;
+  },
 }));
 vi.mock('../Approvals', () => ({ Approvals: () => <div>Pending approval card</div> }));
 vi.mock('./SimpleWhatsNew', () => ({ SimpleWhatsNew: ({ onVisibilityChange }: { onVisibilityChange: (visible: boolean) => void }) => {
@@ -113,10 +115,11 @@ vi.mock("../../api", () => ({
         provider: "api",
         reasoningEffort: "low",
       },
+      { id: "other", name: "Other", modelId: "synthetic", isBuiltin: false, provider: "local" },
     ],
     defaultProfileId: "openai",
   }),
-  setDefaultProfile: async () => ({ success: true }),
+  setDefaultProfile: async (defaultProfileId: string) => ({ success: true, defaultProfileId }),
 }));
 vi.mock("../../remote/workstationConnection", () => ({
   isRemoteWorkstationHost: () => ipcMocks.remote,
@@ -174,7 +177,7 @@ vi.mock("./simpleInterfaceClient", () => ({
   },
 }));
 vi.mock("../../utils/layoutHelpers", () => ({
-  createAgentCallerToken: () => "token-for-test",
+  createAgentCallerToken: () => crypto.randomUUID(),
 }));
 vi.mock("../settings/ExperienceSection", () => ({
   ExperienceSectionContent: () => <div>Experience choices</div>,
@@ -384,6 +387,20 @@ describe("Simple shell", () => {
     expect(() =>
       sendSimpleMessage("Choose option", "/documents/Interpreter"),
     ).toThrow("not ready");
+  });
+
+  test("a previous model cannot claim the empty primary slot after replacement", async () => {
+    const user = userEvent.setup();
+    const bind = vi.fn();
+    render(<SimpleShell {...props} onBindThread={bind} settingsOpen />);
+    await screen.findByRole("radio", { name: /Other/ });
+    const stale = ipcMocks.assigned.mock.lastCall![0];
+    await user.click(screen.getByRole("radio", { name: /Other/ }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: /Other/ })).toBeChecked());
+    await act(async () => { stale(SIMPLE_PRIMARY_AGENT_ID, "stale-thread"); });
+    expect(bind).not.toHaveBeenCalled();
+    await act(async () => { ipcMocks.assigned.mock.lastCall![0](SIMPLE_PRIMARY_AGENT_ID, "fresh-thread"); });
+    expect(bind).toHaveBeenCalledExactlyOnceWith("fresh-thread");
   });
 
   test("binds assigned thread and opens Settings above the persistent pill", async () => {

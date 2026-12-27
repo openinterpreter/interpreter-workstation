@@ -393,7 +393,7 @@ describe('OAuth error surfacing', () => {
         defaultReasoningEffort: 'medium',
       },
     ]);
-    expect(mockListModels).toHaveBeenNthCalledWith(1, { limit: 100 });
-    expect(mockListModels).toHaveBeenNthCalledWith(2, { limit: 100, cursor: '2' });
+    expect(mockListModels).toHaveBeenNthCalledWith(1, { modelProvider: 'openai', limit: 100 });
+    expect(mockListModels).toHaveBeenNthCalledWith(2, { modelProvider: 'openai', limit: 100, cursor: '2' });
   });
 });

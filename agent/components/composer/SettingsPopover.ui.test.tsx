@@ -8,11 +8,11 @@ import { SettingsPopover } from './SettingsPopover';
 
 const regularProfile: Profile = {
   id: 'profile-regular',
-  name: 'Reasoning Hosted',
+  name: 'Reasoning OpenRouter',
   modelId: 'openai/gpt-5.4',
   isBuiltin: false,
-  provider: 'hosted',
-  providerId: 'builtin:hosted',
+  provider: 'api', baseURL: 'https://openrouter.ai/api/v1',
+  codexProfileId: 'openrouter',
 };
 
 const terminalProfile: Profile = {
@@ -81,10 +81,6 @@ vi.mock('../../../src/hooks/useLayout', () => ({
   useLayout: () => layoutMocks,
 }));
 
-vi.mock('../../../src/hooks/useInterpreterTokenUsage', () => ({
-  useInterpreterTokenUsage: () => ({ percentRemaining: null }),
-}));
-
 vi.mock('../../../src/contexts/CommandOverlayContext', () => ({
   useCommandOverlay: () => ({ isCommandHeld: false }),
 }));
@@ -139,8 +135,8 @@ describe('SettingsPopover', () => {
     const user = userEvent.setup();
 
     renderPopover({
-      provider: 'hosted',
-      modelId: 'interpreter-fast',
+      provider: 'api', baseURL: 'https://openrouter.ai/api/v1',
+      modelId: 'openai/gpt-5.4-mini',
       profileId: regularProfile.id,
     });
 
@@ -160,8 +156,8 @@ describe('SettingsPopover', () => {
   test('selecting a regular profile updates the agent model config and default profile', async () => {
     const user = userEvent.setup();
     renderPopover({
-      provider: 'hosted',
-      modelId: 'interpreter-fast',
+      provider: 'api', baseURL: 'https://openrouter.ai/api/v1',
+      modelId: 'openai/gpt-5.4-mini',
       profileId: 'profile-old',
     });
 
@@ -182,8 +178,8 @@ describe('SettingsPopover', () => {
     layoutMocks.openAgentTab.mockClear();
     layoutMocks.updateTab.mockClear();
     renderPopover({
-      provider: 'hosted',
-      modelId: 'interpreter-fast',
+      provider: 'api', baseURL: 'https://openrouter.ai/api/v1',
+      modelId: 'openai/gpt-5.4-mini',
       profileId: 'profile-old',
     });
 
@@ -258,6 +254,60 @@ describe('SettingsPopover', () => {
     expect(nextPaneId).toBeUndefined();
   });
 
+  test.each([false, true])('waits for a saved selection before switching tabs (retired: %s)', async (retired) => {
+    const user = userEvent.setup();
+    layoutMocks.openAgentTab.mockClear();
+    layoutMocks.updateTabModelConfig.mockClear();
+    let finish!: () => void;
+    apiMocks.setDefaultProfile.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ success: false, defaultProfileId: 'prior', fastProfileId: null });
+    }));
+    renderPopover(retired
+      ? { provider: 'hosted', modelId: 'interpreter-smart', profileId: 'retired' }
+      : { provider: 'local', modelId: 'local', profileId: 'prior' },
+    { messageCount: retired ? 3 : 0, hasCodexThread: retired });
+    await user.click(screen.getByTestId('agent-settings-button'));
+    await user.click(await screen.findByRole('button', { name: 'Pick regular profile' }));
+    expect(layoutMocks.openAgentTab).not.toHaveBeenCalled();
+    expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
+    finish();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not save');
+    apiMocks.setDefaultProfile.mockRejectedValueOnce(new Error('synthetic refusal'));
+    await user.click(screen.getByRole('button', { name: 'Pick regular profile' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not save');
+    expect(layoutMocks.openAgentTab).not.toHaveBeenCalled();
+    expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
+  });
+
+  test.each([false, true])('a retired tab stays separate after a late failed save and retry (history: %s)', async (history) => {
+    const user = userEvent.setup();
+    layoutMocks.openAgentTab.mockClear();
+    layoutMocks.updateTabModelConfig.mockClear();
+    renderPopover(
+      { provider: 'hosted', modelId: 'interpreter-smart', profileId: 'retired' },
+      { messageCount: history ? 3 : 0, hasCodexThread: history, workspacePath: '/workspace/current' },
+    );
+    let rejectSave!: (error: Error) => void;
+    apiMocks.setDefaultProfile.mockImplementationOnce(() => new Promise((_, reject) => { rejectSave = reject; }));
+    await user.click(screen.getByTestId('agent-settings-button'));
+    const pick = await screen.findByRole('button', { name: 'Pick regular profile' });
+    await user.click(pick);
+    expect(layoutMocks.openAgentTab).not.toHaveBeenCalled();
+    rejectSave(new Error('synthetic refusal'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not save');
+    expect(layoutMocks.openAgentTab).not.toHaveBeenCalled();
+    expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
+    await user.click(pick);
+    await waitFor(() => expect(layoutMocks.openAgentTab).toHaveBeenCalledTimes(1));
+    const [id, , options] = layoutMocks.openAgentTab.mock.calls[0];
+    expect(id).not.toBe('agent-1');
+    expect(options).toEqual({
+      modelConfig: { ...profileToModelConfig(regularProfile), reasoningEffort: 'medium' },
+      workspacePath: '/workspace/current',
+    });
+    expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
+  });
+
   test('same-provider changes stay in the current tab during an active conversation', async () => {
     const user = userEvent.setup();
     layoutMocks.openAgentTab.mockClear();
@@ -265,8 +315,8 @@ describe('SettingsPopover', () => {
 
     renderPopover(
       {
-        provider: 'hosted',
-        modelId: 'interpreter-fast',
+        provider: 'api', baseURL: 'https://openrouter.ai/api/v1',
+        modelId: 'openai/gpt-5.4-mini',
         profileId: 'profile-old',
       },
       {

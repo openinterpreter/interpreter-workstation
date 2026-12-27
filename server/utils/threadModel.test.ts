@@ -25,6 +25,7 @@ function fakeRuntime(initial: { model: string; reasoningEffort: string },
   });
   const handlers: Record<string, (params: any) => unknown> = {
     subscribe: () => () => {},
+    configRead: async () => ({ config: {}, origins: {}, layers: null }),
     threadRead: () => ({ thread: thread() }),
     threadList: () => ({ data: options.archived ? [{ id: threadId }] : [], nextCursor: null }),
     modelList: () => ({ data: catalogue, nextCursor: null }),
@@ -112,7 +113,7 @@ describe('thread model change', () => {
       threadId, previous: luna, current: { model: 'gpt-6.1-sol', reasoningEffort: 'medium' }, appliesFrom: 'next_turn' } });
     const updates = runtime.calls.filter(call => call.method === 'threadSettingsUpdate');
     expect(updates.map(call => call.args)).toEqual([[{ threadId, model: 'gpt-6.1-sol', effort: 'medium' }]]);
-    expect(new Set(runtime.runtimeCalls())).toEqual(new Set(['threadRead', 'threadList', 'modelList', 'threadSettingsUpdate']));
+    expect(new Set(runtime.runtimeCalls())).toEqual(new Set(['threadRead', 'threadList', 'configRead', 'modelList', 'threadSettingsUpdate']));
     expect(runtime.state.activeTurnId).toBe('turn-active-1');
     expect(runtime.state.queued).toEqual([{ id: 'queued-1' }]);
   });
@@ -245,7 +246,7 @@ describe('thread model read', () => {
     expect(outcome).toEqual({ ok: true, changed: false, body: {
       threadId, ...luna, modelProvider: 'openai', status: 'active',
       target: 'gpt-6.3-astra', offered: ['gpt-6.1-sol'] } });
-    expect(runtime.runtimeCalls()).toEqual(['threadRead', 'modelList']);
+    expect(runtime.runtimeCalls()).toEqual(['threadRead', 'configRead', 'modelList']);
     expect(runtime.calls.find(call => call.method === 'threadRead')?.params).toEqual({ threadId, includeTurns: false });
   });
 });

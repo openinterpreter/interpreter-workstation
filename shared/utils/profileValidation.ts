@@ -34,6 +34,8 @@ export function getMissingProfileFields(profile: Profile, envApiKeys: EnvApiKeys
 
   switch (profile.provider) {
     case 'hosted':
+      missing.add('provider');
+      break;
     case 'local':
     case 'openai-oauth':
     case 'agent':

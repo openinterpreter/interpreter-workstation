@@ -1,9 +1,7 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAuth } from '../../contexts/AuthContext';
-import { AuthSignIn } from '../auth/AuthSignIn';
-import { AccountInfo } from '../auth/AccountInfo';
-import { getUserName, setUserName } from '../../api';
+import { setUserName } from '../../api';
+import { useDisplayName } from '../../hooks/useDisplayName';
 import { Check, PencilLine, X } from 'lucide-react';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
@@ -13,27 +11,9 @@ import { isRemoteWorkstationHost, isWorkstationReadOnly } from '../../remote/wor
 
 function DisplayNameControl() {
   const { t } = useTranslation();
-  const [name, setName] = useState<string | null>(null);
+  const { name, setName, editValue, setEditValue, loading } = useDisplayName();
   const [isEditing, setIsEditing] = useState(false);
-  const [editValue, setEditValue] = useState('');
   const [isSaving, setIsSaving] = useState(false);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    async function loadName() {
-      let nextUserName: string | null = null;
-      try {
-        const { userName } = await getUserName();
-        nextUserName = userName;
-      } catch (error) {
-        console.error('Error loading user name:', error);
-      }
-      setName(nextUserName);
-      setEditValue(nextUserName || '');
-      setLoading(false);
-    }
-    loadName();
-  }, []);
 
   const handleSave = useCallback(async () => {
     if (!editValue.trim()) return;
@@ -111,9 +91,8 @@ function DisplayNameControl() {
   );
 }
 
-export function AccountSectionContent() {
+export function PersonalizationSectionContent() {
   const { t } = useTranslation();
-  const { user, isAuthenticated, loading: authLoading, signOut } = useAuth();
 
   return (
     <>
@@ -121,15 +100,6 @@ export function AccountSectionContent() {
         <DisplayNameControl />
       </SettingsRow>
 
-      <div className="py-[18px]">
-        {authLoading ? (
-          <div className="text-ui-sm text-muted-foreground">{t('common.loading')}</div>
-        ) : isAuthenticated && user ? (
-          <AccountInfo user={user} onSignOut={signOut} />
-        ) : (
-          <AuthSignIn />
-        )}
-      </div>
       {!isRemoteWorkstationHost() && !isWorkstationReadOnly() && <EnterpriseReadiness />}
     </>
   );

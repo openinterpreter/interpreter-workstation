@@ -7,7 +7,7 @@ import { bindSimplePrimaryThread } from './handlers/simplePrimaryThread';
 import { primaryProject } from './primaryProjects';
 import { primaryFrameState, readSimpleAppState, readSimpleAppUiState } from './handlers/simpleApp';
 import { listRecentSimpleProjects, listSimpleProjects, resolvePrimaryFrame } from './simpleProjects';
-import { peekSelectedSimpleProject } from './simpleProjects';
+import { peekSelectedSimpleProject, previewFreshPrimaryProject } from './simpleProjects';
 import { createSimpleProject, getActiveSimpleProject, openSimpleProject, syncSimpleProjectManagedFiles } from './simpleProjects';
 import { SIMPLE_INTERFACE_MANAGED_AGENTS_MARKER } from './simpleInterfaceSkill';
 import { registerWindowSession, runWithWindowSessionOverride, unregisterWindowSession } from './utils/windowSessions';
@@ -115,6 +115,23 @@ describe('standalone Simple interface projects', () => {
     expect(project.path.startsWith(`${controlPath}/`)).toBe(false);
     expect(existsSync(join(controlPath, 'interface'))).toBe(false);
     expect(existsSync(join(project.path, '.interpreter', 'project.json'))).toBe(true);
+  });
+
+  test('replacement preflight previews a separate project without creating it or changing the binding', async () => {
+    const control = join(temp, 'Workspace');
+    mkdirSync(control);
+    await setSimpleWorkspacePath(control);
+    const first = await getActiveSimpleProject();
+    await bindSimplePrimaryThread({ threadId: 'old-primary' });
+    const config = await loadConfig();
+    const preview = previewFreshPrimaryProject(config, control);
+    expect(preview).not.toBe(first.path);
+    expect(existsSync(preview)).toBe(false);
+    expect(primaryProject(await loadConfig())).toBe(first.path);
+    delete config.simplePrimaryThreads![control];
+    config.simpleProjectPath = undefined;
+    await saveConfig(config);
+    expect((await getActiveSimpleProject()).path).toBe(preview);
   });
 
   test('menu recents omit a missing Primary without replacing it or opening another workspace', async () => {

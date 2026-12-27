@@ -4,17 +4,16 @@ import type { ModelConfig } from '../../shared/types/model';
 import { normalizeModelOverrideConfig } from './profileManagerModelOverrides';
 
 describe('normalizeModelOverrideConfig', () => {
-  test('uses the fast hosted default when requested', () => {
-    const config: ModelConfig = {
-      provider: 'hosted',
-      modelId: '',
-    };
+  for (const kind of ['fast', 'vision'] as const) {
+    test(`drops retired ${kind} overrides without filling a default or switching providers`, () => {
+      for (const modelId of ['', 'interpreter-fast']) {
+        const config: ModelConfig = { provider: 'hosted', modelId };
 
-    expect(normalizeModelOverrideConfig(config, 'fast')).toEqual({
-      provider: 'hosted',
-      modelId: 'interpreter-fast',
+        expect(normalizeModelOverrideConfig(config, kind)).toBeUndefined();
+        expect(config).toEqual({ provider: 'hosted', modelId });
+      }
     });
-  });
+  }
 
   test('fills local override defaults from runtime-derived base URL', () => {
     const config: ModelConfig = {

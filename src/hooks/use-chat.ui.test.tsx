@@ -83,7 +83,9 @@ function streamResponse(events: string[]): Response {
 function threadHistoryResponse(threadId: string): Response {
   return new Response(
     JSON.stringify({
+      historyRoute: 'eligible',
       thread: {
+        modelProvider: 'openai', model: 'synthetic',
         id: threadId,
         preview: 'Historical answer',
         createdAt: 1,
@@ -256,6 +258,144 @@ describe('useChat telemetry', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  test.each(['404', '500', 'missing route', 'wrong id', 'unknown', 'retired alias', 'eligible'])(
+    'saved chat admission: %s', async kind => {
+      const data = await threadHistoryResponse('saved').json();
+      if (kind === 'wrong id') data.thread.id = 'different';
+      if (kind === 'missing route') delete data.historyRoute;
+      if (kind === 'unknown') data.historyRoute = 'unknown';
+      if (kind === 'retired alias') data.historyRoute = 'retired';
+      const posts: unknown[] = [];
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        if (String(url).includes('/chat/stream')) {
+          posts.push(JSON.parse(String(init?.body)));
+          return new Response(null, { status: 503 });
+        }
+        return /^\d+$/.test(kind) ? new Response(null, { status: Number(kind) }) : Response.json(data);
+      });
+      const { result, unmount } = renderHook(() => useChat('replacement', {
+        initialThreadId: 'saved', model: 'synthetic', agentId: 'agent-1', callerToken: 'fixture',
+      }));
+      await waitFor(() => expect(result.current.historyLoaded || !!result.current.error).toBe(true));
+      act(() => result.current.setInput('synthetic queued input'));
+      await act(async () => { result.current.sendMessage(); });
+      expect(posts).toHaveLength(kind === 'eligible' ? 1 : 0);
+      if (kind === 'eligible') expect(posts[0]).toMatchObject({ threadId: 'saved', profileId: 'replacement' });
+      else {
+        expect(result.current.input).toBe('synthetic queued input');
+        expect(result.current.threadId).toBe('saved');
+        expect(result.current.error).toBeTruthy();
+        expect(messageTexts(result.current.messages)).not.toContain('synthetic queued input');
+      }
+      unmount();
+    },
+  );
+
+  test('a new provider revision cannot inherit admission while the same saved ID is being rechecked', async () => {
+    let release!: (response: Response) => void;
+    const nextRead = new Promise<Response>(resolve => { release = resolve; });
+    const posts: number[] = [];
+    vi.mocked(fetch).mockResolvedValueOnce(threadHistoryResponse('saved')).mockImplementation(async url => {
+      if (String(url).includes('/chat/stream')) posts.push(1);
+      return nextRead;
+    });
+    const view = renderHook((revision: string) => useChat('saved-profile', {
+      agentId: 'synthetic', initialThreadId: 'saved', callerToken: 'caller', model: 'synthetic', destinationRevision: revision,
+    }), { initialProps: 'a' });
+    await waitFor(() => expect(view.result.current.historyBlocked).toBe(false));
+    view.rerender('b');
+    expect(view.result.current.historyLoaded).toBe(false);
+    expect(view.result.current.historyBlocked).toBe(true);
+    expect(view.result.current.sendMessage('pending')).toBe(false);
+    await act(async () => release(new Response(null, { status: 404 })));
+    await waitFor(() => expect(view.result.current.historyLoaded).toBe(true));
+    expect(view.result.current.sendMessage('missing')).toBe(false);
+    expect(posts).toHaveLength(0);
+    view.unmount();
+  });
+
+  test('a deliberate fresh message gets a new thread without retired input or history', async () => {
+    const history = await threadHistoryResponse('retired-id').json();
+    history.historyRoute = 'retired';
+    const posts: Record<string, unknown>[] = [];
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (String(url).includes('/threads/')) return Response.json(history);
+      posts.push(JSON.parse(String(init?.body)));
+      return streamResponse([
+        sse('thread', { threadId: 'fresh-id' }),
+        sse('completed', { turnId: 'new-turn', status: 'completed', error: null }),
+      ]);
+    });
+    const old = renderHook(() => useChat('replacement', {
+      initialThreadId: 'retired-id', agentId: 'simple', callerToken: 'old', model: 'example',
+    }));
+    await waitFor(() => expect(old.result.current.retiredThread).toBe(true));
+    const stale = old.result.current.sendMessage;
+    old.unmount();
+    const fresh = renderHook(() => useChat('replacement', {
+      agentId: 'simple', callerToken: 'new', model: 'example',
+    }));
+    act(() => { stale('held draft'); });
+    expect(posts).toHaveLength(0);
+    act(() => { fresh.result.current.sendMessage('deliberate message'); });
+    await waitFor(() => expect(fresh.result.current.threadId).toBe('fresh-id'));
+    await waitFor(() => expect(fresh.result.current.isStreaming).toBe(false));
+    expect(fresh.result.current.error).toBeNull();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({ profileId: 'replacement', message: 'deliberate message' });
+    expect(posts[0].threadId).toBeFalsy();
+    expect(JSON.stringify(posts)).not.toMatch(/retired-id|held draft|Historical/);
+    expect(messageTexts(fresh.result.current.messages)).not.toContain('Historical question');
+  });
+
+  test('changing a model during URL lookup cannot send the previous text', async () => {
+    let finish!: (url: string) => void;
+    ipcMocks.getApiUrl.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const view = renderHook((model: string) => useChat('same', {
+      agentId: 'agent-1', callerToken: 'fixture', model,
+    }), { initialProps: 'one' });
+    act(() => { view.result.current.sendMessage('previous'); });
+    view.rerender('two');
+    await act(async () => { finish('/api/agent/chat/stream'); });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('a stale history response and captured send cannot admit a different saved tab', async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const requests = vi.mocked(fetch).mockImplementation(async url =>
+      String(url).includes('/old?') ? pending : new Response(null, { status: 500 }));
+    const view = renderHook((id: string) => useChat('profile', {
+      initialThreadId: id, model: 'synthetic', agentId: 'agent-1', callerToken: 'fixture',
+    }), { initialProps: 'old' });
+    await waitFor(() => expect(requests).toHaveBeenCalled());
+    const stale = view.result.current.sendMessage;
+    view.rerender('new');
+    await waitFor(() => expect(view.result.current.error).toBeTruthy());
+    await act(async () => { finish(threadHistoryResponse('old')); });
+    act(() => { stale('stale'); view.result.current.sendMessage('held'); });
+    expect(view.result.current.threadId).toBe('new');
+    expect(view.result.current.messages).toHaveLength(0);
+    expect(requests.mock.calls.every(([url]) => String(url).includes('/threads/'))).toBe(true);
+  });
+
+  test('reopening provider-only retired history blocks sends even after a saved replacement', async () => {
+    const history = await threadHistoryResponse('saved').json();
+    history.thread.modelProvider = 'interpreter';
+    const requests = vi.mocked(fetch).mockImplementation(async () => Response.json(history));
+    for (const profile of ['local', 'explicit-remote']) {
+      const { result, unmount } = renderHook(() => useChat(profile, {
+        initialThreadId: 'saved', model: 'synthetic', agentId: 'agent-1', callerToken: 'synthetic',
+      }));
+      await waitFor(() => expect(result.current.historyLoaded).toBe(true));
+      act(() => result.current.sendMessage('synthetic queued input'));
+      expect(result.current.error).toContain('Choose a provider');
+      expect(messageTexts(result.current.messages)).toEqual(['Historical question', 'Historical answer']);
+      expect(requests.mock.calls.every(([url]) => String(url).includes('/api/agent/threads/saved?'))).toBe(true);
+      unmount();
+    }
   });
 
   test('counts failed tool calls from the finalized assistant draft', async () => {

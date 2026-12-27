@@ -91,6 +91,8 @@ test('desktop onboarding renders unified provider cards with ChatGPT, auto-adds 
   expect(await screen.findByText('ChatGPT')).toBeTruthy();
   expect(screen.getByText('OpenAI API')).toBeTruthy();
   expect(screen.getByText('Google Gemini')).toBeTruthy();
+  expect(screen.queryByTestId('provider-card-hosted')).toBeNull();
+  expect(screen.queryByText(/sign in to Interpreter|upgrade plan|starter credits/i)).toBeNull();
   expect(screen.getByText('Ollama')).toBeTruthy();
   expect(screen.getByText('LM Studio')).toBeTruthy();
   expect(screen.getByText(/custom model/i)).toBeTruthy();

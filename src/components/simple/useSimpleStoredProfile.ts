@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentModelConfig } from '../../../shared/types/model';
+import { isRetiredModel } from '../../../shared/retiredModels';
 import { profileToModelConfig, type Profile } from '../../../shared/types/profile';
 import { getProfiles, setDefaultProfile } from '../../api';
 import { profiles as profilesIpc } from '@/ipc';
@@ -11,7 +12,7 @@ export interface SimpleStoredProfileOption {
 }
 
 type ProfileState =
-  | { status: 'loading' | 'missing' | 'error'; profileId: null; modelConfig: null; availableProfiles: SimpleStoredProfileOption[] }
+  | { retiredSelection?: boolean; status: 'loading' | 'missing' | 'error'; profileId: null; modelConfig: null; availableProfiles: SimpleStoredProfileOption[] }
   | { status: 'ready'; profileId: string; modelConfig: AgentModelConfig; availableProfiles: SimpleStoredProfileOption[] };
 
 export type SimpleStoredProfile = ProfileState & {
@@ -48,15 +49,18 @@ export function useSimpleStoredProfile(): SimpleStoredProfile {
       setSelectionError(null);
       setState(INITIAL_STATE);
 
-      void getProfiles().then(({ profiles, defaultProfileId }) => {
+      void getProfiles().then(({ profiles, defaultProfileId, retiredSelections }) => {
         if (!live.current || generation.current !== request) return;
-        const eligible = profiles.filter((profile) => profile.provider !== 'terminal');
+        const eligible = profiles.filter((profile) => profile.provider !== 'terminal' && !isRetiredModel(profile));
         storedProfiles.current = eligible;
         const availableProfiles = eligible.map(({ id, name, modelId }) => ({ id, name, modelId }));
-        const selected = eligible.find((profile) => profile.id === defaultProfileId) ?? eligible[0];
+        const needsChoice = retiredSelections?.default
+          || profiles.some(profile => profile.id === defaultProfileId && isRetiredModel(profile));
+        const selected = needsChoice ? undefined
+          : eligible.find((profile) => profile.id === defaultProfileId);
         setState(selected
           ? { status: 'ready', profileId: selected.id, modelConfig: profileToModelConfig(selected, { reasoningEffort: selected.reasoningEffort }), availableProfiles }
-          : { status: 'missing', profileId: null, modelConfig: null, availableProfiles });
+          : { status: 'missing', profileId: null, modelConfig: null, availableProfiles, retiredSelection: needsChoice });
       }).catch(() => {
         if (!live.current || generation.current !== request) return;
         storedProfiles.current = [];

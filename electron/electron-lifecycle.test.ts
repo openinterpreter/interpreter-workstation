@@ -244,7 +244,7 @@ describe('registerElectronAppLifecycle', () => {
     expect(eventNames).toEqual([...APP_LIFECYCLE_EVENT_NAMES].sort());
   });
 
-  test('records rich second-instance breadcrumbs and routes deep links plus external opens', async () => {
+  test('records rich second-instance breadcrumbs and ignores legacy deep links while routing external opens', async () => {
     const {
       app,
       breadcrumbs,
@@ -266,7 +266,7 @@ describe('registerElectronAppLifecycle', () => {
     );
 
     expect(noteSecondInstanceHandoff).toHaveBeenCalledTimes(1);
-    expect(handleDeepLink).toHaveBeenCalledWith('workstation://auth/callback?code=secret');
+    expect(handleDeepLink).not.toHaveBeenCalled();
     expect(handleExternalOpenPath).toHaveBeenCalledWith('/tmp/report.md');
     expect(showMainWindow).not.toHaveBeenCalled();
     expect(breadcrumbs.at(-1)).toMatchObject({

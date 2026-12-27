@@ -62,6 +62,7 @@ import {
 import { DEFAULT_TTS_MODEL_ID, getTtsModelById, type TtsModelId } from '../../shared/types/tts';
 import {
   AGENT_SEED_COMPOSER_EVENT,
+  readAgentRuntimeState,
   consumePendingAgentComposerSeed,
   peekPendingAgentComposerSeed,
   type AgentSeedComposerDetail,
@@ -104,6 +105,7 @@ import {
 import {
   addAgentPendingInput,
   getAgentPendingInputs,
+  pendingOrigin,
   getLatestPendingInputContextSnapshot,
   isAgentPendingInputSteerLocked,
   removeAgentPendingInput,
@@ -760,12 +762,16 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     };
   }, [agentId, openManualTtsInstallModal]);
 
-  const pendingInputs = useSyncExternalStore(
+  const allPendingInputs = useSyncExternalStore(
     subscribeAgentPendingInputs,
     () => getAgentPendingInputs(agentId),
     () => getAgentPendingInputs(agentId),
   );
-  const hasQueue = pendingInputs.length > 0;
+  const pendingInputs = allPendingInputs.filter(item => {
+    const workspace = item.origin?.workspace ?? item.workspacePath;
+    return !workspace || workspace === (workspacePath || windowWorkspacePath);
+  });
+  const hasQueue = pendingInputs.some(item => !item.heldForRetiredModel);
 
   const buildComposerMessageText = useCallback((text: string): {
     messageText: string;
@@ -1031,6 +1037,11 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
           return false;
         }
 
+        const blockedReason = agentId && readAgentRuntimeState(agentId)?.blockedReason;
+        if (blockedReason) {
+          showToast(blockedReason, 'error', 7000);
+          return false;
+        }
         onBeforeSend?.(submission.text);
         setShowSendButtonPulse(false);
         const messageSource = resolveMessageSource(submission, sendOptions);
@@ -1281,6 +1292,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       return null;
     }
 
+    const origin = pendingOrigin(agentId);
     const workspaceResult = await ensureAgentWorkspaceReady();
     if (!workspaceResult.ok) {
       return null;
@@ -1293,6 +1305,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     return {
       id: crypto.randomUUID(),
       agentId,
+      origin,
       draftText: submission.text,
       previewText: buildPendingPreviewText(submission),
       messageText,

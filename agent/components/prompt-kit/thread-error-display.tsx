@@ -1,6 +1,7 @@
 import { type ComponentProps, type FC, type ReactElement, useMemo } from 'react';
+import { resources } from '../../../shared/locales';
+import { isRetiredEndpoint, isRetiredProvider, RETIRED_MODEL_MESSAGE } from '../../../shared/retiredModels';
 import { ERROR_MESSAGE_ID } from '../../../shared/element-ids';
-import { usePaidPlanStatus } from '../../../src/hooks/usePaidPlanStatus';
 import {
   extractNestedErrorMessage,
   getResponsesToolCallingContractError,
@@ -8,6 +9,7 @@ import {
   formatChatGptUsageLimitMessage,
   isHostedHighDemandMessage,
   isChatGptUsageLimitSentence,
+  INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
   INTERPRETER_HOSTED_ACCOUNT_INACTIVE_MESSAGE,
   isLocalRuntimeUpdateMessage,
   IMAGE_INPUT_ROUTE_UNAVAILABLE_MESSAGE,
@@ -15,7 +17,7 @@ import {
   OPENAI_CUSTOM_TOOL_MODEL_MESSAGE,
   TOOL_USE_ROUTE_UNAVAILABLE_MESSAGE,
 } from '../../../src/lib/codex/errors';
-import i18n, { tr } from '../../../src/i18n';
+import { tr } from '../../../src/i18n';
 import { openFeedbackPopover } from '../../../src/utils/feedback';
 import { Button } from '../../../src/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../../src/components/ui/tooltip';
@@ -393,63 +395,30 @@ function isContentFilterError(errorStr: string): boolean {
 }
 
 function hasExplicitUserCreditsExhaustedSignal(errorStr: string): boolean {
-  return errorStr.includes('user_credits_exhausted')
+  return errorStr === INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE.toLowerCase()
+    || errorStr.includes('user_credits_exhausted')
     || errorStr.includes('[not_enough_tokens]')
     || errorStr.includes('insufficient interpreter token');
 }
 
-export type InterpreterPlanStatus = 'free' | 'paid' | 'unknown';
+// A saved turn can outlive both its selected provider and its display language.
+const retiredMessages = new Set<string>(Object.values(resources).flatMap(({ translation }) => [
+  translation['errors.turn.hostedAccountInactive'],
+  translation['errors.turn.hostedOverloaded'],
+  translation['errors.turn.insufficientTokens'],
+]));
 
-function resolveInterpreterPlanStatus(isPaidPlan?: boolean | null): InterpreterPlanStatus {
-  if (isPaidPlan === true) return 'paid';
-  if (isPaidPlan === false) return 'free';
-  return 'unknown';
-}
-
-export function buildInterpreterCreditsExhaustedMessage(
-  planStatus: InterpreterPlanStatus = 'unknown',
-  usageRefreshDate?: string | null,
-): string {
-  switch (planStatus) {
-    case 'free':
-      return tr('threadError.interpreterCreditsExhausted.freeMessage');
-    case 'paid':
-      return usageRefreshDate
-        ? tr('threadError.interpreterCreditsExhausted.paidMessageWithRefresh', { date: usageRefreshDate })
-        : tr('threadError.interpreterCreditsExhausted.paidMessage');
-    default:
-      return tr('threadError.interpreterCreditsExhausted.unknownMessage');
-  }
-}
-
-export function buildInterpreterCreditsExhaustedSuggestion(
-  _planStatus: InterpreterPlanStatus = 'unknown',
-): string {
-  return tr('threadError.interpreterCreditsExhausted.suggestion');
-}
-
-function interpreterCreditsExhaustedError(isPaidPlan?: boolean | null): ParsedThreadError {
-  const planStatus = resolveInterpreterPlanStatus(isPaidPlan);
+function retiredProfileError(): ParsedThreadError {
   return {
     type: 'interpreter_credits_exhausted',
-    title: tr('threadError.interpreterCreditsExhausted.title'),
-    message: buildInterpreterCreditsExhaustedMessage(planStatus),
-    suggestion: buildInterpreterCreditsExhaustedSuggestion(planStatus),
+    title: tr('threadError.action.setupProvider'),
+    message: tr('errors.turn.insufficientTokens'),
+    suggestion: '',
   };
 }
 
-function formatInterpreterUsageRefreshDate(rawDate: string | null | undefined): string | null {
-  if (!rawDate) return null;
-  const parsed = new Date(rawDate);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.toLocaleDateString(i18n.language || 'en-US', {
-    month: 'long',
-    day: 'numeric',
-    year: 'numeric',
-  });
-}
-
 function providerPaymentRequiredError(provider?: string): ParsedThreadError {
+  if (isInterpreterHostedProvider(provider)) return retiredProfileError();
   if (!provider) {
     return {
       type: 'provider_error',
@@ -551,7 +520,7 @@ function providerAuthSuggestion(provider?: string): string {
     case 'claude-oauth':
       return tr('threadError.auth.claudeSuggestion');
     case 'hosted':
-      return tr('threadError.auth.hostedSuggestion');
+      return tr('threadError.action.setupProvider');
     default:
       return tr('threadError.auth.genericSuggestion');
   }
@@ -750,7 +719,7 @@ export function parseError(
   rawError: string | object | null,
   provider?: string,
   errorDetails?: string | null,
-  isPaidPlan?: boolean | null,
+  _legacyPlan?: boolean | null,
   requestEndpointBaseUrl?: string | null,
 ): ParsedThreadError {
   const rawErrorStr = typeof rawError === 'string' ? rawError.toLowerCase() : JSON.stringify(rawError).toLowerCase();
@@ -784,7 +753,7 @@ export function parseError(
         if (!hasExplicitUserCreditsSignal) {
           return providerPaymentRequiredError(provider);
         }
-        return interpreterCreditsExhaustedError(isPaidPlan);
+        return retiredProfileError();
       }
       if (status === 429) return { type: 'rate_limit', title: providerRateLimitTitle(provider), message: tr('threadError.rateLimit.message'), suggestion: tr('threadError.rateLimit.suggestion') };
       if (status === 401 || status === 403) return { type: 'auth', title: providerAuthTitle(provider), message: tr('threadError.auth.message'), suggestion: providerAuthSuggestion(provider) };
@@ -794,7 +763,7 @@ export function parseError(
     if (typeof errorType === 'string') {
       const et = errorType.toLowerCase();
       if (et === 'user_credits_exhausted' || (et === 'payment_required' && hasExplicitUserCreditsSignal)) {
-        return interpreterCreditsExhaustedError(isPaidPlan);
+        return retiredProfileError();
       }
       if (et === 'payment_required') {
         return providerPaymentRequiredError(provider);
@@ -956,7 +925,7 @@ export function parseError(
     return { type: 'auth', title: providerAuthTitle(provider), message: tr('threadError.auth.message'), suggestion: providerAuthSuggestion(provider) };
   }
   if (hasExplicitUserCreditsSignal) {
-    return interpreterCreditsExhaustedError(isPaidPlan);
+    return retiredProfileError();
   }
   if (
     isAccountInactiveBillingError(errorStr) ||
@@ -1219,39 +1188,29 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
   showProfileSwitchWarning = false,
   providerLabel,
 }) => {
-  const { isPaid, loading: paidPlanLoading, subscription } = usePaidPlanStatus();
-  const parsedError = useMemo(
-    () => (
-      rawError
-        ? parseError(
-          rawError,
-          providerLabel,
-          errorDetails,
-          paidPlanLoading ? null : isPaid,
-          requestEndpointBaseUrl,
-        )
-        : null
-    ),
-    [rawError, providerLabel, errorDetails, paidPlanLoading, isPaid, requestEndpointBaseUrl],
-  );
-  const usageRefreshDate = useMemo(
-    () => (isPaid ? formatInterpreterUsageRefreshDate(subscription?.current_period_end) : null),
-    [isPaid, subscription?.current_period_end],
-  );
-
-  if (!parsedError) return null;
-  const resolvedError = parsedError.type === 'interpreter_credits_exhausted' && isPaid
-    ? {
-      ...parsedError,
-      message: buildInterpreterCreditsExhaustedMessage('paid', usageRefreshDate),
+  const parsedError = useMemo(() => {
+    if (!rawError) return null;
+    const message = extractRawErrorMessage(rawError) ?? '';
+    if (
+      isRetiredProvider(providerLabel) ||
+      isRetiredEndpoint(requestEndpointBaseUrl) ||
+      message.includes(RETIRED_MODEL_MESSAGE) ||
+      retiredMessages.has(message) ||
+      hasExplicitUserCreditsExhaustedSignal(message.toLowerCase())
+    ) {
+      return retiredProfileError();
     }
-    : parsedError;
-  const { type, title, message, suggestion } = resolvedError;
+    return parseError(rawError, providerLabel, errorDetails, undefined, requestEndpointBaseUrl);
+  }, [rawError, providerLabel, errorDetails, requestEndpointBaseUrl]);
+  if (!parsedError) return null;
+  const { type, title, message, suggestion } = parsedError;
   const profileSwitchWarning = shouldShowProfileSwitchWarning(showProfileSwitchWarning, type);
 
   const actions: ErrorAction[] = [];
 
-  if (onRetry) {
+  // Retry sends a new turn. Copying history can also cross a provider boundary.
+  const retired = type === 'interpreter_credits_exhausted';
+  if (!retired && onRetry) {
     actions.push({
       label: tr('threadError.action.retry'),
       onClick: onRetry,
@@ -1259,7 +1218,7 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
       variant: 'default',
     });
   }
-  if (onStartNewChatWithHistory) {
+  if (!retired && onStartNewChatWithHistory) {
     actions.push({
       label: tr('threadError.action.newChatWithHistory'),
       onClick: onStartNewChatWithHistory,
@@ -1274,7 +1233,7 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
       if (openSettings) actions.push({ label: tr('threadError.action.openSettings'), onClick: () => openSettings() });
       break;
     case 'local_runtime_outdated':
-      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'ollama_model_missing':
     case 'local_model_no_tools':
@@ -1282,45 +1241,41 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
     case 'model_no_tools':
     case 'lmstudio_backend_error':
     case 'responses_contract_incompatible':
-      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'lmstudio_no_models':
     case 'lmstudio_not_running':
-      if (openSettings) actions.push({ label: tr('threadError.action.openSettings'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.openSettings'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'claude_code_not_installed':
-      if (openSettings) actions.push({ label: tr('threadError.action.setupClaudeCode'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.setupClaudeCode'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'acp_not_available':
-      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'session_expired':
-      if (openSettings) actions.push({ label: tr('threadError.action.signOutAndSignIn'), onClick: () => openSettings(undefined, 'account') });
-      break;
     case 'auth':
-      if (openSettings) actions.push({ label: tr('threadError.action.signIn'), onClick: () => openSettings(undefined, 'account') });
-      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'interpreter_credits_exhausted':
-      if (openSettings) actions.push({ label: tr('threadError.action.upgradePlan'), onClick: () => openSettings(undefined, 'account') });
-      if (openSettings) actions.push({ label: tr('threadError.action.useCustomProvider'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('settings.tabs.models'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'provider_stream_disconnected':
-      if (openSettings) actions.push({ label: tr('threadError.action.manageModel'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.manageModel'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'provider_usage_limit':
     case 'chatgpt_session_expired':
-      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.setupProvider'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'unsupported_responses_endpoint':
-      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.openProfiles'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'local_context_too_small':
-      if (openSettings) actions.push({ label: tr('threadError.action.modelSettings'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.modelSettings'), onClick: () => openSettings(undefined, 'models') });
       if (openSettings) actions.push({ label: tr('threadError.action.toolsSettings'), onClick: () => openSettings(undefined, 'tools') });
       break;
     case 'invalid_model':
-      if (openSettings) actions.push({ label: tr('threadError.action.manageModel'), onClick: () => openSettings(undefined, 'providers') });
+      if (openSettings) actions.push({ label: tr('threadError.action.manageModel'), onClick: () => openSettings(undefined, 'models') });
       break;
     case 'service_unavailable':
     case 'context_overflow':
@@ -1336,7 +1291,7 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
       message={message}
       suggestion={suggestion}
       actions={actions}
-      showReportBug={type !== 'session_expired' && type !== 'chatgpt_session_expired' && type !== 'interpreter_credits_exhausted' && type !== 'local_runtime_outdated'}
+      showReportBug={type !== 'session_expired' && type !== 'chatgpt_session_expired' && !retired && type !== 'local_runtime_outdated'}
       profileSwitchWarning={profileSwitchWarning}
     />
   );

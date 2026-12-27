@@ -133,7 +133,7 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { bindSimplePrimaryThread } = await import('../handlers/simplePrimaryThread');
       return bindSimplePrimaryThread(request);
     },
-    clear: async ([request]: [{ expectedThreadId: string }]) => {
+    clear: async ([request]: [import('../../shared/types/primaryPhone').ClearPrimaryRequest]) => {
       const { clearSimplePrimaryThread } = await import('../handlers/simplePrimaryThread');
       return clearSimplePrimaryThread(request);
     },
@@ -335,7 +335,7 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
   newsletter: {
     subscribe: async ([email]: [string]) => {
       const { distributionProductConfig } = await import('../../shared/productConfig');
-      const apiUrl = distributionProductConfig.newsletterUrl;
+      const apiUrl = distributionProductConfig.newsletterUrl?.trim();
       if (!apiUrl) {
         throw new Error('Newsletter subscription is not configured for this distribution.');
       }
@@ -599,9 +599,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { rescanBinaryPaths } = await import('../handlers/providers');
       return rescanBinaryPaths();
     },
-    getAllProfileStatuses: async ([isAuthenticated]: [boolean?]) => {
+    getAllProfileStatuses: async () => {
       const { getAllProfileStatuses } = await import('../handlers/providers');
-      return getAllProfileStatuses(isAuthenticated);
+      return getAllProfileStatuses();
     },
   },
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, test } from "bun:test";
 import assert from "node:assert/strict";
+import { RETIRED_PROXY_HOST } from "../../shared/retiredModels";
 
 import {
   buildLmStudioManagementUrl,
@@ -8,6 +9,7 @@ import {
   getGitHubMcpAuthSetupErrorMessage,
   getLmStudioStatus,
   getOllamaStatus,
+  probeResponsesApiSupport,
   isLmStudioModelUsableForChat,
   isLikelyEmbeddingModelId,
   inferLocalRuntimeFromBaseUrl,
@@ -15,6 +17,14 @@ import {
 } from "./providers";
 
 const originalFetch = globalThis.fetch;
+
+test('retired endpoints are never probed as local or custom servers', async () => {
+  let attempts = 0;
+  globalThis.fetch = (async () => { attempts++; throw new Error('offline'); }) as typeof fetch;
+  const url = `https://${RETIRED_PROXY_HOST}/v0/openrouter`;
+  await Promise.allSettled([probeResponsesApiSupport(url), getOllamaStatus(url), getLmStudioStatus(url)]);
+  assert.equal(attempts, 0);
+});
 
 beforeEach(() => {
   globalThis.fetch = originalFetch;

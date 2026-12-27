@@ -3,22 +3,15 @@
  * Used in onboarding surfaces and settings (ProfileManager).
  */
 
-import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Server, Terminal, Key, Plus, ChevronRight, Check, Trash2, WifiOff } from 'lucide-react';
 import type { Profile, ProfileSetupStatus } from '../../shared/types/profile';
 import { PROFILE_CARD_ID } from '../../shared/element-ids';
 import { Badge } from './ui/badge';
 import { OpenAIIcon } from './icons/BrandIcons';
-import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import { Button } from './ui/button';
-import { useAuth } from '../contexts/AuthContext';
-import { supabase } from '../utils/supabase/client';
-import { useInterpreterTokenUsage } from '../hooks/useInterpreterTokenUsage';
-import { ExpensiveModelBadge, UsageRemainingBadge } from './ModelSignalBadges';
+import { ExpensiveModelBadge } from './ModelSignalBadges';
 import {
-  LOW_USAGE_PERCENT_THRESHOLD,
-  formatRemainingPercentLabel,
   isExpensiveModelId,
 } from '../utils/modelCostSignals';
 import { ACTIVE_APP_BRAND } from '@/branding';
@@ -72,7 +65,6 @@ function getSubtitle(profile: Profile, status: ProfileSetupStatus | undefined, t
   }
   if (options?.compact && profile.provider === 'terminal') return t('settings.profiles.card.startNewChat');
   if (status?.detail) return status.detail;
-  if (profile.provider === 'hosted') return t('settings.profiles.card.interpreterManaged');
   if (profile.provider === 'local') {
     const normalizedBaseURL = (profile.baseURL || '').toLowerCase();
     return normalizedBaseURL.includes(':1234') || normalizedBaseURL.includes('lmstudio') ? t('settings.profiles.card.lmStudio') : t('settings.profiles.card.ollama');
@@ -81,34 +73,6 @@ function getSubtitle(profile: Profile, status: ProfileSetupStatus | undefined, t
   if ((profile.provider as string) === 'openai-oauth') return t('settings.profiles.card.openaiAccount');
   if (profile.provider === 'api') return profile.modelId || t('settings.profiles.card.api');
   return profile.modelId;
-}
-
-function HostedPlanBadge({ isPro }: { isPro: boolean }) {
-  const { t } = useTranslation();
-  const label = isPro ? t('settings.profiles.card.planBadgePro') : t('settings.profiles.card.planBadgeFree');
-  const tooltipText = isPro
-    ? t('settings.profiles.card.planTooltipPro')
-    : t('settings.profiles.card.planTooltipFree');
-
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span>
-          <Badge
-            variant="outline"
-            className={`rounded-full px-2.5 py-0 text-[10px] leading-[18px] ${
-              isPro
-                ? 'border-foreground/30 bg-foreground/10 text-foreground'
-                : 'border-muted-foreground/30 bg-muted/40 text-muted-foreground'
-            }`}
-          >
-            {label}
-          </Badge>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent>{tooltipText}</TooltipContent>
-    </Tooltip>
-  );
 }
 
 export function ProfileCardGrid({
@@ -128,35 +92,6 @@ export function ProfileCardGrid({
   confirmingDeleteProfileId = null,
 }: ProfileCardGridProps) {
   const { t } = useTranslation();
-  const { user, isAuthenticated } = useAuth();
-  const [isProPlan, setIsProPlan] = useState(false);
-  const { percentRemaining } = useInterpreterTokenUsage();
-  const lowUsagePercentLabel = percentRemaining !== null && percentRemaining < LOW_USAGE_PERCENT_THRESHOLD
-    ? `${formatRemainingPercentLabel(percentRemaining)} left`
-    : null;
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function loadPlanStatus() {
-      if (!isAuthenticated || !user?.id) {
-        if (!cancelled) setIsProPlan(false);
-        return;
-      }
-
-      const { data, error } = await supabase
-        .from('subscriptions')
-        .select('id')
-        .eq('user_id', user.id)
-        .eq('status', 'active')
-        .maybeSingle();
-
-      if (!cancelled) setIsProPlan(!error && !!data);
-    }
-
-    void loadPlanStatus();
-    return () => { cancelled = true; };
-  }, [isAuthenticated, user?.id]);
 
   // Show all profiles - no advanced-mode gating.
   const allProfiles = profiles;
@@ -189,7 +124,6 @@ export function ProfileCardGrid({
           const actionLabel = isSelected
             ? null
             : getCompactActionLabel?.(profile) ?? compactActionLabel ?? null;
-          const showUsageBadge = isSelected && profile.provider === 'hosted' && !!lowUsagePercentLabel;
           const showExpensiveBadge = isExpensiveModelId(profile.modelId);
 
           return (
@@ -216,10 +150,8 @@ export function ProfileCardGrid({
               </div>
               <div className="flex-1 min-w-0">
                 <div className={`profile-compact-card-title flex items-center gap-2 truncate text-ui-sm leading-5 ${isSelected ? 'font-medium text-foreground' : 'font-normal text-foreground'}`}>
-                  {showUsageBadge ? <UsageRemainingBadge label={lowUsagePercentLabel ?? ''} /> : null}
                   <span className="truncate">{profile.name}</span>
                   {showExpensiveBadge ? <ExpensiveModelBadge /> : null}
-                  {profile.provider === 'hosted' ? <HostedPlanBadge isPro={isProPlan} /> : null}
                 </div>
                 <div className="profile-compact-card-subtitle mt-0.5 flex items-center gap-1.5 truncate text-ui-xs leading-4.5 text-muted-foreground">
                   {profile.name === 'Offline Model' && status?.ready && (
@@ -303,7 +235,6 @@ export function ProfileCardGrid({
                       {profile.name}
                     </div>
                     {showExpensiveBadge ? <ExpensiveModelBadge /> : null}
-                    {profile.provider === 'hosted' ? <HostedPlanBadge isPro={isProPlan} /> : null}
                     {profile.isExperimental && (
                       <Badge variant="outline" className="rounded-full px-1.5 py-0 text-ui-xs">
                         {t('settings.profiles.card.experimental')}

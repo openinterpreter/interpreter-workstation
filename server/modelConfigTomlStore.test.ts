@@ -1,10 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 
+import { RETIRED_PROXY_HOST } from '../shared/retiredModels';
 import type { Profile } from '../shared/types/profile';
 import { API_PROVIDER_MODEL_DEFAULTS } from '../shared/types/modelDefaults';
 import {
   createDefaultModelConfigState,
-  createHostedFallbackModelConfigState,
+  repairModelConfigState,
   recoverLoadedModelConfigState,
 } from './modelConfigTomlStore';
 
@@ -17,15 +18,136 @@ function buildState(profiles: Profile[]) {
 }
 
 describe('modelConfigTomlStore recovery', () => {
-  test('creates hosted fallback model state from the shared onboarding pack defaults', () => {
-    const state = createHostedFallbackModelConfigState();
+  test('exact legacy-only smart and fast selections require a new provider', () => {
+    const state = buildState((['smart', 'fast'] as const).map(slot => ({
+      id: `builtin:${slot}`, name: slot, provider: 'hosted', providerId: 'builtin:hosted',
+      modelId: `interpreter-${slot}`, isBuiltin: true,
+    })));
+    state.defaultProfileId = 'builtin:smart';
+    state.fastProfileId = 'builtin:fast';
+    state.providers['builtin:hosted'] = { id: 'builtin:hosted', name: 'Hosted', type: 'hosted', createdAt: 0, updatedAt: 0 };
+    recoverLoadedModelConfigState(state, []);
+    expect(state.profiles).toEqual([]);
+    expect(state.providers['builtin:hosted']).toBeUndefined();
+    expect(state.defaultProfileId).toBeNull();
+    expect(state.fastProfileId).toBeNull();
+    expect(state.retiredSelections).toEqual({ default: true, fast: true });
+  });
 
-    expect(state.defaultProfileId).toBe('onboarding:interpreter-smart');
-    expect(state.fastProfileId).toBe('onboarding:interpreter-fast');
-    expect(state.profiles.map((profile) => profile.id)).toEqual([
-      'onboarding:interpreter-smart',
-      'onboarding:interpreter-fast',
+  test('a stale hosted reference on a remote profile requires selection before reuse', () => {
+    const state = buildState([{ id: 'mine', name: 'Remote', provider: 'api', modelId: 'mine',
+      baseURL: 'https://example.test/v0/openrouter', providerId: 'builtin:hosted', isBuiltin: false }]);
+    state.defaultProfileId = state.fastProfileId = 'mine';
+    recoverLoadedModelConfigState(state, []);
+    expect(state.profiles[0]?.baseURL).toBe('https://example.test/v0/openrouter');
+    expect(state.defaultProfileId).toBeNull();
+    expect(state.fastProfileId).toBeNull();
+    expect(state.retiredSelections).toEqual({ default: true, fast: true });
+  });
+
+  test('a stale ID cannot turn the old proxy into a direct API or local endpoint', () => {
+    for (const provider of ['api', 'local'] as const) {
+      const baseURL = `https://${RETIRED_PROXY_HOST}/v0/openrouter`;
+      const state = buildState([
+        { id: 'old', name: 'Renamed', provider, modelId: 'vendor/model', isBuiltin: false,
+          providerId: 'builtin:hosted', baseURL },
+        { id: 'alias', name: 'Renamed', provider, modelId: 'vendor/model', isBuiltin: false,
+          providerId: 'other' },
+      ]);
+      state.providers.other = { id: 'other', name: 'Other', type: 'api', baseURL, createdAt: 1, updatedAt: 1 };
+      state.defaultProfileId = 'old';
+      recoverLoadedModelConfigState(state, []);
+      expect(state.profiles).toEqual([]);
+      expect(state.defaultProfileId).toBeNull();
+    }
+  });
+
+  test('preserves local-only profiles and explicit defaults through repeat recovery', () => {
+    const state = buildState([{ id: 'mine', name: 'Interpreter', provider: 'local', modelId: 'mine',
+      baseURL: 'http://localhost:11434/v1', isBuiltin: false }]);
+    state.defaultProfileId = state.fastProfileId = 'mine';
+    const before = structuredClone(state);
+    expect(recoverLoadedModelConfigState(state, [])).toBe(false);
+    expect(state).toEqual(before);
+  });
+
+  test('retired selections do not promote a paid provider during normalization', () => {
+    const state = buildState([
+      { id: 'paid', name: 'Paid', isBuiltin: false, provider: 'openai-oauth', modelId: 'example' },
+      { id: 'old', name: 'Old', isBuiltin: false, provider: 'hosted', modelId: 'interpreter-smart' },
     ]);
+    state.defaultProfileId = state.fastProfileId = 'old';
+    repairModelConfigState(state);
+    recoverLoadedModelConfigState(state, []);
+    expect(state.defaultProfileId).toBeNull();
+    expect(state.fastProfileId).toBeNull();
+    expect(state.profiles.map(p => p.id)).toEqual(['paid']);
+  });
+
+  test.each(['direct', 'linked'])('retains a %s custom gateway with an ambiguous model ID for editing only', kind => {
+    const baseURL = 'https://gateway.example.test/v0/openrouter';
+    const state = buildState([
+      { id: 'other', name: 'Other', isBuiltin: false, provider: 'openai-oauth', modelId: 'ordinary' },
+      { id: 'mine', name: 'Interpreter', isBuiltin: false, provider: 'api', modelId: 'interpreter-fast',
+        ...(kind === 'direct' ? { baseURL } : { providerId: 'gateway' }) },
+    ]);
+    state.providers.gateway = { id: 'gateway', name: 'Interpreter', type: 'api', baseURL, createdAt: 1, updatedAt: 1 };
+    state.defaultProfileId = state.fastProfileId = 'mine';
+    const before = structuredClone(state);
+    for (let i = 0; i < 2; i++) {
+      const issues: string[] = [];
+      expect(recoverLoadedModelConfigState(state, issues)).toBe(i === 0);
+      expect(issues).toEqual([]);
+      expect(state.profiles).toEqual(before.profiles);
+      expect(state.providers).toEqual(before.providers);
+      expect(state.defaultProfileId).toBeNull();
+      expect(state.fastProfileId).toBeNull();
+      expect(state.retiredSelections).toEqual({ default: true, fast: true });
+    }
+    state.profiles[1].modelId = 'custom';
+    state.defaultProfileId = 'mine';
+    repairModelConfigState(state);
+    expect(state.defaultProfileId).toBe('mine');
+    expect(state.retiredSelections).toEqual({ fast: true });
+  });
+
+  test('preserves a custom provider and profile named Interpreter with the same path suffix', () => {
+    const baseURL = 'https://example.test/v0/openrouter';
+    const state = buildState([
+      { id: 'mine', name: 'Interpreter', isBuiltin: false, provider: 'api', providerId: 'interpreter', modelId: 'custom', baseURL },
+    ]);
+    state.profiles.push({ id: 'linked', name: 'Interpreter', isBuiltin: false, provider: 'api',
+      providerId: 'interpreter', modelId: 'linked' });
+    state.providers.interpreter = { id: 'interpreter', name: 'Interpreter', type: 'api', baseURL, createdAt: 1, updatedAt: 1 };
+    state.defaultProfileId = 'mine';
+    const before = structuredClone(state);
+    repairModelConfigState(state);
+    recoverLoadedModelConfigState(state, []);
+    expect(state).toEqual(before);
+  });
+
+  test('starts empty and retires aliases, provider references and nested overrides on upgrade', () => {
+    const state = createDefaultModelConfigState();
+    expect(state.profiles).toEqual([]);
+    expect(state.providers['builtin:hosted']).toBeUndefined();
+    const legacy = { provider: 'hosted' as const, providerId: 'builtin:hosted', modelId: 'interpreter-smart' };
+    state.profiles.push(
+      { id: 'legacy', name: 'Legacy', isBuiltin: false, ...legacy },
+      { id: 'local', name: 'Local', isBuiltin: false, provider: 'local', modelId: 'my-model',
+        baseURL: 'http://localhost:11434/v1', providerId: 'builtin:hosted', fastModel: legacy, visionModel: legacy },
+      { id: 'external', name: 'External', isBuiltin: false, provider: 'openai-oauth', modelId: 'example' },
+    );
+    state.defaultProfileId = 'external';
+    state.fastProfileId = 'legacy';
+    expect(repairModelConfigState(state)).toBe(true);
+    expect(state.profiles.map(profile => profile.id)).toEqual(['local', 'external']);
+    expect(state.profiles[0]?.providerId).not.toBe("builtin:hosted");
+    expect(state.profiles[0]?.fastModel).toBeUndefined();
+    expect(state.profiles[0]?.visionModel).toBeUndefined();
+    expect(state.defaultProfileId).toBe('external');
+    expect(state.fastProfileId).toBeNull();
+    expect(state.profiles[0]?.requiresVisionSelection).toBe(true);
+    expect(repairModelConfigState(state)).toBe(false);
   });
 
   test('recovers known API profiles from matching environment keys', () => {
@@ -230,8 +352,9 @@ describe('modelConfigTomlStore recovery', () => {
         useResponsesApi: true,
       },
     ]);
-    expect(state.defaultProfileId).toBe('custom:broken-api');
-    expect(state.fastProfileId).toBe('custom:broken-api');
+    expect(state.defaultProfileId).toBeNull();
+    expect(state.fastProfileId).toBeNull();
+    expect(state.retiredSelections).toEqual({ default: true, fast: true });
     expect(issues).toContain('Repaired profile "Broken API" from the saved configuration.');
   });
 
@@ -366,11 +489,9 @@ describe('modelConfigTomlStore recovery', () => {
           isBuiltin: false,
         },
       ]);
-      expect(state.defaultProfileId).toBe('custom:valid-openai-oauth');
-      expect(state.fastProfileId).toBe('custom:valid-openai-oauth');
-      expect(issues).toContain('Removed profile "Fast Hosted" because it could not be repaired from the saved configuration.');
-      expect(issues).toContain('Restored the default profile selection.');
-      expect(issues).toContain('Restored the fast profile selection.');
+      expect(state.defaultProfileId).toBeNull();
+      expect(state.fastProfileId).toBeNull();
+      expect(issues).toEqual([]);
     } finally {
       if (originalOpenAiApiKey === undefined) {
         delete process.env.OPENAI_API_KEY;
@@ -380,7 +501,7 @@ describe('modelConfigTomlStore recovery', () => {
     }
   });
 
-  test('restores hosted fallback profiles when all saved profiles are invalid hosted entries', () => {
+  test('returns to model selection when all saved profiles are invalid hosted entries', () => {
     const state = buildState([
       {
         id: 'custom:broken-hosted-a',
@@ -402,23 +523,11 @@ describe('modelConfigTomlStore recovery', () => {
     const modified = recoverLoadedModelConfigState(state, issues);
 
     expect(modified).toBe(true);
-    expect(state.profiles).toMatchObject([
-      {
-        id: 'onboarding:interpreter-smart',
-        name: 'Interpreter Smart',
-        provider: 'hosted',
-        modelId: 'interpreter-smart',
-      },
-      {
-        id: 'onboarding:interpreter-fast',
-        name: 'Interpreter Fast',
-        provider: 'hosted',
-        modelId: 'interpreter-fast',
-      },
-    ]);
-    expect(issues).toContain('Removed profile "Broken Hosted A" because it could not be repaired from the saved configuration.');
-    expect(issues).toContain('Removed profile "Broken Hosted B" because it could not be repaired from the saved configuration.');
-    expect(issues).toContain('Restored Interpreter hosted fallback profiles so the app remains usable.');
+    expect(state.profiles).toEqual([]);
+    expect(state.defaultProfileId).toBeNull();
+    expect(state.fastProfileId).toBeNull();
+    expect(issues).toEqual([]);
+    expect(state.retiredSelections).toEqual({ default: true, fast: true });
   });
 
   test('repairs malformed local baseURL values to the default local URL', () => {
@@ -528,22 +637,10 @@ describe('modelConfigTomlStore recovery', () => {
       const modified = recoverLoadedModelConfigState(state, issues);
 
       expect(modified).toBe(true);
-      expect(state.profiles).toMatchObject([
-        {
-          id: 'onboarding:interpreter-smart',
-          name: 'Interpreter Smart',
-          provider: 'hosted',
-          modelId: 'interpreter-smart',
-        },
-        {
-          id: 'onboarding:interpreter-fast',
-          name: 'Interpreter Fast',
-          provider: 'hosted',
-          modelId: 'interpreter-fast',
-        },
-      ]);
+      expect(state.profiles).toEqual([]);
+      expect(state.defaultProfileId).toBeNull();
+      expect(state.fastProfileId).toBeNull();
       expect(issues).toContain('Removed profile "Broken API URL" because it could not be repaired from the saved configuration.');
-      expect(issues).toContain('Restored Interpreter hosted fallback profiles so the app remains usable.');
     }
   });
 

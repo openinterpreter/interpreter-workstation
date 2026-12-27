@@ -14,6 +14,7 @@ import {
   prepareUnloadedThreadCarrier,
   repairBoundAgentCallerPolicy,
   resumeAgentTaskThread,
+  resolveAgentModelConfig,
   startAgentTask,
 } from './agentTaskService';
 
@@ -210,6 +211,16 @@ afterEach(() => {
   setConfigOverride(null);
   clearConfigCache();
   agentTabManager.clearAll();
+});
+
+test('a retired default blocks implicit programmatic and scheduled tasks, but explicit local choices work', async () => {
+  setConfigOverride({ agents: {}, retiredSelections: { default: true }, profiles: [
+    { id: 'paid', name: 'Remote', provider: 'openai-oauth', modelId: 'remote', isBuiltin: false },
+  ] });
+  await assert.rejects(resolveAgentModelConfig(), /Choose a provider/);
+  const local = { provider: 'local' as const, modelId: 'mine', baseURL: 'http://localhost:11434/v1' };
+  assert.deepEqual(await resolveAgentModelConfig(local), local);
+  await assert.rejects(resolveAgentModelConfig({ provider: 'hosted', modelId: 'interpreter-smart' }), /Choose a provider/);
 });
 
 describe('resumeAgentTaskThread caller ownership', () => {

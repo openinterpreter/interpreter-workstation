@@ -444,11 +444,7 @@ function resolvePreferredProfileId(params: ResolvePreferredProfileIdParams): str
     return defaultProfileId as string;
   }
 
-  return (
-    profiles.find((profile) => profile.kind === 'agent')?.id
-    ?? profiles[0]?.id
-    ?? ''
-  );
+  return '';
 }
 
 function getScopeHoleRadius(bounds: Bounds): number {

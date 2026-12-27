@@ -1,7 +1,6 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getCurrentServerAccessTokenUserIdSync } from '../../../server/lib/authTokens';
 import { OVERLAY_AGENT_ALLOWED_TOOL_NAMES } from './overlay-agent-tools.js';
 import type { AgentThreadBinding, PendingAgentTabRequest } from '../../../server/agentTabManager';
 import type { OverlaySessionDebugSnapshot } from '../../../server/overlaySessionManager';
@@ -130,10 +129,6 @@ interface WorkstationRendererDiagnosticsPayload {
     };
     renderer: unknown;
   }>;
-}
-
-function getCurrentOverlayAccountUserId(): string | null {
-  return getCurrentServerAccessTokenUserIdSync();
 }
 
 export class FormTestsDebugServer {
@@ -699,11 +694,8 @@ export class FormTestsDebugServer {
         const { getInterpreterOverlaySettings, setInterpreterOverlaySettings } = await import('../../../server/handlers/settings');
         const current = (await getInterpreterOverlaySettings()).settings;
         const requestedEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled;
-        const accountUserId = requestedEnabled
-          ? current.accountUserId ?? getCurrentOverlayAccountUserId()
-          : current.accountUserId;
         const nextSettings: InterpreterOverlaySettings = {
-          accountUserId,
+          accountUserId: null,
           enabled: requestedEnabled,
           permissionSetupPending: typeof patch.permissionSetupPending === 'boolean'
             ? patch.permissionSetupPending

@@ -619,7 +619,7 @@ describe('migrateConfig', () => {
     expect(config.profiles![0].id).toBe('hosted-1');
   });
 
-  test('should update defaultProfileId when it pointed to a removed ACP profile', () => {
+  test('requires a new selection when the default ACP profile is removed', () => {
     const config = makeV0Config({
       configVersion: 8,
       defaultProfileId: 'acp-gemini',
@@ -632,7 +632,8 @@ describe('migrateConfig', () => {
     migrateConfig(config);
 
     expect(config.profiles).toHaveLength(1);
-    expect(config.defaultProfileId).toBe('hosted-1');
+    expect(config.defaultProfileId).toBeUndefined();
+    expect(config.retiredSelections).toEqual({ default: true });
   });
 
   // =========================================================================
@@ -727,7 +728,8 @@ describe('migrateConfig', () => {
 
     expect(config.profiles).toHaveLength(1);
     expect(config.profiles![0].id).toBe('oi-api');
-    expect(config.defaultProfileId).toBe('oi-api');
+    expect(config.defaultProfileId).toBeUndefined();
+    expect(config.retiredSelections).toEqual({ default: true });
   });
 
   // =========================================================================

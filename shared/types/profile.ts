@@ -19,6 +19,8 @@ import { isDeepSeekApiBaseURL } from './provider';
  * Legacy profiles may still have inline `provider`, `apiKey`, `baseURL` fields for backwards compatibility.
  */
 export interface Profile {
+  /** Derived by the server on read. Never part of the stored profile. */
+  destinationRevision?: string | null;
   id: string;
   name: string;
   modelId: string;
@@ -63,6 +65,8 @@ export interface Profile {
   // Vision model settings
   /** Optional separate model for vision tasks (read_image tool). Uses main model if not set. */
   visionModel?: ModelConfig;
+  /** A retired vision override must not silently fall back to the main model. */
+  requiresVisionSelection?: boolean;
 
   // Fast model settings
   /** Optional faster/cheaper model for subagents. When set, subagent tools default to this model.
@@ -175,6 +179,7 @@ export function profileToModelConfig(
 
   return {
     profileId: profile.id,
+    destinationRevision: profile.destinationRevision,
     providerId: profile.providerId,
     provider: profile.provider,
     modelId: profile.modelId,
@@ -195,6 +200,7 @@ export function profileToModelConfig(
     useResponsesApi: isDeepSeekApiProfile ? false : profile.useResponsesApi ?? true,
     reasoningEffort: options?.reasoningEffort,
     visionModel: profile.visionModel,
+    ...(profile.requiresVisionSelection && { requiresVisionSelection: true }),
     fastModel: profile.fastModel,
   };
 }
@@ -205,8 +211,8 @@ export function profileToModelConfig(
  */
 export function getDefaultModelConfig(): AgentModelConfig {
   return {
-    provider: 'hosted',
-    modelId: 'interpreter-smart',
+    provider: 'local',
+    modelId: '',
   };
 }
 

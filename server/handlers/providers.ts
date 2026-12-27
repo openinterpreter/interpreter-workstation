@@ -5,6 +5,7 @@
  * Both Electron IPC and HTTP routes call these same functions.
  */
 
+import { isRetiredEndpoint, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
 import * as providerStore from '../services/providerStore';
 import type { v2 } from './codex-generated-types/index';
 import { openRouterModelCatalog } from '../utils/openRouterModelCatalog';
@@ -185,6 +186,7 @@ function getLocalRuntimeModels(status: LocalRuntimeStatus): LocalRuntimeModelInf
 }
 
 function buildOllamaManagementUrl(baseURL: string | undefined, endpoint: '/api/tags' | '/api/pull' | '/api/show' | '/api/version'): string {
+  if (isRetiredEndpoint(baseURL)) throw new Error(RETIRED_MODEL_MESSAGE);
   const candidate = baseURL?.trim() || DEFAULT_OLLAMA_BASE_URL;
 
   try {
@@ -211,6 +213,7 @@ function buildOllamaManagementUrl(baseURL: string | undefined, endpoint: '/api/t
 }
 
 export function buildLmStudioManagementUrl(baseURL: string | undefined, endpoint: '/api/v1/models' | '/api/v1/models/download'): string {
+  if (isRetiredEndpoint(baseURL)) throw new Error(RETIRED_MODEL_MESSAGE);
   const candidate = baseURL?.trim() || DEFAULT_LM_STUDIO_BASE_URL;
 
   try {
@@ -426,6 +429,7 @@ export async function listOpenAIOAuthModels(): Promise<{
 
   do {
     const response = await service.listModels({
+      modelProvider: 'openai',
       limit: 100,
       ...(cursor ? { cursor } : {}),
     });
@@ -965,6 +969,7 @@ export async function probeResponsesApiSupport(baseURL: string): Promise<{
   supported: boolean;
   reachable: boolean;
 }> {
+  if (isRetiredEndpoint(baseURL)) throw new Error(RETIRED_MODEL_MESSAGE);
   try {
     const trimmed = baseURL.trim();
     const base = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
@@ -1146,6 +1151,7 @@ function extractLmStudioDisplayName(entry: LmStudioModelEntry, modelId: string):
 }
 
 export function buildLmStudioInferenceUrl(baseURL: string | undefined): string {
+  if (isRetiredEndpoint(baseURL)) throw new Error(RETIRED_MODEL_MESSAGE);
   const candidate = baseURL?.trim() || DEFAULT_LM_STUDIO_BASE_URL;
 
   try {
@@ -2472,7 +2478,7 @@ export async function getCodexStatus(): Promise<CodexStatus> {
  * Get setup statuses for all profiles in a single round-trip.
  * Runs all detection in parallel for speed.
  */
-export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<Record<string, ProfileSetupStatus>> {
+export async function getAllProfileStatuses(): Promise<Record<string, ProfileSetupStatus>> {
   const config = await configStore.loadConfigWithModelState();
   let profiles = config.profiles ?? [];
   const localConfigs = Array.from(
@@ -2615,16 +2621,7 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
       }
 
       case 'hosted':
-        if (isAuthenticated) {
-          ready = true;
-          detail = 'Interpreter-managed model, signed in';
-          badge = 'Ready';
-        } else {
-          ready = false;
-          detail = 'Interpreter-managed model, sign in required';
-          badge = 'Available';
-        }
-        break;
+        continue;
 
       case 'openai-oauth':
         if (oauthResult.isConnected) {

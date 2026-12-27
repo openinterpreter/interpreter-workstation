@@ -13,6 +13,12 @@ function profile(id: string, provider: Profile['provider'] = 'api'): Profile {
 }
 
 describe('buildOverlayProfileOptions', () => {
+  test('does not substitute a paid provider for a retired overlay choice', () => {
+    const profiles = [profile('paid'), profile('old', 'hosted')];
+    expect(buildOverlayProfileOptions(profiles, 'old', null).defaultProfileId).toBeNull();
+    expect(buildOverlayProfileOptions(profiles, 'paid', 'old').defaultProfileId).toBeNull();
+  });
+
   test('uses the app default profile as the overlay default when available', () => {
     const result = buildOverlayProfileOptions(
       [profile('hosted-profile', 'hosted'), profile('custom-openrouter')],
@@ -34,15 +40,16 @@ describe('buildOverlayProfileOptions', () => {
 
   test('uses the first agent profile as the default when no app default profile is available', () => {
     const result = buildOverlayProfileOptions(
-      [profile('hosted-profile', 'hosted')],
+      [profile('hosted-profile', 'hosted'), profile('local', 'local')],
       'missing-profile',
       null,
     );
 
-    expect(result.defaultProfileId).toBe('hosted-profile');
+    expect(result.defaultProfileId).toBe('local');
+    expect(result.profileOptions).toHaveLength(1);
     expect(result.profileOptions[0]).toEqual(
       expect.objectContaining({
-        id: 'hosted-profile',
+        id: 'local',
         isDefault: true,
         kind: 'agent',
       }),
@@ -56,14 +63,14 @@ describe('buildOverlayProfileOptions', () => {
     expect(result.profileOptions).toEqual([]);
   });
 
-  test('does not let a hosted overlay preference override a non-hosted app default', () => {
+  test('requires a new overlay preference when the old one was retired', () => {
     const result = buildOverlayProfileOptions(
       [profile('hosted-profile', 'hosted'), profile('custom-openrouter')],
       'custom-openrouter',
       'hosted-profile',
     );
 
-    expect(result.defaultProfileId).toBe('custom-openrouter');
+    expect(result.defaultProfileId).toBeNull();
     expect(result.preferredProfileId).toBeNull();
   });
 

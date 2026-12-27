@@ -11,7 +11,7 @@ import {
   mcpServerEntryToToml,
 } from "./protocol";
 import type { CodexClient } from "./service";
-import { getMcpCodexClient } from "./service";
+import { checkModelRoute, getMcpCodexClient } from "./service";
 
 const VALID_SERVER_NAME = /^[a-zA-Z0-9_-]+$/;
 const TOOL_LIST_STATUS_DETAIL: NonNullable<McpServerStatusListParams["detail"]> =
@@ -472,6 +472,7 @@ export class McpService {
       return cached.id;
     }
 
+    await checkModelRoute(this.client, { model, modelProvider, cwd }, ownerThread.thread);
     const id = await this.client.startMcpToolThread({
       model,
       modelProvider,

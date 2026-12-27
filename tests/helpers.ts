@@ -197,11 +197,6 @@ async function savePersistedModelConfig(state: {
  * Clear user config file to reset to default state
  * For Electron app, we need to clear the config file directly
  *
- * IMPORTANT: Preserves auth tokens so tests don't require re-login.
- * Auth tokens in config file are used for:
- * - CI bootstrapping (pre-populate before tests)
- * - Cross-instance auth sharing (main app → test app)
- *
  * If page is provided, clears localStorage layout state and reloads
  */
 export async function clearUserConfig(page?: Page) {
@@ -209,7 +204,6 @@ export async function clearUserConfig(page?: Page) {
     const configPath = CONFIG_PATH;
 
     if (fs.existsSync(configPath)) {
-      // Read existing config to preserve auth tokens
       let existingConfig: any = {};
       let lastParseError: unknown = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -237,16 +231,13 @@ export async function clearUserConfig(page?: Page) {
             completedStepIds: ['test-bootstrap'],
           };
 
-      // Clear config but preserve auth tokens, theme, and onboarding state for test bootstrapping.
+      // Clear config but preserve theme, and onboarding state for test bootstrapping.
       // userName, onboardingState, and defaultProfileId must be preserved — without them
       // the app shows the "Welcome to Interpreter" onboarding screen instead of the main UI.
       fs.writeFileSync(configPath, JSON.stringify({
         agents: {},
         mcpServers: {},
         builtinTools: {},
-        // Preserve auth tokens so tests can bootstrap from config file
-        authToken: existingConfig.authToken,
-        refreshToken: existingConfig.refreshToken,
         // Preserve theme so window doesn't flash wrong colors
         theme: existingConfig.theme,
         // Preserve onboarding state so tests don't get stuck on welcome screen
@@ -262,7 +253,7 @@ export async function clearUserConfig(page?: Page) {
           fastProfileId: null,
         });
       }
-      console.log('  ✓ Cleared config file (preserved auth tokens + theme + onboarding + model config)');
+      console.log('  ✓ Cleared config file (preserved theme + onboarding + model config)');
     } else {
       console.log('  ✓ No config file to clear');
     }
@@ -270,7 +261,6 @@ export async function clearUserConfig(page?: Page) {
     // If page provided, clear localStorage layout state and reload
     if (page) {
       await resetLayoutStateForTest(page);
-      // Reload - AuthContext will reinitialize (tries localStorage first, then config file)
       // Wrap in error pause to ignore transient errors during reload
       await withErrorPause(page, async () => {
         await reloadAndWaitForPageLoadSignals(page);
@@ -366,7 +356,6 @@ export async function waitForAppReady(
     await waitForUiStability(page);
 
     // Check if the app is ready by looking for the new agent button
-    // If not visible after timeout, it's likely an auth issue
     try {
       await page.waitForFunction(({ emptyStateSelector, composerSelector, editorSurfaceSelector, explorerSidebarSelector, persistentLayerSelector }) => {
         const candidates = [
@@ -437,17 +426,8 @@ export async function waitForAppReady(
       }).catch((error) => ({ error: error instanceof Error ? error.message : String(error) }));
       console.log('[waitForAppReady] Readiness markers:', JSON.stringify(readinessDiagnostics));
 
-      // Check if we're on the sign-in screen
-      const signInVisible = await page.locator(sel('authSignIn')).isVisible().catch(() => false);
-      if (signInVisible) {
-        throw new Error(
-          'App not ready: Sign-in screen detected. Please log into the app first, then re-run tests. ' +
-          'Tests read auth tokens from ~/.interpreter/config.json'
-        );
-      }
       throw new Error(
         `App not ready: empty agent state not visible after ${Math.round(timeoutMs / 1000)}s. ` +
-        'This usually means the app is not signed in yet. Log into the app, then re-run tests. ' +
         `Readiness markers: ${JSON.stringify(readinessDiagnostics)}`
       );
     }
@@ -467,51 +447,6 @@ export async function clearLayoutState(page: Page) {
     }, 1000);
   } catch (err) {
     console.error('Failed to clear layout state:', err);
-  }
-}
-
-/**
- * Setup test auth by reading tokens from config file and updating server JWT
- * Fixes the issue where AuthContext can't run properly in test isolation
- */
-export async function setupTestAuth(page: Page) {
-  try {
-    const configPath = CONFIG_PATH;
-
-    if (!fs.existsSync(configPath)) {
-      console.log('  ⚠ No config file found, skipping auth setup');
-      return;
-    }
-
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-
-    if (!config.authToken || !config.refreshToken) {
-      console.log('  ⚠ No auth tokens in config file, skipping auth setup');
-      return;
-    }
-
-    // Call the /api/auth/update-jwt endpoint to set server JWT
-    await page.evaluate(async ({ accessToken, refreshToken }) => {
-      try {
-        const response = await (window as any).electron.apiRequest({
-          method: 'POST',
-          path: '/api/auth/update-jwt',
-          body: {
-            access_token: accessToken,
-            refresh_token: refreshToken,
-          },
-        });
-        console.log('[Test Auth] Server JWT updated:', response);
-      } catch (error) {
-        console.error('[Test Auth] Failed to update server JWT:', error);
-        throw error;
-      }
-    }, { accessToken: config.authToken, refreshToken: config.refreshToken });
-
-    console.log('  ✓ Test auth setup complete');
-  } catch (err) {
-    console.log('  ⚠ Failed to setup test auth:', err);
-    throw err;
   }
 }
 

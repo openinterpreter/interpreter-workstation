@@ -1,5 +1,9 @@
+import { isRetiredModel } from '../../shared/retiredModels';
 import { getAllProviders, getDefaultProfile } from '../configStore';
-import { getCodexService } from '../../src/lib/codex/service';
+import { stripWorkstationContext } from '../../shared/utils/formatWorkstationContext';
+import { resolvePrimaryFrame, checkPrimaryFrame } from '../simpleProjects';
+import { getSimpleWorkspacePath } from '../simpleWorkspace';
+import { getCodexClient, getCodexService } from '../../src/lib/codex/service';
 import type { v2 } from './codex-generated-types';
 import { getSimplePrimaryThread } from './simplePrimaryThread';
 import { threadToPublicMessages } from '../utils/publicThreadSnapshot';
@@ -61,8 +65,25 @@ export async function getSimpleLiveStatus(options?: { secureApiKey?: string | nu
 }
 
 export function buildBoundedLiveHistory(thread: v2.Thread | null): SimpleLiveInputMessage[] {
-  if (!thread) return [];
-  const messages = threadToPublicMessages(thread)
+  // Starting voice is not permission to transfer a retired conversation.
+  if (!thread || isRetiredModel({ provider: thread.modelProvider, model: thread.model ?? undefined })) return [];
+  // Filter before projection groups assistant items or truncates long text.
+  // Machine wake turns can contain a private reply as well as the request.
+  const hidden = /<\/?(?:workstation-context|system-notification|compaction)\b|\[Wake event /i;
+  const turns = thread.turns.flatMap(turn => {
+    const items: v2.ThreadItem[] = [];
+    for (const item of turn.items) {
+      if (item.type === 'userMessage') {
+        const text = stripWorkstationContext(item.content.map(input => input.type === 'text' ? input.text : '').join(''));
+        if (!text || hidden.test(text)) return [];
+        items.push({ ...item, content: [{ type: 'text', text, text_elements: [] }] });
+      } else if (item.type === 'agentMessage' && !hidden.test(item.text)) {
+        items.push(item);
+      }
+    }
+    return [{ ...turn, items }];
+  });
+  const messages = threadToPublicMessages({ ...thread, turns })
     .flatMap<SimpleLiveInputMessage>((message) => {
       const text = message.parts
         .filter((part): part is Extract<(typeof message.parts)[number], { kind: 'text' }> => part.kind === 'text')
@@ -100,13 +121,27 @@ export function buildBoundedLiveHistory(thread: v2.Thread | null): SimpleLiveInp
 
 async function loadBoundedPrimaryThreadHistory(): Promise<SimpleLiveInputMessage[]> {
   try {
+    const workspace = await getSimpleWorkspacePath();
     const { threadId } = await getSimplePrimaryThread();
-    if (!threadId) return [];
+    if (!workspace || !threadId) return [];
+    // The control workspace owns the binding. The primary interface project
+    // is the native cwd. Resolve without creating an interface for voice.
+    const frame = await resolvePrimaryFrame(JSON.stringify([workspace, threadId]));
     // The seed keeps only recent messages, so read only the newest turns.
-    const { thread } = await getCodexService().readThreadPage(threadId, { limit: MAX_HISTORY_TURNS });
+    const service = getCodexService();
+    const { thread } = await service.readThreadPage(threadId, { limit: MAX_HISTORY_TURNS });
+    if (thread.cwd !== frame.path || thread.id !== threadId || !thread.model?.trim()) return [];
+    // A current alias table cannot prove where a saved turn ran. Only the
+    // native, unoverridden OpenAI identity is stable for this voice service.
+    const { config } = await getCodexClient().configRead({ cwd: frame.path });
+    const table = config.model_providers;
+    if (thread.modelProvider !== 'openai' || (table !== undefined &&
+        (!table || typeof table !== 'object' || Array.isArray(table) || 'openai' in table))) return [];
+    if ((await getSimplePrimaryThread()).threadId !== threadId || await getSimpleWorkspacePath() !== workspace) return [];
+    await checkPrimaryFrame(frame);
     return buildBoundedLiveHistory(thread);
-  } catch (error) {
-    console.warn('[SimpleLive] Could not seed bounded durable-thread history:', error instanceof Error ? error.message : error);
+  } catch {
+    // A failed lookup permits fresh voice only. Never log transcript errors.
     return [];
   }
 }
@@ -120,7 +155,7 @@ function validateOfferSdp(value: unknown): string {
 
 export async function createSimpleLiveSession(
   request: { offerSdp: string },
-  options?: { secureApiKey?: string | null; history?: SimpleLiveInputMessage[] },
+  options?: { secureApiKey?: string | null },
 ): Promise<{ answerSdp: string; sessionId: string }> {
   const offerSdp = validateOfferSdp(request?.offerSdp);
   const secureApiKey = options?.secureApiKey?.trim();
@@ -131,7 +166,7 @@ export async function createSimpleLiveSession(
     throw new Error('GPT Live needs an OpenAI API key. Add an OpenAI model in Settings or set OPENAI_API_KEY.');
   }
 
-  const input = options?.history ?? await loadBoundedPrimaryThreadHistory();
+  const input = await loadBoundedPrimaryThreadHistory();
   const response = await fetch(LIVE_SESSION_URL, {
     method: 'POST',
     headers: {

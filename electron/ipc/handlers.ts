@@ -1668,7 +1668,7 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
 
   registerHandle(
     IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_CLEAR,
-    async (_event, request: { expectedThreadId: string }) => {
+    async (_event, request: import('../../shared/types/primaryPhone').ClearPrimaryRequest) => {
       const { clearSimplePrimaryThread } = await import('../../server/handlers/simplePrimaryThread');
       return clearSimplePrimaryThread(request);
     },
@@ -3985,7 +3985,7 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
     IPC_CHANNELS.NEWSLETTER_SUBSCRIBE,
     async (_event, request: import('./registry').NewsletterSubscribeRequest): Promise<import('./registry').NewsletterSubscribeResponse> => {
       const { distributionProductConfig } = await import('../../shared/productConfig');
-      const apiUrl = distributionProductConfig.newsletterUrl;
+      const apiUrl = distributionProductConfig.newsletterUrl?.trim();
       if (!apiUrl) {
         throw new Error('Newsletter subscription is not configured for this distribution.');
       }

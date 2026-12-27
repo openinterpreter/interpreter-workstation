@@ -248,7 +248,6 @@ export function migrateConfig(config: AppConfig): boolean {
     }
 
     // Remove deprecated provider types and Anthropic API format profiles
-    const beforeRemoval = config.profiles?.length ?? 0;
     if (config.profiles) {
       config.profiles = config.profiles.filter(
         (p) =>
@@ -256,12 +255,13 @@ export function migrateConfig(config: AppConfig): boolean {
           && !(p.provider === 'api' && p.apiFormat === 'anthropic'),
       );
     }
-    if (
-      beforeRemoval !== (config.profiles?.length ?? 0)
-      && config.defaultProfileId
-      && !config.profiles?.some((p) => p.id === config.defaultProfileId)
-    ) {
-      config.defaultProfileId = config.profiles?.[0]?.id ?? undefined;
+    // A removed or unresolved selection is not consent to use the first survivor.
+    for (const slot of ['default', 'fast'] as const) {
+      const key = slot === 'default' ? 'defaultProfileId' : 'fastProfileId';
+      if (config[key] && !config.profiles?.some(profile => profile.id === config[key])) {
+        delete config[key];
+        (config.retiredSelections ??= {})[slot] = true;
+      }
     }
 
     // Clean up stale provider entries for removed provider types

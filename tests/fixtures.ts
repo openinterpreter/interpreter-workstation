@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { recordTest, getTestRunDir } from './test-recorder';
 import { ElectronInstanceManager } from './electron-instance';
-import { reloadAndWaitForPageLoadSignals, setupTestAuth, resetLayoutStateForTest, waitForAppReady, waitForUiStability } from './helpers';
+import { reloadAndWaitForPageLoadSignals, resetLayoutStateForTest, waitForAppReady, waitForUiStability } from './helpers';
 import { setupFileMocks, clearFileMocks } from './mocks/fileMocks';
 import { buildTestBootstrapProfile } from '../shared/testBootstrapProfile';
 import { normalizeCoverageEntries } from './coverage-urls';
@@ -229,16 +229,11 @@ export const test = base.extend<{}, { electronApp: ElectronApplication }>({
 
         // Collect console errors
         if (type === 'error') {
-          // NOTE(victor): Skip auth-related noise -- CI has no valid Supabase
-          // tokens so background refresh returns 400 / fails to fetch.
           // Also skip Sentry SDK errors -- it can't establish IPC in e2e tests.
           if (
             // Chromium can report a deferred observer notification during a
             // layout transition; this is not a renderer exception or lost UI.
             text.includes('ResizeObserver loop completed with undelivered notifications.') ||
-            text.includes('Failed to fetch') ||
-            text.includes('Invalid Refresh Token') ||
-            text.includes('AuthApiError') ||
             text.includes('Sentry SDK failed') ||
             text.includes('Registration failed with InvalidStateError: Failed to register a ServiceWorker: The document is in an invalid state.') ||
             text.includes('net::ERR_UNKNOWN_URL_SCHEME') ||
@@ -280,9 +275,6 @@ export const test = base.extend<{}, { electronApp: ElectronApplication }>({
         // stale tabs back into storage during pagehide.
         await resetLayoutStateForTest(p);
         console.log('  ✓ Reset layout state');
-
-        // Setup test auth BEFORE reload to ensure server JWT is set
-        await setupTestAuth(p);
 
         // Complete onboarding: set user name + default profile
         // Without both, the app shows the "Welcome to Interpreter" screen
@@ -407,7 +399,7 @@ export const test = base.extend<{}, { electronApp: ElectronApplication }>({
         await reloadAndWaitForPageLoadSignals(p);
         await waitForUiStability(p);
         // The very first shared-app launch on macOS CI can take longer to reveal
-        // the main shell after auth/profile bootstrap than individual tests allow.
+        // the main shell after profile bootstrap than individual tests allow.
         // Warm the renderer once here so smoke specs don't fail on cold-start only.
         await waitForAppReady(p, { timeoutMs: 20000 });
         return { success: true, crashed: false };

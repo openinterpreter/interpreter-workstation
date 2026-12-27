@@ -1,10 +1,10 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { useClearLegacyDesktopSession } from "./hooks/useClearLegacyDesktopSession";
 import { APP_DEFAULT_TRANSITION } from "@/lib/animationConfig";
 import { Sidebar } from "./components/Sidebar";
 import { RightPanel } from "./components/RightPanel";
 import { LayoutProvider } from "./contexts/LayoutContext";
-import { AuthProvider } from "./contexts/AuthContext";
 import { ToolServersProvider } from "./contexts/ToolServersContext";
 import { CommandOverlayProvider } from "./contexts/CommandOverlayContext";
 import { useLayout } from "./hooks/useLayout";
@@ -17,7 +17,6 @@ import { MorphOverlay } from "./components/MorphOverlay";
 import { ConnectionOverlay } from "./components/ConnectionOverlay";
 import { MentionPreviewOverlay } from "./components/MentionPreviewOverlay";
 import { windowingAPI } from "./api/windowingAPI";
-import { AuthCallback } from "./components/auth/AuthCallback";
 import { UnboundCliApprovals } from "./components/UnboundCliApprovals";
 import { BrowserContextMenu } from "./components/BrowserContextMenu";
 import { BrowserSelect } from "./components/BrowserSelect";
@@ -36,7 +35,7 @@ import { MarketingDemoShield } from "./components/MarketingDemoShield";
 import { MarketingDemoSurfaceRenderer } from "./demo/MarketingDemoSurfaceRenderer";
 import { getOnboardingState } from "./api";
 import { shouldShowOnboarding } from "./lib/onboardingGate";
-import { appToasts, backgroundOpacity as backgroundOpacityIpc, theme as themeIpc, windowIpc, locale as localeIpc, profiles as profilesIpc, zoomFactor as zoomFactorIpc, openPath, getRuntimeSystemInfo } from "@/ipc";
+import { appToasts, backgroundOpacity as backgroundOpacityIpc, theme as themeIpc, windowIpc, locale as localeIpc, profiles as profilesIpc, zoomFactor as zoomFactorIpc, getRuntimeSystemInfo } from "@/ipc";
 
 declare global {
   interface Window {
@@ -53,7 +52,7 @@ import { ACTIVE_APP_BRAND, applyAppBrand, clearAppBrand } from "./branding";
 import { PRIMARY_COLOR_VALUES } from "../shared/types/colors";
 import { DEFAULT_BACKGROUND_OPACITY } from "../shared/uiDefaults";
 import { useApprovalNotifications } from "./hooks/useApprovalNotifications";
-import { useTokenUsageWarningToasts } from "./hooks/useTokenUsageWarningToasts";
+import { modelRecoveryNotice } from "./utils/modelRecoveryNotice";
 import { ToastProvider, useToast, type ToastAction } from "./contexts/ToastContext";
 import { useProgrammaticTaskNotifications } from "./hooks/useProgrammaticTaskNotifications";
 import { LowerLeftNoticeProvider } from "./contexts/LowerLeftNoticesContext";
@@ -212,7 +211,6 @@ function AppContent() {
   const [backgroundOpacity, setBackgroundOpacity] = useState(
     nativeMacTransparencyDisabled ? 1.0 : DEFAULT_BACKGROUND_OPACITY
   );
-  useTokenUsageWarningToasts();
   const { showToast } = useToast();
 
   useEffect(() => {
@@ -277,43 +275,15 @@ function AppContent() {
       }
       configRecoveryNoticeCountRef.current += 1;
 
-      const actions: ToastAction[] = [
-        {
-          label: 'Settings > Profiles',
-          onClick: () => openSettings(undefined, 'profiles'),
-        },
-      ];
-
-      if (event.backupPath) {
-        const backupPath = event.backupPath;
-        actions.push({
-          label: 'Open Invalid Config',
-          onClick: () => {
-            void (async () => {
-              try {
-                const result = await openPath(backupPath);
-                if (result.error) {
-                  showToast(`Could not open file: ${result.error}`, 'error', 5000);
-                }
-              } catch (error) {
-                const message = error instanceof Error ? error.message : 'Unknown error';
-                showToast(`Could not open file: ${message}`, 'error', 5000);
-              }
-            })();
-          },
-        });
-      }
-
-      showToast(
-        'Your model and provider configuration was invalid. Interpreter repaired it, reset invalid entries, and saved a backup.',
-        'error',
-        undefined,
-        actions,
-      );
+      const actions: ToastAction[] = [{
+        label: advancedMode === false ? 'Settings' : 'Settings > Models',
+        onClick: () => advancedMode === false ? setSimpleSettingsOpen(true) : openSettings(undefined, 'models'),
+      }];
+      showToast(modelRecoveryNotice(event), 'error', undefined, actions);
     });
 
     return unsubscribe;
-  }, [openSettings, showToast]);
+  }, [advancedMode, openSettings, showToast]);
 
   // Initialize locale from main process and listen for changes
   useEffect(() => {
@@ -1013,14 +983,15 @@ function AppContent() {
         {shouldRenderMainSurfaces && advancedMode === false && simpleWorkspacePath && simpleThreadLoaded && simpleThreadWorkspacePath === simpleWorkspacePath && !simpleError ? (
           <SimpleShell voiceAdapter={nativeComposerVoiceAdapter} key={simpleWorkspacePath} workspacePath={simpleWorkspacePath} initialThreadId={simpleThreadId}
             firstRunSession={firstRunSession}
+            onPrimaryChanged={setSimpleThreadId}
             onBindThread={async (threadId) => {
               const primaryThread = (workstationIpc as typeof workstationIpc & {
                 simplePrimaryThread?: { bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }> };
               }).simplePrimaryThread;
               if (!primaryThread) throw new Error('Primary conversation persistence is unavailable.');
               if (simpleThreadId && threadId !== simpleThreadId) throw new Error('Primary conversation changed.');
-              await primaryThread.bind({ threadId, expectedThreadId: null });
-              setSimpleThreadId(threadId);
+              const bound = await primaryThread.bind({ threadId, expectedThreadId: null });
+              if (bound.threadId !== threadId) throw new Error('Primary conversation changed.');
             }}
             settingsOpen={simpleSettingsOpen} onOpenSettings={() => setSimpleSettingsOpen(true)}
             onCloseSettings={() => setSimpleSettingsOpen(false)}
@@ -1143,12 +1114,7 @@ function AppContent() {
 }
 
 export default function App() {
-  // Check if we're on the auth callback route
-  const isAuthCallback = window.location.pathname === '/auth/complete';
-
-  if (isAuthCallback) {
-    return <AuthCallback />;
-  }
+  useClearLegacyDesktopSession();
 
   return (
     <MotionConfig transition={APP_DEFAULT_TRANSITION} reducedMotion="user">
@@ -1156,17 +1122,15 @@ export default function App() {
         <WorkstationConnectionGate>
           <LowerLeftNoticeProvider>
             <ToastProvider>
-              <AuthProvider>
-                <ToolServersProvider>
-                  <LayoutProvider>
-                    <CommandOverlayProvider>
-                      <AppContent />
-                      <BrowserContextMenu />
-                      <BrowserSelect />
-                    </CommandOverlayProvider>
-                  </LayoutProvider>
-                </ToolServersProvider>
-              </AuthProvider>
+              <ToolServersProvider>
+                <LayoutProvider>
+                  <CommandOverlayProvider>
+                    <AppContent />
+                    <BrowserContextMenu />
+                    <BrowserSelect />
+                  </CommandOverlayProvider>
+                </LayoutProvider>
+              </ToolServersProvider>
             </ToastProvider>
           </LowerLeftNoticeProvider>
         </WorkstationConnectionGate>

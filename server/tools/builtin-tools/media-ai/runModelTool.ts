@@ -573,7 +573,6 @@ export const runMediaModelTool: BuiltinToolDefinition = {
 Before calling this tool:
 - call \`estimate_media_cost\` for the chosen endpoint.
 - tell the user the expected cost clearly before spending it, especially for video, 3D, or multi-output runs.
-- if remaining balance matters, call \`builtin-interpreter__interpreter_usage_get\` and compare it to the estimate.
 
 Input requirements:
 - endpoint_id: exact fal endpoint ID (example: "fal-ai/nano-banana-pro/edit").

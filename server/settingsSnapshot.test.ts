@@ -1,13 +1,31 @@
 import { describe, expect, test } from 'bun:test';
 
-import { BUILTIN_PROFILES } from '../shared/types/profile';
-import { BUILTIN_PROVIDERS } from '../shared/types/provider';
+import { DEFAULT_INTERPRETER_OVERLAY_SETTINGS } from '../apps/interpreter-overlay/shared/settings';
+import type { Profile } from '../shared/types/profile';
+import { BUILTIN_PROVIDER_IDS, BUILTIN_PROVIDERS } from '../shared/types/provider';
 import {
   applySettingsSnapshot,
   assertValidAppConfig,
   assertValidSettingsSnapshot,
   buildSettingsSnapshot,
 } from './settingsSnapshot';
+
+const local: Profile = {
+  id: 'profile-local',
+  name: 'Local',
+  provider: 'local',
+  providerId: BUILTIN_PROVIDER_IDS.LOCAL,
+  modelId: 'synthetic-local',
+  isBuiltin: false,
+};
+const external: Profile = {
+  id: 'profile-external',
+  name: 'External',
+  provider: 'openai-oauth',
+  providerId: BUILTIN_PROVIDER_IDS.OPENAI_OAUTH,
+  modelId: 'synthetic-external',
+  isBuiltin: false,
+};
 
 describe('settings snapshot helpers', () => {
   test('buildSettingsSnapshot produces a concrete settings object', () => {
@@ -48,7 +66,9 @@ describe('settings snapshot helpers', () => {
       agents: {
         'agent-1': { authenticated: true },
       },
-      profiles: [{ ...BUILTIN_PROFILES[0], isBuiltin: true }],
+      profiles: [external, local],
+      defaultProfileId: local.id,
+      fastProfileId: external.id,
       providers,
       mcpServers: {
         demo: {
@@ -70,6 +90,8 @@ describe('settings snapshot helpers', () => {
     expect(nextConfig.skillFolders).toEqual(['/tmp/skills-b']);
     expect(nextConfig.agents).toEqual(baseConfig.agents);
     expect(nextConfig.profiles).toEqual(baseConfig.profiles);
+    expect(nextConfig.defaultProfileId).toBe(local.id);
+    expect(nextConfig.fastProfileId).toBe(external.id);
     expect(nextConfig.providers).toEqual(baseConfig.providers);
     expect(nextConfig.mcpServers).toEqual(baseConfig.mcpServers);
   });
@@ -91,9 +113,26 @@ describe('settings snapshot helpers', () => {
     ).toThrow('Invalid settings snapshot');
   });
 
-  test('assertValidAppConfig repairs legacy overlay settings before saving', () => {
+  test('validation preserves explicit local and external overlay choices across a settings edit', () => {
+    const interpreterOverlay = {
+      ...DEFAULT_INTERPRETER_OVERLAY_SETTINGS,
+      preferredProfileId: local.id,
+      advancedVoiceModel: external.id,
+      hiddenAgentModel: local.id,
+      readToolPromptInjectionGuard: { enabled: true, modelProfileId: external.id },
+    };
+    const base = { agents: {}, profiles: [external, local], interpreterOverlay };
+    const edited = applySettingsSnapshot(base, { ...buildSettingsSnapshot(base), theme: 'dark' });
+    const saved = assertValidAppConfig(edited);
+    expect(saved.interpreterOverlay).toEqual(interpreterOverlay);
+    expect(saved.profiles).toEqual([external, local]);
+    expect(saved.theme).toBe('dark');
+  });
+
+  test('assertValidAppConfig clears retired voice and leaves missing hidden model unselected', () => {
     const config = assertValidAppConfig({
       agents: {},
+      profiles: [external, local],
       interpreterOverlay: {
         accountUserId: null,
         enabled: false,
@@ -108,10 +147,14 @@ describe('settings snapshot helpers', () => {
       } as any,
     });
 
-    expect(config.interpreterOverlay?.hiddenAgentModel).toBe('interpreter-fast');
+    expect(config.interpreterOverlay?.advancedVoiceModel).toBe('');
+    expect(config.interpreterOverlay?.hiddenAgentModel).toBe('');
+    expect(config.interpreterOverlay?.preferredProfileId).toBeNull();
+    expect(config.defaultProfileId).toBeUndefined();
     expect(config.interpreterOverlay?.readToolPromptInjectionGuard).toEqual({
       enabled: false,
       modelProfileId: null,
     });
+    expect(assertValidAppConfig(config)).toEqual(config);
   });
 });

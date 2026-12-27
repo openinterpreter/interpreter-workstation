@@ -69,13 +69,47 @@ describe('useSimpleStoredProfile', () => {
     expect(api.setDefaultProfile).not.toHaveBeenCalled();
   });
 
-  test.each([null, 'deleted-default', terminal.id])('falls back to the first stored non-terminal profile for default %s', async (defaultId) => {
+  test.each([null, 'deleted-default', terminal.id])('requires an explicit choice for missing or unusable default %s', async (defaultId) => {
     api.getProfiles.mockResolvedValue(response([terminal, first, second], defaultId));
     const { result } = renderHook(() => useSimpleStoredProfile());
-    await waitFor(() => expect(result.current.status).toBe('ready'));
-    expect(result.current.profileId).toBe(first.id);
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.profileId).toBeNull();
+    expect(result.current.modelConfig).toBeNull();
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+    await act(async () => { expect(await result.current.selectProfile(first.id)).toBe(true); });
+    expect(api.setDefaultProfile).toHaveBeenCalledExactlyOnceWith(first.id);
     expect(result.current.modelConfig?.profileId).toBe(first.id);
     expect(result.current.modelConfig?.reasoningEffort).toBe('low');
+  });
+
+  test('requires explicit selection after migration even with only one remaining paid profile', async () => {
+    api.getProfiles.mockResolvedValue({ ...response([first], null), retiredSelections: { default: true } });
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+    await act(async () => { expect(await result.current.selectProfile(first.id)).toBe(true); });
+    expect(result.current.modelConfig?.profileId).toBe(first.id);
+  });
+
+  test('requires a choice when the default was retired', async () => {
+    const retired: Profile = { ...first, id: 'old', provider: 'hosted', modelId: 'interpreter-smart' };
+    api.getProfiles.mockResolvedValue(response([retired, second], retired.id));
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(result.current.availableProfiles.map(profile => profile.id)).toEqual([second.id]);
+    expect(await result.current.selectProfile(retired.id)).toBe(false);
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+  });
+
+  test('returns to model selection when only a retired profile remains', async () => {
+    const retired: Profile = { ...first, providerId: 'builtin:hosted' };
+    api.getProfiles.mockResolvedValue(response([retired], retired.id));
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(result.current.availableProfiles).toEqual([]);
   });
 
   test('reports missing when only terminal profiles are stored', async () => {

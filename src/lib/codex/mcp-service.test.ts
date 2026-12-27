@@ -123,7 +123,7 @@ function createMcpFakeClient() {
         thread: {
           id: params.threadId,
           preview: '',
-          modelProvider: 'interpreter',
+          modelProvider: 'external',
           createdAt: 0,
           updatedAt: 0,
           status: { type: 'idle' },
@@ -500,6 +500,14 @@ describe("McpService", () => {
     assert.equal(fake.calls.mcpServerReload, 0);
   });
 
+  test('retired models cannot start hidden tool threads', async () => {
+    const fake = createMcpFakeClient();
+    const svc = new McpService(fake.client);
+    await assert.rejects(svc.callTool('saved', 'memory', 'read', {}, { model: 'interpreter-smart' }), /Choose a provider/);
+    assert.deepEqual(fake.calls.startMcpToolThread, []);
+    assert.deepEqual(fake.calls.mcpServerToolCall, []);
+  });
+
   test("should_call_tools_through_hidden_mcp_thread", async () => {
     const fake = createMcpFakeClient();
     const boundToolThreads: Array<{ ownerThreadId: string; toolThreadId: string }> = [];
@@ -512,7 +520,7 @@ describe("McpService", () => {
     await svc.callTool("thr_visible", "memory", "create_entities", {
       entities: [],
     }, {
-      model: "interpreter-smart",
+      model: "external-model",
       cwd: "/workspace",
     });
 
@@ -521,8 +529,8 @@ describe("McpService", () => {
       includeTurns: false,
     }]);
     assert.deepEqual(fake.calls.startMcpToolThread, [{
-      model: "interpreter-smart",
-      modelProvider: "interpreter",
+      model: "external-model",
+      modelProvider: "external",
       cwd: "/workspace",
     }]);
     assert.deepEqual(boundToolThreads, [{

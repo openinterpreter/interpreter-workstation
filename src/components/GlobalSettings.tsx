@@ -14,8 +14,7 @@ import {
 import { useSpatialNavigation } from '../hooks/useSpatialNavigation';
 
 // Section content components
-import { AccountSectionContent } from "./settings/AccountSection";
-import { PlanSectionContent } from "./settings/PlanSection";
+import { PersonalizationSectionContent } from "./settings/PersonalizationSection";
 import { ProfilesSectionContent } from "./settings/ProfilesSection";
 import { InboxSectionContent } from "./settings/InboxSection";
 import { StyleSectionContent } from "./settings/StyleSection";
@@ -387,6 +386,7 @@ export function GlobalSettings({
                       {typeof window !== 'undefined' && !!window.electron && (
                         <AppBehaviorSectionContent />
                       )}
+                      <PersonalizationSectionContent />
                       <LanguageSectionContent />
                       <EditorSectionContent />
                     </SettingsSection>
@@ -397,18 +397,6 @@ export function GlobalSettings({
                       sectionId="shortcuts"
                     >
                       <ShortcutsSectionContent />
-                    </SettingsSection>
-
-                    <SettingsSection
-                      title={t("settings.general.accountSection")}
-                    >
-                      <AccountSectionContent />
-                    </SettingsSection>
-
-                    <SettingsSection
-                      title={t("settings.general.subscriptionSection")}
-                    >
-                      <PlanSectionContent />
                     </SettingsSection>
 
                     <SettingsSection

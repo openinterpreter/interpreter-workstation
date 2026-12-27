@@ -5,6 +5,7 @@
  * Both Electron IPC and HTTP routes call these same functions.
  */
 
+import { destinationRevision } from './profileDestination';
 import * as configStore from '../configStore';
 import { broadcastEvent } from './broadcast';
 import { getClaudeCodeStatus } from './providers';
@@ -20,6 +21,7 @@ import {
 
 let listProfilesInFlight: Promise<{
   profiles: any[];
+  retiredSelections?: configStore.AppConfig['retiredSelections'];
   defaultProfileId: string | null;
   fastProfileId: string | null;
 }> | null = null;
@@ -28,6 +30,8 @@ async function broadcastProfilesChanged(profileId: string | null): Promise<{
   defaultProfileId: string | null;
   fastProfileId: string | null;
 }> {
+  // Post-save refreshes must not join a read started before the save.
+  listProfilesInFlight = null;
   const defaultProfileId = await configStore.getDefaultProfileId();
   const fastProfileId = await configStore.getFastProfileId();
 
@@ -64,6 +68,7 @@ async function ensureAutomaticClaudeCodeTerminalProfile(
 
 async function listProfilesInternal(): Promise<{
   profiles: any[];
+  retiredSelections?: configStore.AppConfig['retiredSelections'];
   defaultProfileId: string | null;
   fastProfileId: string | null;
 }> {
@@ -73,7 +78,8 @@ async function listProfilesInternal(): Promise<{
   const config = await configStore.loadConfigWithModelState();
   await ensureAutomaticClaudeCodeTerminalProfile(config);
   return {
-    profiles: config.profiles ?? [],
+    profiles: (config.profiles ?? []).map(profile => ({ ...profile, destinationRevision: destinationRevision(profile, config) })),
+    ...(config.retiredSelections && { retiredSelections: config.retiredSelections }),
     defaultProfileId: config.defaultProfileId ?? null,
     fastProfileId: config.fastProfileId ?? null,
   };
@@ -81,6 +87,7 @@ async function listProfilesInternal(): Promise<{
 
 export async function listProfiles(): Promise<{
   profiles: any[];
+  retiredSelections?: configStore.AppConfig['retiredSelections'];
   defaultProfileId: string | null;
   fastProfileId: string | null;
 }> {
@@ -88,23 +95,28 @@ export async function listProfiles(): Promise<{
     return await listProfilesInFlight;
   }
 
-  listProfilesInFlight = listProfilesInternal();
+  const current = listProfilesInternal();
+  listProfilesInFlight = current;
   try {
-    return await listProfilesInFlight;
+    return await current;
   } finally {
-    listProfilesInFlight = null;
+    if (listProfilesInFlight === current) listProfilesInFlight = null;
   }
 }
 
 export async function getProfile(profileId: string): Promise<any> {
-  return await configStore.getProfile(profileId);
+  // A pending delivery must not join an older in-flight list operation.
+  const config = await configStore.loadConfigWithModelState();
+  const profile = config.profiles?.find(candidate => candidate.id === profileId);
+  return profile && { ...profile, destinationRevision: destinationRevision(profile, config) };
 }
 
 export async function createProfile(profile: any): Promise<{
   success: boolean;
   profile: any;
 }> {
-  await configStore.addProfile(profile);
+  const { destinationRevision: _, ...stored } = profile;
+  await configStore.addProfile(stored);
   await broadcastProfilesChanged(profile.id);
   return { success: true, profile };
 }
@@ -113,14 +125,15 @@ export async function updateProfile(
   profileId: string,
   updates: any
 ): Promise<{ success: boolean; profile: any }> {
-  await configStore.updateProfile(profileId, updates);
+  const { destinationRevision: _, ...stored } = updates;
+  await configStore.updateProfile(profileId, stored);
   const updated = await configStore.getProfile(profileId);
   await broadcastProfilesChanged(profileId);
   return { success: true, profile: updated };
 }
 
 export async function deleteProfile(profileId: string): Promise<{ success: boolean }> {
-  const config = await configStore.loadConfigWithModelState();
+  const config = await configStore.loadConfig();
   const nextDismissedAutomaticProfileIds = rememberDismissedAutomaticProfile(
     profileId,
     config.dismissedAutomaticProfileIds,

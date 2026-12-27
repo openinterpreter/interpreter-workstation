@@ -225,7 +225,6 @@ import type {
   GlobalToolsGetResponse,
   GlobalToolsSetResponse,
   GlobalToolsChangedEvent,
-  AuthDeepLinkEvent,
   TerminalCreateResponse,
   TerminalWriteResponse,
   TerminalResizeResponse,
@@ -401,7 +400,7 @@ export interface ElectronAPI {
   simplePrimaryThread: {
     get: () => Promise<{ threadId: string | null }>;
     bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }>;
-    clear: (request: { expectedThreadId: string }) => Promise<{ threadId: null }>;
+    clear: (request: import('../shared/types/primaryPhone').ClearPrimaryRequest) => Promise<{ threadId: null }>;
     onOverlaySubmit: (callback: (event: { text: string; interfacePath?: string }) => void) => () => void;
   };
   simpleComposerState: {
@@ -794,10 +793,6 @@ export interface ElectronAPI {
     onChanged: (callback: (event: GlobalToolsChangedEvent) => void) => () => void;
   };
 
-  auth: {
-    onDeepLink: (callback: (event: AuthDeepLinkEvent) => void) => () => void;
-  };
-
   // Terminal IPC methods
   terminal: {
     create: (cwd?: string) => Promise<TerminalCreateResponse>;
@@ -1026,7 +1021,7 @@ contextBridge.exposeInMainWorld('electron', {
     get: () => ipcRenderer.invoke(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_GET),
     bind: (request: { threadId: string; expectedThreadId?: string | null }) =>
       ipcRenderer.invoke(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_BIND, request),
-    clear: (request: { expectedThreadId: string }) =>
+    clear: (request: import('../shared/types/primaryPhone').ClearPrimaryRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_CLEAR, request),
     onOverlaySubmit: (callback: (event: { text: string; interfacePath?: string }) => void) => {
       const listener = (_: unknown, event: { text: string }) => callback(event);
@@ -1914,14 +1909,6 @@ contextBridge.exposeInMainWorld('electron', {
       const listener = (_: any, event: GlobalToolsChangedEvent) => callback(event);
       ipcRenderer.on(IPC_CHANNELS.GLOBAL_TOOLS_CHANGED, listener);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.GLOBAL_TOOLS_CHANGED, listener);
-    },
-  },
-
-  auth: {
-    onDeepLink: (callback: (event: AuthDeepLinkEvent) => void) => {
-      const listener = (_: any, event: AuthDeepLinkEvent) => callback(event);
-      ipcRenderer.on(IPC_CHANNELS.AUTH_DEEP_LINK, listener);
-      return () => ipcRenderer.removeListener(IPC_CHANNELS.AUTH_DEEP_LINK, listener);
     },
   },
 

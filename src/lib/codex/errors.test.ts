@@ -26,7 +26,7 @@ const EXPECTED_LMSTUDIO_TOOL_SUPPORT_GUIDANCE = [
   LMSTUDIO_SINGLE_TOOL_CALL_TEMPLATE_ERROR,
   "",
   "The selected model from LM Studio doesn't support Interpreter tools.",
-  "Choose a tool-capable model in LM Studio, or switch to an Interpreter hosted model, then retry.",
+  "Choose a tool-capable model in LM Studio, then retry.",
 ].join("\n");
 const REAL_NESTED_GEMINI_PARTS_ERROR = JSON.stringify({
   error: {
@@ -88,7 +88,7 @@ describe("formatTurnError", () => {
     const result = formatTurnError(makeTurnError("raw", "unauthorized"));
     assert.equal(
       result,
-      "Authentication failed. Check your API key, or sign in again if using hosted models.",
+      "Authentication failed. Check your API key or reconnect your provider.",
     );
   });
 
@@ -144,7 +144,7 @@ describe("formatTurnError", () => {
 
   test("should_keep_generic_auth_message_when_unauthorized_has_no_structured_code", () => {
     const generic =
-      "Authentication failed. Check your API key, or sign in again if using hosted models.";
+      "Authentication failed. Check your API key or reconnect your provider.";
 
     for (const details of [
       "unexpected status 401 Unauthorized: Session from session_id claim in JWT does not exist",
@@ -235,7 +235,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "You've hit your ChatGPT usage limit. Try again at: Mar 28th, 2026 1:52 PM. This limit is set by your ChatGPT account and is separate from Interpreter plan usage shown in Settings.",
+      "You've hit your ChatGPT usage limit. Try again at: Mar 28th, 2026 1:52 PM. This limit is set by your ChatGPT account.",
     );
   });
 
@@ -248,7 +248,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "You've hit your ChatGPT usage limit. Try again at: May 31st, 2026 8:34 AM. This limit is set by your ChatGPT account and is separate from Interpreter plan usage shown in Settings.",
+      "You've hit your ChatGPT usage limit. Try again at: May 31st, 2026 8:34 AM. This limit is set by your ChatGPT account.",
     );
   });
 
@@ -384,7 +384,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Insufficient interpreter tokens. Add tokens in billing settings.",
+      "Interpreter hosted models are unavailable. Choose a provider in Settings > Models.",
     );
   });
 
@@ -474,7 +474,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Authentication failed. Check your API key, or sign in again if using hosted models.",
+      "Authentication failed. Check your API key or reconnect your provider.",
     );
   });
 
@@ -585,7 +585,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Authentication failed. Check your API key, or sign in again if using hosted models.",
+      "Authentication failed. Check your API key or reconnect your provider.",
     );
   });
 
@@ -598,7 +598,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Authentication failed. Check your API key, or sign in again if using hosted models.",
+      "Authentication failed. Check your API key or reconnect your provider.",
     );
   });
 
@@ -642,7 +642,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Authentication failed. Check your API key, or sign in again if using hosted models.",
+      "Authentication failed. Check your API key or reconnect your provider.",
     );
   });
 
@@ -655,7 +655,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Authentication failed. Check your API key, or sign in again if using hosted models.",
+      "Authentication failed. Check your API key or reconnect your provider.",
     );
   });
 
@@ -811,7 +811,7 @@ describe("formatTurnError", () => {
         "local runtime returned template mismatch",
         "",
         "The selected model from LM Studio doesn't support Interpreter tools.",
-        "Choose a tool-capable model in LM Studio, or switch to an Interpreter hosted model, then retry.",
+        "Choose a tool-capable model in LM Studio, then retry.",
       ].join("\n"),
     );
   });
@@ -858,7 +858,7 @@ describe("formatTurnError", () => {
         LMSTUDIO_OTHER_TEMPLATE_ERROR,
         "",
         "The selected model from LM Studio doesn't support Interpreter tools.",
-        "Choose a tool-capable model in LM Studio, or switch to an Interpreter hosted model, then retry.",
+        "Choose a tool-capable model in LM Studio, then retry.",
       ].join("\n"),
     );
   });
@@ -972,7 +972,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Authentication failed. Check your API key, or sign in again if using hosted models.",
+      "Authentication failed. Check your API key or reconnect your provider.",
     );
   });
 
@@ -993,7 +993,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Insufficient interpreter tokens. Add tokens in billing settings.",
+      "Interpreter hosted models are unavailable. Choose a provider in Settings > Models.",
     );
   });
 
@@ -1114,7 +1114,7 @@ describe("formatTurnError", () => {
     );
     assert.equal(
       result,
-      "Insufficient interpreter tokens. Add tokens in billing settings.",
+      "Interpreter hosted models are unavailable. Choose a provider in Settings > Models.",
     );
   });
 

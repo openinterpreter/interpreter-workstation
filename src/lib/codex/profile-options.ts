@@ -6,7 +6,6 @@ import {
 
 export const PROFILE_IDS = [
   "default",
-  "interpreter",
   "ollama",
   "ollama-cloud",
   "lmstudio",
@@ -42,7 +41,6 @@ export type ProfileOption = {
 
 export const PROFILE_OPTIONS: readonly ProfileOption[] = [
   { id: "default", label: "OpenAI" },
-  { id: "interpreter", label: "Interpreter" },
   { id: "ollama", label: "Ollama" },
   { id: "ollama-cloud", label: "Ollama Cloud" },
   { id: "lmstudio", label: "LM Studio" },
