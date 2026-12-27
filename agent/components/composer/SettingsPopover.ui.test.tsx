@@ -387,3 +387,17 @@ test('a stale saved Local choice never opens a chat on failure', async () => {
   expect(layoutMocks.openAgentTab).not.toHaveBeenCalled();
   expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
 });
+
+test.each(['verified', 'missing', 'collision'])('reopened Local composer retains a safe label (%s)', async kind => {
+  const profiles = kind === 'verified' ? [native] : kind === 'missing' ? [regularProfile]
+    : [{ ...regularProfile, id: native.id }];
+  apiMocks.getProfiles.mockResolvedValue({ profiles, defaultProfileId: regularProfile.id, fastProfileId: null });
+  renderPopover(profileToModelConfig(native), { hasCodexThread: true });
+  const trigger = screen.getByTestId('agent-settings-button');
+  expect(trigger).toHaveTextContent('Local');
+  await waitFor(() => expect(apiMocks.getProfiles).toHaveBeenCalled());
+  expect(trigger).toHaveTextContent(kind === 'verified' ? native.name : 'Local · Check model');
+  expect(trigger).not.toHaveTextContent(/Custom Agent|OpenRouter/);
+  expect(apiMocks.setDefaultProfile).not.toHaveBeenCalled();
+  expect(layoutMocks.updateTabModelConfig).not.toHaveBeenCalled();
+});

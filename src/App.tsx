@@ -90,6 +90,7 @@ function AppContent() {
   const [simpleThreadLoaded, setSimpleThreadLoaded] = useState(false);
   const [simpleError, setSimpleError] = useState<string | null>(null);
   const [simpleSettingsOpen, setSimpleSettingsOpen] = useState(false);
+  const [freshSetup, setFreshSetup] = useState(false);
   const [firstRunSession, setFirstRunSession] = useState(false);
   const [showSimpleFeedback, setShowSimpleFeedback] = useState(true);
   const [feedbackRequested, setFeedbackRequested] = useState(false);
@@ -212,6 +213,14 @@ function AppContent() {
     nativeMacTransparencyDisabled ? 1.0 : DEFAULT_BACKGROUND_OPACITY
   );
   const { showToast } = useToast();
+  // A mode or workspace change invalidates an outstanding download, even if
+  // the replacement workspace also happens to have an empty conversation.
+  const announceFirstLocal = useCallback((message: string) => {
+    showToast(message, 'success');
+  }, [showToast, advancedMode, simpleWorkspacePath]);
+  const emptySetup = freshSetup && !Object.values(state.tabs).some(tab => tab.agent)
+    && (advancedMode === true || (advancedMode === false && simpleThreadLoaded && !simpleThreadId
+      && !simpleError && !!simpleWorkspacePath && simpleThreadWorkspacePath === simpleWorkspacePath));
 
   useEffect(() => {
     return appToasts.onShow((event: { message: string; variant: 'info' | 'success' | 'error'; autoDismissMs?: number }) => {
@@ -302,6 +311,7 @@ function AppContent() {
     getOnboardingState()
       .then(({ state }) => {
         const needsOnboarding = shouldShowOnboarding(state);
+        setFreshSetup(needsOnboarding);
         setFirstRunSession(needsOnboarding);
         setIsOnboarding(needsOnboarding);
         if (!needsOnboarding) {
@@ -318,6 +328,7 @@ function AppContent() {
   // Listen for restart-onboarding event from Settings
   useEffect(() => {
     const handleRestartOnboarding = () => {
+      setFreshSetup(false);
       setIsOnboarding(true);
       setShowOnboardingOverlay(true);
     };
@@ -1095,6 +1106,7 @@ function AppContent() {
           >
             <OnboardingOverlay
               onComplete={handleOnboardingComplete}
+              onFirstLocalSelection={emptySetup ? announceFirstLocal : undefined}
               simpleMode={advancedMode !== true}
             />
           </motion.div>

@@ -399,7 +399,7 @@ test('Settings offers verified built-in Local outside API presets, without accou
   expect(await screen.findByText(/1,234 bytes/)).toBeVisible();
   await user.click(screen.getByText('Use for new chats'));
   await waitFor(() => expect(providersMocks.saveSetupSelection).toHaveBeenCalledOnce());
-  expect(await screen.findByText('Saved for new chats.')).toBeVisible();
+  expect(await screen.findByText('Small selected for new chats on this device.')).toBeVisible();
   expect(acquire).not.toHaveBeenCalled();
   expect(providersMocks.probeResponsesApiSupport).not.toHaveBeenCalled();
   expect(providersMocks.initiateOAuth).not.toHaveBeenCalled();

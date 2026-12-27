@@ -1,3 +1,4 @@
+import { savedLocalPresentation } from '../utils/nativeLocalPresentation';
 import { isNativeLocal } from '../../shared/nativeLocal';
 /**
  * ProfileCardGrid - Shared component for displaying profiles as a card grid.
@@ -58,7 +59,10 @@ function getProviderIcon(provider: string, profileName?: string): React.ReactNod
 }
 
 function getSubtitle(profile: Profile, status: ProfileSetupStatus | undefined, t: (key: string, opts?: Record<string, string>) => string, options?: { compact?: boolean }): string {
-  if (isNativeLocal(profile)) return status?.detail || profile.modelId;
+  if (isNativeLocal(profile)) {
+    const { publisher } = savedLocalPresentation(profile);
+    return [publisher && t('local.publisher', { publisher }), status?.detail].filter(Boolean).join(' · ') || 'Local';
+  }
   if (profile.name === 'Offline Model') {
     const normalizedBaseURL = (profile.baseURL || '').toLowerCase();
     const runtimeName = normalizedBaseURL.includes(':1234') || normalizedBaseURL.includes('lmstudio') ? t('settings.profiles.card.lmStudio') : t('settings.profiles.card.ollama');
@@ -153,7 +157,7 @@ export function ProfileCardGrid({
               </div>
               <div className="flex-1 min-w-0">
                 <div className={`profile-compact-card-title flex items-center gap-2 truncate text-ui-sm leading-5 ${isSelected ? 'font-medium text-foreground' : 'font-normal text-foreground'}`}>
-                  <span className="truncate">{profile.name}</span>
+                  <span className="truncate">{isNativeLocal(profile) ? savedLocalPresentation(profile).name : profile.name}</span>
                   {showExpensiveBadge ? <ExpensiveModelBadge /> : null}
                 </div>
                 <div className="profile-compact-card-subtitle mt-0.5 flex items-center gap-1.5 truncate text-ui-xs leading-4.5 text-muted-foreground">
@@ -235,7 +239,7 @@ export function ProfileCardGrid({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <div className="truncate text-ui-sm font-medium text-foreground">
-                      {profile.name}
+                      {isNativeLocal(profile) ? savedLocalPresentation(profile).name : profile.name}
                     </div>
                     {showExpensiveBadge ? <ExpensiveModelBadge /> : null}
                     {profile.isExperimental && (
@@ -355,7 +359,7 @@ export function ProfileCardGrid({
               {/* Name */}
               <div className="flex items-center justify-center gap-2">
                 <span className="text-ui-base font-medium text-foreground">
-                  {profile.name}
+                  {isNativeLocal(profile) ? savedLocalPresentation(profile).name : profile.name}
                 </span>
                 {showExpensiveBadge ? <ExpensiveModelBadge /> : null}
               </div>

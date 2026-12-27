@@ -1,4 +1,5 @@
 import { isRetiredModel } from '../../../shared/retiredModels';
+import { savedLocalPresentation } from '../../../src/utils/nativeLocalPresentation';
 import { isNativeLocal } from '../../../shared/nativeLocal';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -61,7 +62,11 @@ function resolveSelectedProfile(
   modelConfig: AgentModelConfig,
 ): Profile | undefined {
   if (modelConfig.profileId) {
-    return profiles.find((profile) => profile.id === modelConfig.profileId);
+    const saved = profiles.find(profile => profile.id === modelConfig.profileId);
+    if (saved && (isNativeLocal(modelConfig) || isNativeLocal(saved))) {
+      return modelConfigMatchesProfile(modelConfig, saved) ? saved : undefined;
+    }
+    return saved;
   }
 
   return profiles.find((profile) => modelConfigMatchesProfile(modelConfig, profile));
@@ -303,7 +308,9 @@ export function SettingsPopover({
     [allProfiles, modelConfig],
   );
   const selectedProfileId = matchingProfile?.id ?? modelConfig.profileId ?? null;
-  const currentProfileLabel = matchingProfile?.name ?? (allProfiles.length > 0 ? 'Custom Agent' : 'Profile');
+  const currentProfileLabel = isNativeLocal(modelConfig)
+    ? matchingProfile ? savedLocalPresentation(matchingProfile).name : t('local.unmatched')
+    : matchingProfile?.name ?? (allProfiles.length > 0 ? 'Custom Agent' : 'Profile');
   const reasoningCapability = useMemo(
     () => getReasoningCapabilityForModelConfig(modelConfig, {
       openAiOAuthModels,

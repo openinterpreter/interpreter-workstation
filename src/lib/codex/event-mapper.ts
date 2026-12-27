@@ -1,3 +1,4 @@
+import { localTurnFailure, type LocalFailure } from './localFailure';
 import { match } from "ts-pattern";
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
 
@@ -55,6 +56,7 @@ export type UiStreamEvent =
         turnId: string;
         status: v2.TurnStatus;
         error: v2.TurnError | null;
+        localFailure?: LocalFailure;
         turnErrorContext?: TurnErrorFormattingContext;
       };
     }
@@ -258,7 +260,9 @@ export function mapNotificationToUiEvents(
         payload: {
           turnId: n.params.turn.id,
           status: n.params.turn.status,
-          error: n.params.turn.error,
+          error: turnErrorContext.modelProvider === 'local' ? null : n.params.turn.error,
+          ...(turnErrorContext.modelProvider === 'local' && n.params.turn.error
+            ? { localFailure: localTurnFailure(n.params.turn.error) } : {}),
           ...(hasTurnErrorFormattingContext(turnErrorContext)
             ? { turnErrorContext }
             : {}),
@@ -266,6 +270,12 @@ export function mapNotificationToUiEvents(
       },
     ])
     .with({ method: SERVER_METHOD.streamError }, (n) => {
+      if (turnErrorContext.modelProvider === 'local') {
+        const errorInfo = { kind: 'key' as const, key: localTurnFailure(n.params.error) };
+        return n.params.willRetry
+          ? [{ event: 'retrying' as const, payload: { errorInfo } }]
+          : [{ event: 'error' as const, payload: { errorInfo } }];
+      }
       const errorInfo = describeTurnError(n.params.error, turnErrorContext);
       const formattedError = formatTurnError(n.params.error, turnErrorContext);
       if (n.params.willRetry) {

@@ -78,7 +78,10 @@ test('consent shows exact size, filters progress and requires explicit selection
   rpc.acquire.mockReturnValueOnce(pending.promise);
   rpc.list.mockResolvedValueOnce(offer).mockResolvedValue(ready);
   open();
-  expect(await screen.findByText(/1,234,567,890 bytes/)).toBeVisible();
+  expect(await screen.findByText('Sample · 1.2 GB')).toBeVisible();
+  expect(screen.getByText(/1,234,567,890 bytes/)).not.toBeVisible();
+  fireEvent.click(screen.getByText('Model details'));
+  expect(screen.getByText(/1,234,567,890 bytes/)).toBeVisible();
   expect(rpc.acquire).not.toHaveBeenCalled();
   const download = screen.getByRole('button', { name: 'Download' });
   fireEvent.click(download);
@@ -266,3 +269,52 @@ test('Local layout retains the conversation reference without persisting derived
     clearLayoutState('local-test');
   }
 });
+
+test('attributes matching display names to the catalog owners and preserves their order', async () => {
+  const models = ['Second', 'First'].map(owner => ({ ...item, id: owner + '/Example' }));
+  rpc.list.mockResolvedValue({ engineAvailable: true, models });
+  open();
+  expect((await screen.findAllByText(/^Published by /)).map(row => row.textContent))
+    .toEqual(['Published by Second', 'Published by First']);
+  expect(rpc.acquire).not.toHaveBeenCalled();
+  expect(mocks.save).not.toHaveBeenCalled();
+});
+
+test.each(['default', 'profile', 'retired', 'cancel', 'leave', 'context', 'workspace', 'conflict', 'late change', 'success'])(
+  'first setup uses only its own verified download (%s)', async kind => {
+    const saved = nativeLocalProfile(ready.models[0]);
+    const pending = deferred<typeof receipt>();
+    const announce = vi.fn();
+    const empty = { profiles: [], defaultProfileId: null, fastProfileId: null };
+    mocks.profiles.mockResolvedValueOnce({
+      ...empty, ...({
+        default: { defaultProfileId: 'new' }, profile: { profiles: [{ id: 'other' }] }, retired: { retiredSelections: { default: true } },
+      } as Record<string, object>)[kind],
+    }).mockResolvedValue(kind === 'late change' ? empty : { profiles: [saved], defaultProfileId: saved.id });
+    if (kind === 'conflict') mocks.save.mockResolvedValueOnce('changed');
+    rpc.acquire.mockReturnValueOnce(pending.promise);
+    rpc.list.mockResolvedValueOnce(offer).mockResolvedValue(ready);
+    const view = render(<NativeLocalModels onboarding onFirstLocalSelection={announce} onSelected={mocks.selected} />);
+    click('Check availability');
+    fireEvent.click(await screen.findByText('Download and use'));
+    if (kind === 'cancel') {
+      rpc.cancel.mockResolvedValueOnce({ cancelled: false });
+      click('Cancel');
+      await screen.findByText(/Cancellation not confirmed/);
+    }
+    if (kind === 'leave') view.unmount();
+    if (kind === 'context') view.rerender(<NativeLocalModels onboarding onSelected={mocks.selected} />);
+    if (kind === 'workspace') view.rerender(<NativeLocalModels onboarding onFirstLocalSelection={vi.fn()} onSelected={mocks.selected} />);
+    expect(mocks.save).not.toHaveBeenCalled();
+    await act(async () => pending.resolve(receipt));
+    expect(mocks.save).toHaveBeenCalledTimes(['conflict', 'late change', 'success'].includes(kind) ? 1 : 0);
+    expect(mocks.selected).toHaveBeenCalledTimes(kind === 'success' ? 1 : 0);
+    expect(announce).toHaveBeenCalledTimes(kind === 'success' ? 1 : 0);
+    if (kind === 'success') {
+      expect(mocks.save).toHaveBeenCalledWith({ profiles: [saved], defaultProfileId: saved.id,
+        existingIds: [], previousDefaultId: null, firstLocalDownload: true });
+      expect(announce).toHaveBeenCalledWith(expect.stringContaining('Sample'));
+      expect(announce.mock.invocationCallOrder[0]).toBeLessThan(mocks.selected.mock.invocationCallOrder[0]);
+    }
+  },
+);

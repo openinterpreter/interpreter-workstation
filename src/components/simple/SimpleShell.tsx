@@ -1,3 +1,5 @@
+import { tr } from '@/i18n';
+import { savedLocalPresentation } from '../../utils/nativeLocalPresentation';
 import {
   useCallback,
   useEffect,
@@ -1201,6 +1203,7 @@ export function SimpleShell({
                         >
                           {profiles.map((profile) => {
                             const selected = profile.id === selectedProfileId;
+                            const local = profile.id.startsWith(LOCAL_PROFILE_PREFIX) ? savedLocalPresentation(profile) : null;
                             return (
                               <button
                                 key={profile.id}
@@ -1217,10 +1220,10 @@ export function SimpleShell({
                               >
                                 <span className="min-w-0 flex-1">
                                   <span className="block truncate text-ui-sm font-medium text-foreground">
-                                    {profile.name}
+                                    {local?.name ?? profile.name}
                                   </span>
                                   <span className="block truncate text-xs text-muted-foreground">
-                                    {profile.modelId}
+                                    {local ? (local.publisher ? tr('local.publisher', { publisher: local.publisher }) : 'Local') : profile.modelId}
                                   </span>
                                 </span>
                                 {selected && (

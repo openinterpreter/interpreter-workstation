@@ -22,16 +22,24 @@ export async function listNativeLocal(client: Client = getCodexClient()): Promis
   return { engineAvailable: result.engineAvailable, models };
 }
 
+export class LocalPreflightError extends Error {
+  constructor(readonly category: 'local.missingEngine' | 'local.notInstalled' | 'local.historyBlocked') {
+    super('Local model unavailable');
+  }
+}
+
 export async function requireNativeLocal(model: string, threadId?: string | null) {
   const client = getCodexClient();
   const catalog = await listNativeLocal(client).catch(() => null);
-  if (!catalog?.engineAvailable || !catalog.models.some(item => item.id === model && item.downloaded)) {
-    throw unavailable();
-  }
+  if (!catalog) throw unavailable();
+  if (!catalog.engineAvailable) throw new LocalPreflightError('local.missingEngine');
+  const item = catalog.models.find(item => item.id === model);
+  if (!item) throw unavailable(); // A restricted catalog does not establish installation state.
+  if (!item.downloaded) throw new LocalPreflightError('local.notInstalled');
   if (threadId) {
     const { thread } = await client.threadRead({ threadId, includeTurns: false });
     if (thread.id !== threadId || thread.modelProvider !== 'local' || thread.model !== model) {
-      throw new Error('Start a new chat to use this Local model.');
+      throw new LocalPreflightError('local.historyBlocked');
     }
   }
 }

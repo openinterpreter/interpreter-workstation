@@ -166,6 +166,7 @@ const SCREEN_VARIANTS = {
 };
 
 interface OnboardingOverlayContentProps {
+  onFirstLocalSelection?: (message: string) => void;
   onComplete: () => void;
   simpleMode: boolean;
 }
@@ -174,7 +175,7 @@ type ThemeOption = 'light' | 'dark' | 'system';
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayContentProps) {
+function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelection }: OnboardingOverlayContentProps) {
   "use no memo";
 
   const { t } = useTranslation();
@@ -485,7 +486,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
           ? <SimpleMcpSetupScreen summary={simpleMcpSummary} onNext={goForward} />
           : null;
       case STEP_MODEL_SETUP:
-        return <ModelSetupScreen onComplete={handleModelSetupComplete} />;
+        return <ModelSetupScreen onFirstLocalSelection={onFirstLocalSelection} onComplete={handleModelSetupComplete} />;
       case STEP_STAY_CONNECTED:
         return (
           <StayConnectedScreen
@@ -554,15 +555,16 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
 }
 
 interface OnboardingOverlayProps {
+  onFirstLocalSelection?: (message: string) => void;
   /** Called when onboarding is complete and the overlay should begin its exit */
   onComplete: () => void;
   simpleMode?: boolean;
 }
 
-export function OnboardingOverlay({ onComplete, simpleMode = false }: OnboardingOverlayProps) {
+export function OnboardingOverlay({ onComplete, simpleMode = false, onFirstLocalSelection }: OnboardingOverlayProps) {
   return (
     <OnboardingProvider totalSteps={TOTAL_STEPS}>
-      <OnboardingOverlayContent onComplete={onComplete} simpleMode={simpleMode} />
+      <OnboardingOverlayContent onFirstLocalSelection={onFirstLocalSelection} onComplete={onComplete} simpleMode={simpleMode} />
     </OnboardingProvider>
   );
 }

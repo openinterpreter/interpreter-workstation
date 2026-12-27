@@ -38,6 +38,7 @@ import {
   trackToolFailed,
   type AgentTurnEndReason,
 } from "@/utils/telemetry";
+import { localFailureKey, localTurnFailure } from "@/lib/codex/localFailure";
 import { LOCAL_PROFILE_PREFIX } from "../../shared/nativeLocal";
 import { setActiveProfile } from "@/utils/telemetryContext";
 import { tr } from "@/i18n";
@@ -1492,7 +1493,9 @@ export function useChat(
               ? payload.thread.modelProvider === 'local' && payload.thread.model === options.model
               : payload.thread.modelProvider !== 'local');
           setAdmission({ generation, id: initialThreadId, eligible, retired });
-          setError(eligible || retired ? null : tr('errors.chat.threadHistoryLoadFailed'));
+          // Reading a valid transcript and admitting another turn are independent.
+          const localHistory = nativeLocal || payload.thread.modelProvider === 'local';
+          setError(eligible || retired ? null : tr(localHistory ? 'local.historyBlocked' : 'errors.chat.threadHistoryLoadFailed'));
           setErrorDetails(null);
           setErrorEndpointBaseUrl(null);
           setRetrying(null);
@@ -1506,9 +1509,9 @@ export function useChat(
             threadId: initialThreadId,
           };
           showError(
-            loadError instanceof Error
+            !nativeLocal && loadError instanceof Error
               ? loadError.message
-              : tr("errors.chat.threadHistoryLoadFailed"),
+              : tr(nativeLocal ? 'local.historyRead' : 'errors.chat.threadHistoryLoadFailed'),
           );
         }
       } finally {
@@ -1576,14 +1579,14 @@ export function useChat(
       setHasOlderHistory(historyPage.hasMore);
     } catch (loadError) {
       showError(
-        loadError instanceof Error
+        !nativeLocal && loadError instanceof Error
           ? loadError.message
-          : tr('errors.chat.threadHistoryLoadFailed'),
+          : tr(nativeLocal ? 'local.historyRead' : 'errors.chat.threadHistoryLoadFailed'),
       );
     } finally {
       setLoadingOlderHistory(false);
     }
-  }, [loadingOlderHistory, marketingDemoMode, options.browserSession, showError, threadId]);
+  }, [nativeLocal, loadingOlderHistory, marketingDemoMode, options.browserSession, showError, threadId]);
 
   useEffect(() => {
     if (options.browserSession) return;
@@ -1759,7 +1762,24 @@ export function useChat(
       }
 
       const prev = stateRef.current;
+      // Also protect older and fallback transports. Keep turn settlement and
+      // admission evidence intact, but never present Local diagnostic prose.
       const result = applyChatEvent(prev, chunk);
+      if (nativeLocal) {
+        if (chunk.event === 'error') {
+          const info = chunk.payload.errorInfo;
+          result.state.error = tr(localFailureKey(info?.kind === 'key' ? info.key : null));
+          result.state.errorDetails = null;
+        } else if (chunk.event === 'retrying') {
+          result.state.retrying = tr('local.waiting');
+        } else if (chunk.event === 'completed' && (result.state.error || chunk.payload.localFailure)) {
+          const key = chunk.payload.localFailure ?? (chunk.payload.error ? localTurnFailure(chunk.payload.error) : null);
+          const interrupted = chunk.payload.status === 'interrupted' && (!key || key === 'local.unknown');
+          result.state.error = interrupted ? prev.error ?? tr('local.interrupted')
+            : key ? tr(localFailureKey(key)) : prev.error ?? tr('local.unknown');
+          result.state.errorDetails = null;
+        }
+      }
       stateRef.current = result.state;
 
       draftRef.current = result.state.draft;
@@ -2507,7 +2527,7 @@ export function useChat(
               streamError,
               interruptedByReload,
             );
-            showError(finalErrorMsg, {
+            showError(nativeLocal ? tr('local.unknown') : finalErrorMsg, {
               endpointBaseUrl: requestEndpointBaseUrl,
             });
             if (nativeLocal) return;

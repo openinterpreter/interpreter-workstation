@@ -6,7 +6,7 @@ import type { SetupSelection, SetupSaveResult } from '../../../../shared/types/s
 import { DESKTOP_HOST_CAPABILITIES } from '../../../../shared/types/hostCapabilities';
 
 const apiMock = vi.hoisted(() => ({
-  getProfiles: vi.fn(async () => ({ profiles: [] })),
+  getProfiles: vi.fn(async (): Promise<{ profiles: unknown[]; defaultProfileId?: string }> => ({ profiles: [] })),
   createProfile: vi.fn(async (profile: unknown) => ({ success: true, profile })),
   updateProfile: vi.fn(async () => ({ success: true })),
   deleteProfile: vi.fn(async () => ({ success: true })),
@@ -474,4 +474,33 @@ test('built-in Local explicitly continues with only the verified choice, without
   expect(acquire).not.toHaveBeenCalled();
   expect(ipcMock.check).not.toHaveBeenCalled();
   expect(ipcMock.initiate).not.toHaveBeenCalled();
+});
+
+test('empty desktop setup confirms the verified Local default before advancing', async () => {
+  const done = vi.fn();
+  const announce = vi.fn();
+  const item = { id: 'public/exact', displayName: 'Example', sizeBytes: 1000, downloaded: false };
+  let downloaded = false;
+  const acquire = vi.fn(async () => {
+    downloaded = true;
+    return { model: item.id, sizeBytes: item.sizeBytes };
+  });
+  ipcMock.env.mockResolvedValue({ ...(await ipcMock.env()), openai: { found: false, envVar: 'OPENAI_API_KEY' } });
+  ipcMock.native.mockReturnValue({ list: async () => ({ engineAvailable: true, models: [{ ...item, downloaded }] }),
+    acquire, cancel: vi.fn(), onProgress: vi.fn(() => vi.fn()) });
+  ipcMock.save.mockImplementationOnce(async selection => {
+    apiMock.getProfiles.mockResolvedValue({ profiles: selection.profiles, defaultProfileId: selection.defaultProfileId });
+    return 'saved';
+  });
+  render(<OnboardingProvider><ModelSetupScreen onFirstLocalSelection={announce} onComplete={done} /><FooterBtn /></OnboardingProvider>);
+  await screen.findByText('Refresh providers');
+  fireEvent.click(screen.getByText('Check availability'));
+  fireEvent.click(await screen.findByText('Download and use'));
+  await waitFor(() => expect(done).toHaveBeenCalledExactlyOnceWith(['native-local']));
+  expect(announce).toHaveBeenCalledOnce();
+  expect(acquire).toHaveBeenCalledOnce();
+  expect(ipcMock.save).toHaveBeenCalledOnce();
+  expect(ipcMock.save.mock.calls[0][0].profiles.map(p => p.modelId)).toEqual([item.id]);
+  expect(ipcMock.initiate).not.toHaveBeenCalled();
+  expect(ipcMock.check).not.toHaveBeenCalled();
 });

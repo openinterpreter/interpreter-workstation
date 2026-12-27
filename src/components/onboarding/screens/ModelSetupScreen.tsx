@@ -9,6 +9,7 @@
  */
 
 import { useCallback, useRef, useState, type ReactNode } from 'react';
+import { useIsPresent } from 'motion/react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, ChevronUp, HardDrive, Key, Loader2, Plus } from 'lucide-react';
 
@@ -345,10 +346,12 @@ function UnifiedProviderCard({
 }
 
 interface ModelSetupScreenProps {
+  onFirstLocalSelection?: (message: string) => void;
   onComplete: (selectedPackIds: string[]) => void | Promise<void>;
 }
 
-export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
+export function ModelSetupScreen({ onComplete, onFirstLocalSelection }: ModelSetupScreenProps) {
+  const present = useIsPresent();
   const { t } = useTranslation();
   const capabilities = getHostCapabilities().modelSetup;
 
@@ -970,7 +973,15 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
 
         {review && <SetupConnectionReview {...review} />}
         <div inert={saving || loadingInitial || oauthConnecting || customExpanded || !!expandedApiProvider}>
-          <NativeLocalModels onboarding onBusy={setLocalBusy} onSelected={() => onComplete(['native-local'])} />
+          {present && <NativeLocalModels
+            onboarding
+            onBusy={setLocalBusy}
+            onFirstLocalSelection={!loadingInitial && !setupError && !review && !existingProfiles.length
+              && !existingDefaultId && !enabledProviders.size && !customAddedProfiles.length
+              && !customExpanded && !expandedApiProvider && !oauthConnecting && !saving
+              ? onFirstLocalSelection : undefined}
+            onSelected={() => onComplete(['native-local'])}
+          />}
         </div>
         <div className="space-y-2.5" inert={saving || localBusy}>
           {capabilities.chatgptSignIn !== 'unavailable' ? (

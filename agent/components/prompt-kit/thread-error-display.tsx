@@ -722,6 +722,14 @@ export function parseError(
   _legacyPlan?: boolean | null,
   requestEndpointBaseUrl?: string | null,
 ): ParsedThreadError {
+  // Already classified and localized at the Local boundary. Do not reinterpret
+  // these instructions as generic provider, account or connection failures.
+  if (typeof rawError === 'string' && [
+    tr('local.historyBlocked'), tr('local.historyRead'), tr('local.unknown'), tr('local.timeout'),
+    tr('local.notInstalled'), tr('local.missingEngine'), tr('local.interrupted'),
+  ].includes(rawError)) {
+    return { type: 'provider_error', title: 'Local', message: rawError, suggestion: '' };
+  }
   const rawErrorStr = typeof rawError === 'string' ? rawError.toLowerCase() : JSON.stringify(rawError).toLowerCase();
   const rawErrorMessage = extractRawErrorMessage(rawError);
   const responsesContractError = getResponsesToolCallingContractError(

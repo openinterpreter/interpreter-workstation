@@ -1,3 +1,4 @@
+import { savedLocalPresentation } from '../utils/nativeLocalPresentation';
 import { isNativeLocal } from '../../shared/nativeLocal';
 import { NativeLocalModels } from './NativeLocalModels';
 import { useState, useEffect, useCallback } from 'react';
@@ -1520,7 +1521,8 @@ export function ProfileManager({ selectedProfileId: _selectedProfileId, onProfil
     return (
       <div className="space-y-4">
         <Button type="button" variant="outline" onClick={() => setSelectedId(null)}>Back to models</Button>
-        <p>{selectedProfile.name} · {selectedProfile.modelId}</p>
+        <p>{savedLocalPresentation(selectedProfile).name}</p>
+        <details><summary>{t('local.details')}</summary>{selectedProfile.modelId}</details>
         <NativeLocalModels onSelected={refreshAfterLocalSelection} />
       </div>
     );

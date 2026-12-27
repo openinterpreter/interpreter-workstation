@@ -1045,3 +1045,24 @@ describe("mapNotificationToUiEvents", () => {
     }
   });
 });
+
+test('Local stream failures carry only fixed guidance, including retry notices and completed turns', () => {
+  for (const timeout of [false, true]) {
+    const error = { message: 'synthetic timeout', additionalDetails: 'synthetic detail', misalignment: null,
+      codexErrorInfo: timeout ? { responseStreamDisconnected: { httpStatusCode: 504 } } : null };
+    const expected = timeout ? 'local.timeout' : 'local.unknown';
+    const context = { modelProvider: 'local' };
+    for (const willRetry of [false, true]) {
+      const [event] = mapNotificationToUiEvents({ method: SERVER_METHOD.streamError,
+        params: { threadId: 't', turnId: 'a', error, willRetry } } as NotificationOfMethod<typeof SERVER_METHOD.streamError>, context);
+      assert.deepEqual(event, { event: willRetry ? 'retrying' : 'error', payload: { errorInfo: { kind: 'key', key: expected } } });
+    }
+    const [event] = mapNotificationToUiEvents({ method: SERVER_METHOD.turnCompleted,
+      params: { threadId: 't', turn: { id: 'a', status: 'failed', items: [], error } } } as NotificationOfMethod<typeof SERVER_METHOD.turnCompleted>, context);
+    assert.equal(event.event, 'completed');
+    if (event.event === 'completed') {
+      assert.equal(event.payload.localFailure, expected);
+      assert.equal(event.payload.error, null);
+    }
+  }
+});

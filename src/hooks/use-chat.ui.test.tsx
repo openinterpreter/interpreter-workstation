@@ -315,11 +315,13 @@ describe('useChat telemetry', () => {
     expect(posts).toHaveLength(0);
     view.unmount();
   });
-  test.each(['matching', 'retired', 'external', 'changed model'])(
+  test.each(['matching', 'retired', 'external', 'changed model', 'missing model', 'unknown route'])(
     'Local retains private history without automatic replay or telemetry (%s)', async kind => {
       const history = await threadHistoryResponse('prior').json();
       history.thread.modelProvider = kind === 'external' ? 'openai' : 'local';
       if (kind === 'changed model') history.thread.model = 'other';
+      if (kind === 'missing model') delete history.thread.model;
+      if (kind === 'unknown route') history.historyRoute = 'unknown';
       if (kind === 'retired') history.historyRoute = 'retired';
       const profile = 'onboarding:native-local:synthetic';
       const options = { agentId: 'simple', callerToken: 'fixture', model: 'synthetic', codexProfileId: 'local' };
@@ -341,6 +343,12 @@ describe('useChat telemetry', () => {
       const old = renderHook(() => useChat(profile, { ...options, initialThreadId: 'prior' }));
       await waitFor(() => expect(old.result.current.messages.length).toBeGreaterThan(0));
       expect(old.result.current.historyBlocked).toBe(kind !== 'matching');
+      if (kind !== 'matching' && kind !== 'retired') {
+        expect(old.result.current.error).toContain('read-only');
+        expect(messageTexts(old.result.current.messages)).toContain('Historical answer');
+        act(() => { old.result.current.sendMessage('do not forward'); });
+        expect(requests).toBe(0);
+      }
       const stale = old.result.current.sendMessage;
       old.unmount();
       forgetRuntimeRestartContinuation('prior');
@@ -1050,5 +1058,44 @@ describe('useChat refresh gap reconciliation', () => {
 
     unmount();
     expect(gapSignals[0]!.aborted).toBe(true);
+  });
+});
+
+describe('Local diagnostics', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const profile = 'onboarding:native-local:synthetic';
+  const options = { agentId: 'fixture', callerToken: 'fixture', model: 'synthetic', codexProfileId: 'local' };
+
+  test('an actual read failure stays distinct from a readable, unverified conversation', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('private fixture'); }));
+    const { result } = renderHook(() => useChat(profile, { ...options, initialThreadId: 'saved' }));
+    await waitFor(() => expect(result.current.historyLoaded).toBe(true));
+    expect(result.current.messages).toHaveLength(0);
+    expect(result.current.historyBlocked).toBe(true);
+    expect(result.current.error).toContain('Could not read Local history');
+    expect(result.current.error).not.toContain('private fixture');
+  });
+
+  test.each([
+    ['raw', 'could not finish'], ['timeout', 'timed out'], ['engine', 'engine missing'],
+    ['installation', 'not installed'], ['interrupted', 'response stopped'], ['transport', 'could not finish'],
+  ])('uses fixed guidance with no provider diagnostics (%s)', async (kind, guidance) => {
+    let posts = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      posts++;
+      if (kind === 'transport') throw new Error('private fixture');
+      const key = kind === 'engine' ? 'local.missingEngine' : 'local.notInstalled';
+      const error = { message: 'private fixture timeout', additionalDetails: 'private fixture',
+        codexErrorInfo: kind === 'timeout' ? { responseStreamDisconnected: { httpStatusCode: 504 } } : null };
+      return streamResponse([kind === 'engine' || kind === 'installation'
+        ? sse('error', { errorInfo: { kind: 'key', key }, additionalDetails: 'private fixture' })
+        : sse('completed', { turnId: 'a', status: kind === 'interrupted' ? 'interrupted' : 'failed', error })]);
+    }));
+    const { result } = renderHook(() => useChat(profile, options));
+    act(() => { result.current.sendMessage('synthetic'); });
+    await waitFor(() => expect(result.current.error).toContain(guidance));
+    expect(result.current.error).not.toContain('private fixture');
+    expect(result.current.errorDetails).toBeNull();
+    expect(posts).toBe(1);
   });
 });

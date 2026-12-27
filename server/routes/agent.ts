@@ -44,6 +44,7 @@ import {
 } from '../utils/runningAgentRegistry';
 import { taskStore } from '../tools/builtin-tools/tasks/taskStore';
 import { buildAgentTurnErrorTrace } from '../utils/agentTurnErrorTrace';
+import { LocalPreflightError } from '../handlers/nativeLocal';
 import { LOCAL_PROFILE_PREFIX } from '../../shared/nativeLocal';
 import {
   forkAgentTaskThread,
@@ -2276,9 +2277,10 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     const durationMs = Date.now() - streamStartedAt;
     if (nativeLocal || activeProfileProvider === 'local') {
       // Runtime errors and traces may echo input. Keep admission metadata for safe recovery.
-      emit('error', createAgentStreamErrorPayload(
-        'Local could not complete this turn. Check the model in Settings and use a fresh chat.', null, error,
-      ));
+      emit('error', {
+        ...createAgentStreamErrorPayload('', null, error),
+        errorInfo: { kind: 'key', key: error instanceof LocalPreflightError ? error.category : 'local.unknown' },
+      });
       return;
     }
     const rawMessage = error instanceof Error ? error.message : 'Unknown error';

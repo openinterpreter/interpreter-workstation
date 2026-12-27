@@ -1109,7 +1109,8 @@ function AgentThreadWithRuntime({
       e.detail.callback({
         isRunning: isStreaming,
         blockedReason: retired ? RETIRED_MODEL_MESSAGE
-          : historyFinished && historyBlocked ? tr('errors.chat.threadHistoryLoadFailed')
+          : historyFinished && historyBlocked
+            ? (error === tr('local.historyBlocked') || error === tr('local.historyRead') ? error : tr('errors.chat.threadHistoryLoadFailed'))
           : !historyLoaded ? 'Wait for chat history to load.' : undefined,
       });
     };
@@ -1131,7 +1132,7 @@ function AgentThreadWithRuntime({
       window.removeEventListener('agent-runtime:get-state', handleGetState as EventListener);
       window.removeEventListener('agent-runtime:cancel', handleCancel as EventListener);
     };
-  }, [agentId, browserProject, historyFinished, historyBlocked, historyLoaded, retired, isStreaming, queuePendingInput, sendMessage, showToast, steerPendingInput, stopGeneration]);
+  }, [agentId, browserProject, error, historyFinished, historyBlocked, historyLoaded, retired, isStreaming, queuePendingInput, sendMessage, showToast, steerPendingInput, stopGeneration]);
 
   useEffect(() => {
     if (retired || (historyFinished && historyBlocked)) {

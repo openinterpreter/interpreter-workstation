@@ -11,6 +11,8 @@ export interface SetupSelection {
   fastProfileId?: string;
   previousDefaultId: string | null;
   existingIds: string[];
+  /** A single first-run download can only populate a still empty setup. */
+  firstLocalDownload?: boolean;
 }
 
 export type SetupSaveResult = 'saved' | 'changed' | 'failed';

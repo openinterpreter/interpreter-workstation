@@ -427,3 +427,32 @@ test('a stale Local request never routes to a replacement service or alias with 
   }
   expect(wire.methods.some(method => /^(thread|turn|account|interpreter\/provider)\//.test(method))).toBe(false);
 });
+
+test('first Local download cannot change saved threads, earlier choices or recovery state', async () => {
+  const store = await vi.importActual<typeof import('../configStore')>('../configStore');
+  const verified = { ...model, downloaded: true };
+  wire.catalog = { ...offer, models: [verified] };
+  const native = nativeLocalProfile(verified);
+  const selection = { profiles: [native], defaultProfileId: native.id, previousDefaultId: null, existingIds: [], firstLocalDownload: true };
+  try {
+    for (const state of [{ simplePrimaryThreads: { synthetic: 'prior' } }, { profiles: [native] },
+      { retiredSelections: { default: true as const } }, { fastProfileId: native.id }]) {
+      store.setConfigOverride({ agents: {}, ...state });
+      expect(await store.saveSetupSelection(selection)).toBeNull();
+    }
+    store.setConfigOverride({ agents: {}, profiles: [] });
+    expect((await store.saveSetupSelection(selection))?.defaultProfileId).toBe(native.id);
+  } finally {
+    store.setConfigOverride(null);
+  }
+});
+
+test('Local preflight distinguishes a missing engine, absent download and restricted catalog', async () => {
+  const { requireNativeLocal } = await import('./nativeLocal');
+  wire.catalog = { engineAvailable: false, models: [] };
+  await expect(requireNativeLocal(model.id)).rejects.toMatchObject({ category: 'local.missingEngine' });
+  wire.catalog = offer;
+  await expect(requireNativeLocal(model.id)).rejects.toMatchObject({ category: 'local.notInstalled' });
+  wire.catalog = { engineAvailable: true, models: [] };
+  await expect(requireNativeLocal(model.id)).rejects.not.toHaveProperty('category');
+});

@@ -1654,6 +1654,10 @@ export async function saveSetupSelection(selection: import('../shared/types/setu
   const config = await loadConfigWithModelState();
   if (request !== selectionRequests.defaultProfileId) return null;
   if ((config.defaultProfileId ?? null) !== selection.previousDefaultId) return null;
+  if (selection.firstLocalDownload && (!native || config.defaultProfileId || config.fastProfileId
+    || config.retiredSelections || config.profiles?.length || Object.keys(config.simplePrimaryThreads ?? {}).length)) {
+    return null;
+  }
 
   const byId = new Map(config.profiles?.map(profile => [profile.id, profile]));
   const existing = new Set(selection.existingIds);
