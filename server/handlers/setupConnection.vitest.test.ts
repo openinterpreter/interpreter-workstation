@@ -103,3 +103,34 @@ test('uses Anthropic headers without adding credentials to the URL', async () =>
   expect(options.headers.Authorization).toBeUndefined();
   expect(options.headers['anthropic-version']).toBeDefined();
 });
+
+test.each([
+  [401, 'credentials'], [403, 'credentials'], [404, 'catalog'], [429, 'limited'], [503, 'unavailable'],
+] as const)('OpenRouter HTTP %i never falls back to the unauthenticated model list', async (status, result) => {
+  const request = vi.fn().mockResolvedValueOnce(new Response('fixture detail', { status }))
+    .mockResolvedValueOnce(models());
+  vi.stubGlobal('fetch', request);
+  const profile = { ...input, baseURL: 'https://OpenRouter.ai/api/v1/' };
+  expect(await checkSetupConnection('router', profile)).toBe(result);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls[0][0]).toBe('https://openrouter.ai/api/v1/models/user');
+  expect(request.mock.calls[0][1].headers.Authorization === 'Bearer synthetic').toBe(true);
+  expect(request.mock.calls[0][1].redirect).toBe('error');
+  expect(await checkSetupConnection('router', profile)).toBe('ok');
+});
+
+test('OpenRouter checks the exact requested model and rejects malformed or ambiguous endpoints', async () => {
+  const request = vi.fn().mockResolvedValueOnce(Response.json({ data: [{ id: 'vendor/chat:free' }] }));
+  vi.stubGlobal('fetch', request);
+  for (const baseURL of [
+    'https://openrouter.ai/v1', 'https://openrouter.ai/api/v1/models',
+    'https://openrouter.ai/api/v1?', 'https://openrouter.ai/api/v1#',
+    'https://example.invalid/synt%68etic/v1',
+  ]) {
+    expect(await checkSetupConnection('unsafe', { ...input, baseURL })).toBe('endpoint');
+  }
+  expect(request).not.toHaveBeenCalled();
+  expect(await checkSetupConnection('router', {
+    ...input, baseURL: 'https://openrouter.ai/api/v1', modelId: 'vendor/chat',
+  })).toBe('missing');
+});

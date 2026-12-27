@@ -135,8 +135,10 @@ function createUsableInMemoryModelConfigState(state: ModelConfigState): ModelCon
   return nextState;
 }
 
-function setInMemoryModelConfigState(state: ModelConfigState | null): void {
-  inMemoryModelConfigState = state ? createUsableInMemoryModelConfigState(state) : null;
+// Only recovery of unreadable or malformed settings may supply a session fallback.
+// Never publish an attempted user edit before the app-server commits it.
+export function retainRecoveredModelConfigState(state: ModelConfigState): void {
+  inMemoryModelConfigState = createUsableInMemoryModelConfigState(state);
 }
 
 export function clearInMemoryModelConfigState(): void {
@@ -1004,36 +1006,28 @@ const AUTH_FILE_CREDENTIALS_EDITS = [
 export async function saveModelConfigState(state: ModelConfigState): Promise<void> {
   const nextState = cloneModelConfigState(state);
   repairModelConfigState(nextState);
-  try {
-    let lastError: unknown;
-    for (let attempt = 0; attempt <= CONFIG_WRITE_MAX_RETRIES; attempt++) {
-      try {
-        await getCodexClient().configBatchWrite({
-          edits: [
-            {
-              keyPath: MODEL_CONFIG_SECTION_KEY,
-              value: toTomlSection(nextState),
-              mergeStrategy: 'replace',
-            },
-            ...AUTH_FILE_CREDENTIALS_EDITS,
-          ],
-        });
-        clearInMemoryModelConfigState();
-        return;
-      } catch (error) {
-        lastError = error;
-        const msg = error instanceof Error ? error.message : '';
-        const isTransientPersistError = msg.includes('failed to persist');
-        if (!isTransientPersistError || attempt === CONFIG_WRITE_MAX_RETRIES) {
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, CONFIG_WRITE_RETRY_BASE_MS * (2 ** attempt)));
+  for (let attempt = 0; attempt <= CONFIG_WRITE_MAX_RETRIES; attempt++) {
+    try {
+      await getCodexClient().configBatchWrite({
+        edits: [
+          {
+            keyPath: MODEL_CONFIG_SECTION_KEY,
+            value: toTomlSection(nextState),
+            mergeStrategy: 'replace',
+          },
+          ...AUTH_FILE_CREDENTIALS_EDITS,
+        ],
+      });
+      clearInMemoryModelConfigState();
+      return;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '';
+      const isTransientPersistError = msg.includes('failed to persist');
+      if (!isTransientPersistError || attempt === CONFIG_WRITE_MAX_RETRIES) {
+        throw error;
       }
+      await new Promise((resolve) => setTimeout(resolve, CONFIG_WRITE_RETRY_BASE_MS * (2 ** attempt)));
     }
-    throw lastError;
-  } catch (error) {
-    setInMemoryModelConfigState(nextState);
-    throw error;
   }
 }
 

@@ -352,7 +352,7 @@ export async function initiateOAuth(
   authUrl: string;
   flowId: string;
 }> {
-  const flowId = `${providerType}-${Date.now()}`;
+  const flowId = `${providerType}-${crypto.randomUUID()}`;
   clearPendingOAuthFlowsForProvider(providerType);
 
   if (providerType === 'openai') {
@@ -366,6 +366,12 @@ export async function initiateOAuth(
   }
 
   throw new Error(`Unknown OAuth provider type: ${providerType}`);
+}
+
+// Cancel only the pending login that this setup attempt started. Never log out
+// a connected account or cancel a newer flow for the same provider.
+export function cancelOAuth(flowId: string): void {
+  clearPendingOAuthFlow(flowId);
 }
 
 export async function completeOAuth(

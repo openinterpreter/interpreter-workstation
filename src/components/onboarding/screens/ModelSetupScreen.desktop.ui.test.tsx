@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { createDefaultOnboardingState } from '../../../../shared/types/onboardingState';
+import type { SetupSelection, SetupSaveResult } from '../../../../shared/types/setupConnection';
 import { DESKTOP_HOST_CAPABILITIES } from '../../../../shared/types/hostCapabilities';
 
 const apiMock = vi.hoisted(() => ({
@@ -14,6 +15,13 @@ const apiMock = vi.hoisted(() => ({
 }));
 
 const ipcMock = vi.hoisted(() => ({
+  save: vi.fn(async (_selection: SetupSelection): Promise<SetupSaveResult> => 'saved'),
+  initiate: vi.fn(async () => ({ flowId: 'fixture', authUrl: 'https://example.invalid' })),
+  stop: vi.fn(async (_flowId: string) => ({ success: true })),
+  open: vi.fn(async () => ({ status: 'opened' })),
+  models: vi.fn(async () => ({
+    models: [{ id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', isDefault: true }],
+  })),
   check: vi.fn(async (): Promise<import('../../../../shared/types/setupConnection').SetupCheckResult> => 'ok'),
   cancel: vi.fn(async () => ({ success: true })),
   download: vi.fn(() => undefined),
@@ -35,6 +43,15 @@ const ipcMock = vi.hoisted(() => ({
   })),
 }));
 
+vi.mock('../../../utils/telemetry', async original => ({
+  ...(await original<typeof import('../../../utils/telemetry')>()),
+  trackOAuthSignInStarted: vi.fn(),
+  trackOAuthSignInCompleted: vi.fn(),
+  trackOAuthSignInFailed: vi.fn(),
+}));
+
+vi.mock('../../../utils/authUrl', () => ({ openAuthUrl: ipcMock.open }));
+
 vi.mock('../../../api', async original => ({
   ...(await original<typeof import('../../../api')>()),
   ...apiMock,
@@ -51,12 +68,13 @@ vi.mock('../../../ipc', async original => {
       ...ipc.providers,
       listInterpreterProviders: async () => ({ providers: [] }),
       listLatestOnboardingModels: ipcMock.listLatestOnboardingModels,
+      initiateOAuth: ipcMock.initiate,
+      cancelOAuth: ipcMock.stop,
+      saveSetupSelection: ipcMock.save,
       getOAuthStatus: ipcMock.oauth,
       checkSetupConnection: ipcMock.check,
       cancelSetupConnection: ipcMock.cancel,
-      listOpenAIOAuthModels: async () => ({
-        models: [{ id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', isDefault: true }],
-      }),
+      listOpenAIOAuthModels: ipcMock.models,
       getEnvApiKeys: ipcMock.env,
       getOllamaStatus: ipcMock.ollama,
       getLmStudioStatus: ipcMock.lmStudio,
@@ -134,11 +152,7 @@ test('saving both ChatGPT OAuth and OpenAI API produces non-colliding IDs with u
     expect(onComplete).toHaveBeenCalledTimes(1);
   });
 
-  const created = apiMock.createProfile.mock.calls.map(([arg]) => arg as {
-    id: string;
-    provider: string;
-    providerId?: string;
-  });
+  const created = ipcMock.save.mock.calls[0][0].profiles;
   const oauthProfiles = created.filter((p) => p.provider === 'openai-oauth');
   const apiProfiles = created.filter((p) => p.provider === 'api');
 
@@ -162,7 +176,7 @@ async function openReview() {
   await user.click(screen.getByRole('button', { name: 'Continue' }));
   const submit = await screen.findByRole('button', { name: 'Test and save' });
   expect(ipcMock.check).not.toHaveBeenCalled();
-  expect(apiMock.createProfile).not.toHaveBeenCalled();
+  expect(ipcMock.save).not.toHaveBeenCalled();
   return { submit, user, onComplete };
 }
 
@@ -172,7 +186,7 @@ test('failed checks leave settings intact and can be retried', async () => {
   await user.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('Check the API key');
   expect(onComplete).not.toHaveBeenCalled();
-  expect(apiMock.createProfile).not.toHaveBeenCalled();
+  expect(ipcMock.save).not.toHaveBeenCalled();
   expect(apiMock.updateProfile).not.toHaveBeenCalled();
   expect(apiMock.deleteProfile).not.toHaveBeenCalled();
   expect(apiMock.setDefaultProfile).not.toHaveBeenCalled();
@@ -189,7 +203,7 @@ test('cancelling a pending check ignores a late success', async () => {
   finish();
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   expect(ipcMock.cancel).toHaveBeenCalledOnce();
-  expect(apiMock.createProfile).not.toHaveBeenCalled();
+  expect(ipcMock.save).not.toHaveBeenCalled();
   expect(onComplete).not.toHaveBeenCalled();
 });
 
@@ -206,8 +220,9 @@ test('can select an installed local model beyond the first three as the checked 
   await user.click(submit);
   await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
   expect(ipcMock.check).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ runtime: 'ollama', modelId: 'four' }));
-  expect(apiMock.setDefaultProfile).toHaveBeenCalledWith('onboarding:ollama-four');
-  expect(apiMock.createProfile).toHaveBeenCalledTimes(2);
+  expect(ipcMock.save).toHaveBeenCalledOnce();
+  expect(ipcMock.save.mock.calls[0][0].defaultProfileId).toBe('onboarding:ollama-four');
+  expect(ipcMock.save.mock.calls[0][0].profiles).toHaveLength(2);
 });
 
 test('an empty local server never substitutes an uninstalled recommendation', async () => {
@@ -220,7 +235,7 @@ test('an empty local server never substitutes an uninstalled recommendation', as
   await user.click(screen.getByRole('button', { name: 'Continue' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('install a model with tool support');
   expect(ipcMock.check).not.toHaveBeenCalled();
-  expect(apiMock.createProfile).not.toHaveBeenCalled();
+  expect(ipcMock.save).not.toHaveBeenCalled();
   expect(onComplete).not.toHaveBeenCalled();
 });
 
@@ -237,7 +252,7 @@ test('only LM Studio models visible for inference with reported tool support are
   ipcMock.check.mockResolvedValueOnce('ok').mockResolvedValueOnce('missing');
   await user.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('LM Studio');
-  expect(apiMock.createProfile).not.toHaveBeenCalled();
+  expect(ipcMock.save).not.toHaveBeenCalled();
   expect(onComplete).not.toHaveBeenCalled();
 });
 
@@ -251,7 +266,128 @@ test('an IPC timeout cancels the check without saving', async () => {
     expect(screen.getByRole('alert')).toHaveTextContent('timed out');
     expect(ipcMock.cancel).toHaveBeenCalledOnce();
     expect(onComplete).not.toHaveBeenCalled();
-    expect(apiMock.createProfile).not.toHaveBeenCalled();
+    expect(ipcMock.save).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('shows the actual OpenRouter URL before consent and retries a rejected save', async () => {
+  const env = await ipcMock.env();
+  ipcMock.env.mockResolvedValueOnce({ ...env, openrouter: { found: true } });
+  ipcMock.save.mockResolvedValueOnce('failed');
+  const { submit, user, onComplete } = await openReview();
+  expect(screen.getByRole('dialog')).toHaveTextContent('https://openrouter.ai/api/v1/models/user');
+  expect(screen.getByRole('dialog')).toHaveTextContent('https://api.openai.com/v1/models');
+  await user.click(submit);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not save model settings');
+  expect(onComplete).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  await user.click(await screen.findByRole('button', { name: 'Test and save' }));
+  await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+  expect(ipcMock.save).toHaveBeenCalledTimes(2);
+  expect(apiMock.createProfile).not.toHaveBeenCalled();
+  expect(apiMock.setDefaultProfile).not.toHaveBeenCalled();
+});
+
+test.each(['cancel', 'timeout'])('OAuth model check ignores a stale result after %s and retries', async action => {
+  ipcMock.oauth.mockResolvedValue({ isConnected: true });
+  const { submit, onComplete } = await openReview();
+  expect(screen.getByRole('dialog')).toHaveTextContent(/ChatGPT via the local app-server/);
+  let resolveModels!: () => void;
+  const result = await ipcMock.models();
+  ipcMock.models.mockImplementationOnce(() => new Promise(resolve => { resolveModels = () => resolve(result); }));
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(submit);
+    if (action === 'cancel') {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })); });
+    } else {
+      await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+      expect(screen.getByRole('alert')).toHaveTextContent('timed out');
+    }
+    await act(async () => { resolveModels(); });
+    expect(ipcMock.check).not.toHaveBeenCalled();
+    expect(ipcMock.save).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+  if (action === 'cancel') fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+  fireEvent.click(await screen.findByRole('button', { name: action === 'cancel' ? 'Test and save' : 'Retry' }));
+  await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+});
+
+async function signInButton() {
+  render(<OnboardingProvider><ModelSetupScreen onComplete={vi.fn()} /><FooterBtn /></OnboardingProvider>);
+  const button = await screen.findByTestId('provider-card-chatgpt-toggle');
+  await waitFor(() => expect(button).toBeEnabled());
+  return button;
+}
+
+test.each(['cancel', 'timeout'])('ChatGPT sign-in %s ignores a late status and permits a clean retry', async action => {
+  const button = await signInButton();
+  let connected!: () => void;
+  ipcMock.oauth.mockImplementationOnce(() => new Promise(resolve => {
+    connected = () => resolve({ isConnected: true });
+  }));
+  vi.useFakeTimers();
+  try {
+    await act(async () => { fireEvent.click(button); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    if (action === 'cancel') {
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel sign-in' }));
+    } else {
+      await act(async () => { await vi.advanceTimersByTimeAsync(298000); });
+      expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    }
+    expect(ipcMock.stop).toHaveBeenCalledExactlyOnceWith('fixture');
+    await act(async () => { connected(); });
+    expect(button).toBeEnabled();
+    expect(button).not.toHaveTextContent('Added');
+    expect(ipcMock.models).not.toHaveBeenCalled();
+    ipcMock.oauth.mockResolvedValueOnce({ isConnected: true });
+    await act(async () => { fireEvent.click(button); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(button).toHaveTextContent('Added');
+    expect(ipcMock.models).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('the sign-in deadline includes initiation and a late URL never opens', async () => {
+  const button = await signInButton();
+  let started!: () => void;
+  ipcMock.initiate.mockImplementationOnce(() => new Promise(resolve => {
+    started = () => resolve({ flowId: 'late', authUrl: 'https://example.invalid' });
+  }));
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(button);
+    await act(async () => { await vi.advanceTimersByTimeAsync(300000); });
+    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    await act(async () => { started(); });
+    expect(ipcMock.stop).toHaveBeenCalledWith('late');
+    expect(ipcMock.open).not.toHaveBeenCalled();
+    expect(button).toBeEnabled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a lost save acknowledgement never completes setup on a late response', async () => {
+  let ack!: () => void;
+  ipcMock.save.mockImplementationOnce(() => new Promise(resolve => { ack = () => resolve('saved'); }));
+  const { submit, onComplete } = await openReview();
+  vi.useFakeTimers();
+  try {
+    await act(async () => { fireEvent.click(submit); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not confirm the save');
+    await act(async () => { ack(); });
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(ipcMock.save).toHaveBeenCalledOnce();
   } finally {
     vi.useRealTimers();
   }

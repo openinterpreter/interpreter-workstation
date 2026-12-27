@@ -1,9 +1,19 @@
 import type { Profile } from './profile';
-import { getApiPresetBaseURL } from './provider';
+import { getApiEndpointKind, getApiPresetBaseURL } from './provider';
 
 export type SetupConnection = Pick<Profile, 'modelId' | 'baseURL' | 'apiFormat' | 'apiKey' | 'environmentKey'> & {
   runtime?: 'ollama' | 'lmstudio';
 };
+
+export interface SetupSelection {
+  profiles: Profile[];
+  defaultProfileId: string;
+  fastProfileId?: string;
+  previousDefaultId: string | null;
+  existingIds: string[];
+}
+
+export type SetupSaveResult = 'saved' | 'changed' | 'failed';
 
 export const SETUP_LOOPBACK = {
   ollama: 'http://127.0.0.1:11434/v1',
@@ -28,11 +38,34 @@ export function setupEndpoint(value?: string): URL | null {
     const url = new URL(value || '');
     const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
     if (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) return null;
-    if (url.username || url.password || url.search || url.hash) return null;
+    if (url.username || url.password || /[?#]/.test(url.href)) return null;
+    // Other paths on OpenRouter must not silently fall back to its public catalog.
+    if (getApiEndpointKind(url.href) === 'openrouter'
+      && url.href.replace(/\/+$/, '') !== getApiPresetBaseURL('openrouter')) return null;
     return url;
   } catch {
     return null;
   }
+}
+
+// Use the same destinations for consent and the actual metadata requests.
+export function setupDestinations({ baseURL, apiKey, runtime }: SetupConnection): string[] {
+  const endpoint = setupEndpoint(baseURL);
+  if (!endpoint) return [];
+  const base = endpoint.href.replace(/\/+$/, '');
+  const key = apiKey?.trim();
+  try {
+    const decoded = decodeURIComponent(base);
+    if (key && (decoded.split('/').includes(key) || (key.length >= 8 && decoded.includes(key)))) return [];
+  } catch {
+    return [];
+  }
+  if (runtime && base !== SETUP_LOOPBACK[runtime]) return [];
+  const catalog = base === getApiPresetBaseURL('openrouter') ? 'models/user' : 'models';
+  const urls = [`${base}/${catalog}`];
+  if (runtime === 'ollama') urls.push(`${endpoint.origin}/api/show`);
+  if (runtime === 'lmstudio') urls.push(`${endpoint.origin}/api/v1/models`);
+  return urls;
 }
 
 export const setupErrors = {

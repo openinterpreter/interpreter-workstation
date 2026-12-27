@@ -1,8 +1,8 @@
 import {
-  SETUP_KEY_ENDPOINTS, SETUP_LOOPBACK, setupEndpoint,
+  SETUP_KEY_ENDPOINTS, setupDestinations, setupEndpoint,
   type SetupCheckResult, type SetupConnection,
 } from '../../shared/types/setupConnection';
-import { getApiPresetBaseURL, localRuntimeModelIdsMatch } from '../../shared/types/provider';
+import { localRuntimeModelIdsMatch } from '../../shared/types/provider';
 
 const pending = new Map<string, AbortController>();
 
@@ -13,12 +13,12 @@ export function cancelSetupConnection(id: string): void {
 async function inspectCatalog(input: SetupConnection, signal: AbortSignal): Promise<SetupCheckResult> {
   const { modelId, environmentKey, runtime } = input;
   const endpoint = setupEndpoint(input.baseURL);
-  if (!endpoint) return 'endpoint';
+  const [catalogUrl, metadataUrl] = setupDestinations(input);
+  if (!endpoint || !catalogUrl) return 'endpoint';
   const base = endpoint.href.replace(/\/+$/, '');
   if (!modelId?.trim()) return 'missing';
   const headers: Record<string, string> = {};
   if (runtime) {
-    if ((runtime !== 'lmstudio' && runtime !== 'ollama') || base !== SETUP_LOOPBACK[runtime]) return 'endpoint';
     // Match the local preset and discovery handler, never a host API key.
     if (runtime === 'lmstudio') headers.Authorization = 'Bearer lm-studio';
   } else {
@@ -33,10 +33,8 @@ async function inspectCatalog(input: SetupConnection, signal: AbortSignal): Prom
     }
   }
 
-  // OpenRouter's public catalog can succeed even for an invalid key.
-  const path = base === getApiPresetBaseURL('openrouter') ? 'models/user' : 'models';
   const options = { headers, signal, redirect: 'error' } as const;
-  const response = await fetch(`${base}/${path}`, options);
+  const response = await fetch(catalogUrl, options);
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
     if (response.status === 401 || response.status === 403) return 'credentials';
@@ -50,7 +48,7 @@ async function inspectCatalog(input: SetupConnection, signal: AbortSignal): Prom
   // Recheck the selected model, independent of discovery caches. These are
   // metadata endpoints only. Never start a turn, download or load a model.
   if (runtime === 'ollama') {
-    const show = await fetch(new URL('/api/show', endpoint), {
+    const show = await fetch(metadataUrl, {
       ...options, method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: modelId }),
     });
@@ -61,7 +59,7 @@ async function inspectCatalog(input: SetupConnection, signal: AbortSignal): Prom
     }
   }
   if (runtime === 'lmstudio') {
-    const management = await fetch(new URL('/api/v1/models', endpoint), options);
+    const management = await fetch(metadataUrl, options);
     if (!management.ok) return 'unavailable';
     type Entry = { key?: string; id?: string; capabilities?: { trained_for_tool_use?: boolean } };
     const info = await management.json() as { models?: Entry[]; data?: Entry[] };

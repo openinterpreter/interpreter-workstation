@@ -74,7 +74,7 @@ mock.module('./profiles', () => ({
   resetProfile: mock(async () => ({})),
 }));
 
-const { getOAuthStatus, initiateOAuth, listOpenAIOAuthModels, lastOAuthErrors } = await import('./providers');
+const { cancelOAuth, getOAuthStatus, initiateOAuth, listOpenAIOAuthModels, lastOAuthErrors } = await import('./providers');
 
 describe('OAuth error surfacing', () => {
   beforeEach(() => {
@@ -87,6 +87,20 @@ describe('OAuth error surfacing', () => {
     mockCancelLogin.mockImplementation(async () => {});
     mockListModels.mockReset();
     mockListModels.mockImplementation(async () => ({ data: [], nextCursor: null }));
+  });
+
+  test('cancels only the requested pending login and never signs the account out', async () => {
+    const first = await initiateOAuth('openai');
+    mockLoginWithChatGPT.mockImplementationOnce(async () => ({ loginId: 'lid_2', authUrl: 'https://example.invalid' }));
+    const second = await initiateOAuth('openai');
+    mockCancelLogin.mockClear();
+    cancelOAuth(first.flowId);
+    expect(mockCancelLogin).not.toHaveBeenCalled();
+    cancelOAuth(second.flowId);
+    cancelOAuth(second.flowId);
+    expect(mockCancelLogin).toHaveBeenCalledTimes(1);
+    expect(mockCancelLogin).toHaveBeenCalledWith('lid_2');
+    expect(mockLogout).not.toHaveBeenCalled();
   });
 
   test('should surface error from failed account/login/completed notification', async () => {

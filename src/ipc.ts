@@ -724,8 +724,10 @@ const client = isMarketingDemoMode()
 type OAuthProviderType = 'openai' | 'claude';
 
 interface ProvidersIpc {
+  saveSetupSelection(selection: import('../shared/types/setupConnection').SetupSelection): Promise<import('../shared/types/setupConnection').SetupSaveResult>;
   checkSetupConnection(id: string, input: import('../shared/types/setupConnection').SetupConnection): Promise<import('../shared/types/setupConnection').SetupCheckResult>;
   cancelSetupConnection(id: string): Promise<{ success: boolean }>;
+  cancelOAuth(flowId: string): Promise<{ success: boolean }>;
   initiateOAuth(providerType: OAuthProviderType): Promise<{ authUrl: string; flowId: string }>;
   completeOAuth(providerType: OAuthProviderType, code: string, flowId: string): Promise<{ success: boolean; email?: string; error?: string }>;
   getOAuthStatus(providerType: OAuthProviderType): Promise<OAuthStatus>;

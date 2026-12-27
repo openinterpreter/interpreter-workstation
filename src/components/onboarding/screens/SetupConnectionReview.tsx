@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import type { Profile } from '../../../../shared/types/profile';
-import { setupEndpoint, setupErrors, type SetupCheckResult } from '../../../../shared/types/setupConnection';
+import { setupDestinations, setupErrors, type SetupConnection, type SetupCheckResult } from '../../../../shared/types/setupConnection';
 import { useRunOnDeps } from '../../../hooks/useOnboardingModelSetup';
 import { providers } from '../../../ipc';
 import { Button } from '../../ui/button';
@@ -26,12 +26,16 @@ async function checkProfile(profile: Profile, id: string): Promise<SetupCheckRes
       return 'oauth';
     }
   }
+  return providers.checkSetupConnection(id, connectionFor(profile));
+}
+
+function connectionFor(profile: Profile): SetupConnection {
   const { baseURL, modelId, apiFormat, apiKey, environmentKey, codexProfileId } = profile;
-  return providers.checkSetupConnection(id, {
+  return {
     baseURL, modelId, apiFormat, apiKey, environmentKey,
     runtime: profile.provider === 'local' && (codexProfileId === 'ollama' || codexProfileId === 'lmstudio')
       ? codexProfileId : undefined,
-  });
+  };
 }
 
 export function SetupConnectionReview({ groups, finish }: SetupReview) {
@@ -104,7 +108,9 @@ export function SetupConnectionReview({ groups, finish }: SetupReview) {
                   {label}{index === primary && ' (default)'}
                 </label>
                 <p className="break-all text-ui-xs text-muted-foreground">
-                  {profile.provider === 'openai-oauth' ? 'ChatGPT sign-in' : setupEndpoint(profile.baseURL)?.origin ?? 'Invalid endpoint'}
+                  {profile.provider === 'openai-oauth'
+                    ? 'OpenAI ChatGPT via the local app-server (account/read and model/list)'
+                    : setupDestinations(connectionFor(profile)).join(' · ') || 'Invalid endpoint'}
                 </p>
                 <select aria-label={`${label} model`} value={profiles.indexOf(profile)}
                   className="mt-1 w-full rounded border bg-background p-1"

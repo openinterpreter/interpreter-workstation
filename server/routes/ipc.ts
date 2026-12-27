@@ -463,6 +463,10 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
 
   // ========== Providers ==========
   providers: {
+    saveSetupSelection: async ([selection]: [import('../../shared/types/setupConnection').SetupSelection]) => {
+      const { saveSetupSelection } = await import('../handlers/profiles');
+      return saveSetupSelection(selection);
+    },
     checkSetupConnection: async ([id, input]: [string, import('../../shared/types/setupConnection').SetupConnection]) => {
       const { checkSetupConnection } = await import('../handlers/setupConnection');
       return checkSetupConnection(id, input);
@@ -495,6 +499,11 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     reset: async ([providerId]: [string]) => {
       const { resetProvider } = await import('../handlers/providers');
       return resetProvider(providerId);
+    },
+    cancelOAuth: async ([flowId]: [string]) => {
+      const { cancelOAuth } = await import('../handlers/providers');
+      cancelOAuth(flowId);
+      return { success: true };
     },
     initiateOAuth: async ([providerType]: ['openai' | 'claude']) => {
       const { initiateOAuth } = await import('../handlers/providers');
