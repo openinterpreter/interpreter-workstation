@@ -1,5 +1,6 @@
 import { rememberInitialTab } from './initialLocalTab';
-import { isNativeLocal } from '../../shared/nativeLocal';
+import type { AgentModelConfig } from '../../shared/types/model';
+import { isNativeLocal, matchesNativeLocal } from '../../shared/nativeLocal';
 /**
  * Layout Persistence Utilities
  *
@@ -21,6 +22,41 @@ let pendingStorageKey: string | null = null;
 
 function getStorageKey(windowSessionKey: string): string {
   return `${STORAGE_KEY_PREFIX}.${windowSessionKey}`;
+}
+
+// Desktop windows get new session keys on restart. Recover only the saved
+// routing fields for this exact thread, never a caller token, draft or startup.
+export function localHistoryModel(
+  threadId: string, workspacePath: string | undefined, model: string | null,
+): AgentModelConfig {
+  const blocked: AgentModelConfig = { provider: 'local', codexProfileId: 'local', modelId: '' };
+  if (!threadId || !workspacePath || !model) return blocked;
+  let found: AgentModelConfig | undefined;
+  try {
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index);
+      if (!key?.startsWith(getStorageKey('ws_'))) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw?.includes(threadId)) continue;
+      const layout: unknown = JSON.parse(raw);
+      if (!isValidLayoutState(layout)) return blocked;
+      for (const tab of Object.values(layout.tabs)) {
+        if (tab.type !== 'agent' || tab.agent?.session.codexThreadId !== threadId) continue;
+        const { modelConfig: config, workspacePath: savedWorkspace } = tab.agent.runtime;
+        const { conversationId } = tab.agent.session;
+        if ((conversationId && conversationId !== threadId) || savedWorkspace !== workspacePath || config.modelId !== model
+          || !matchesNativeLocal(config, config.profileId) || !config.destinationRevision
+          || (found && (found.destinationRevision !== config.destinationRevision || found.harness !== config.harness))) {
+          return blocked;
+        }
+        const { profileId, destinationRevision, provider, codexProfileId, modelId, wireApi, useResponsesApi, harness } = config;
+        found = { profileId, destinationRevision, provider, codexProfileId, modelId, wireApi, useResponsesApi, harness };
+      }
+    }
+  } catch {
+    return blocked;
+  }
+  return found ?? blocked;
 }
 
 function getBootstrapConsumedKey(windowSessionKey: string): string {

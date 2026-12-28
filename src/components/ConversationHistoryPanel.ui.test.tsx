@@ -1,7 +1,12 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { Sidebar } from './Sidebar';
+import { useLayoutIpcListeners } from '../hooks/useLayoutIpcListeners';
+import { useTabOpeners } from '../hooks/useTabOpeners';
 import { EXPLORER_BUTTON_ID } from '../../shared/element-ids';
+import { nativeLocalProfile } from '../../shared/nativeLocal';
+import { profileToModelConfig } from '../../shared/types/profile';
+import { flushLayoutState, loadLayoutState } from '../utils/layoutPersistence';
 import type { LayoutState } from '../../shared/types/layout';
 
 import { ConversationHistoryPanel, type ConversationPreview } from './ConversationHistoryPanel';
@@ -18,6 +23,7 @@ const layoutState = vi.hoisted(() => ({
       },
       sidebarPane: null,
     } as Pick<LayoutState, 'tabs' | 'tree' | 'sidebarPane'>,
+    updateTab: vi.fn(),
     closeTab: vi.fn(),
     setActiveTab: vi.fn(),
     setSidebarActiveTab: vi.fn(),
@@ -64,7 +70,17 @@ vi.mock('./InboxSidebar', () => ({ InboxSidebar: () => null }));
 vi.mock('./ContextMenu', () => ({ ContextMenu: () => null }));
 vi.mock('@/ipc', () => ({
   getRuntimeSystemInfo: () => ({ platform: 'darwin' }),
-  workspace: { onChanged: () => () => {} },
+  workspace: { onChanged: () => () => {}, onFilesChanged: () => () => {} },
+  files: { onRefreshed: () => () => {} },
+  browser: { onTabCreated: () => () => {}, onTabClosed: () => () => {} },
+  tabs: { onClose: () => () => {}, onNew: () => () => {}, onNext: () => () => {},
+    onPrevious: () => () => {}, onGoTo: () => () => {} },
+  quickActions: { onQuickOpen: () => () => {}, onToggleExplorer: () => () => {}, onFocusAgent: () => () => {},
+    onOpenInbox: () => () => {}, onOpenSettings: () => () => {} },
+  workstation: { onOpenFile: () => () => {}, onOpenUrl: () => () => {}, onCloseTab: () => () => {},
+    onFocusTab: () => () => {}, onToggleSidebar: () => () => {} },
+  agentTabs: { onCreateRequested: () => () => {}, getPending: async () => ({ requests: [] }) },
+  signalRendererReady: vi.fn(),
   agentThreads: {
     archiveThread: vi.fn(async () => ({ success: true })),
     deleteAll: vi.fn(async () => ({ success: true })),
@@ -78,7 +94,8 @@ vi.mock('@/ipc', () => ({
 
 const ipcMock = await import('@/ipc');
 
-vi.mock('react-i18next', () => ({
+vi.mock('react-i18next', async original => ({
+  ...await original<typeof import('react-i18next')>(),
   useTranslation: () => ({
     t: translationMocks.t,
   }),
@@ -114,6 +131,71 @@ describe('ConversationHistoryPanel refresh behavior', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
+
+  test.each(['exact', 'missing', 'conflict', 'other project', 'other model', 'configured tab'])(
+    'reopens Local history in a fresh Advanced window only with the original binding: %s', async kind => {
+      const previous = layoutState.current.state;
+      const profile = nativeLocalProfile({ id: 'test/model:Q4', displayName: 'Test', downloaded: true, sizeBytes: 10 });
+      const config = profileToModelConfig({ ...profile, destinationRevision: 'A' });
+      const old = loadLayoutState('ws_saved');
+      const original = Object.values(old.tabs)[0].agent!;
+      original.runtime = { modelConfig: config, workspacePath: kind === 'other project' ? '/other' : '/workspace' };
+      original.session.codexThreadId = 'thread-1';
+      original.session.initialMessage = 'must not replay';
+      try {
+        if (kind !== 'missing') flushLayoutState('ws_saved', old);
+        if (kind === 'conflict') {
+          original.runtime.modelConfig = { ...config, destinationRevision: 'B' };
+          flushLayoutState('ws_conflict', old);
+        }
+        const cold = loadLayoutState('ws_reopened');
+        layoutState.current.state = cold;
+        const [blank] = Object.values(cold.tabs);
+        if (kind === 'configured tab') blank.agent!.runtime.modelConfig = { provider: 'api', modelId: 'chosen' };
+        const before = structuredClone(blank);
+        const stateRef = { current: cold };
+        const fallback = vi.fn();
+        const { result } = renderHook(() => useTabOpeners({
+          stateRef, workspacePathRef: { current: '/workspace' }, getActivePane: () => cold.activePaneId!,
+          getDefaultAgentModelConfig: fallback, getFastAgentModelConfig: fallback, closeTab: vi.fn(),
+          updateState: update => { stateRef.current = update(stateRef.current); },
+        }));
+        const openAgentSessionTab = vi.fn(result.current.openAgentSessionTab);
+        renderHook(() => useLayoutIpcListeners({
+          stateRef, openAgentSessionTab, workspacePath: '/workspace',
+          openFile: vi.fn(), refreshTab: vi.fn(), closeTab: vi.fn(), setActiveTab: vi.fn(),
+          openNewTab: vi.fn(), openSettings: vi.fn(), openInterface: vi.fn(), setFullscreenArtifactTabId: vi.fn(),
+          splitPaneAction: vi.fn(), openBrowserRef: { current: null }, closeTabByBrowserIdRef: { current: null },
+          toggleLeftSidebar: vi.fn(), toggleRightSidebar: vi.fn(), setLeftSidebarOpen: vi.fn(),
+          setRightSidebarOpen: vi.fn(), setLeftSidebarTab: vi.fn(), setSidebarActiveTab: vi.fn(), setActiveTabRegion: vi.fn(),
+        }));
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+          data: [{ ...createThread('thread-1', 'Local'), modelProvider: 'local',
+            model: kind === 'other model' ? 'different' : profile.modelId }], nextCursor: null,
+        })));
+        render(<Sidebar onFileOpen={vi.fn()} />);
+        fireEvent.click(await screen.findByTestId('conversation-thread-1'));
+        // The composer can hold an unsent draft even when its tab has no thread or model.
+        expect(layoutState.current.updateTab).not.toHaveBeenCalled();
+        expect(stateRef.current.tabs[blank.id]).toEqual(before);
+        expect(fallback).not.toHaveBeenCalled();
+        expect(openAgentSessionTab).toHaveBeenCalledOnce();
+        const [restoredId] = Object.keys(stateRef.current.tabs).filter(id => id !== blank.id);
+        expect(Object.keys(stateRef.current.tabs)).toHaveLength(2);
+        const restored = stateRef.current.tabs[restoredId].agent!;
+        expect(restored.runtime.workspacePath).toBe('/workspace');
+        expect(restored.session.conversationId).toBe('thread-1');
+        expect(restored.session.codexThreadId).toBe('thread-1');
+        expect(restored.session.callerToken).not.toBe(original.session.callerToken);
+        expect(restored.session.initialMessage).toBeUndefined();
+        expect(restored.runtime.modelConfig).toEqual(kind === 'exact' || kind === 'configured tab' ? config
+          : { provider: 'local', codexProfileId: 'local', modelId: '' });
+      } finally {
+        layoutState.current.state = previous;
+        localStorage.clear();
+      }
+    },
+  );
 
   test('sidebar search sits left of the toggle and opens a matching scoped thread', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(createThreadListResponse('Alpha')));

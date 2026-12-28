@@ -835,6 +835,7 @@ export type UseChatReturn = {
 
 export type UseChatOptions = {
   verifyRecovery?: () => Promise<boolean>;
+  verifyLocalHistory?: (cwd: string) => Promise<boolean>;
   /** Optional browser-local implementation of the existing app-server SSE contract. */
   browserSession?: BrowserProjectSession;
   retiredModel?: boolean;
@@ -1482,6 +1483,13 @@ export function useChat(
           const route = 'historyRoute' in payload ? payload.historyRoute : undefined;
           const retired = route === 'retired'
             || isRetiredModel({ provider: payload.thread.modelProvider, model: payload.thread.model ?? undefined });
+          const eligible = !retired && route === 'eligible' && !!payload.thread.modelProvider?.trim()
+            && !!payload.thread.model?.trim()
+            && (nativeLocal
+              ? payload.thread.modelProvider === 'local' && payload.thread.model === options.model
+                && (!options.verifyLocalHistory || await options.verifyLocalHistory(payload.thread.cwd).catch(() => false))
+              : payload.thread.modelProvider !== 'local');
+          if (cancelled) return;
           const historyPage = readThreadHistoryPageMetadata(payload);
           const nextMessages = mapThreadToChatMessages(payload.thread).filter(
             (message) => !isHiddenRuntimeContinuationMessage(message),
@@ -1507,11 +1515,6 @@ export function useChat(
           olderHistoryCursorRef.current = historyPage.nextCursor;
           setHasOlderHistory(historyPage.hasMore);
           setPlanChecklist(null);
-          const eligible = !retired && route === 'eligible' && !!payload.thread.modelProvider?.trim()
-            && !!payload.thread.model?.trim()
-            && (nativeLocal
-              ? payload.thread.modelProvider === 'local' && payload.thread.model === options.model
-              : payload.thread.modelProvider !== 'local');
           setAdmission({ generation, id: initialThreadId, eligible, retired });
           // Reading a valid transcript and admitting another turn are independent.
           const localHistory = nativeLocal || payload.thread.modelProvider === 'local';
@@ -1547,6 +1550,7 @@ export function useChat(
   }, [
     nativeLocal,
     options.model,
+    options.verifyLocalHistory,
     marketingDemoMode,
     generation,
     options.browserSession,

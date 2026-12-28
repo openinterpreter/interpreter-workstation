@@ -4,11 +4,16 @@ import { AgentThread } from './AgentThread';
 import { addAgentPendingInput, clearAgentPendingInputs, getAgentPendingInputs } from '../../src/stores/agentPendingInputStore';
 import { readAgentRuntimeState } from '../../shared/agentEvents';
 
+import { nativeLocalProfile } from '../../shared/nativeLocal';
+import { profileToModelConfig } from '../../shared/types/profile';
+
+const local = vi.hoisted(() => ({ list: vi.fn(), profiles: vi.fn(), rows: vi.fn() }));
 const revision = vi.hoisted(() => ({ value: 'A', indirect: false }));
 const streamUrl = vi.hoisted(() => vi.fn(async (path: string) => path));
 vi.mock('../../src/ipc', () => ({
   getApiUrl: (path: string) => path.includes('chat/stream') ? streamUrl(path) : Promise.resolve(path),
-  profiles: { get: async () => ({
+  getNativeLocal: () => ({ list: local.list }),
+  profiles: { list: local.profiles, get: async () => ({
     id: 'saved', provider: 'api', modelId: 'synthetic', destinationRevision: revision.value,
     ...(revision.indirect ? { providerId: 'indirect' } : { baseURL: 'https://example.invalid' }),
   }), onChanged: () => () => {} },
@@ -19,12 +24,13 @@ vi.mock('../../src/ipc', () => ({
 vi.mock('../../src/contexts/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
 vi.mock('../../src/contexts/LayoutContext', async () => ({ LayoutContext: (await import('react')).createContext(null) }));
 vi.mock('../hooks/useAgentNotifications', () => ({ useAgentNotifications: () => undefined }));
-vi.mock('./prompt-kit/thread-messages', () => ({ ThreadMessages: () => null }));
+vi.mock('./prompt-kit/thread-messages', () => ({ ThreadMessages: ({ messages }: { messages: unknown[] }) => { local.rows(messages); return null; } }));
 vi.mock('./ThreadWakeSources', () => ({ ThreadWakeIndicator: () => null }));
 vi.mock('./composer/ContextPreview', () => ({ setLastSentContext: vi.fn() }));
 vi.mock('@/utils/userVisibleErrorLog', () => ({ logUserVisibleError: vi.fn() }));
 vi.mock('@/utils/telemetryContext', () => ({ setActiveProfile: vi.fn() }));
 vi.mock('@/utils/telemetry', () => ({
+  trackResponseReceived: vi.fn(), trackFirstSuccessfulInteraction: vi.fn(),
   trackMessageSent: vi.fn(), trackResponseError: vi.fn(), trackAgentTurnCompleted: vi.fn(),
 }));
 
@@ -107,3 +113,51 @@ test.each(['404', '500', 'unknown', 'retired', 'eligible'])('restored queue to i
     expect(getAgentPendingInputs(id)).toMatchObject([{ draftText: 'draft', submittedText: null, heldForRetiredModel: true }]);
   }
 });
+
+test.each(['exact', 'stale', 'unverified', 'duplicate', 'different project', 'missing model', 'unknown'])(
+  'Advanced Local history admits only a deliberate verified same-thread follow-up: %s', async kind => {
+    const item = { id: 'test/model:Q4', displayName: 'Test', downloaded: true, sizeBytes: 10 };
+    const profile = { ...nativeLocalProfile(item), destinationRevision: 'A' };
+    local.list.mockResolvedValue({ engineAvailable: true, models: [{ ...item, downloaded: kind !== 'unverified' }] });
+    local.profiles.mockResolvedValue({ profiles: kind === 'duplicate' ? [profile, profile]
+      : [{ ...profile, destinationRevision: kind === 'stale' ? 'B' : 'A' }] });
+    const posts: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/chat/stream')) {
+        posts.push(JSON.parse(String(init?.body)));
+        return new Response('event: thread\ndata: {"threadId":"saved-id"}\n\n'
+          + 'event: final\ndata: {"text":"Second answer","itemId":"second"}\n\n'
+          + 'event: completed\ndata: {"threadId":"saved-id","turnId":"second-turn","status":"completed"}\n\n');
+      }
+      return Response.json({
+        historyRoute: kind === 'unknown' ? 'unknown' : 'eligible',
+        thread: { id: 'saved-id', modelProvider: 'local', model: kind === 'missing model' ? null : item.id,
+          cwd: kind === 'different project' ? '/other' : '/one', preview: '', createdAt: 1, updatedAt: 2,
+          turns: [{ id: 'first', status: 'completed', items: [
+            { type: 'userMessage', id: 'question', content: [{ type: 'text', text: 'First question', text_elements: [] }] },
+            { type: 'agentMessage', id: 'answer', text: 'First answer', phase: 'final_answer' },
+          ] }] },
+      });
+    }));
+    render(<AgentThread agentId={id} callerToken="synthetic" workspacePath="/one" isVisible codexThreadId="saved-id"
+      modelConfig={profileToModelConfig(profile)} onModelConfigUpdate={vi.fn()} />);
+    const rows = () => local.rows.mock.lastCall?.[0] ?? [];
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    const before = structuredClone(rows());
+    expect(posts).toHaveLength(0);
+    expect(Boolean(readAgentRuntimeState(id)?.blockedReason)).toBe(kind !== 'exact');
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('agent-runtime:send', {
+        detail: { tabId: id, text: 'Follow up', workspacePath: '/one' },
+      }));
+    });
+    if (kind === 'exact') {
+      await waitFor(() => expect(JSON.stringify(rows())).toContain('Second answer'));
+      expect(posts).toEqual([expect.objectContaining({ threadId: 'saved-id', model: item.id, profileId: profile.id,
+        workspacePath: '/one', message: 'Follow up' })]);
+    } else {
+      expect(posts).toHaveLength(0);
+    }
+    expect(rows().slice(0, 2)).toEqual(before);
+  },
+);

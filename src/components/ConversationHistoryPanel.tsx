@@ -592,6 +592,7 @@ export interface ConversationPreview {
   threadId: string | null;
   agentId: string;
   profileId: string;
+  localModelId?: string | null;
   workspacePath: string;
   title: string;
   lastMessagePreview: string;
@@ -879,6 +880,7 @@ export function ConversationHistoryPanel({
           threadId: thread.id,
           agentId: `agent-${thread.id}`,
           profileId: '',
+          ...(thread.modelProvider === 'local' && { localModelId: thread.model ?? null }),
           workspacePath: thread.cwd,
           title: thread.name ?? (stripWorkstationContext(thread.preview || '') || t('panel.history.untitled')),
           lastMessagePreview: thread.preview ?? '',
@@ -1128,6 +1130,7 @@ export function ConversationHistoryPanel({
           threadId: conv.threadId,
           agentId: conv.agentId,
           profileId: conv.profileId,
+          localModelId: conv.localModelId,
           title: conv.title,
           workspacePath: conv.workspacePath,
         },

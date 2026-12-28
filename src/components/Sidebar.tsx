@@ -176,8 +176,10 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
       }
     }
 
-    // 2. Reuse an active blank agent tab in place so New Session tabs don't pile up.
-    const blankTab = findOpenBlankAgentTab();
+    // An unbound composer can still hold text or attachments. Open Local history
+    // in its own session rather than changing the destination of that draft.
+    const { localModelId } = conversation;
+    const blankTab = localModelId === undefined ? findOpenBlankAgentTab() : null;
     if (blankTab) {
       updateTab(blankTab.id, (prev) => {
         if (!isAgentTab(prev)) return prev;
@@ -209,6 +211,7 @@ export function Sidebar({ onFileOpen: _onFileOpen }: SidebarProps) {
         threadId,
         agentId: conversation.agentId,
         profileId: conversation.profileId,
+        localModelId,
         title: conversation.title,
         workspacePath: conversation.workspacePath,
       },

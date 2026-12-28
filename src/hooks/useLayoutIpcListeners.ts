@@ -24,6 +24,7 @@ import {
   findTabByPath,
   findTabByBrowserId,
 } from '../utils/layoutHelpers';
+import { localHistoryModel } from '../utils/layoutPersistence';
 import { findTabNavigationEntry, getOrderedTabEntries, getRightSidebarTabIds, resolveActiveTabTarget } from '../utils/tabNavigation';
 import {
   files as filesIpc,
@@ -561,12 +562,13 @@ export function useLayoutIpcListeners({
 
   useEffect(() => {
     const handleOpenConversation = (event: Event) => {
-      const { conversationId, threadId, agentId, profileId, title, workspacePath: conversationWorkspacePath } =
+      const { conversationId, threadId, agentId, profileId, localModelId, title, workspacePath: conversationWorkspacePath } =
         (event as CustomEvent<{
           conversationId: string;
           threadId?: string;
           agentId: string;
           profileId: string;
+          localModelId?: string | null;
           title: string;
           workspacePath?: string;
         }>).detail;
@@ -582,7 +584,9 @@ export function useLayoutIpcListeners({
         conversationId,
         threadId,
         workspacePath: conversationWorkspacePath,
-        modelConfig: profileId ? { ...getDefaultModelConfig(), profileId } : undefined,
+        modelConfig: localModelId !== undefined
+          ? localHistoryModel(threadId ?? '', conversationWorkspacePath, localModelId)
+          : profileId ? { ...getDefaultModelConfig(), profileId } : undefined,
       });
     };
 

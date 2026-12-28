@@ -2,6 +2,7 @@ import { isNativeLocal, matchesNativeLocal } from '../../shared/nativeLocal';
 import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { tr } from '../../src/i18n';
+import type { Profile } from '../../shared/types/profile';
 import { AgentModelConfig } from '../../shared/types/model';
 import { ThreadWakeIndicator } from './ThreadWakeSources';
 import { isMarketingDemoMode } from '../../src/demo/marketingDemo';
@@ -21,7 +22,7 @@ import {
   type SendMessageOverrides,
 } from '../../src/hooks/use-chat';
 import { useBrowserProjectHost, type BrowserProjectHost } from '../../src/browser-project/host';
-import { agentTabs, getApiUrl, profiles, tts as ttsIpc } from '../../src/ipc';
+import { agentTabs, getApiUrl, getNativeLocal, profiles, tts as ttsIpc } from '../../src/ipc';
 import { useAgentNotifications } from '../hooks/useAgentNotifications';
 import { ThreadMessages } from './prompt-kit/thread-messages';
 import { computeUnreadCount } from '../../shared/utils/agentAttention';
@@ -359,8 +360,20 @@ function DesktopChatBridge(props: AgentThreadRuntimeProps) {
       && saved.modelId === modelConfig.modelId && saved.codexProfileId === modelConfig.codexProfileId
       && saved.baseURL === modelConfig.baseURL && (!isNativeLocal(saved) || matchesNativeLocal(saved, saved.id));
   }, [modelConfig, verifyProject]);
+  const verifyLocalHistory = useCallback(async (cwd: string) => {
+    if (!cwd || cwd !== props.workspacePath || !modelConfig.destinationRevision
+      || !matchesNativeLocal(modelConfig, modelConfig.profileId)) return false;
+    const catalog = await getNativeLocal()?.list();
+    const items = catalog?.models.filter(item => item.id === modelConfig.modelId);
+    if (!catalog?.engineAvailable || items?.length !== 1 || !items[0].downloaded) return false;
+    const saved = (await profiles.list()).profiles.filter((profile: Profile) => profile.id === modelConfig.profileId);
+    return saved.length === 1 && saved[0].destinationRevision === modelConfig.destinationRevision
+      && saved[0].harness === modelConfig.harness && matchesNativeLocal(saved[0], saved[0].id);
+  }, [modelConfig, props.workspacePath]);
   const chat = useChat(props.modelConfig.profileId || '', {
     verifyRecovery,
+    // Simple has its own project verifier and a separate control workspace.
+    verifyLocalHistory: verifyProject ? undefined : verifyLocalHistory,
     agentId: props.agentId,
     callerToken: props.callerToken,
     retiredModel: isRetiredModel(props.modelConfig),
