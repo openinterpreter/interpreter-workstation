@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { WindowsSetupStatus } from '../../shared/windowsSandboxSetup';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { ThreadErrorWithLayout } from '../../agent/components/prompt-kit/thread-error-display';
 import { CODEX_SANDBOX_MODE_CHANGED_EVENT } from '../lib/codex/sandbox-ui';
@@ -8,14 +9,16 @@ import { WindowsNativeToolsSetupNotice, WindowsSandboxAdvisory } from './Windows
 
 const ipc = vi.hoisted(() => ({
   getSandboxMode: vi.fn(async () => ({ mode: 'workspace-write' })),
-  setupWindowsSandbox: vi.fn(async () => ({ mode: 'elevated', success: true, error: null as string | null })),
+  setupWindowsSandbox: vi.fn(async (): Promise<WindowsSetupStatus> => ({ mode: 'elevated', success: true, error: null })),
+  getWindowsSandboxSetupStatus: vi.fn<(attempt: string, wait: boolean) => Promise<WindowsSetupStatus>>(),
+  onFocusChanged: vi.fn<(listener: (event: { focused: boolean }) => void) => () => void>(),
 }));
 const toast = vi.hoisted(() => ({ showToast: vi.fn(), dismissToast: vi.fn() }));
-vi.mock('@/ipc', () => ({ nativeTools: ipc, getRuntimeSystemInfo: () => ({ platform: window.navigator.platform }) }));
+vi.mock('@/ipc', () => ({ nativeTools: ipc, windowIpc: ipc, getRuntimeSystemInfo: () => ({ platform: window.navigator.platform }) }));
 vi.mock('@/contexts/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('@/hooks/useLayout', () => { const actions = { openSettings: vi.fn() }; return { useLayoutActions: () => actions }; });
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 function mount(blocked = true, platform = 'win32') {
   vi.stubGlobal('electron', {});
@@ -158,4 +161,118 @@ test.each(['cancel', 'success', 'previously completed', 'linux'])('inactive advi
   expect(localStorage.getItem(key)).toBe(kind === 'success' ? 'completed' : null);
   expect(!!screen.queryByText('Set up now')).toBe(kind === 'cancel');
   expect(screen.queryByText('Continue')).toBeNull();
+});
+
+const completedKey = 'codex-windows-sandbox-setup-notice-v1';
+const success = { mode: 'elevated', success: true, error: null } as const;
+
+async function delayedSetup() {
+  const run = mount();
+  const button = await screen.findByText('Set up now');
+  vi.useFakeTimers();
+  const pending = { pending: true, attempt: 'synthetic' } as const;
+  const unsubscribe = vi.fn();
+  ipc.onFocusChanged.mockReturnValueOnce(unsubscribe);
+  ipc.setupWindowsSandbox.mockImplementationOnce(() => new Promise(resolve => {
+    setTimeout(() => resolve(pending), 300_000);
+  }));
+  let finish!: (value: WindowsSetupStatus) => void;
+  ipc.getWindowsSandboxSetupStatus.mockImplementation((_id, wait) =>
+    wait ? new Promise(resolve => { finish = resolve; }) : Promise.resolve(pending));
+  fireEvent.click(button);
+  await act(() => vi.advanceTimersByTimeAsync(300_001));
+  expect(ipc.getWindowsSandboxSetupStatus).toHaveBeenCalledExactlyOnceWith('synthetic', true);
+  expect(screen.getByText('Setting up...')).toBeDisabled();
+  expect(screen.queryByText('Set up now')).toBeNull();
+  const focus = async () => act(async () => ipc.onFocusChanged.mock.calls[0][0]({ focused: true }));
+  return { run, unsubscribe, focus, finish };
+}
+
+test.each(['already focused', 'return before approval', 'return after completion'])(
+  'delayed approval: %s, only the authoritative result restores Continue', async kind => {
+    const { run, unsubscribe, focus, finish } = await delayedSetup();
+    if (kind === 'return before approval') {
+      await focus();
+      expect(ipc.getWindowsSandboxSetupStatus).toHaveBeenLastCalledWith('synthetic', false);
+    }
+    // Even when local setup artifacts might already exist, pending is not completion.
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(ipc.getWindowsSandboxSetupStatus).toHaveBeenCalledTimes(kind === 'return before approval' ? 2 : 1);
+    expect(localStorage.getItem(completedKey)).toBeNull();
+    expect(screen.queryByText('Continue')).toBeNull();
+    fireEvent.click(screen.getByText('Setting up...'));
+    if (kind === 'return after completion') {
+      ipc.getWindowsSandboxSetupStatus.mockResolvedValueOnce(success);
+      await focus();
+      await act(async () => finish({ ...success, success: false }));
+    } else {
+      await act(async () => finish(success));
+    }
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(ipc.setupWindowsSandbox).toHaveBeenCalledExactlyOnceWith('elevated');
+    expect(localStorage.getItem(completedKey)).toBe('completed');
+    expect(screen.queryByText('Set up now')).toBeNull();
+    expect(screen.getByLabelText('Draft')).toHaveValue('separate draft');
+    expect(screen.getByText(/Sandbox policy blocked/)).toBeVisible();
+    expect(run).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Continue'));
+    expect(run).toHaveBeenCalledTimes(1);
+  },
+);
+
+test.each(['declined', 'disconnect', 'deadline', 'unmount'])('late %s never resends the task', async kind => {
+  const { run, unsubscribe, finish } = await delayedSetup();
+  if (kind === 'declined') await act(async () => finish({ ...success, success: false }));
+  if (kind === 'disconnect') await act(async () => finish(null));
+  if (kind === 'deadline') await act(() => vi.advanceTimersByTimeAsync(25 * 60_000));
+  if (kind === 'unmount') cleanup();
+  await act(async () => finish(success));
+  expect(unsubscribe).toHaveBeenCalledTimes(1);
+  expect(localStorage.getItem(completedKey)).toBeNull();
+  expect(run).not.toHaveBeenCalled();
+  expect(ipc.setupWindowsSandbox).toHaveBeenCalledTimes(1);
+  if (kind === 'unmount') return;
+  expect(screen.getByLabelText('Draft')).toHaveValue('separate draft');
+  if (kind === 'declined') expect(screen.getByText('Set up now')).toBeEnabled();
+  else {
+    expect(screen.getByText(/could not confirm setup/)).toBeVisible();
+    expect(screen.queryByText('Set up now')).toBeNull();
+    expect(screen.queryByText('Continue')).toBeNull();
+  }
+});
+
+test('two local accounts and all setup directories cannot replace the late result', async () => {
+  const { focus, finish, run } = await delayedSetup();
+  // Synthetic observations only. The real status route has no filesystem input.
+  const artifacts = { accountsPresent: 2, allSetupDirectoriesPresent: true };
+  ipc.getWindowsSandboxSetupStatus.mockResolvedValueOnce({
+    pending: true, attempt: 'synthetic', ...artifacts,
+  });
+  await focus();
+  expect(localStorage.getItem(completedKey)).toBeNull();
+  expect(screen.getByText('Setting up...')).toBeDisabled();
+  expect(screen.queryByText('Continue')).toBeNull();
+  await act(async () => finish(success));
+  expect(localStorage.getItem(completedKey)).toBe('completed');
+  expect(screen.queryByText('Set up now')).toBeNull();
+  expect(screen.getByText('Continue')).toBeEnabled();
+  expect(run).not.toHaveBeenCalled();
+});
+
+test('a stale focus response cannot complete the next setup after a decline', async () => {
+  const { focus, finish, run } = await delayedSetup();
+  let stale!: (result: WindowsSetupStatus) => void;
+  ipc.getWindowsSandboxSetupStatus.mockImplementationOnce(() => new Promise(resolve => { stale = resolve; }));
+  await focus();
+  await act(async () => finish({ ...success, success: false }));
+  let newer!: (result: WindowsSetupStatus) => void;
+  ipc.setupWindowsSandbox.mockImplementationOnce(() => new Promise(resolve => { newer = resolve; }));
+  fireEvent.click(screen.getByText('Set up now'));
+  await act(async () => stale(success));
+  expect(screen.getByText('Setting up...')).toBeDisabled();
+  expect(localStorage.getItem(completedKey)).toBeNull();
+  await act(async () => newer(success));
+  expect(localStorage.getItem(completedKey)).toBe('completed');
+  expect(ipc.setupWindowsSandbox).toHaveBeenCalledTimes(2);
+  expect(run).not.toHaveBeenCalled();
 });

@@ -9,6 +9,7 @@
  * - Browser mode: HTTP for requests, SSE for events
  */
 
+import type { WindowsSetupStatus } from '../shared/windowsSandboxSetup';
 import type { HarnessSource } from '../shared/interpreterHarness';
 import { organizationOrigin } from '../shared/organizationOrigin';
 import type {
@@ -852,11 +853,8 @@ interface NativeToolsIpc {
   setCuaAccessPolicy(policy: CuaAccessPolicy): Promise<{ success: boolean; policy: CuaAccessPolicy }>;
   getApprovalAutoApproveForTests(): Promise<{ enabled: boolean }>;
   setApprovalAutoApproveForTests(enabled: boolean): Promise<{ success: boolean }>;
-  setupWindowsSandbox(mode: 'elevated' | 'unelevated'): Promise<{
-    success: boolean;
-    error: string | null;
-    mode: 'elevated' | 'unelevated';
-  }>;
+  setupWindowsSandbox(mode: 'elevated' | 'unelevated'): Promise<WindowsSetupStatus>;
+  getWindowsSandboxSetupStatus(attempt: string, wait: boolean): Promise<WindowsSetupStatus>;
 }
 
 interface BrowserControlIpc {

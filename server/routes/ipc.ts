@@ -1247,59 +1247,12 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     },
     setupWindowsSandbox: async ([mode]: ['elevated' | 'unelevated']) => {
       const { getCodexClient } = await import('../../src/lib/codex/service');
-      const { SERVER_METHOD } = await import('../../src/lib/codex/protocol');
-
-      const client = getCodexClient();
-      await client.ensureConnected();
-
-      let resolveCompletion: ((value: { success: boolean; error: string | null; mode: 'elevated' | 'unelevated' }) => void) | null = null;
-      let rejectCompletion: ((reason?: unknown) => void) | null = null;
-
-      const completion = new Promise<{ success: boolean; error: string | null; mode: 'elevated' | 'unelevated' }>((resolve, reject) => {
-        resolveCompletion = resolve;
-        rejectCompletion = reject;
-      });
-
-      const unsubscribe = client.subscribe((notification) => {
-        if (notification.method !== SERVER_METHOD.windowsSandboxSetupCompleted) {
-          return;
-        }
-        if (notification.params.mode !== mode) {
-          return;
-        }
-        unsubscribe();
-        resolveCompletion?.({
-          success: notification.params.success,
-          error: notification.params.error,
-          mode: notification.params.mode,
-        });
-      });
-
-      const timeout = setTimeout(() => {
-        unsubscribe();
-        rejectCompletion?.(new Error('Timed out waiting for Windows sandbox setup to finish'));
-      }, 5 * 60 * 1000);
-
-      try {
-        const result = await client.windowsSandboxSetupStart({ mode });
-        if (!result.started) {
-          clearTimeout(timeout);
-          unsubscribe();
-          return {
-            success: false,
-            error: 'Windows sandbox setup did not start',
-            mode,
-          };
-        }
-
-        const completed = await completion;
-        clearTimeout(timeout);
-        return completed;
-      } catch (error) {
-        clearTimeout(timeout);
-        unsubscribe();
-        throw error;
-      }
+      const { setupWindowsSandbox } = await import('../handlers/windowsSandboxSetup');
+      return setupWindowsSandbox(getCodexClient(), mode);
+    },
+    getWindowsSandboxSetupStatus: async ([attempt, wait]: [string, boolean]) => {
+      const { getWindowsSandboxSetupStatus } = await import('../handlers/windowsSandboxSetup');
+      return getWindowsSandboxSetupStatus(attempt, wait);
     },
   },
 

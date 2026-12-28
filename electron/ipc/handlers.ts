@@ -242,6 +242,7 @@ import { resolvePathWithWorkspace } from '../../server/utils/permissions';
 import { getSandboxDir } from '../../server/utils/sandboxManager';
 import { measureAsync, isPerfEnabled } from '../utils/perf';
 import { sendToWindow } from '../utils/safeIpcSend';
+import { createSandboxPrompt, isElevatedSetup } from '../utils/windowsSandboxPrompt';
 import { installDownloadedUpdate, checkForUpdatesManually } from '../autoUpdater';
 import { emitWorkspaceFilesChanged } from './events';
 import { getBroadcastWindowIds as getScopedBroadcastWindowIds } from './broadcastWindowIds';
@@ -565,6 +566,8 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
     return win?.id ?? 1;
   });
 
+  const sandboxPrompt = createSandboxPrompt<ApiRequestResponse>();
+
   /**
    * Generic API request handler - forwards HTTP-like requests to Express server
    */
@@ -585,7 +588,7 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
           throw new Error('Access denied: no registered application window.');
         }
       }
-      return new Promise((resolve, reject) => {
+      const forward = () => new Promise<ApiRequestResponse>((resolve, reject) => {
         const url = `http://${APP_SERVER_HOST}:${serverPort}${params.path}`;
         const senderWindowId = getEventWindowId(event);
         const senderSessionKey = getWindowSessionKeyForWindowId(senderWindowId);
@@ -630,6 +633,13 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
         }
         req.end();
       });
+
+      if (!isElevatedSetup(process.platform, params)) return forward();
+      const owner = BrowserWindow.fromWebContents(event.sender);
+      if (!owner || !getWindowSessionKeyForWindowId(owner.id)) {
+        return { ok: false, status: 403, data: null };
+      }
+      return sandboxPrompt(owner, forward);
     }
   );
 

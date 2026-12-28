@@ -2,7 +2,8 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState, type Rea
 import { tr } from '@/i18n';
 import { Shield, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { nativeTools, getRuntimeSystemInfo } from '@/ipc';
+import { nativeTools, getRuntimeSystemInfo, windowIpc } from '@/ipc';
+import { SETUP_LATE_WAIT_MS, type WindowsSetupResult } from '../../shared/windowsSandboxSetup';
 import { useLowerLeftNotice } from '@/contexts/LowerLeftNoticesContext';
 import { useToast } from '@/contexts/ToastContext';
 import { useLayoutActions } from '@/hooks/useLayout';
@@ -15,6 +16,43 @@ const NOTICE_ID = 'windows-native-tools-setup';
 const STORAGE_KEY = 'codex-windows-sandbox-setup-notice-v1';
 const RUNTIME_PERMISSIONS_SECTION = 'runtimePermissions';
 
+// A single bounded wait covers approval while already focused. Returning to
+// the window can also recover the result if delivery of that wait was lost.
+function waitForLateSetup(attempt: string, signal: AbortSignal): Promise<WindowsSetupResult | null> {
+  return new Promise(resolve => {
+    let done = false;
+    let checking = false;
+    let unsubscribe: (() => void) | undefined;
+    const stop = () => finish(null);
+    const deadline = window.setTimeout(stop, SETUP_LATE_WAIT_MS);
+    function finish(result: WindowsSetupResult | null) {
+      if (done) return;
+      done = true;
+      window.clearTimeout(deadline);
+      signal.removeEventListener('abort', stop);
+      unsubscribe?.();
+      resolve(result);
+    }
+    async function check(wait: boolean) {
+      if (done || (!wait && checking)) return;
+      if (!wait) checking = true;
+      try {
+        const result = await nativeTools.getWindowsSandboxSetupStatus(attempt, wait);
+        if (!result || !('pending' in result)) finish(result);
+      } catch {
+        // A failed read isn't a setup failure. A later focus can still confirm it.
+      } finally {
+        if (!wait) checking = false;
+      }
+    }
+    signal.addEventListener('abort', stop, { once: true });
+    unsubscribe = windowIpc.onFocusChanged?.(({ focused }: { focused: boolean }) => {
+      if (focused) void check(false);
+    });
+    void check(true);
+  });
+}
+
 export function WindowsNativeToolsSetupNotice({ children, disabled }: { children: ReactNode; disabled?: boolean }) {
   "use no memo";
 
@@ -25,7 +63,8 @@ export function WindowsNativeToolsSetupNotice({ children, disabled }: { children
   const [dismissed, setDismissed] = useState(false);
   const [status, setStatus] = useState<'idle' | 'pending' | 'unconfirmed'>('idle');
   const isSettingUp = status === 'pending';
-  const pending = useRef(false);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
   const localWindows = !disabled && !!window.electron && !isRemoteWorkstationHost() &&
     !isWorkstationReadOnly() && getRuntimeSystemInfo().platform === 'win32';
 
@@ -62,12 +101,18 @@ export function WindowsNativeToolsSetupNotice({ children, disabled }: { children
 
   const handleSetup = useCallback(async () => {
     if (!isVisible || status !== 'idle' || pending.current) return;
-    pending.current = true;
+    const controller = new AbortController();
+    pending.current = controller;
     setStatus('pending');
     const toastId = showToast('Windows setup requires administrator approval.', 'info');
     try {
-      const result = await nativeTools.setupWindowsSandbox('elevated');
-      if (result.mode !== 'elevated' || typeof result.success !== 'boolean' || (result.success && result.error)) {
+      const initial = await nativeTools.setupWindowsSandbox('elevated');
+      if (controller.signal.aborted) return;
+      const result = initial && 'pending' in initial
+        ? await waitForLateSetup(initial.attempt, controller.signal)
+        : initial;
+      if (controller.signal.aborted) return;
+      if (!result || result.mode !== 'elevated' || typeof result.success !== 'boolean' || (result.success && result.error)) {
         setStatus('unconfirmed');
         return;
       }
@@ -77,18 +122,18 @@ export function WindowsNativeToolsSetupNotice({ children, disabled }: { children
         showToast('Windows setup finished. Return to your chat to continue your task.', 'success', 4000);
         return;
       }
-      pending.current = false;
-      const firewall = result.error && isWindowsSandboxFirewallSetupError(result.error);
+      pending.current = null;
+      const firewall = result.firewall || (result.error && isWindowsSandboxFirewallSetupError(result.error));
       showToast(firewall
         ? 'Windows setup could not configure the firewall. Check firewall policy before trying again.'
         : 'Windows setup did not finish. Choose Set up now to try again.',
         'error', 8000, [{ label: 'Runtime Permissions', onClick: () => openSettings(undefined, RUNTIME_PERMISSIONS_SECTION) }]);
     } catch {
       // A timeout or lost IPC response does not mean the setup process stopped.
-      setStatus('unconfirmed');
+      if (!controller.signal.aborted) setStatus('unconfirmed');
     } finally {
       dismissToast(toastId);
-      setStatus(current => current === 'pending' ? 'idle' : current);
+      if (!controller.signal.aborted) setStatus(current => current === 'pending' ? 'idle' : current);
     }
   }, [dismissToast, isVisible, openSettings, showToast, status]);
 
