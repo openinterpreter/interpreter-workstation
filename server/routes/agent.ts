@@ -2147,7 +2147,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
   registerRunningAgent(runningAgentId, abortController);
 
   try {
-    const resolvedRequest = await resolveCodexProfileForStreamRequest(request);
+    const resolvedRequest = await resolveCodexProfileForStreamRequest(request, abortController.signal);
     const workspacePath = requireExistingWorkspacePath(
       resolveStreamWorkspacePathForAgentRequest(request),
     );

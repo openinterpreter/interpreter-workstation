@@ -8,6 +8,9 @@ import type { AppConfig } from '../configStore';
 
 type Owner = { client: CodexClient; generation: number };
 export type VerifiedSelection = Owner & { model: string; catalog: LocalCatalog };
+export type ForegroundAdmission = {
+  session: string; signal: AbortSignal; profileId: string; harness: Profile['harness']; advancedMode: boolean;
+};
 type StoredProfiles = {
   profiles: Profile[];
   defaultProfileId: string | null;
@@ -27,6 +30,7 @@ export class LocalPreparation {
   private verified?: VerifiedSelection;
   private active?: Owner & {
     session: string; model: string; harness?: string | null; requested: boolean; dispose(): void;
+    profileId: string; admissions: Set<AbortSignal>; skipped: boolean;
   };
   private revision = 0;
 
@@ -54,6 +58,28 @@ export class LocalPreparation {
     const offer = this.active ?? this.verified;
     if (offer?.client === client && offer.generation === generation && (!catalog.engineAvailable
       || !catalog.models.some(item => item.id === offer.model && item.downloaded))) this.retire();
+  }
+
+  // Only a fresh Send racing this particular desktop observation can supersede
+  // its unsent hint. Never share catalog results or withdraw running work.
+  beginAdmission(client: CodexClient, generation: number, model: string, input: ForegroundAdmission) {
+    const active = this.active;
+    if (!active || active.requested || input.signal.aborted || active.client !== client
+      || active.generation !== generation || active.session !== input.session
+      || active.profileId !== input.profileId || active.model !== model
+      || active.harness !== input.harness || this.advancedMode !== input.advancedMode) return;
+    const finish = () => {
+      if (!active.admissions.delete(input.signal)) return;
+      input.signal.removeEventListener('abort', finish);
+      if (this.active !== active || !active.skipped || active.admissions.size) return;
+      // Nothing was sent. Detach without withdrawing, so a later profile
+      // observation can prepare normally even after an admission failure.
+      this.active = undefined;
+      try { active.dispose(); } catch { /* window already gone */ }
+    };
+    active.admissions.add(input.signal);
+    input.signal.addEventListener('abort', finish, { once: true });
+    return finish;
   }
 
   committed(receipt?: VerifiedSelection) {
@@ -107,6 +133,7 @@ export class LocalPreparation {
     const offChild = client.onDisconnect(stop);
     const active = {
       client, generation, model, harness: selected.harness, session: desktop.session, requested: false,
+      profileId: selected.id, admissions: new Set<AbortSignal>(), skipped: false,
       dispose() { offChild(); offWindow(); },
     };
     this.active = active;
@@ -119,6 +146,11 @@ export class LocalPreparation {
       return;
     }
     if (catalog?.engineAvailable && catalog.models.some(item => item.id === model && item.downloaded)) {
+      if (active.admissions.size) {
+        // Coalesce refreshes until the matching admission finishes.
+        active.skipped = true;
+        return;
+      }
       active.requested = true;
       // A guess about public text only. Never consult the project or feed
       // this back into the foreground's independent prompt and harness checks.

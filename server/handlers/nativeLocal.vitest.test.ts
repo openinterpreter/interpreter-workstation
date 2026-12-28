@@ -4,7 +4,10 @@ import { EventEmitter } from 'node:events';
 import { beforeEach, expect, test, vi } from 'vitest';
 import type { IpcMainInvokeEvent } from 'electron';
 import { requireNativeLocal } from './nativeLocal';
-import { nativeLocalRequest } from '../../electron/ipc/nativeLocal';
+import { localPreparation } from '../utils/localPreparation';
+import { registerWindowSession, runWithWindowSessionOverride, unregisterWindowSession, updateWindowSessionWorkspace } from '../utils/windowSessions';
+import { getRunningAgentIds, stopAgentAndDescendants } from '../utils/runningAgentRegistry';
+import { nativeLocalRequest, observeDesktopProfiles } from '../../electron/ipc/nativeLocal';
 import { LOCAL_PROGRESS, nativeLocalProfile } from '../../shared/nativeLocal';
 import { profileToModelConfig } from '../../shared/types/profile';
 import { CodexAppServerClient, type JsonRpcTransport } from '../../src/lib/codex/app-server-client';
@@ -26,7 +29,7 @@ vi.mock('../configStore', () => ({
   getCodexReadAccessMode: () => 'workspace-only', getCustomInstructions: () => '',
 }));
 vi.mock('../../src/lib/codex/service', async original => ({
-  ...await original<typeof import('../../src/lib/codex/service')>(), getCodexService: mocks.service,
+  ...await original<typeof import('../../src/lib/codex/service')>(), getCodexService: mocks.service, currentDesktopClient: mocks.getClient,
 }));
 vi.mock('../utils/interpreterCliRuntime', async original => ({
   ...await original<typeof import('../utils/interpreterCliRuntime')>(), materializeInterpreterCliLauncher: () => '',
@@ -77,6 +80,7 @@ class Wire implements JsonRpcTransport {
   catalog = offer;
   lists: { model?: string }[] = [];
   onList?: (id: number) => void;
+  preparations: { model: string | null; prefix?: string }[] = [];
   settings: Record<string, unknown> = {};
   version = 1;
   writeFailure?: 'before' | 'after';
@@ -98,6 +102,9 @@ class Wire implements JsonRpcTransport {
           configName, id: configName === 'codex' ? null : configName, label: configName,
           description: 'Fixture', isRecommended: configName === 'minimal',
         })) });
+      case 'interpreter/local/prepare':
+        this.preparations.push(params);
+        return this.reply(id, { ready: false });
       case 'interpreter/local/list':
         this.lists.push(params);
         if (this.onList) return this.onList(id);
@@ -367,7 +374,7 @@ test.each(['before', 'after'] as const)('a lost receipt %s commit publishes only
 });
 
 // Exercise the registered Express handler directly. No HTTP listener or provider.
-async function fresh(profile = local, stored = profile) {
+async function fresh(profile = local, stored = profile, agentId = 'simple-primary-agent') {
   const { buildStreamRequestBody } = await import('../../src/hooks/use-chat');
   const { default: router } = await import('../routes/agent');
   const handler = router.stack.find(layer => layer.route?.path === '/chat/stream')!.route!.stack[0].handle;
@@ -384,7 +391,7 @@ async function fresh(profile = local, stored = profile) {
   const body = buildStreamRequestBody({
     profileId: config.profileId!, message: 'synthetic', threadId: null, attachments: [], skills: [],
     options: { model: config.modelId, codexProfileId: config.codexProfileId, workspacePath,
-      agentId: 'simple-primary-agent', callerToken: 'agtok_synthetic_fixture_001', customEndpoint: config.baseURL },
+      agentId, callerToken: 'agtok_synthetic_fixture_001', customEndpoint: config.baseURL },
   });
   await Reflect.apply(handler, undefined, [{ body: JSON.parse(JSON.stringify(body)) }, response, () => {}]);
   return events;
@@ -551,3 +558,148 @@ test('replacement client with the same generation cannot inherit the reply or th
   }
   expect(wire.lists).toEqual([targeted, targeted]);
 });
+
+// Exercise the real desktop observer and stream admission on one intercepted client.
+// Select the release order of the two list replies without relying on wall time.
+const warmModel = { ...verified, id: 'unsloth/Qwen3-1.7B-GGUF:Q4_K_M' };
+const warmProfile = nativeLocalProfile(warmModel);
+const installed = { engineAvailable: true, models: [warmModel, second] };
+const hint = { model: warmModel.id, prefix: 'advanced-v1' };
+
+async function handover() {
+  localPreparation.retire();
+  localPreparation.observeSettings({ agents: {}, advancedMode: true });
+  registerWindowSession({ windowId: 1, sessionKey: 'origin', workspacePath: null });
+  registerWindowSession({ windowId: 2, sessionKey: 'peer', workspacePath: null });
+  const frame = { url: 'file:///index.html' };
+  const sender = Object.assign(new EventEmitter(), { mainFrame: frame, isDestroyed: () => false });
+  const win = Object.assign(new EventEmitter(), {
+    id: 1, isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
+  });
+  const observe = (profile = warmProfile) => observeDesktopProfiles(
+    { senderFrame: frame, sender } as unknown as IpcMainInvokeEvent,
+    win as unknown as Parameters<typeof observeDesktopProfiles>[1],
+    Promise.resolve({ profiles: [profile], defaultProfileId: profile.id, fastProfileId: null }),
+  );
+  const select = async (profile = warmProfile) => {
+    wire.catalog = installed;
+    localPreparation.committed(await requireNativeLocal(profile.modelId));
+    await observe(profile);
+  };
+  await select();
+  await observe();
+  expect(wire.preparations).toEqual([hint]);
+  return {
+    select, observe, win,
+    cold() { updateWindowSessionWorkspace('origin', join(process.env.INTERPRETER_HOME!, 'project')); },
+    send(session = 'origin', agent = 'agent-advanced') {
+      return runWithWindowSessionOverride(session, () => fresh(warmProfile, warmProfile, agent));
+    },
+    close() {
+      unregisterWindowSession(1);
+      unregisterWindowSession(2);
+      localPreparation.retire();
+    },
+  };
+}
+
+function holdList() {
+  return new Promise<number>(resolve => {
+    wire.onList = id => { wire.onList = undefined; resolve(id); };
+  });
+}
+
+test('foreground Send leaves active preparation alone', async () => {
+  const f = await handover();
+  try {
+    wire.protectLocalDiagnostics.mockClear();
+    expect(await f.send()).toContain('event: turn');
+    expect(wire.lists).toEqual([{ model: warmModel.id }, { model: warmModel.id }]);
+    expect(wire.preparations).toEqual([hint]);
+    expect(wire.turnVerified).toBe(true);
+    expect(wire.methods.filter(m => m === 'turn/start')).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test.each(['same', 'changed', 'reselected', 'peer', 'other mode', 'other harness', 'permission', 'mode change',
+  'hide', 'replacement', 'disconnect',
+  'abort', 'abort after catalog', 'failure', 'failed after catalog', 'late catalog'])(
+  'pending desktop preparation during foreground admission: %s', async scenario => {
+    const f = await handover();
+    try {
+      f.cold();
+      const background = holdList();
+      const selected = scenario === 'other harness' ? { ...warmProfile, harness: 'minimal' as const } : warmProfile;
+      const refresh = f.observe(selected);
+      const first = await background;
+      await f.observe(selected);
+      const foreground = holdList();
+      const send = f.send(scenario === 'peer' ? 'peer' : 'origin',
+        scenario === 'other mode' ? 'simple-primary-agent' : 'agent-advanced');
+      const target = await foreground;
+      expect(wire.lists).toEqual([{ model: warmModel.id }, {}, { model: warmModel.id }]);
+      const initial = [hint, { model: null }];
+      expect(wire.preparations).toEqual(initial);
+      expect(wire.methods).not.toContain('thread/start');
+      if (scenario === 'changed') await f.select(nativeLocalProfile(second));
+      if (scenario === 'reselected') await f.select();
+      if (scenario === 'mode change') localPreparation.observeSettings({ agents: {}, advancedMode: false });
+      if (scenario === 'permission') localPreparation.observeSettings({ agents: {}, advancedMode: true, codexNetworkAccess: false });
+      if (scenario === 'hide') f.win.emit('hide');
+      if (scenario === 'disconnect') {
+        const original = client.connectedRuntimeGeneration();
+        wire.close();
+        await client.ensureConnected();
+        expect(client.connectedRuntimeGeneration()).not.toBe(original);
+      }
+      if (scenario === 'replacement') {
+        const replacement = new CodexAppServerClient(new Wire());
+        await replacement.ensureConnected();
+        expect(replacement.connectedRuntimeGeneration()).toBe(client.connectedRuntimeGeneration());
+        mocks.getClient.mockReturnValue(replacement);
+      }
+      if (scenario === 'abort') {
+        const ids = getRunningAgentIds();
+        expect(ids).toHaveLength(1);
+        await stopAgentAndDescendants(ids[0]);
+      }
+      const failFirst = scenario === 'failure';
+      const releaseFirst = failFirst || scenario === 'late catalog';
+      if (releaseFirst) {
+        wire.protectLocalDiagnostics.mockClear();
+        if (failFirst) wire.error(target, -32000);
+        else wire.reply(target, installed);
+        await send;
+      }
+      wire.reply(first, installed);
+      await refresh;
+      if (scenario === 'same' || scenario === 'failed after catalog') await f.observe();
+      const afterCatalog = [...wire.preparations];
+      if (scenario === 'abort after catalog') {
+        const ids = getRunningAgentIds();
+        expect(ids).toHaveLength(1);
+        await stopAgentAndDescendants(ids[0]);
+        await f.observe();
+      }
+      if (!releaseFirst) {
+        wire.protectLocalDiagnostics.mockClear();
+        if (scenario === 'abort' || scenario === 'abort after catalog' || scenario === 'failed after catalog') wire.error(target, -32800);
+        else wire.reply(target, installed);
+      }
+      const refused = ['abort', 'abort after catalog', 'failure', 'failed after catalog', 'replacement', 'disconnect'].includes(scenario);
+      expect(await send).toContain(refused ? 'event: error' : 'event: turn');
+      expect(wire.methods.filter(m => /^(thread|turn|account)\/|interpreter\/local\/(acquire|cancel)/.test(m)))
+        .toEqual(refused ? [] : ['thread/start', 'turn/start']);
+      expect(wire.turnVerified).toBe(!refused);
+      expect(wire.lists).toHaveLength(['changed', 'reselected', 'abort after catalog'].includes(scenario) ? 4 : 3);
+      const ordinary = ['reselected', 'peer', 'other mode', 'other harness', 'abort', 'failure', 'late catalog'].includes(scenario);
+      expect(afterCatalog).toEqual([...initial, ...(ordinary ? [hint]
+        : scenario === 'changed' ? [{ model: second.id }] : [])]);
+      expect(wire.preparations).toEqual(scenario === 'abort after catalog' ? [...initial, hint] : afterCatalog);
+      if (scenario === 'failed after catalog' || scenario === 'same') {
+        await f.observe();
+        expect(wire.lists).toHaveLength(4);
+        expect(wire.preparations).toEqual([...initial, hint]);
+      }
+    } finally { f.close(); }
+  });

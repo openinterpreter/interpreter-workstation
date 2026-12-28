@@ -1,6 +1,7 @@
 import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
 import { isNativeLocal, LOCAL_PROFILE_PREFIX, matchesNativeLocal } from '../../shared/nativeLocal';
 import { requireNativeLocal } from '../handlers/nativeLocal';
+import { getCurrentWindowSessionKey } from './windowSessions';
 import { nanoid } from 'nanoid';
 import { profileHarnessOverride } from '../../shared/interpreterHarness';
 import type { v2 } from '../handlers/codex-generated-types/index';
@@ -624,6 +625,7 @@ function applyStoredProfileRuntimeOverrides(
 
 export async function resolveCodexProfileForStreamRequest(
   request: NormalizedStreamRequest,
+  foreground?: AbortSignal,
 ): Promise<{
   profile: CodexProfile;
   requestedModel?: string;
@@ -641,7 +643,12 @@ export async function resolveCodexProfileForStreamRequest(
       request,
     );
     if (isNativeLocal(effectiveProfile)) {
-      await requireNativeLocal(effectiveProfile.modelId, request.threadId);
+      const session = foreground && !request.threadId && request.agentId && request.callerToken
+        ? getCurrentWindowSessionKey() : null;
+      await requireNativeLocal(effectiveProfile.modelId, request.threadId, session && foreground ? {
+        session, signal: foreground, profileId: effectiveProfile.id, harness: effectiveProfile.harness,
+        advancedMode: request.agentId !== 'simple-primary-agent',
+      } : undefined);
     }
     return {
       profile: {

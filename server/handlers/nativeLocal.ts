@@ -3,7 +3,7 @@ import {
   validDownloadId, validLocalModelId, validProgress,
   type LocalCatalog, type LocalProgress,
 } from '../../shared/nativeLocal';
-import { localPreparation } from '../utils/localPreparation';
+import { localPreparation, type ForegroundAdmission } from '../utils/localPreparation';
 import { getCodexClient } from '../utils/codexServiceBridge';
 
 type Client = ReturnType<typeof getCodexClient>;
@@ -32,13 +32,15 @@ export class LocalPreflightError extends Error {
   }
 }
 
-export async function requireNativeLocal(model: string, threadId?: string | null) {
+export async function requireNativeLocal(model: string, threadId?: string | null, foreground?: ForegroundAdmission) {
   if (!validLocalModelId(model)) throw unavailable();
   const client = getCodexClient();
   const generation = client.connectedRuntimeGeneration?.();
   if (generation === undefined) throw unavailable();
   const current = () => generation === client.connectedRuntimeGeneration?.() && client === getCodexClient();
 
+  const finish = foreground && !threadId
+    ? localPreparation.beginAdmission(client, generation, model, foreground) : undefined;
   // Only an older peer rejecting the optional field can warrant a full scan.
   // A missing entry, denied request or changed runtime must never broaden it.
   const catalog = await listNativeLocal(client, { model }).catch(error => {
@@ -47,6 +49,7 @@ export async function requireNativeLocal(model: string, threadId?: string | null
     }
     throw error;
   }).catch(() => null);
+  finish?.();
   if (!catalog || !current()) throw unavailable();
   if (!catalog.engineAvailable) throw new LocalPreflightError('local.missingEngine');
   const item = catalog.models.find(item => item.id === model);
