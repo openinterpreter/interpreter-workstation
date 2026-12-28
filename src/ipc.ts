@@ -1173,7 +1173,12 @@ export const userEmail = client.userEmail;
 export const onboardingPersona = client.onboardingPersona;
 export const onboardingState = client.onboardingState;
 export const environmentDetection = client.environmentDetection;
-export const newsletter = client.newsletter;
+// Never use the generic browser/HTTP fallback for desktop subscription consent.
+export function getNewsletter() {
+  if (!isElectron || isMarketingDemoMode() || isRemoteWorkstationHost() || isWorkstationReadOnly()
+    || getHostCapabilities().workspace !== 'filesystem') return undefined;
+  return window.electron?.newsletter;
+}
 
 // ============================================================================
 // Top-level Methods

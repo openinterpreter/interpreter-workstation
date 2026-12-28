@@ -49,15 +49,14 @@ import { buildOnboardingImportedToolSummary } from '../../../shared/types/onboar
 import { getOnboardingState, setOnboardingState, setUserName, getUserName, getProfiles } from '../../api';
 import {
   telemetry as telemetryIpc,
-  userEmail as userEmailIpc,
-  newsletter as newsletterIpc,
+  getNewsletter,
   theme as themeIpc,
   workspace as workspaceIpc,
   showContextMenu,
   getHostCapabilities,
   type ContextMenuItem,
 } from '../../ipc';
-import { hasNewsletter } from '../../../shared/productConfig';
+import { newsletterEndpoint } from '../../../shared/productConfig';
 
 const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 
@@ -81,6 +80,7 @@ const SIMPLE_ENABLED_STEPS = [
   STEP_OVERLAY_PERMISSIONS,
   STEP_BROWSER_EXTENSION,
   STEP_MODEL_SETUP,
+  STEP_STAY_CONNECTED,
   STEP_SIMPLE_WHATSAPP,
 ];
 const ONBOARDING_PROFILE_LOAD_TIMEOUT_MS = 1500;
@@ -194,6 +194,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
 
   const { t } = useTranslation();
   const hostCapabilities = getHostCapabilities();
+  const newsletter = newsletterEndpoint() ? getNewsletter() : undefined;
   const {
     currentStep,
     direction,
@@ -223,7 +224,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
   }, [simpleMode, hostCapabilities.onboardingSteps.mcpDiscovery]);
 
   useEffect(() => {
-    if (currentStep === STEP_FEEDBACK) return;
+    if (currentStep === STEP_FEEDBACK || currentStep === STEP_STAY_CONNECTED) return;
     const stepName = getOnboardingStepTelemetryName(currentStep);
     telemetryIpc.track('onboarding_step_viewed', { step: stepName, stepIndex: currentStep }, undefined).catch(() => {});
   }, [currentStep]);
@@ -238,8 +239,9 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
       : ENABLED_STEPS;
     const local = !isRemoteWorkstationHost() && !isWorkstationReadOnly();
     return hostOnboardingStepIndices(steps, hostCapabilities)
-      .filter(index => local || index !== STEP_ORGANIZATION);
-  }, [hostCapabilities, simpleMode, simpleMcpSummary]);
+      .filter(index => local || index !== STEP_ORGANIZATION)
+      .filter(index => !simpleMode || index !== STEP_STAY_CONNECTED || newsletter);
+  }, [hostCapabilities, simpleMode, simpleMcpSummary, newsletter]);
 
   useEffect(() => {
     setActiveSteps(activeStepIndices);
@@ -406,18 +408,6 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
     [updateUserChoices, goForward, savePrivacyChoice],
   );
 
-  const handleEmailSubmit = useCallback(
-    (email: string) => {
-      updateUserChoices({ email });
-      userEmailIpc.set(email).catch(() => {});
-    },
-    [updateUserChoices],
-  );
-
-  const handleNewsletterSubscribe = useCallback(async (email: string): Promise<void> => {
-    await newsletterIpc.subscribe(email);
-  }, []);
-
   const localChoice = useRef<string | undefined>(undefined);
   const handleOnboardingComplete = useCallback(async (): Promise<boolean> => {
     const completionGate = await evaluateOnboardingCompletionGate(getProfiles, {
@@ -510,9 +500,9 @@ function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelectio
       case STEP_STAY_CONNECTED:
         return (
           <StayConnectedScreen
-            onEmailSubmit={handleEmailSubmit}
-            onNewsletterSubscribe={hasNewsletter() ? handleNewsletterSubscribe : undefined}
-            onNext={goForward}
+            onNewsletterSubscribe={newsletter?.subscribe}
+            onNext={activeStepIndices[activeStepIndices.length - 1] === STEP_STAY_CONNECTED
+              ? handleOnboardingComplete : goForward}
           />
         );
       case STEP_FEEDBACK:

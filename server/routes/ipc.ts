@@ -331,26 +331,6 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     },
   },
 
-  // ========== Newsletter ==========
-  newsletter: {
-    subscribe: async ([email]: [string]) => {
-      const { distributionProductConfig } = await import('../../shared/productConfig');
-      const apiUrl = distributionProductConfig.newsletterUrl?.trim();
-      if (!apiUrl) {
-        throw new Error('Newsletter subscription is not configured for this distribution.');
-      }
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
-      });
-      if (!response.ok) {
-        throw new Error(`Newsletter subscription failed (${response.status})`);
-      }
-      return { success: true };
-    },
-  },
-
   // ========== Locale ==========
   locale: {
     get: async () => {

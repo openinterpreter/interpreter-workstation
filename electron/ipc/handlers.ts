@@ -3774,21 +3774,9 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
 
   registerHandle(
     IPC_CHANNELS.NEWSLETTER_SUBSCRIBE,
-    async (_event, request: import('./registry').NewsletterSubscribeRequest): Promise<import('./registry').NewsletterSubscribeResponse> => {
-      const { distributionProductConfig } = await import('../../shared/productConfig');
-      const apiUrl = distributionProductConfig.newsletterUrl?.trim();
-      if (!apiUrl) {
-        throw new Error('Newsletter subscription is not configured for this distribution.');
-      }
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: request.email }),
-      });
-      if (!response.ok) {
-        throw new Error(`Newsletter subscription failed (${response.status})`);
-      }
-      return { success: true };
+    async (_event, request: import('./registry').NewsletterSubscribeRequest) => {
+      const { subscribeToNewsletter } = await import('./newsletter');
+      return subscribeToNewsletter(request);
     }
   );
 

@@ -8,7 +8,7 @@ export function verifyAccountFreeProduct(product) {
     || distribution.billingApiBaseUrl !== '') {
     throw new Error('Expected disabled Interpreter authentication and empty auth, hosted and billing endpoints');
   }
-  if (distribution.id === 'official' && distribution.newsletterUrl !== '') {
-    throw new Error('Expected disabled newsletter for the official distribution');
+  if (distribution.id === 'official' && distribution.newsletterUrl !== 'https://www.openinterpreter.com/v1/subscriptions') {
+    throw new Error('Expected the fixed subscription endpoint for the official distribution');
   }
 }

@@ -51,22 +51,22 @@ for (const file of ['product.json', 'distribution/product.official.json']) {
   }
 }
 
-test('official builds explicitly disable the newsletter even over a customized community product', async () => {
+test('official builds pin the subscription endpoint even over a customized community product', async () => {
   const community = JSON.parse(await readFile('product.json', 'utf8'));
   const official = JSON.parse(await readFile('distribution/product.official.json', 'utf8'));
   community.distribution.newsletterUrl = 'https://community.invalid/subscribe';
   verifyAccountFreeProduct(community);
   assert.equal(official.distribution.id, 'official');
-  assert.ok(official.distribution.newsletterUrl === '', 'Official overlay must explicitly clear newsletterUrl');
+  assert.equal(official.distribution.newsletterUrl, 'https://www.openinterpreter.com/v1/subscriptions');
   const merged = { distribution: { ...community.distribution, ...official.distribution } };
   verifyAccountFreeProduct(merged);
 
-  for (const url of [community.distribution.newsletterUrl, ' ']) {
+  for (const url of [community.distribution.newsletterUrl, '', ' ', official.distribution.newsletterUrl + '/']) {
     merged.distribution.newsletterUrl = url;
-    assert.throws(() => verifyAccountFreeProduct(merged), /disabled newsletter/);
+    assert.throws(() => verifyAccountFreeProduct(merged), /fixed subscription endpoint/);
   }
   delete merged.distribution.newsletterUrl;
-  assert.throws(() => verifyAccountFreeProduct(merged), /disabled newsletter/);
+  assert.throws(() => verifyAccountFreeProduct(merged), /fixed subscription endpoint/);
 });
 
 test('each packaging verifier requires every reviewed license notice', async () => {

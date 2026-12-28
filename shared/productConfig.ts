@@ -51,8 +51,17 @@ export function hasHostedApi(): boolean {
   return Boolean(distributionProductConfig.hostedApiBaseUrl.trim());
 }
 
-export function hasNewsletter(): boolean {
-  return Boolean(distributionProductConfig.newsletterUrl.trim());
+export function newsletterEndpoint(): string | undefined {
+  const { id, newsletterUrl } = distributionProductConfig;
+  const official = 'https://www.openinterpreter.com/v1/subscriptions';
+  if (id === 'official') return newsletterUrl === official ? official : undefined;
+  if (!newsletterUrl) return undefined;
+  try {
+    const url = new URL(newsletterUrl);
+    if (url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash &&
+        url.href !== official) return url.href;
+  } catch { /* Invalid community configuration disables signup. */ }
+  return undefined;
 }
 
 export function resolveUpdateFeed(

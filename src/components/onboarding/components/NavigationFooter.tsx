@@ -274,7 +274,8 @@ export function NavigationFooter() {
                     isKeyboardPressing && 'scale-[0.965]',
                   )}
                   disabled={!showContinue || continueDisabled}
-                  aria-label={t('onboarding.nav.nextStep')}
+                  aria-label={currentStep === ONBOARDING_STEP_INDEX['stay-connected']
+                    ? activeFooterConfig?.continueLabel : t('onboarding.nav.nextStep')}
                   tabIndex={showContinue ? 0 : -1}
                   aria-hidden={!showContinue}
                 >

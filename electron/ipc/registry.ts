@@ -2302,9 +2302,10 @@ export interface EnvironmentDetectionResponse {
 
 export interface NewsletterSubscribeRequest {
   email: string;
+  consent: true;
+  locale: string;
 }
 
-export interface NewsletterSubscribeResponse {
-  success: boolean;
-}
+export type NewsletterSubscribeResponse = 'accepted' | 'limited' | 'unavailable' | 'failed';
+
 import type { MessagingChannel } from '../../shared/types/messaging';

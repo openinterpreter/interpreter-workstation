@@ -323,6 +323,10 @@ const windowBootstrapLayout = parseWindowBootstrapLayoutArg(process.argv);
 
 // Define the API interface
 export interface ElectronAPI {
+  newsletter: {
+    subscribe: (request: import('./ipc/registry').NewsletterSubscribeRequest) =>
+      Promise<import('./ipc/registry').NewsletterSubscribeResponse>;
+  };
   getServerPort: () => Promise<number>;
   getWindowId: () => Promise<number>;
   getWindowSessionKey: () => string;
@@ -872,6 +876,10 @@ async function replayPendingAgentTabCreateRequest(requestId?: string): Promise<v
 // Expose protected methods that allow the renderer process to use
 // the ipcRenderer without exposing the entire object
 contextBridge.exposeInMainWorld('electron', {
+  newsletter: {
+    subscribe: (request: import('./ipc/registry').NewsletterSubscribeRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.NEWSLETTER_SUBSCRIBE, request),
+  },
   getServerPort: () => ipcRenderer.invoke(IPC_CHANNELS.GET_SERVER_PORT),
   getWindowId: () => ipcRenderer.invoke(IPC_CHANNELS.GET_WINDOW_ID),
   getWindowSessionKey: () => windowSessionKey,
