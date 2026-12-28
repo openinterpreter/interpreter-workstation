@@ -23,7 +23,6 @@ import { BrowserSelect } from "./components/BrowserSelect";
 import { ResizeHandle } from "./components/ui/resize-handle";
 import { ExtensionDownloadBar } from "./components/onboarding/ExtensionDownloadBar";
 import { OnboardingFeedbackToast } from "./components/onboarding/OnboardingFeedbackToast";
-import { openFeedbackPopover } from "./utils/feedback";
 import { OnboardingOverlay } from "./components/onboarding/OnboardingOverlay";
 import { AppUpdateDialog } from "./components/AppUpdateDialog";
 import { ComputerUseSetupModalHost } from "./components/ComputerUseSetupModalHost";
@@ -97,14 +96,8 @@ function AppContent() {
   const [showSimpleFeedback, setShowSimpleFeedback] = useState(true);
   const [feedbackRequested, setFeedbackRequested] = useState(false);
 
-  const requestFeedback = useCallback(() => {
-    if (advancedMode === true) {
-      // Advanced keeps its existing mounted feedback surface and event bridge.
-      openFeedbackPopover();
-    } else {
-      setFeedbackRequested(true);
-    }
-  }, [advancedMode]);
+  // Help works in either mode, including while the floating trigger is hidden.
+  const requestFeedback = useCallback(() => setFeedbackRequested(true), []);
 
   const changeFeedbackVisibility = useCallback(async (visible: boolean) => {
     const result = await uiSettings.setShowSimpleFeedback(visible);

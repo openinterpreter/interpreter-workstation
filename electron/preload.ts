@@ -323,6 +323,10 @@ const windowBootstrapLayout = parseWindowBootstrapLayoutArg(process.argv);
 
 // Define the API interface
 export interface ElectronAPI {
+  publicFeedback: {
+    runtime: () => Promise<import('../shared/publicFeedback').FeedbackRuntime>;
+    send: (reviewed: string, confirmed: true) => Promise<import('../shared/publicFeedback').FeedbackResult>;
+  };
   newsletter: {
     subscribe: (request: import('./ipc/registry').NewsletterSubscribeRequest) =>
       Promise<import('./ipc/registry').NewsletterSubscribeResponse>;
@@ -873,9 +877,22 @@ async function replayPendingAgentTabCreateRequest(requestId?: string): Promise<v
   }
 }
 
+// A newly opened window can finish loading before React installs its listener.
+// Coalesce early menu requests, carrying no message or other user data.
+let pendingFeedbackOpen = false;
+let feedbackListener: (() => void) | undefined;
+ipcRenderer.on(IPC_CHANNELS.OPEN_FEEDBACK, () => {
+  if (feedbackListener) feedbackListener();
+  else pendingFeedbackOpen = true;
+});
+
 // Expose protected methods that allow the renderer process to use
 // the ipcRenderer without exposing the entire object
 contextBridge.exposeInMainWorld('electron', {
+  publicFeedback: {
+    runtime: () => ipcRenderer.invoke(IPC_CHANNELS.PUBLIC_FEEDBACK_RUNTIME),
+    send: (reviewed: string, confirmed: true) => ipcRenderer.invoke(IPC_CHANNELS.PUBLIC_FEEDBACK_SEND, reviewed, confirmed),
+  },
   newsletter: {
     subscribe: (request: import('./ipc/registry').NewsletterSubscribeRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.NEWSLETTER_SUBSCRIBE, request),
@@ -1770,9 +1787,12 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(IPC_CHANNELS.OPEN_SETTINGS, listener);
     },
     onOpenFeedback: (callback: () => void) => {
-      const listener = () => callback();
-      ipcRenderer.on(IPC_CHANNELS.OPEN_FEEDBACK, listener);
-      return () => ipcRenderer.removeListener(IPC_CHANNELS.OPEN_FEEDBACK, listener);
+      feedbackListener = callback;
+      if (pendingFeedbackOpen) {
+        pendingFeedbackOpen = false;
+        callback();
+      }
+      return () => { if (feedbackListener === callback) feedbackListener = undefined; };
     },
     onSimpleProjectAction: (
       callback: (event: import('./ipc/events').SimpleProjectMenuAction) => void,

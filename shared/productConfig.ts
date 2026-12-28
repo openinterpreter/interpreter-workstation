@@ -6,6 +6,8 @@ export interface DistributionProductConfig {
   hostedApiBaseUrl: string;
   /** Optional public, unprivileged feedback endpoint; blank preserves the hosted API route. */
   feedbackUrl: string;
+  /** Separate from hosted or protected reports. Unset keeps manual feedback local. */
+  publicFeedbackUrl?: string;
   auth: {
     provider: 'none' | 'supabase';
     url: string;

@@ -1,11 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Bug, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from './ui/button';
 import { Label } from './ui/label';
 import { useToast } from '../contexts/ToastContext';
-import { writeClipboardText } from '@/ipc';
+import { getDesktopFeedback, writeClipboardText } from '@/ipc';
+import { feedbackBody, publicFeedbackEnabled, PUBLIC_FEEDBACK_URL, validFeedbackMessage } from '../../shared/publicFeedback';
 import { FEEDBACK_BUTTON_ID, FEEDBACK_POPOVER_ID } from '../../shared/element-ids';
 import { FEEDBACK_BUTTON_FLASH_EVENT, FEEDBACK_POPOVER_OPEN_EVENT } from '../utils/feedback';
 import { isMeaningfulFeedbackMessage, redactOrdinaryFeedback } from '../utils/feedbackValidation';
@@ -66,34 +67,90 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
   }, [openRequested]);
 
   const [message, setMessage] = useState('');
-  const [isCopying, setIsCopying] = useState(false);
-  const [copyError, setCopyError] = useState<string | null>(null);
+  const desktop = publicFeedbackEnabled() ? getDesktopFeedback() : undefined;
+  const help = desktop ? t('feedback.reviewHelp') : t('feedback.manualHelp');
+  const [reviewed, setReviewed] = useState<string | null>(null);
+  const preview = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    if (reviewed) preview.current?.focus();
+  }, [reviewed]);
+  const [sent, setSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const sending = useRef(false);
+  const generation = useRef(0);
+  const [error, setError] = useState<string | null>(null);
 
   const changeOpen = (open: boolean) => {
+    if (sending.current) return;
     setIsOpen(open);
     if (!open) {
+      generation.current++;
+      setBusy(false);
+      setReviewed(null);
+      setSent(false);
       setMessage('');
-      setCopyError(null);
+      setError(null);
     }
     onOpenChange?.(open);
   };
 
-  const handleCopy = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (isCopying) return;
+  const handleCopy = async () => {
+    if (busy) return;
     if (!isMeaningfulFeedbackMessage(message)) {
-      setCopyError(t('feedback.errorMoreDetails'));
+      setError(t('feedback.errorMoreDetails'));
       return;
     }
-    setCopyError(null);
-    setIsCopying(true);
+    const current = generation.current;
+    setError(null);
+    setBusy(true);
     try {
       await writeClipboardText(redactOrdinaryFeedback(message.trim()));
-      showToast(t('feedback.copied'), 'info', 5000);
+      if (current === generation.current) showToast(t(desktop ? 'feedback.localCopy' : 'feedback.copied'), 'info', 5000);
     } catch {
-      setCopyError(t('feedback.copyFailed'));
+      if (current === generation.current) setError(t('feedback.copyFailed'));
     } finally {
-      setIsCopying(false);
+      if (current === generation.current) setBusy(false);
+    }
+  };
+
+  const review = async () => {
+    if (!desktop || busy) return;
+    const redacted = redactOrdinaryFeedback(message.trim());
+    if (!validFeedbackMessage(redacted)) {
+      setError(t('feedback.limits'));
+      return;
+    }
+    const current = generation.current;
+    setError(null);
+    setBusy(true);
+    try {
+      const body = feedbackBody(await desktop.runtime(), redacted);
+      if (current !== generation.current) return;
+      if (body) setReviewed(body);
+      else setError(t('feedback.unavailable'));
+    } catch {
+      if (current === generation.current) setError(t('feedback.unavailable'));
+    } finally {
+      if (current === generation.current) setBusy(false);
+    }
+  };
+
+  const send = async () => {
+    if (!desktop || !reviewed || busy || sent || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await desktop.send(reviewed, true);
+      if (result === 'sent') setSent(true);
+      else if (result === 'limited') setError(t('feedback.limited'));
+      else if (result === 'rejected') setError(t('feedback.errorSendFailed'));
+      else setError(t('feedback.unconfirmed'));
+    } catch {
+      setError(t('feedback.unconfirmed'));
+    } finally {
+      sending.current = false;
+      setBusy(false);
     }
   };
 
@@ -116,7 +173,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
                 onAnimationEnd={() => setShowPulse(false)}
                 aria-label={iconOnly ? t('feedback.button') : undefined}
                 data-help-title={t('feedback.helpTitle')}
-                data-help-description={t('feedback.manualHelp')}
+                data-help-description={help}
               >
                 <motion.button
                   whileTap={reducedMotion ? undefined : { scale: 0.982 }}
@@ -141,7 +198,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
         className="z-[2147483001] w-[22rem] overflow-y-auto rounded-[18px] p-0"
         onCloseAutoFocus={(e) => e.preventDefault()}
       >
-        <form onSubmit={handleCopy}>
+        <div>
           <div
             className="flex items-start justify-between gap-3 px-4 pb-2.5 pt-4"
             style={{
@@ -157,6 +214,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
               variant="ghost"
               size="icon-xs"
               className="mt-[-2px] text-muted-foreground hover:bg-black/[0.03] hover:text-foreground dark:hover:bg-white/[0.05]"
+              disabled={busy && !!reviewed}
               aria-label={t('common.close')}
               onClick={() => changeOpen(false)}
             >
@@ -164,28 +222,43 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
             </Button>
           </div>
 
-          <fieldset className="min-w-0 space-y-3.5 px-4 py-4">
-            <p className="text-ui-sm text-muted-foreground">{t('feedback.manualHelp')}</p>
-            <div className="space-y-1.5">
-              <Label htmlFor="feedback-message" className="text-ui-sm text-muted-foreground">{t('feedback.messageLabel')}</Label>
-              <textarea
-                id="feedback-message"
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                placeholder={t('feedback.textPlaceholder')}
-                className="w-full resize-none rounded-[12px] px-3 py-2.5 text-ui-sm leading-5 focus:outline-none focus:ring-1 focus:ring-ring"
-                style={{
-                  border:
-                    'var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 76%, transparent)',
-                  backgroundColor:
-                    'color-mix(in srgb, var(--oa-bg-app, var(--background)) 86%, var(--oa-bg-subtle, var(--muted)) 14%)',
-                  minHeight: 'calc(var(--unit-element-height) * 3.2)',
-                }}
-                required
-              />
-            </div>
+          <div className="min-w-0 space-y-3 px-4 py-4 text-ui-sm">
+            {sent ? (
+              <p role="status">{t('feedback.success')}</p>
+            ) : reviewed ? (
+              <>
+                <p>{t('feedback.destination')} <strong className="break-all select-text">{PUBLIC_FEEDBACK_URL}</strong></p>
+                <pre ref={preview} tabIndex={0} dir="ltr" className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted p-2 select-text">{reviewed}</pre>
+                <p>{t('feedback.retention')}</p>
+              </>
+            ) : (
+              <>
+                <p className="text-muted-foreground">{help}</p>
+                <div className="space-y-1.5">
+                  <Label htmlFor="feedback-message" className="text-ui-sm text-muted-foreground">{t('feedback.messageLabel')}</Label>
+                  <textarea
+                    id="feedback-message"
+                    value={message}
+                    disabled={busy}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(e) => { setMessage(e.target.value); setError(null); }}
+                    placeholder={t('feedback.textPlaceholder')}
+                    className="w-full resize-none rounded-[12px] px-3 py-2.5 text-ui-sm leading-5 focus:outline-none focus:ring-1 focus:ring-ring"
+                    style={{
+                      border:
+                        'var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 76%, transparent)',
+                      backgroundColor:
+                        'color-mix(in srgb, var(--oa-bg-app, var(--background)) 86%, var(--oa-bg-subtle, var(--muted)) 14%)',
+                      minHeight: 'calc(var(--unit-element-height) * 3.2)',
+                    }}
+                    required
+                  />
+                </div>
+              </>
+            )}
 
-            {copyError && (
+            {error && (
               <div
                 role="alert"
                 className="rounded-[12px] p-2.5 text-ui-sm text-destructive"
@@ -195,28 +268,39 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
                   backgroundColor: 'color-mix(in srgb, var(--oa-danger, var(--destructive)) 9%, transparent)',
                 }}
               >
-                {copyError}
+                {error}
               </div>
             )}
-          </fieldset>
-
-          <div
-            className="flex items-center justify-end px-4 pb-4 pt-2.5"
-            style={{
-              borderTop:
-                'var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 74%, transparent)',
-            }}
-          >
-            <Button
-              type="submit"
-              size="sm"
-              className="min-w-[120px] font-medium disabled:bg-muted disabled:text-muted-foreground disabled:border-border disabled:opacity-100"
-              disabled={isCopying}
-            >
-              {t('feedback.copy')}
-            </Button>
           </div>
-        </form>
+
+          {!sent && (
+            <div className="flex flex-wrap items-center justify-end gap-2 px-4 pb-4">
+              {reviewed ? (
+                <>
+                  <Button key="send" type="button" size="sm" disabled={busy}
+                    onClick={(event) => { if (event.detail <= 1) void send(); }}>
+                    {busy ? t('feedback.sending') : t('feedback.sendButton')}
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" disabled={busy}
+                    onClick={() => { setReviewed(null); setError(null); }}>
+                    {t('common.edit')}
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button type="button" size="sm" variant={desktop ? 'outline' : 'default'} disabled={busy} onClick={handleCopy}>
+                    {t('feedback.copy')}
+                  </Button>
+                  {desktop && (
+                    <Button key="review" type="button" size="sm" disabled={busy} onClick={review}>
+                      {t('feedback.review')}
+                    </Button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </PopoverContent>
     </Popover>
   );

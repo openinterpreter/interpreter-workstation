@@ -21,7 +21,7 @@ import {
   clearWorkspaceForWindow,
   setWorkspaceWithConfirmation,
 } from './ipc/workspaceConfirmation';
-import { getWindowSessionWorkspace } from '../server/utils/windowSessions';
+import { getWindowSessionWorkspace, getWindowSessionByWindowId } from '../server/utils/windowSessions';
 import { t } from './i18n';
 import { checkForUpdatesManually } from './autoUpdater';
 import { clampZoomFactor } from './utils/zoom';
@@ -30,14 +30,37 @@ import { WORKSTATION_SHORTCUTS } from '../shared/shortcuts';
 
 const MIN_ZOOM_LEVEL = -6;
 const MAX_ZOOM_LEVEL = 9;
-let createWindowHandler: (() => Promise<void>) | null = null;
+let createWindowHandler: (() => Promise<BrowserWindow | null>) | null = null;
 
-export function setCreateWindowHandler(handler: (() => Promise<void>) | null): void {
+export function setCreateWindowHandler(handler: (() => Promise<BrowserWindow | null>) | null): void {
   createWindowHandler = handler;
 }
 
 function toBrowserWindow(window: BaseWindow | undefined): BrowserWindow | null {
   return window instanceof BrowserWindow ? window : null;
+}
+
+// The macOS application menu survives the last window. Never target a panel
+// or overlay, even when it happens to have focus.
+async function openFeedbackWindow(preferred: BrowserWindow | null): Promise<void> {
+  const unavailable = () => dialog.showErrorBox(t('common.reportBug'), t('feedback.unavailable'));
+  try {
+    const target = [preferred, BrowserWindow.getFocusedWindow(), ...BrowserWindow.getAllWindows()]
+      .find(window => window && !window.isDestroyed() && getWindowSessionByWindowId(window.id))
+      ?? await createWindowHandler?.();
+    if (!target || target.isDestroyed()) return unavailable();
+    if (target.isMinimized()) target.restore();
+    target.show();
+    target.focus();
+    const open = () => { if (!emitOpenFeedback(target)) unavailable(); };
+    if (target.webContents.isLoadingMainFrame()) {
+      target.webContents.once('did-stop-loading', open);
+    } else {
+      open();
+    }
+  } catch {
+    unavailable();
+  }
 }
 
 async function persistWindowZoom(window: BrowserWindow | null): Promise<void> {
@@ -419,12 +442,12 @@ export async function buildApplicationMenu(): Promise<void> {
     {
       role: 'help',
       submenu: [
+        {
+          label: 'Leave Feedback…',
+          click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) =>
+            openFeedbackWindow(toBrowserWindow(browserWindow)),
+        },
         ...(!advancedMode ? [
-          {
-            label: 'Leave Feedback…',
-            click: (_menuItem: MenuItem, browserWindow: BaseWindow | undefined) =>
-              emitOpenFeedback(toBrowserWindow(browserWindow) ?? BrowserWindow.getFocusedWindow()),
-          },
           {
             label: 'Show Feedback Button',
             type: 'checkbox' as const,

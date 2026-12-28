@@ -10,6 +10,8 @@ import { useTranslation } from 'react-i18next';
 import { motion, useReducedMotion } from 'motion/react';
 import { MessageSquare, Settings } from 'lucide-react';
 import { Button } from '../../ui/button';
+import { getDesktopFeedback } from '@/ipc';
+import { publicFeedbackEnabled } from '../../../../shared/publicFeedback';
 import { openFeedbackPopover } from '../../../utils/feedback';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
 import { useOnboarding } from '../OnboardingContext';
@@ -98,7 +100,7 @@ export function FeedbackScreen({ onComplete, name }: FeedbackScreenProps) {
 
         <div className="mx-auto max-w-[42rem] space-y-3 text-center text-[15px] leading-7 text-[var(--oa-text-muted)]">
           <p>{t('onboarding.feedback.descriptionIntro')}</p>
-          <p>{t('feedback.manualHelp')}</p>
+          <p>{t(publicFeedbackEnabled() && getDesktopFeedback() ? 'feedback.reviewHelp' : 'feedback.manualHelp')}</p>
         </div>
 
         <p className="mx-auto max-w-[28rem] pt-2 text-[15px] leading-7 text-[var(--oa-text-muted)]">

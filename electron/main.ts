@@ -2707,6 +2707,7 @@ app.whenReady().then(async () => {
       if (!result.success) {
         throw new Error(result.error);
       }
+      return BrowserWindow.fromId(result.windowId);
     });
 
     // Build application menu (this loads recent folders)

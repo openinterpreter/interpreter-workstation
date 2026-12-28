@@ -16,6 +16,8 @@ import { pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { IPC_CHANNELS } from './registry';
+import { APP_VERSION } from '../../shared/version';
+import { sendPublicFeedback } from './publicFeedback';
 import { assertTrustedAppIpcFrame, isWhatsAppApiPath } from './trustedRenderer';
 import type {
   ApiRequestParams,
@@ -3769,6 +3771,14 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   );
 
   // ============================================================================
+  // Manual report only. Use the packaged release version, never Electron's dev version.
+  const feedbackRuntime = () => ({
+    version: app.isPackaged ? app.getVersion() : APP_VERSION, platform: process.platform, arch: process.arch,
+  });
+  registerHandle(IPC_CHANNELS.PUBLIC_FEEDBACK_RUNTIME, feedbackRuntime);
+  registerHandle(IPC_CHANNELS.PUBLIC_FEEDBACK_SEND, (_event, reviewed: unknown, confirmed: unknown) =>
+    sendPublicFeedback(feedbackRuntime(), reviewed, confirmed));
+
   // Newsletter Handler
   // ============================================================================
 

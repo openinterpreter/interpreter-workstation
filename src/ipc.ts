@@ -1173,6 +1173,13 @@ export const userEmail = client.userEmail;
 export const onboardingPersona = client.onboardingPersona;
 export const onboardingState = client.onboardingState;
 export const environmentDetection = client.environmentDetection;
+// A manual report must never use the generic browser or remote IPC transport.
+export function getDesktopFeedback() {
+  if (!isElectron || isMarketingDemoMode() || isRemoteWorkstationHost() || isWorkstationReadOnly()
+    || getHostCapabilities().workspace !== 'filesystem') return undefined;
+  return window.electron?.publicFeedback;
+}
+
 // Never use the generic browser/HTTP fallback for desktop subscription consent.
 export function getNewsletter() {
   if (!isElectron || isMarketingDemoMode() || isRemoteWorkstationHost() || isWorkstationReadOnly()

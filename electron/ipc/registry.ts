@@ -434,6 +434,9 @@ export const IPC_CHANNELS = {
   // Environment Detection
   ENVIRONMENT_DETECTION_DETECT: 'environment-detection:detect',
 
+  PUBLIC_FEEDBACK_RUNTIME: 'public-feedback:runtime',
+  PUBLIC_FEEDBACK_SEND: 'public-feedback:send',
+
   // Newsletter
   NEWSLETTER_SUBSCRIBE: 'newsletter:subscribe',
 } as const;
