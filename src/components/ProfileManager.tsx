@@ -117,6 +117,8 @@ function AgentHarnessEditor({
         (explicit && !selected && !loading
           ? 'Saved choice unavailable. Choose another harness or reset to runtime settings.'
           : 'Runtime settings inherit any global preference.')
+        + (data && !data.legacy && offeredHarness(data, 'minimal')
+          ? ' The Simple harness works in both the Simple and Advanced interfaces.' : '')
         + ' Start a new chat to use changes. Loaded chats keep their harness. A reopened chat may use the saved choice.'
       }
     >

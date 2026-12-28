@@ -48,7 +48,8 @@ export function readHarnessCatalog(rows: unknown, source: HarnessSource): Harnes
     recommended ||= isRecommended;
     return {
       configName,
-      label: source.legacy ? label : configName[0].toUpperCase() + configName.slice(1),
+      label: source.legacy ? label
+        : configName === 'minimal' ? 'Simple' : configName[0].toUpperCase() + configName.slice(1),
       isRecommended,
     };
   });

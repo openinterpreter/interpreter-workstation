@@ -492,14 +492,15 @@ describe('ProfileManager', () => {
 
   const saveLabel = en['settings.profiles.detail.saveChanges'];
 
-  test.each(['codex', 'minimal'])('shows only offered modes and inherits the server’s %s recommendation', async name => {
+  test.each([['codex', 'Codex'], ['minimal', 'Simple']])('shows only offered modes and inherits the server’s %s recommendation', async (name, label) => {
     const { user } = await edit(fixture, rebuilt(name));
-    const control = await screen.findByRole('button', { name: new RegExp(name + ' recommended', 'i') });
+    const control = await screen.findByRole('button', { name: new RegExp(label + ' recommended', 'i') });
     expect(screen.getByText(/Loaded chats keep their harness/)).toBeVisible();
+    expect(screen.getByText(/Simple harness works in both/)).toBeVisible();
     showSelect.mockResolvedValueOnce(null);
     await user.click(control);
     expect(showSelect.mock.calls[0][0]).toEqual([
-      { value: 'codex', label: 'Codex' }, { value: 'minimal', label: 'Minimal' },
+      { value: 'codex', label: 'Codex' }, { value: 'minimal', label: 'Simple' },
       { value: 'terminus', label: 'Terminus' },
     ]);
     expect(showSelect.mock.calls[0][1]).toBeUndefined();
@@ -511,13 +512,13 @@ describe('ProfileManager', () => {
   test('persists explicit rebuilt modes, reopens and resets separately from the three choices', async () => {
     let stored = { ...fixture };
     for (const [before, action] of [
-      [/Minimal recommended/, 'codex'], [/^Codex$/, 'minimal'], [/^Minimal$/, 'terminus'], [/^Terminus$/, 'auto'],
+      [/Simple recommended/, 'codex'], [/^Codex$/, 'minimal'], [/^Simple$/, 'terminus'], [/^Terminus$/, 'auto'],
     ] as const) {
       const { user, view } = await edit(stored, rebuilt());
       const trigger = await screen.findByRole('button', { name: before });
       if (action === 'auto') {
         await user.click(screen.getByRole('button', { name: 'Use runtime settings' }));
-        expect(screen.getByRole('button', { name: /Minimal recommended/ })).toBeVisible();
+        expect(screen.getByRole('button', { name: /Simple recommended/ })).toBeVisible();
       } else {
         showSelect.mockResolvedValueOnce(action);
         await user.click(trigger);
@@ -569,7 +570,7 @@ describe('ProfileManager', () => {
     const { user } = await edit(fixture, rebuilt());
     let choose!: (value: string) => void;
     showSelect.mockImplementationOnce(() => new Promise<string>(resolve => { choose = resolve; }));
-    await user.click(await screen.findByRole('button', { name: /Minimal recommended/ }));
+    await user.click(await screen.findByRole('button', { name: /Simple recommended/ }));
     let finish!: (value: ReturnType<typeof rebuilt>) => void;
     const restricted = rebuilt('codex');
     restricted.harnesses.pop();
@@ -606,7 +607,7 @@ describe('ProfileManager', () => {
     await user.click((await screen.findByText('DeepSeek')).closest('button') as HTMLButtonElement);
     await user.type(screen.getByPlaceholderText(en['settings.profiles.provider.api.apiKeyPlaceholder']), 'fixture');
     showSelect.mockResolvedValueOnce('codex');
-    await user.click(await screen.findByRole('button', { name: /Minimal recommended/ }));
+    await user.click(await screen.findByRole('button', { name: /Simple recommended/ }));
     await user.click(screen.getByRole('button', { name: 'Save and continue' }));
     await waitFor(() => expect(proceed).toHaveBeenCalledWith(expect.objectContaining({ harness: 'codex' })));
   });
@@ -635,7 +636,7 @@ describe('ProfileManager', () => {
   test('built-in Local edits only its harness, then reopens and resets without changing the route', async () => {
     const local = nativeLocalProfile({ id: 'fixture', displayName: 'Fixture', sizeBytes: 12, downloaded: true });
     const { user, view } = await edit(local, rebuilt());
-    const control = await screen.findByRole('button', { name: /Minimal recommended/ });
+    const control = await screen.findByRole('button', { name: /Simple recommended/ });
     expect(providersMocks.listInterpreterHarnesses).toHaveBeenCalledWith('local', 'fixture');
     expect(screen.queryByRole('textbox')).toBeNull();
     showSelect.mockResolvedValueOnce('terminus');
