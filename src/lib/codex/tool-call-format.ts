@@ -91,6 +91,12 @@ function commandExecutionDisplay(item: CommandExecutionItem): {
     };
   }
 
+  const piped = parseWindowsCuaStdin(item.command);
+  if (piped) {
+    const label = piped.stdinLabel;
+    return { label, target: label, verb: { active: label, past: label } };
+  }
+
   const builtinTool = parseInterpreterAppBuiltinToolCommand(item.command, item.cwd);
   if (builtinTool) {
     return {
@@ -210,7 +216,7 @@ export function formatToolDetails(item: v2.ThreadItem): string | undefined {
       return undefined;
     case "commandExecution": {
       const parts = [
-        `Command: ${item.command}`,
+        `Command: ${parseWindowsCuaStdin(item.command)?.stdinLabel ?? item.command}`,
         `CWD: ${item.cwd}`,
         `Status: ${item.status}`,
         ...(item.exitCode !== null ? [`Exit code: ${item.exitCode}`] : []),
@@ -834,9 +840,44 @@ function isInterpreterCliExecutable(token: string | undefined): boolean {
     || base === "${interpreter_cli_path}";
 }
 
+// OIX projects argv using shlex_join. Decode only a single, entirely quoted
+// -Command argument. Adjacent quotes form one word. No expansion or evaluation.
+function windowsCuaScript(command: string): string | null {
+  if (command.startsWith("'")) return command;
+  const wrapper = /^(?:(?:powershell|pwsh)(?:\.exe)?|"[a-z]:\\\\[^"$`\r\n]*\\\\(?:powershell|pwsh)\.exe") (?:-NoProfile )?-(?:Command|c) /i.exec(command);
+  if (!wrapper) return null;
+
+  const fragment = /'([^']*)'|"((?:[^"\\$`]|\\["\\])*)"/y;
+  fragment.lastIndex = wrapper[0].length;
+  let script = "";
+  while (fragment.lastIndex < command.length) {
+    const part = fragment.exec(command);
+    if (!part) return null;
+    script += part[1] ?? part[2].replace(/\\(["\\])/g, "$1");
+  }
+  return script;
+}
+
+export function parseWindowsCuaStdin(command: string) {
+  if (!command.includes("--stdin-json")) return null;
+  const script = windowsCuaScript(command.trim());
+  if (!script) return null;
+  // PowerShell also treats smart single quotes as delimiters.
+  const piped = /^'(\{[^'\u2018-\u201b\r\n]*\})' \| & \$env:INTERPRETER_CLI_PATH tools builtin-cua-driver ([a-z_]+) --stdin-json$/.exec(script);
+  if (!piped || !Object.prototype.hasOwnProperty.call(CUA_TOOL_VERBS, piped[2])) return null;
+  try {
+    const args: Record<string, unknown> = JSON.parse(piped[1]);
+    return { serverId: "builtin-cua-driver", toolName: piped[2], args, stdinLabel: CUA_TOOL_VERBS[piped[2]].label };
+  } catch {
+    return null;
+  }
+}
+
 export function parseBuiltinToolCallCommand(
   command: string,
-): { serverId: string; toolName: string; args: Record<string, unknown> | null } | null {
+): { serverId: string; toolName: string; args: Record<string, unknown> | null; stdinLabel?: string } | null {
+  const piped = parseWindowsCuaStdin(command);
+  if (piped) return piped;
   const raw = unwrapShellCommand(command);
   const firstSegment = splitCommandSegments(raw)[0] ?? raw;
   const parts = skipAssignments(splitShell(firstSegment));
@@ -863,7 +904,7 @@ function parseInterpreterAppBuiltinToolCommand(command: string, cwd: string | un
     serverId: parsed.serverId,
     toolName: parsed.toolName,
     ...verb,
-    mentions: appToolFileMentions(parsed.args, cwd),
+    mentions: parsed.stdinLabel ? [] : appToolFileMentions(parsed.args, cwd),
   };
 }
 
@@ -2344,6 +2385,12 @@ export function extractCommandActions(
 ) {
   if (isJsReplCommandExecution(item, sourceToolName)) {
     return uniqActions(parseJsReplActions(sourceInput));
+  }
+
+  const piped = parseWindowsCuaStdin(item.command);
+  if (piped) {
+    const label = piped.stdinLabel;
+    return [{ kind: "run" as const, label, active: label, past: label, command: label, mentions: [] as ToolMention[] }];
   }
 
   const primary = item.commandActions.length > 0

@@ -264,7 +264,12 @@ describe('bundled Codex skills', () => {
     expect(windowsContent).toContain('This skill is workflow guidance, not a callable tool.');
     expect(windowsContent).toContain('Do not call a tool named');
     expect(windowsContent).toContain('`computer-use`');
-    expect(windowsContent).toContain('cmd.exe /c "%INTERPRETER_CLI_PATH%" tools builtin-cua-driver get_app_state');
+    expect(windowsContent).toContain(`'{"app":"Calculator"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver get_app_state --stdin-json`);
+    expect(windowsContent).not.toContain('--json');
+    const examples = windowsContent.matchAll(/^ *'([^'\r\n]+)' \| & \$env:INTERPRETER_CLI_PATH tools builtin-cua-driver \w+ --stdin-json$/gm);
+    expect(Array.from(examples, ([, json]) => JSON.parse(json).app)).toEqual([
+      'Calculator', 'notepad.exe', 'Notepad', 'Notepad', 'Notepad', 'Notepad',
+    ]);
     expect(windowsContent).toContain('The tool surface is app-scoped and intentionally matches Computer Use');
     expect(windowsContent).toContain('list_apps({})');
     expect(windowsContent).toContain('launch_app({app?, path?, executable?, arguments?, window_style?})');
@@ -306,12 +311,12 @@ describe('bundled Codex skills', () => {
     expect(windowsAgentPrompt).toContain('native Windows desktop control');
     expect(windowsAgentPrompt).toContain('Use the Computer Use workflow');
     expect(windowsAgentPrompt).toContain('Do not call a tool named `computer-use`');
-    expect(windowsAgentPrompt).toContain('cmd.exe /c \\"%INTERPRETER_CLI_PATH%\\" tools builtin-cua-driver');
+    expect(windowsAgentPrompt).toContain('& $env:INTERPRETER_CLI_PATH tools builtin-cua-driver <tool-name> --stdin-json');
     expect(windowsAgentPrompt).toContain('Start with `get_app_state({app})`');
     expect(windowsAgentPrompt).not.toContain('$computer-use');
     expect(windowsAgentPrompt).toContain('after any UI-changing action, call `get_app_state` again');
     expect(windowsAgentPrompt).not.toContain('automation_id');
-    expect(windowsAgentPrompt).not.toContain('--stdin-json');
+    expect(windowsAgentPrompt).not.toContain('--json');
   });
 
   test('marks office skills as workflow guidance instead of direct callable tools', () => {

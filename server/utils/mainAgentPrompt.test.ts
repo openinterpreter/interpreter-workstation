@@ -84,7 +84,7 @@ describe('mainAgentPrompt', () => {
     expect(developerPrompt).toContain('A `commandExecution` item without a completion event is still running.');
     expect(developerPrompt).toContain('`js_repl` needs no discovery: call `interpreter-app tools builtin-js-repl js_repl --json \'{"code":"..."}\'` directly');
     expect(developerPrompt).toContain('Use `interpreter-app config get|set` for persistent settings');
-    expect(developerPrompt).toContain('Call tools with `interpreter-app tools <server-id> <tool-name> --json \'<json-object>\'`');
+    expect(developerPrompt).toContain('Pipe one ASCII JSON object to `& $env:INTERPRETER_CLI_PATH tools <server-id> <tool-name> --stdin-json`');
     expect(developerPrompt).toContain('For MCP installs, inspect `interpreter-app tools builtin-mcp-management mcp_add_server --help` and use that schema directly.');
     expect(developerPrompt).toContain('After adding, updating, removing, or toggling an MCP server, call `interpreter-app tools builtin-mcp-management mcp_refresh_tools --json');
     expect(developerPrompt).toContain('MCP tools remain CLI-only; do not look for native `mcp__...` tool names');
@@ -96,9 +96,9 @@ describe('mainAgentPrompt', () => {
     expect(developerPrompt).toContain('## Native desktop computer use');
     expect(developerPrompt).toContain('Native desktop computer-use tasks are `computer-use` skill-first.');
     expect(developerPrompt).toContain('For the first native desktop action, read `computer-use` `SKILL.md` if it is not already loaded');
-    expect(developerPrompt).toContain('builtin-cua-driver launch_app --json');
-    expect(developerPrompt).toContain('cmd.exe /c "%INTERPRETER_CLI_PATH%" tools builtin-cua-driver get_app_state --json');
-    expect(developerPrompt).toContain('Use `builtin-cua-driver` through Interpreter\'s normal CLI transport: `interpreter-app tools builtin-cua-driver <tool-name> --json');
+    expect(developerPrompt).toContain(`'{"app":"notepad.exe","window_style":"normal"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver launch_app --stdin-json`);
+    expect(developerPrompt).toContain(`'{"app":"Notepad"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver get_app_state --stdin-json`);
+    expect(developerPrompt).not.toMatch(/builtin-cua-driver \S+ --json/);
     expect(developerPrompt).toContain('Never use `Start-Process`, shell app launch, raw Windows UI Automation scripts, PowerShell window enumeration, or ad hoc Python as a desktop-control fallback.');
     expect(developerPrompt).toContain('Do not claim sandboxing blocks computer use unless `builtin-cua-driver` itself reports a sandbox error.');
     expect(developerPrompt).not.toContain('Launch apps with `launch_app`');
@@ -119,7 +119,7 @@ describe('mainAgentPrompt', () => {
     expect(developerPrompt).toContain('or quoted/comma-separated argv text.');
     expect(developerPrompt).toContain('PowerShell v5 does not support `&&`');
     expect(developerPrompt).toContain('Never run bare `interpreter-app` inside PowerShell');
-    expect(developerPrompt).toContain('always use `cmd.exe /c "%INTERPRETER_CLI_PATH%" ...`');
+    expect(developerPrompt).toContain('for Interpreter CLI discovery, use `cmd.exe /c "%INTERPRETER_CLI_PATH%" ...`');
     expect(developerPrompt).toContain('Windows administrator rights are separate from Interpreter sandbox access.');
     expect(developerPrompt).toContain('Full Access does not grant elevation.');
     expect(developerPrompt).toContain('explicitly reports access denied or elevation required');

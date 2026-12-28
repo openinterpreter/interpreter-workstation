@@ -45,6 +45,7 @@ import {
   extractToolPaths,
   extractToolQuery,
   parseInterpreterAppServiceToolCommand,
+  parseWindowsCuaStdin,
   type ToolMention,
   parseShellCommand,
   unwrapShellCommand,
@@ -1278,6 +1279,11 @@ function viewFor(tc: ToolCallInfo): View {
       };
     }
 
+    const piped = parseWindowsCuaStdin(tc.item.command);
+    if (piped) {
+      return { tone, icon: AppWindow, eyebrow: 'Computer Use', title: piped.stdinLabel, filePaths: [] };
+    }
+
     const intent = parseShellCommand(tc.item.command);
     if (intent.kind === 'read') {
       return {
@@ -2444,6 +2450,11 @@ function CommandExecutionSequence(props: {
 
 function CommandExecutionBody({ tc }: { tc: ToolCallInfo }) {
   if (tc.item?.type !== 'commandExecution') return null;
+
+  // Errors expand automatically. Keep the JSON out of the transcript.
+  if (parseWindowsCuaStdin(tc.item.command)) {
+    return <ToolBodySections details={tc.item.status} output={tc.output} />;
+  }
 
   const actions = visibleCommandActions(commandActionsFor(tc));
   const command = commandSourceFor(tc) ?? tc.item.command;
