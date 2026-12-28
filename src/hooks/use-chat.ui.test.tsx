@@ -947,6 +947,110 @@ describe('useChat history refresh', () => {
     vi.unstubAllGlobals();
   });
 
+  test.each([
+    'reused ids', 'distinct ids', 'repeated text', 'declined command', 'live partial', 'blank ids',
+    'new ids', 'repeat follow up', 'live tool', 'missing turn', 'conflicting turns', 'wrong model',
+  ])(
+    'keeps restored Local turns in order when the two-turn window slides: %s', async kind => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const threadId = 'saved';
+      const model = 'synthetic';
+      const profile = 'onboarding:native-local:synthetic';
+      const same = kind === 'repeated text';
+      const user = (id: string, text: string) => ({ type: 'userMessage', id, content: [{ type: 'text', text }] });
+      const turn = (n: number) => {
+        const key = kind === 'distinct ids' || kind === 'live partial' ? n : 1;
+        return { id: 'turn-' + n, status: 'completed', items: [
+          user(same ? 'user' : 'user-' + n, same ? 'Repeat' : 'Question ' + n),
+          { type: 'reasoning', id: kind === 'blank ids' ? '' : 'reason-' + key, summary: [], content: [] },
+          ...(kind === 'declined command' && n === 2 ? [{
+            type: 'commandExecution', id: 'cmd', command: 'synthetic', cwd: '/project',
+            commandActions: [], status: 'declined', aggregatedOutput: null, exitCode: null, durationMs: null,
+          }] : []),
+          { type: 'agentMessage', id: kind === 'blank ids' ? '' : 'answer-' + key, text: same ? 'Same' : 'Answer ' + n, phase: 'final_answer' },
+        ] };
+      };
+      const first = [turn(1), turn(2)] as const;
+      const follow = kind === 'repeat follow up' ? 'Question 2' : 'Follow up';
+      const third = { id: 'turn-3', status: 'inProgress', items: [user('user-3', follow)] };
+      const posts: unknown[] = [];
+      let stream!: ReadableStreamDefaultController<Uint8Array>;
+      let complete = false;
+      let polls = 0;
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        if (url.includes('/chat/stream')) {
+          posts.push(JSON.parse(String(init?.body)));
+          return new Response(new ReadableStream({ start(controller) { stream = controller; } }));
+        }
+        const active = posts.length > 0;
+        if (active) polls++;
+        const tool = { type: 'reasoning', id: 'reason-1', summary: [], content: [] };
+        const last = complete ? {
+          ...third, status: 'completed',
+          items: [...third.items, ...(kind === 'live tool' ? [tool] : []),
+            { type: 'agentMessage', id: 'final', text: 'Done', phase: 'final_answer' }],
+        } : kind === 'live partial'
+          ? { ...third, items: [...third.items, { type: 'agentMessage', id: 'transient', text: 'Do' }] }
+          : third;
+        // The active read has slid from turns 1–2 to 2–3. Invalid pages
+        // must leave the existing transcript and live draft alone.
+        const second = ['missing turn', 'conflicting turns', 'wrong model'].includes(kind) && !complete
+          ? { ...first[1], id: kind === 'missing turn' ? '' : kind === 'conflicting turns' ? third.id : 'turn-2',
+              items: [user('user-1', 'Conflict')] }
+          : kind === 'new ids'
+            ? { ...first[1], items: first[1].items.map((item, n) => ({ ...item, id: 'new-' + n })) }
+            : first[1];
+        return Response.json({ historyRoute: 'eligible', thread: {
+          id: threadId, cwd: '/project', modelProvider: 'local', preview: '', createdAt: 1, updatedAt: 2,
+          model: active && !complete && kind === 'wrong model' ? 'other' : model,
+          status: { type: active && !complete ? 'active' : 'idle' }, turns: active ? [second, last] : first,
+        } });
+      });
+      const { result, unmount } = renderHook(() => useChat(profile, {
+        initialThreadId: threadId, agentId: 'agent-test', callerToken: 'test', workspacePath: '/project',
+        model, codexProfileId: 'local', destinationRevision: 'revision',
+      }));
+      await waitFor(() => expect(result.current.historyLoaded).toBe(true));
+      const original = structuredClone(result.current.messages);
+      expect(messageTexts(original)).toEqual(same ? ['Repeat', '', 'Same', 'Repeat', '', 'Same']
+        : ['Question 1', '', 'Answer 1', 'Question 2', '', 'Answer 2']);
+      expect(posts).toHaveLength(0);
+      act(() => { result.current.sendMessage(follow); result.current.setInput('unsent'); });
+      await waitFor(() => expect(posts).toHaveLength(1));
+      const emit = (event: string, data: object) => stream.enqueue(new TextEncoder().encode(sse(event, data)));
+      await act(async () => {
+        emit('thread', { threadId });
+        emit('turn', { threadId, turnId: third.id, status: 'inProgress' });
+        if (kind === 'live partial') emit('delta', { itemId: 'final', text: 'Do' });
+        if (kind === 'live tool') emit('tool', { phase: 'completed', type: 'reasoning', item: { type: 'reasoning', id: 'reason-1', summary: [], content: [] } });
+        await vi.advanceTimersByTimeAsync(2600);
+      });
+      expect(polls).toBeGreaterThan(0);
+      const during = messageTexts(result.current.messages);
+      const liveTools = result.current.streamingMessage?.parts.filter(part => part.kind === 'tool-call').length ?? 0;
+      const liveText = result.current.streamingMessage && textContent(result.current.streamingMessage);
+      await act(async () => {
+        if (kind === 'live partial') emit('delta', { itemId: 'final', text: 'ne' });
+        emit('final', { text: 'Done', itemId: 'final' });
+        emit('completed', { threadId, turnId: third.id, status: 'completed', error: null });
+        stream.close();
+        complete = true;
+        await vi.advanceTimersByTimeAsync(5200);
+      });
+      const expected = [...messageTexts(original), follow];
+      expect(during).toEqual(expected);
+      expect(messageTexts(result.current.messages)).toEqual([...expected, ...(kind === 'live tool' ? [''] : []), 'Done']);
+      if (kind === 'live tool') expect(liveTools).toBe(1);
+      if (kind === 'live partial') expect(liveText).toBe('Do');
+      expect(result.current.messages.map(row => row.id).slice(0, 6)).toEqual(original.map(row => row.id));
+      expect(result.current.messages[4]?.parts.map(part => part.kind === 'tool-call' && part.toolCall.state))
+        .toEqual(kind === 'declined command' ? ['complete', 'error'] : ['complete']);
+      expect(posts).toEqual([expect.objectContaining({ threadId, profileId: profile, model, message: follow })]);
+      expect(result.current.input).toBe('unsent');
+      unmount();
+    },
+  );
+
   test('skips refresh ticks while a slow refresh is still in flight and aborts it on unmount', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const threadId = 'thread-slow';

@@ -477,6 +477,8 @@ export type ChatMessage = {
   role: "user" | "assistant";
   parts: ChatMessagePart[];
   serverMessageId?: string;
+  /** Owning turn of a projected Local history row, including user rows. */
+  localHistoryTurn?: string;
   /** Exact outbound text while an optimistic user row awaits its server echo. */
   pendingServerEchoText?: string;
   attachments?: StreamImageAttachment[];
@@ -982,6 +984,10 @@ export function mergeChatHistory(
       return [matchingId];
     }
 
+    // A restored row is never an optimistic echo of another turn, even
+    // when the user deliberately repeated the same request.
+    if (message.localHistoryTurn) return [message];
+
     if (
       direction === 'newer'
       && message.role === 'user'
@@ -1009,8 +1015,11 @@ export function mergeChatHistory(
     }
 
     if (direction === 'newer' && index > olderHistoryEnd) {
+      const sameOwner = (candidate: ChatMessage) => !candidate.localHistoryTurn
+        || (message.role === 'assistant' && message.serverMessageId === candidate.localHistoryTurn);
       const matchingContent = incoming.find((candidate) => (
         !consumedIncomingIds.has(candidate.id)
+        && (sameOwner(candidate) || (message.role === 'user' && !message.pendingServerEchoText))
         && candidate.role === message.role
         && textContent(candidate) === textContent(message)
         && msgToolCalls(candidate).map((toolCall) => toolCall.id).join('\n')
@@ -1022,7 +1031,7 @@ export function mergeChatHistory(
       }
 
       const duplicatesConsumedHistory = incoming.some((candidate) => (
-        consumedIncomingIds.has(candidate.id)
+        consumedIncomingIds.has(candidate.id) && sameOwner(candidate)
         && candidate.role === message.role
         && textContent(candidate) === textContent(message)
         && msgToolCalls(candidate).map((toolCall) => toolCall.id).join('\n')
@@ -1637,6 +1646,11 @@ export function useChat(
         if (!response.ok || cancelled) return null;
         const payload: unknown = await response.json();
         if (!isThreadReadResponse(payload) || payload.thread.id !== activeThreadId || cancelled) return null;
+        if (nativeLocal) {
+          const { modelProvider, model, turns } = payload.thread;
+          if (modelProvider !== 'local' || !model || model !== options.model
+            || turns.some(turn => !turn.id.trim()) || new Set(turns.map(turn => turn.id)).size !== turns.length) return null;
+        }
         return { thread: payload.thread, historyPage: readThreadHistoryPageMetadata(payload) };
       };
       try {
@@ -1670,8 +1684,11 @@ export function useChat(
         // order after the current tail, so turns joined from several older
         // pages land in server order, newest last, without duplicates.
         const turns = joinReconciledPages(pages, known);
+        // The live stream owns its assistant draft until it settles. A
+        // concurrent partial snapshot must not also commit it to the timeline.
+        const liveTurn = nativeLocal ? stateRef.current.draft?.serverMessageId : undefined;
         const refreshed = mapThreadToChatMessages({ ...newest.thread, turns }).filter(
-          (message) => !isHiddenRuntimeContinuationMessage(message),
+          (message) => (!liveTurn || message.serverMessageId !== liveTurn) && !isHiddenRuntimeContinuationMessage(message),
         );
         let nextMessages: ChatMessage[];
         if (connected) {
@@ -1713,7 +1730,7 @@ export function useChat(
       window.clearInterval(intervalId);
       inFlight?.abort();
     };
-  }, [historyLoaded, marketingDemoMode, options.initialThreadId, options.browserSession]);
+  }, [historyLoaded, marketingDemoMode, options.initialThreadId, options.browserSession, nativeLocal, options.model, generation]);
 
   const handleParsedEvent = useCallback(
     (chunk: SseStreamEvent) => {

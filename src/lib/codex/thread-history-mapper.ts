@@ -71,6 +71,7 @@ export function mapThreadToChatMessages(thread: v2.Thread): ChatMessage[] {
   }
 
   for (const turn of thread.turns) {
+    const start = messages.length;
     let currentAssistant: ChatMessage | null = null;
 
     for (const item of turn.items) {
@@ -117,6 +118,16 @@ export function mapThreadToChatMessages(thread: v2.Thread): ChatMessage[] {
 
     if (currentAssistant) {
       messages.push(currentAssistant);
+    }
+    // Local history item IDs can repeat or be regenerated between pages.
+    // Key the rendered rows within their owning turn, independent of which
+    // older turns were fetched. Leave native tool and turn IDs untouched.
+    if (thread.modelProvider === 'local' && turn.id?.trim()) {
+      for (let i = start; i < messages.length; i++) {
+        const row = messages[i]!;
+        row.localHistoryTurn = turn.id;
+        row.id = uniqueId(JSON.stringify([turn.id, row.role, i - start]));
+      }
     }
   }
 

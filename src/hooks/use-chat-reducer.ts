@@ -200,7 +200,7 @@ function updateToolInMessages(
 
   for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
     const message = messages[messageIndex];
-    if (!message || message.role !== "assistant") continue;
+    if (!message || message.role !== "assistant" || message.localHistoryTurn) continue;
 
     const toolCalls = message.parts
       .map((part, partIndex) => part.kind === "tool-call" ? { toolCall: part.toolCall, partIndex } : null)
@@ -239,7 +239,7 @@ function updateToolByIdInMessages(
 ) {
   for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
     const message = messages[messageIndex];
-    if (!message || message.role !== "assistant") continue;
+    if (!message || message.role !== "assistant" || message.localHistoryTurn) continue;
 
     const partIndex = message.parts.findIndex(
       (part) => part.kind === "tool-call" && part.toolCall.id === itemId,
