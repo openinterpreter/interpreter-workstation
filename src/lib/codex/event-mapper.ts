@@ -9,7 +9,7 @@ import {
   type TurnErrorDescriptor,
   type TurnErrorFormattingContext,
 } from "./errors";
-import { type AppServerNotification, SERVER_METHOD } from "./protocol";
+import { type AppServerNotification, isWindowsSandboxRoute, SERVER_METHOD, type WindowsSandboxRoute } from "./protocol";
 import { userInputToText } from "./user-input-to-text";
 
 export type UiStreamEvent =
@@ -116,6 +116,23 @@ function hasTurnErrorFormattingContext(
     || context.modelProvider
     || context.providerLabel,
   );
+}
+
+export type LiveChatEvent = SseStreamEvent | { event: "windowsSandboxInactive"; payload: WindowsSandboxRoute };
+
+// Only the live chat response carries this event. Keep it out of passive
+// history, public snapshots and task consumers of the general mapper.
+export function mapLiveChatNotification(
+  notification: AppServerNotification,
+  context: TurnErrorFormattingContext,
+  platform: string,
+): LiveChatEvent[] {
+  if (notification.method !== SERVER_METHOD.windowsSandboxBackendInactive) {
+    return mapNotificationToUiEvents(notification, context);
+  }
+  if (platform !== "win32" || !isWindowsSandboxRoute(notification.params)) return [];
+  const { threadId, turnId } = notification.params;
+  return [{ event: "windowsSandboxInactive", payload: { threadId, turnId } }];
 }
 
 export function mapNotificationToUiEvents(

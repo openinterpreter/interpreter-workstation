@@ -954,7 +954,7 @@ function AppContent() {
   }
 
   return (
-    <>
+    <WindowsNativeToolsSetupNotice disabled={marketingDemoMode}>
       <div
         className="fixed inset-0 pointer-events-none z-0"
         style={{
@@ -1119,8 +1119,7 @@ function AppContent() {
       {!marketingDemoMode ? <WorkspaceConfirmationModalHost /> : null}
       {!marketingDemoMode ? <ComputerUseSetupModalHost /> : null}
       {!marketingDemoMode ? <AppUpdateDialog /> : null}
-      {!marketingDemoMode ? <WindowsNativeToolsSetupNotice /> : null}
-    </>
+    </WindowsNativeToolsSetupNotice>
   );
 }
 

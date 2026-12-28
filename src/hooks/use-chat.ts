@@ -44,7 +44,8 @@ import { setActiveProfile } from "@/utils/telemetryContext";
 import { tr } from "@/i18n";
 import { classifyToolOutcome } from "@/lib/codex/errors";
 import { parseToolName } from "../../shared/utils/mcpToolName";
-import type { SseStreamEvent } from "@/lib/codex/event-mapper";
+import { isWindowsSandboxRoute } from "@/lib/codex/protocol";
+import type { LiveChatEvent, SseStreamEvent } from "@/lib/codex/event-mapper";
 import type { BrowserProjectSession } from "@/browser-project/host";
 import { CLIENT_METHOD } from "@/lib/codex/protocol";
 import { isThreadReadResponse } from "@/lib/codex/thread-history-guards";
@@ -791,7 +792,9 @@ export function mergeCommittedAssistantMessages(
   return [...(changed ? nextTimeline : timelineMessages), ...appendedMessages];
 }
 
-export type ChatRecovery = { kind: "review" } | { kind: "retry" | "continue"; run: () => void };
+export type ChatRecovery = ({ kind: "review" } | { kind: "retry" | "continue"; run: () => void }) & {
+  sandboxBlocked?: boolean;
+};
 
 // Preserve the ordinary request deadlines. Only a failure before dispatch
 // establishes that the input was not sent.
@@ -803,6 +806,7 @@ async function prepareChatUrl(verify?: () => Promise<boolean>) {
 
 export type UseChatReturn = {
   recovery?: ChatRecovery;
+  windowsSandboxInactive?: boolean;
   slowFirstReply: boolean;
   messages: ChatMessage[];
   streamingMessage: ChatMessage | null;
@@ -1243,6 +1247,11 @@ export function useChat(
   // A saved thread owns its route independently of today's selected profile.
   const generation = useMemo(() => ({}), [options.agentId, options.callerToken, options.workspacePath,
     profileId, options.model, options.codexProfileId, options.customEndpoint, options.destinationRevision]);
+  // Ephemeral presentation only. Never reconstruct from history or assistant text.
+  const [inactiveSandbox, setInactiveSandbox] = useState<{
+    generation: object; threadId: string; rowId: string;
+  } | null>(null);
+  const sandboxSession = useRef(0);
   const [admission, setAdmission] = useState<{
     generation: object; id: string; eligible: boolean; retired: boolean;
   } | null>(null);
@@ -1280,7 +1289,7 @@ export function useChat(
   const destination = useMemo(() => ({}), [generation, options.verifyRecovery, options.system, options.reasoningEffort]);
   const [failed, setFailed] = useState<{
     destination: object; threadId: string | null; row: ChatMessage;
-    kind: ChatRecovery["kind"]; original?: string;
+    kind: ChatRecovery["kind"]; original?: string; sandboxBlocked: boolean;
   } | null>(null);
   const streamStopTargetRef = useRef<{ threadId: string; turnId: string } | null>(null);
   const draftRef = useRef<ChatMessage | null>(null);
@@ -1926,6 +1935,7 @@ export function useChat(
       ) return false as const;
       sendInFlightRef.current = true;
       setFailed(null);
+      setInactiveSandbox(null);
       setStopReview(null);
 
       window.dispatchEvent(new Event("assistant-tts:stop"));
@@ -2275,7 +2285,9 @@ export function useChat(
 
       // SSE coalescing buffer (Doc 05 §4) — hoisted above the try so both
       // the success and error paths can flush before snapshotting draft.
-      const pendingEvents: SseStreamEvent[] = [];
+      const pendingEvents: LiveChatEvent[] = [];
+      const session = sandboxSession.current;
+      let inactive = false;
       let scheduledFrame: number | null = null;
       let boundTurnId: string | null = null;
       let sawBoundTurnEnd = false;
@@ -2286,6 +2298,7 @@ export function useChat(
       let completed = false;
       let replyTimer: ReturnType<typeof setTimeout> | undefined;
       let interrupted = false;
+      let sandboxBlocked = false;
       let progress = false;
       let ambiguous = false;
       // Queued drafts have their own ownership and review controls.
@@ -2322,10 +2335,25 @@ export function useChat(
         for (const event of batch) {
           try {
             const streamThreadId = requestBody.threadId ?? stateRef.current.threadId;
+            if (event.event === "windowsSandboxInactive") {
+              const route = event.payload;
+              const liveTurn = streamStopTargetRef.current;
+              if (desktopSend && !inactive && !ambiguous && !sawBoundTurnEnd && !completed &&
+                  !abortController.signal.aborted && session === sandboxSession.current &&
+                  options.workspacePath && requestBody.workspacePath === options.workspacePath &&
+                  isWindowsSandboxRoute(route) && route.threadId === streamThreadId &&
+                  route.threadId === stateRef.current.threadId && route.threadId === liveTurn?.threadId &&
+                  route.turnId === boundTurnId && route.turnId === liveTurn.turnId) {
+                inactive = true;
+                setInactiveSandbox({ generation, threadId: route.threadId, rowId: userMsg.id });
+              }
+              continue;
+            }
             if (event.event === "turn" && streamThreadId && event.payload.threadId === streamThreadId && event.payload.turnId) {
               if (boundTurnId !== event.payload.turnId) {
                 progress = false;
                 interrupted = false;
+                sandboxBlocked = false;
                 boundTurnId = event.payload.turnId;
                 sawBoundTurnEnd = false;
               }
@@ -2348,6 +2376,7 @@ export function useChat(
               }
               if (matches) {
                 interrupted = event.payload.status === "failed" || event.payload.status === "interrupted";
+                sandboxBlocked = interrupted && event.payload.error?.codexErrorInfo === "sandboxError";
                 sawBoundTurnEnd = true;
                 streamStopTargetRef.current = null;
               }
@@ -2360,6 +2389,10 @@ export function useChat(
                 admission.threadId === requestBody.threadId &&
                 admission.clientUserMessageId === requestBody.clientUserMessageId
               ) sawUnconfirmedAdmission = true;
+            }
+            if (inactive && (ambiguous || event.event === "turn")) {
+              inactive = false;
+              setInactiveSandbox(null);
             }
             if (boundTurnId && !sawBoundTurnEnd && (
               ((event.event === "delta" || event.event === "final") && event.payload.text.trim()) ||
@@ -2516,7 +2549,7 @@ export function useChat(
                 pendingEvents.push({
                   event: parsedEvent.event,
                   payload: parsed,
-                } as SseStreamEvent);
+                } as LiveChatEvent);
                 scheduleFlush();
               } catch {
                 showError(tr("errors.chat.sseParseFailed"), {
@@ -2629,6 +2662,7 @@ export function useChat(
           // Apply any buffered events so draftRef reflects whatever the
           // stream did deliver before failing.
           flushSseBuffer();
+          if (inactive) setInactiveSandbox(null);
           const finalDraft = draftRef.current;
           if (publishedLiveIdsRef.current.size > 0) {
             clearLiveToolCallsForIds(publishedLiveIdsRef.current);
@@ -2702,6 +2736,9 @@ export function useChat(
             });
           }
         } finally {
+          if (inactive && (!completed || !sawBoundTurnEnd || abortController.signal.aborted)) {
+            setInactiveSandbox(null);
+          }
           overrides?.pendingDelivery?.finish(false);
           if (desktopSend && stateRef.current.error && !abortController.signal.aborted) {
             const sameWorkspace = requestBody.workspacePath === options.workspacePath && !!options.workspacePath;
@@ -2709,6 +2746,7 @@ export function useChat(
               : !submitted ? "retry"
               : interrupted && progress && !ambiguous && stateRef.current.threadId ? "continue" : "review";
             setFailed({ destination, threadId: stateRef.current.threadId, row: userMsg, kind,
+              sandboxBlocked: sandboxBlocked && !ambiguous && sameWorkspace,
               original: kind === "retry" ? message : undefined });
           }
           clearTimeout(replyTimer);
@@ -2781,7 +2819,8 @@ export function useChat(
   };
   const recovery: ChatRecovery | undefined = !failed || !error || isStreaming ? undefined
     : current && current.kind !== "review" && options.verifyRecovery
-      ? { kind: current.kind, run: recover } : { kind: "review" };
+      ? { kind: current.kind, run: recover, sandboxBlocked: current.sandboxBlocked }
+      : { kind: "review", sandboxBlocked: current?.sandboxBlocked };
 
   const stopGeneration = useCallback((threadIdOverride?: string | null, explicitStop = false) => {
     const pending = explicitStop && freshLocalStop.current;
@@ -2869,6 +2908,8 @@ export function useChat(
   useEffect(() => {
     if (nativeLocal) return;
     const unsubscribeRestarting = runtime.onRestarting(() => {
+      sandboxSession.current++;
+      setInactiveSandbox(null);
       if (!isStreaming || stoppedForRuntimeRestartRef.current) {
         return;
       }
@@ -2999,6 +3040,9 @@ export function useChat(
   const unconfirmedStop = stopReview?.owner === owner && !isStreaming;
   return {
     recovery: recovery ?? (unconfirmedStop ? { kind: "review" } : undefined),
+    windowsSandboxInactive: inactiveSandbox?.generation === generation &&
+      inactiveSandbox.threadId === threadId && !observedActiveTurnId && !retiredThread &&
+      !historyBlocked && historyLoaded && messages.filter(row => row.role === "user").pop()?.id === inactiveSandbox.rowId,
     slowFirstReply: slowFirstReply && isStreaming && !error,
     messages,
     streamingMessage,

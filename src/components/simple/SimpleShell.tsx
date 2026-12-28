@@ -2,6 +2,7 @@ import { tr } from '@/i18n';
 import { savedLocalPresentation } from '../../utils/nativeLocalPresentation';
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -45,6 +46,7 @@ import { setLastSentContext } from "../../../agent/components/composer/ContextPr
 import { getAgentPendingInputs, holdRetiredAgentInputs, subscribeAgentPendingInputs } from "../../stores/agentPendingInputStore";
 import { useSimpleStoredProfile } from "./useSimpleStoredProfile";
 import { useBrowserProjectHost } from "../../browser-project/host";
+import { WindowsSetupContext } from "../../contexts/WindowsSetupContext";
 import { BrowserProjectSettings } from "./BrowserProjectSettings";
 import { VoiceModePicker } from "../settings/VoiceModePicker";
 import { SimpleThemeSettings } from "./SimpleThemeSettings";
@@ -143,6 +145,7 @@ export function SimpleShell({
   const [lastExpandedSurfaceMode, setLastExpandedSurfaceMode] = useState<
     Exclude<SimpleSurfaceMode, "compact">
   >(settingsOpen ? "settings" : "conversation");
+  const setup = useContext(WindowsSetupContext);
   const [settingsView, setSettingsView] = useState<SimpleSettingsView>("main");
   const [threadId, setThreadId] = useState<string | null>(initialThreadId);
   const [approvalCount, setApprovalCount] = useState(0);
@@ -1286,6 +1289,11 @@ export function SimpleShell({
                         </button>
                       </section>
                       {!readOnly && !isRemoteWorkstationHost() && <OrganizationConnection />}
+                      {!browserHost && !readOnly && setup?.reopen && (
+                        <button type="button" className="mb-5 text-ui-sm font-medium underline" onClick={setup.reopen}>
+                          {tr('threadError.action.windowsSetup')}
+                        </button>
+                      )}
                       <SimpleThemeSettings />
                       <ExperienceSectionContent compact />
                       <SimpleFeedbackSettings

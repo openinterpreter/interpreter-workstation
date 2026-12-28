@@ -940,8 +940,7 @@ describe("toolOutputFromItem", () => {
     assert.equal(
       output,
       "Windows sandbox failed to start this command (CreateProcessWithLogonW error 267).\n"
-      + "Open Settings -> Native Tools and run Windows sandbox setup, then retry.\n"
-      + "If this continues, temporarily set Sandbox Mode to Full Access.",
+      + "Check the working folder. If you skipped Windows setup, reopen it in Settings.",
     );
   });
 

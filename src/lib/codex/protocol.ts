@@ -31,7 +31,19 @@ type ClientMethod =
   | "mcpServer/tool/call"
   | "mcpServer/resource/read"
   | "thread/settings/update";
-type ServerMethod = ServerNotification["method"];
+// Optional live advisory. Older generated bindings and servers omit it.
+export type WindowsSandboxRoute = { threadId: string; turnId: string };
+export type AppServerNotification = ServerNotification | {
+  method: "windowsSandbox/backendInactive";
+  params: WindowsSandboxRoute;
+};
+type ServerMethod = AppServerNotification["method"];
+
+export function isWindowsSandboxRoute(value: unknown): value is WindowsSandboxRoute {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 2) return false;
+  return "threadId" in value && typeof value.threadId === "string" && !!value.threadId.trim()
+    && "turnId" in value && typeof value.turnId === "string" && !!value.turnId.trim();
+}
 type ServerRequestMethod = ServerRequest["method"];
 
 export const CLIENT_METHOD = {
@@ -161,6 +173,7 @@ export const SERVER_METHOD = {
   threadNameUpdated: "thread/name/updated",
   accountLoginCompleted: "account/login/completed",
   accountUpdated: "account/updated",
+  windowsSandboxBackendInactive: "windowsSandbox/backendInactive",
   windowsSandboxSetupCompleted: "windowsSandbox/setupCompleted",
 } as const satisfies Record<string, ServerMethod>;
 
@@ -473,11 +486,9 @@ export const SERVER_REQUEST_METHOD = {
 export type { ServerRequest };
 
 export type NotificationOfMethod<M extends ServerMethod> = Extract<
-  ServerNotification,
+  AppServerNotification,
   { method: M }
 >;
-
-export type AppServerNotification = ServerNotification;
 
 // --- MCP server config types ---
 

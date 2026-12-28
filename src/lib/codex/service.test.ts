@@ -1,3 +1,4 @@
+import { mapLiveChatNotification, mapNotificationToUiEvents } from "./event-mapper";
 import { RETIRED_PROXY_HOST } from '../../../shared/retiredModels';
 import { describe, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
@@ -1589,6 +1590,46 @@ describe("CodexService", () => {
         error: { message: "limit", codexErrorInfo: "usageLimitExceeded" } },
     ]);
   });
+
+  for (const order of ['before ack', 'after ack', 'disconnected', 'terminal receipt', 'old server']) {
+    test('live Windows advisory matches the exact active turn only: ' + order, async () => {
+      let fake!: ReturnType<typeof createFakeClient>;
+      const route = { threadId: 'thr_new', turnId: 'turn_new' };
+      const notice = { method: SERVER_METHOD.windowsSandboxBackendInactive, params: route } as const;
+      const finish = () => fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+        threadId: route.threadId, turn: createTurn(route.turnId, 'completed'),
+      } });
+      fake = createFakeClient({ startTurn: async () => {
+        fake.emit({ ...notice, params: { ...route, threadId: 'other' } });
+        fake.emit({ ...notice, params: { ...route, turnId: 'old' } });
+        fake.emit({ ...notice, params: { ...route, extra: true } } as AppServerNotification);
+        if (order === 'disconnected') fake.emitDisconnect('closed');
+        if (order !== 'after ack' && order !== 'old server') fake.emit(notice);
+        return createTurn(route.turnId, order === 'terminal receipt' ? 'completed' : 'inProgress');
+      } });
+      const events: string[] = [];
+      const result = await new CodexService(fake.client).runTurn({
+        message: 'synthetic task', model: 'test-model',
+        onEvent(event) {
+          if (event.kind === 'turn') queueMicrotask(() => {
+            if (order === 'after ack') fake.emit(notice);
+            if (order === 'before ack') fake.emit(notice);
+            finish();
+            if (order !== 'old server') fake.emit(notice);
+          });
+          if (event.kind !== 'notification') return;
+          for (const mapped of mapLiveChatNotification(event.notification, {}, 'win32')) events.push(mapped.event);
+        },
+      });
+      assert.equal(result.status, 'completed');
+      assert.deepEqual(events, order === 'before ack' || order === 'after ack'
+        ? ['windowsSandboxInactive', 'completed'] : ['completed']);
+      assert.deepEqual(mapNotificationToUiEvents(notice), []);
+      assert.deepEqual(mapLiveChatNotification(notice, {}, 'linux'), []);
+      assert.equal(fake.calls.startTurn, 1);
+      assert.deepEqual(fake.calls.interruptTurn, []);
+    });
+  }
 
   test('does not confuse an old pre-ack completion with the newly acknowledged native turn', async () => {
     let fake!: ReturnType<typeof createFakeClient>;

@@ -43,6 +43,7 @@ import { isThreadHistoryCursor } from "../../../server/utils/threadHistoryPagina
 
 import {
   type AppServerNotification,
+  isWindowsSandboxRoute,
   type McpResourceReadParams,
   type McpResourceReadResponse,
   type McpServerStatusListParams,
@@ -1883,6 +1884,8 @@ export class CodexService {
 
     let turnId = "";
     let turnStarted = false;
+    let sandboxNoticeAllowed = false;
+    let disconnected = false;
     let turnSettled = false;
     const liveTurnBlockingItems = new Set<string>();
     let pendingTurnCompletion: { turnId: string; status: v2.TurnStatus } | null = null;
@@ -2004,8 +2007,23 @@ export class CodexService {
 
       rejectCompletion = reject;
       const observeNotification = (notification: AppServerNotification) => {
+        const advisory = notification.method === SERVER_METHOD.windowsSandboxBackendInactive;
+        if (advisory) {
+          const route = notification.params;
+          if (!isWindowsSandboxRoute(route) || route.threadId !== threadId || disconnected) return;
+          // Before acknowledgement use the existing ordered buffer. Never count
+          // an advisory as progress, extend an idle deadline or settle the turn.
+          if (turnStarted) {
+            if (sandboxNoticeAllowed && !turnSettled && !pendingTurnCompletion &&
+                !options.signal?.aborted && route.turnId === turnId) {
+              sandboxNoticeAllowed = false;
+              emitEvent({ kind: "notification", notification });
+            }
+            return;
+          }
+        }
         if (!turnStarted) {
-          const eventThreadId = extractNotificationThreadId(notification);
+          const eventThreadId = advisory ? threadId : extractNotificationThreadId(notification);
           if (eventThreadId && eventThreadId !== threadId) return;
           if (!eventThreadId && !extractNotificationTurnId(notification)) return;
           // A native completion may precede its turn/start RPC response. Do not
@@ -2079,6 +2097,7 @@ export class CodexService {
       };
 
       unsubscribeDisconnect = this.client.onDisconnect((reason) => {
+        disconnected = true;
         // NOTE(victor): Upstream app-server is supposed to finish a failed turn
         // by emitting `error` and then `turn/completed`; see
         // codex/codex-rs/app-server/src/bespoke_event_handling.rs. If the
@@ -2135,6 +2154,7 @@ export class CodexService {
 
       turnId = turn.turnId;
       turnStarted = true;
+      sandboxNoticeAllowed = turn.status === "inProgress";
       emitEvent({ kind: "turn", threadId, turnId, status: turn.status! });
       if (preAckOverflow) {
         rejectTurn(rejectCompletion!, new Error('Native turn progress exceeded the pre-ack bound; reconcile the exact submission before retrying.'));

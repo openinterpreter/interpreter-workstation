@@ -1,8 +1,12 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { WindowsSetupContext } from '../contexts/WindowsSetupContext';
+import { WindowsSandboxAdvisory } from '../components/WindowsNativeToolsSetupNotice';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { rememberRuntimeRestartContinuation, forgetRuntimeRestartContinuation, hasRuntimeRestartContinuation, textContent, useChat } from './use-chat';
 import type { BrowserProjectSession } from '../browser-project/host';
+import { mapLiveChatNotification } from '@/lib/codex/event-mapper';
+import { SERVER_METHOD } from '@/lib/codex/protocol';
 import { playSound } from '@/utils/sounds';
 
 const telemetryMocks = vi.hoisted(() => ({
@@ -627,6 +631,119 @@ describe('useChat telemetry', () => {
       expect(result.current.recovery?.kind).toBe('review');
       expect(fetch).toHaveBeenCalledTimes(1);
       expect(messageTexts(result.current.messages)[0]).toBe('question');
+    },
+  );
+
+  test('a live advisory is coalesced, review is inert, and disconnection clears it', async () => {
+    const reopen = vi.fn();
+    const route = { threadId: 'synthetic-thread', turnId: 'synthetic-turn' };
+    const [notice] = mapLiveChatNotification({
+      method: SERVER_METHOD.windowsSandboxBackendInactive, params: route,
+    }, {}, 'win32');
+    let close!: () => void;
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        close = () => controller.close();
+        controller.enqueue(new TextEncoder().encode(
+          sse('thread', { threadId: route.threadId }) + sse('turn', { ...route, status: 'inProgress' })
+          + sse(notice.event, notice.payload).repeat(2),
+        ));
+      },
+    })));
+    function Chat() {
+      const chat = useChat('saved', destination);
+      return <WindowsSetupContext.Provider value={{ reopen, awaitingResult: false }}>
+        <button onClick={() => chat.sendMessage('test')}>Send</button>
+        {chat.windowsSandboxInactive && <WindowsSandboxAdvisory />}
+      </WindowsSetupContext.Provider>;
+    }
+    render(<Chat />);
+    fireEvent.click(screen.getByText('Send'));
+    const review = await screen.findByRole('button', { name: 'Review Windows setup' });
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    expect(document.body.textContent).not.toContain(route.threadId);
+    expect(document.body.textContent).not.toContain(route.turnId);
+    expect(reopen).not.toHaveBeenCalled();
+    fireEvent.click(review);
+    expect(reopen).toHaveBeenCalledTimes(1);
+    await act(async () => close());
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(['live', 'other thread', 'other turn', 'early', 'late', 'terminal', 'old server',
+    'disconnected', 'later turn', 'unknown', 'linux', 'malformed', 'failed'] as const)(
+    'Windows advisory stays with its live submission (%s)', async kind => {
+      const route = { threadId: 't', turnId: 'a' };
+      const events = mapLiveChatNotification({
+        method: SERVER_METHOD.windowsSandboxBackendInactive,
+        params: { threadId: kind === 'other thread' ? 'x' : 't', turnId: kind === 'other turn' ? 'b' : 'a' },
+      }, {}, kind === 'linux' ? 'linux' : 'win32').map(e => sse(e.event, e.payload));
+      const turn = (turnId: string) => sse('turn', { threadId: 't', turnId, status: 'inProgress' });
+      const echo = 'windowsSandbox/backendInactive';
+      vi.mocked(fetch).mockResolvedValueOnce(streamResponse([
+        sse('thread', { threadId: 't' }),
+        ...(kind === 'early' ? events : []),
+        kind === 'terminal' ? sse('turn', { ...route, status: 'completed' }) : turn('a'),
+        sse('userMessage', { itemId: 'echo', text: echo }),
+        ...(kind === 'unknown' ? [sse('unknown', route)]
+          : kind === 'malformed' ? [sse('windowsSandboxInactive', { ...route, extra: true })]
+          : ['early', 'late', 'old server'].includes(kind) ? [] : events),
+        ...(kind === 'later turn' ? [turn('b')] : []),
+        sse('final', { itemId: 'answer', text: echo }),
+        ...(kind === 'disconnected' ? [] : [sse('completed', {
+          turnId: kind === 'later turn' ? 'b' : 'a', status: kind === 'failed' ? 'failed' : 'completed',
+          error: kind === 'failed' ? { message: 'Rejected', codexErrorInfo: 'other', additionalDetails: null } : null,
+        })]),
+        ...(kind === 'late' ? events : []),
+      ]));
+      const { result, rerender } = renderHook(workspacePath => useChat('saved', { ...destination, workspacePath }),
+        { initialProps: '/project' });
+      act(() => { result.current.sendMessage('synthetic task'); result.current.setInput('unsent'); });
+      await waitFor(() => expect(result.current.isStreaming).toBe(false));
+      expect(result.current.windowsSandboxInactive).toBe(kind === 'live' || kind === 'failed');
+      expect(result.current.input).toBe('unsent');
+      if (kind === 'failed') expect(result.current.error).toBeTruthy();
+      if (kind === 'live') {
+        expect(result.current.error).toBeNull();
+        expect(result.current.recovery).toBeUndefined();
+        expect(messageTexts(result.current.messages)).toEqual(['synthetic task', echo]);
+        rerender('/other');
+        expect(result.current.windowsSandboxInactive).toBe(false);
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test.each(['partial', 'empty', 'prose', 'unrelated'] as const)(
+    'sandbox recovery requires a bound typed failure and keeps the draft (%s)', async kind => {
+      vi.mocked(fetch).mockImplementationOnce(async () => streamResponse([
+        sse('thread', { threadId: 't' }),
+        sse('turn', { threadId: 't', turnId: 'a', status: 'inProgress' }),
+        ...(kind === 'empty' ? [] : [sse('delta', { itemId: 'answer', text: 'Windows setup needed' })]),
+        sse('completed', { turnId: kind === 'unrelated' ? 'b' : 'a', status: 'failed',
+          error: { codexErrorInfo: kind === 'prose' ? 'other' : 'sandboxError',
+            message: 'Sandbox policy blocked this action.', additionalDetails: null } }),
+      ]));
+      const { result } = renderHook(() => useChat('saved', destination));
+      act(() => { result.current.sendMessage('synthetic task'); });
+      await waitFor(() => expect(result.current.isStreaming).toBe(false));
+      act(() => result.current.setInput('independent draft'));
+      const recovery = result.current.recovery;
+      expect(!!recovery?.sandboxBlocked).toBe(kind === 'partial' || kind === 'empty');
+      expect(messageTexts(result.current.messages)[0]).toBe('synthetic task');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      if (kind === 'empty') expect(recovery?.kind).toBe('review');
+      if (kind === 'partial') {
+        expect(recovery?.kind).toBe('continue');
+        if (recovery?.kind !== 'continue') throw Error();
+        await act(async () => { recovery.run(); recovery.run(); });
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(JSON.parse(String(vi.mocked(fetch).mock.calls[1]?.[1]?.body))).toMatchObject({
+          threadId: 't', message: 'Continue', profileId: 'saved', workspacePath: '/project',
+        });
+        expect(result.current.input).toBe('independent draft');
+      }
     },
   );
 

@@ -76,7 +76,7 @@ import type {
   StreamRequestBody,
 } from '../../src/lib/codex/api-types';
 import {
-  mapNotificationToUiEvents,
+  mapLiveChatNotification,
   type UiStreamEvent,
 } from '../../src/lib/codex/event-mapper';
 import {
@@ -2292,7 +2292,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
           });
           return;
         }
-        const uiEvents = mapNotificationToUiEvents(event.notification, turnErrorContext);
+        const uiEvents = mapLiveChatNotification(event.notification, turnErrorContext, process.platform);
         for (const uiEvent of uiEvents) {
           emit(uiEvent.event, uiEvent.payload);
         }

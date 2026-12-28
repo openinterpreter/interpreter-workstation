@@ -1,127 +1,96 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { tr } from '@/i18n';
 import { Shield, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { nativeTools, getRuntimeSystemInfo } from '@/ipc';
 import { useLowerLeftNotice } from '@/contexts/LowerLeftNoticesContext';
 import { useToast } from '@/contexts/ToastContext';
 import { useLayoutActions } from '@/hooks/useLayout';
-import {
-  CODEX_SANDBOX_MODE_CHANGED_EVENT,
-  DEFAULT_CODEX_SANDBOX_MODE,
-  type CodexSandboxMode,
-} from '@/lib/codex/sandbox-ui';
-import { formatWindowsSandboxSetupError } from '@/lib/codex/windows-sandbox-setup-error';
+import { CODEX_SANDBOX_MODE_CHANGED_EVENT } from '@/lib/codex/sandbox-ui';
+import { isWindowsSandboxFirewallSetupError } from '@/lib/codex/windows-sandbox-setup-error';
+import { WindowsSetupContext } from '@/contexts/WindowsSetupContext';
+import { isRemoteWorkstationHost, isWorkstationReadOnly } from '@/remote/workstationConnection';
 
 const NOTICE_ID = 'windows-native-tools-setup';
 const STORAGE_KEY = 'codex-windows-sandbox-setup-notice-v1';
 const RUNTIME_PERMISSIONS_SECTION = 'runtimePermissions';
 
-type NoticePreference = 'completed' | null;
-
-function readPreference(): NoticePreference {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-  const value = window.localStorage.getItem(STORAGE_KEY);
-  if (value === 'completed') {
-    return value;
-  }
-  return null;
-}
-
-function writePreference(value: Exclude<NoticePreference, null>): void {
-  window.localStorage.setItem(STORAGE_KEY, value);
-}
-
-export function WindowsNativeToolsSetupNotice() {
+export function WindowsNativeToolsSetupNotice({ children, disabled }: { children: ReactNode; disabled?: boolean }) {
   "use no memo";
 
   const { showToast, dismissToast } = useToast();
   const { openSettings } = useLayoutActions();
-  const [isVisible, setIsVisible] = useState(false);
-  const [isSettingUp, setIsSettingUp] = useState(false);
-  const runtimePlatform = getRuntimeSystemInfo().platform;
-
-  const refreshVisibility = useCallback(async () => {
-    if (runtimePlatform !== 'win32') {
-      setIsVisible(false);
-      return;
-    }
-
-    const preference = readPreference();
-    if (preference === 'completed') {
-      setIsVisible(false);
-      return;
-    }
-
-    try {
-      const sandboxResult = await nativeTools.getSandboxMode();
-      const sandboxMode = (sandboxResult.mode ?? DEFAULT_CODEX_SANDBOX_MODE) as CodexSandboxMode;
-      setIsVisible(sandboxMode !== 'danger-full-access');
-    } catch (error) {
-      console.error('Failed to load Windows sandbox setup state:', error);
-      setIsVisible(false);
-    }
-  }, [runtimePlatform]);
+  const [offered, setOffered] = useState(false);
+  const [completed, setCompleted] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
+  const [status, setStatus] = useState<'idle' | 'pending' | 'unconfirmed'>('idle');
+  const isSettingUp = status === 'pending';
+  const pending = useRef(false);
+  const localWindows = !disabled && !!window.electron && !isRemoteWorkstationHost() &&
+    !isWorkstationReadOnly() && getRuntimeSystemInfo().platform === 'win32';
 
   useEffect(() => {
-    void refreshVisibility();
-
-    const handleConfigChanged = () => {
-      void refreshVisibility();
+    if (!localWindows || completed || status !== 'idle') return;
+    let revision = 0;
+    const refresh = async () => {
+      const request = ++revision;
+      try {
+        // The preference records a previous success. Neither dismissal nor
+        // sandbox mode establishes the effective backend of a particular turn.
+        if (window.localStorage.getItem(STORAGE_KEY) === 'completed') {
+          setCompleted(true);
+          return;
+        }
+        const { mode } = await nativeTools.getSandboxMode();
+        if (request === revision) setOffered(mode === 'read-only' || mode === 'workspace-write');
+      } catch {
+        if (request === revision) setOffered(false);
+      }
     };
-
-    window.addEventListener(CODEX_SANDBOX_MODE_CHANGED_EVENT, handleConfigChanged);
+    void refresh();
+    window.addEventListener(CODEX_SANDBOX_MODE_CHANGED_EVENT, refresh);
     return () => {
-      window.removeEventListener(CODEX_SANDBOX_MODE_CHANGED_EVENT, handleConfigChanged);
+      revision++;
+      window.removeEventListener(CODEX_SANDBOX_MODE_CHANGED_EVENT, refresh);
     };
-  }, [refreshVisibility]);
+  }, [localWindows, completed, status]);
 
-  const handleDismiss = useCallback(() => {
-    setIsVisible(false);
-  }, []);
-
-  const showSetupFailure = useCallback((rawError: string | null | undefined) => {
-    const formattedError = formatWindowsSandboxSetupError(rawError);
-    if (rawError && formattedError !== rawError.trim()) {
-      console.error('Windows sandbox setup failed:', rawError);
-    }
-    showToast(
-      formattedError,
-      'error',
-      8000,
-      [{
-        label: 'Runtime Permissions',
-        onClick: () => openSettings(undefined, RUNTIME_PERMISSIONS_SECTION),
-      }],
-    );
-  }, [openSettings, showToast]);
+  const handleDismiss = useCallback(() => setDismissed(true), []);
+  const reopen = useCallback(() => setDismissed(false), []);
+  const available = localWindows && !completed && (offered || status !== 'idle');
+  const isVisible = available && !dismissed;
 
   const handleSetup = useCallback(async () => {
-    setIsSettingUp(true);
-    const toastId = showToast('Windows sandbox setup needs admin approval once', 'info');
-
+    if (!isVisible || status !== 'idle' || pending.current) return;
+    pending.current = true;
+    setStatus('pending');
+    const toastId = showToast('Windows setup requires administrator approval.', 'info');
     try {
       const result = await nativeTools.setupWindowsSandbox('elevated');
-      dismissToast(toastId);
-
-      if (!result.success) {
-        showSetupFailure(result.error);
+      if (result.mode !== 'elevated' || typeof result.success !== 'boolean' || (result.success && result.error)) {
+        setStatus('unconfirmed');
         return;
       }
-
-      writePreference('completed');
-      setIsVisible(false);
-      showToast('Windows sandbox is ready for Interpreter execution.', 'success', 4000);
-    } catch (error) {
-      dismissToast(toastId);
-      const rawMessage = error instanceof Error ? error.message : null;
-      showSetupFailure(rawMessage);
+      if (result.success) {
+        setCompleted(true);
+        try { window.localStorage.setItem(STORAGE_KEY, 'completed'); } catch { /* Session only. */ }
+        showToast('Windows setup finished. Return to your chat to continue your task.', 'success', 4000);
+        return;
+      }
+      pending.current = false;
+      const firewall = result.error && isWindowsSandboxFirewallSetupError(result.error);
+      showToast(firewall
+        ? 'Windows setup could not configure the firewall. Check firewall policy before trying again.'
+        : 'Windows setup did not finish. Choose Set up now to try again.',
+        'error', 8000, [{ label: 'Runtime Permissions', onClick: () => openSettings(undefined, RUNTIME_PERMISSIONS_SECTION) }]);
+    } catch {
+      // A timeout or lost IPC response does not mean the setup process stopped.
+      setStatus('unconfirmed');
     } finally {
-      setIsSettingUp(false);
-      void refreshVisibility();
+      dismissToast(toastId);
+      setStatus(current => current === 'pending' ? 'idle' : current);
     }
-  }, [dismissToast, refreshVisibility, showSetupFailure, showToast]);
+  }, [dismissToast, isVisible, openSettings, showToast, status]);
 
   const content = useMemo(() => {
     if (!isVisible) {
@@ -159,8 +128,12 @@ export function WindowsNativeToolsSetupNotice() {
               <span className="mt-0.5 block text-ui-xs leading-4 text-muted-foreground">
                 Creates local sandbox accounts and configures folder permissions for Interpreter execution on this machine.
               </span>
-              <span className="mt-1 block text-ui-xs leading-4 text-muted-foreground">
-                Windows will ask for admin approval once.
+              <span role="status" className="mt-1 block text-ui-xs leading-4 text-muted-foreground">
+                {isSettingUp
+                  ? 'Waiting for Windows to report the setup result. Check for an administrator approval prompt.'
+                  : status === 'unconfirmed'
+                    ? 'Workstation could not confirm setup. Check for a pending approval prompt. Your task has not been resent.'
+                    : 'Administrator approval is required. If you skip setup, you can reopen it in Settings.'}
               </span>
               <div className="mt-3 flex items-center gap-2">
                 <Button
@@ -170,9 +143,9 @@ export function WindowsNativeToolsSetupNotice() {
                   size="sm"
                   className="h-8 px-2.5 text-ui-sm text-muted-foreground"
                 >
-                  Not now
+                  {status === 'unconfirmed' ? 'Close' : 'Not now'}
                 </Button>
-                <Button
+                {status !== 'unconfirmed' && <Button
                   onClick={handleSetup}
                   disabled={isSettingUp}
                   variant="default"
@@ -180,7 +153,7 @@ export function WindowsNativeToolsSetupNotice() {
                   className="h-8 px-3"
                 >
                   {isSettingUp ? 'Setting up...' : 'Set up now'}
-                </Button>
+                </Button>}
               </div>
             </div>
 
@@ -197,9 +170,31 @@ export function WindowsNativeToolsSetupNotice() {
         </div>
       </div>
     );
-  }, [handleDismiss, handleSetup, isSettingUp, isVisible]);
+  }, [handleDismiss, handleSetup, isSettingUp, isVisible, status]);
 
   useLowerLeftNotice(NOTICE_ID, content);
 
-  return null;
+  const review = useMemo(() => localWindows ? {
+    noticeVisible: isVisible,
+    reopen: available && dismissed ? reopen : undefined,
+    awaitingResult: status !== 'idle',
+  } : null, [localWindows, available, isVisible, dismissed, reopen, status]);
+  return <WindowsSetupContext.Provider value={review}>{children}</WindowsSetupContext.Provider>;
+}
+
+// A specific command lacked sandbox protection. This is not setup readiness.
+export function WindowsSandboxAdvisory({ hasReviewAction = false }: { hasReviewAction?: boolean }) {
+  const setup = useContext(WindowsSetupContext);
+  if (!setup) return null;
+  return (
+    <div className="shrink-0 px-4 py-2 text-ui-sm">
+      <p role="status">{tr('windowsSetup.inactiveCommand')}</p>
+      {!hasReviewAction && !setup.noticeVisible && (setup.reopen
+        ? <Button size="sm" variant="outline" onClick={setup.reopen}>{tr('threadError.action.windowsSetup')}</Button>
+        : <details>
+            <summary className="cursor-pointer underline">{tr('threadError.action.windowsSetup')}</summary>
+            {tr('windowsSetup.unknownCause')}
+          </details>)}
+    </div>
+  );
 }

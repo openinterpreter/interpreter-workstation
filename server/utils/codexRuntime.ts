@@ -5,7 +5,6 @@ import { getCurrentWindowSessionKey } from './windowSessions';
 import { nanoid } from 'nanoid';
 import { profileHarnessOverride } from '../../shared/interpreterHarness';
 import type { v2 } from '../handlers/codex-generated-types/index';
-import type { ServerNotification } from '../handlers/codex-generated-types/index';
 import type { JsonValue } from '../handlers/codex-generated-types/serde_json/JsonValue';
 import {
   getCodexNetworkAccess,
@@ -53,6 +52,7 @@ import type {
 } from '../../src/lib/codex/api-types';
 import {
   SERVER_METHOD,
+  type AppServerNotification as ServerNotification,
   type NotificationOfMethod,
 } from '../../src/lib/codex/protocol';
 import type { CodexService, StreamEvent } from '../../src/lib/codex/service';

@@ -4,6 +4,8 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { tr } from '../../src/i18n';
 import type { Profile } from '../../shared/types/profile';
 import { AgentModelConfig } from '../../shared/types/model';
+import { WindowsSandboxAdvisory } from '../../src/components/WindowsNativeToolsSetupNotice';
+import { WindowsSetupContext } from '../../src/contexts/WindowsSetupContext';
 import { ThreadWakeIndicator } from './ThreadWakeSources';
 import { isMarketingDemoMode } from '../../src/demo/marketingDemo';
 import { findSupportedResponsesApiBaseUrlOption } from '../../shared/types/provider';
@@ -468,6 +470,7 @@ function AgentThreadWithRuntime({
     errorEndpointBaseUrl,
     retrying,
     recovery,
+    windowsSandboxInactive,
     slowFirstReply,
     planChecklist,
     showError: showChatError,
@@ -1371,6 +1374,8 @@ function AgentThreadWithRuntime({
     sendMessage(initialMessage!);
   }, [retired, initialMessage, requestId, messages.length, isStreaming, historyLoaded, sendMessage]);
 
+  const setup = useContext(WindowsSetupContext);
+  const showSandboxNotice = windowsSandboxInactive && !readOnly && !browserProject && !retired && historyLoaded;
   const openSettings = useMemo(() => {
     const openTab = layout?.openSettings;
     if (!onOpenModels) return openTab;
@@ -1411,6 +1416,7 @@ function AgentThreadWithRuntime({
       {slowFirstReply && <div role="status" className="px-4 py-2 text-ui-sm text-muted-foreground">
         {tr('threadError.waiting')}
       </div>}
+      {showSandboxNotice && <WindowsSandboxAdvisory hasReviewAction={recovery?.sandboxBlocked} />}
       <ThreadMessages
         agentId={agentId}
         messages={messages}
@@ -1429,7 +1435,8 @@ function AgentThreadWithRuntime({
         isEditorPane={isEditorPane}
         openSettings={readOnly ? undefined : openSettings}
         onStartNewChatWithHistory={readOnly || retired || !historyLoaded || !allowConversationRestart ? undefined : startNewChatWithHistory}
-        recovery={readOnly || retired || !historyLoaded ? undefined : recovery}
+        recovery={readOnly || retired || !historyLoaded || (showSandboxNotice && setup?.awaitingResult)
+          ? undefined : recovery}
         showProfileSwitchWarning={didSwitchRuntimeDuringConversation === true}
         suggestionOverlayHeight={suggestionOverlayHeight}
         onSuggestionOverlayOpacityChange={onSuggestionOverlayOpacityChange}

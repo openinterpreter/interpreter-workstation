@@ -137,6 +137,7 @@ vi.mock("../settings/ProfilesSection", () => ({
 }));
 
 import { addAgentPendingInput, getAgentPendingInputs, removeAgentPendingInput } from "../../stores/agentPendingInputStore";
+import { WindowsSetupContext } from "../../contexts/WindowsSetupContext";
 import { SimpleShell, SIMPLE_PRIMARY_AGENT_ID, sendSimpleMessage } from "./SimpleShell";
 
 function SimpleSurface({ saved = false, workspace = "/documents/Interpreter" }: { saved?: boolean; workspace?: string }) {
@@ -162,6 +163,17 @@ beforeEach(() => {
   selection.retired = false;
   selection.missing = false;
   activeProject.id = 'project';
+});
+
+test('Simple Settings can reopen skipped Windows setup without sending', async () => {
+  const user = userEvent.setup();
+  const reopen = vi.fn();
+  render(<WindowsSetupContext.Provider value={{ reopen, awaitingResult: false }}><SimpleSurface /></WindowsSetupContext.Provider>);
+  await user.click(await screen.findByRole('button', { name: 'Open Settings' }));
+  await user.click(await screen.findByRole('button', { name: 'Review Windows setup' }));
+  expect(reopen).toHaveBeenCalledTimes(1);
+  expect(chat.sendMessage).not.toHaveBeenCalled();
+  expect(selectProfile).not.toHaveBeenCalled();
 });
 
 test('Simple recovery verifies the current project and saved provider revision', async () => {

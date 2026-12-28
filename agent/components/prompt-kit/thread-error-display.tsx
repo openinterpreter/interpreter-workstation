@@ -1,5 +1,6 @@
 import type { ChatRecovery } from '../../../src/hooks/use-chat';
-import { type ComponentProps, type FC, type ReactElement, useMemo } from 'react';
+import { type ComponentProps, type FC, type ReactElement, useContext, useMemo } from 'react';
+import { WindowsSetupContext } from '../../../src/contexts/WindowsSetupContext';
 import { resources } from '../../../shared/locales';
 import { isRetiredEndpoint, isRetiredProvider, RETIRED_MODEL_MESSAGE } from '../../../shared/retiredModels';
 import { ERROR_MESSAGE_ID } from '../../../shared/element-ids';
@@ -1197,6 +1198,7 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
   showProfileSwitchWarning = false,
   providerLabel,
 }) => {
+  const setup = useContext(WindowsSetupContext);
   const parsedError = useMemo(() => {
     if (!rawError) return null;
     const message = extractRawErrorMessage(rawError) ?? '';
@@ -1219,7 +1221,11 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
 
   // Retry sends a new turn. Copying history can also cross a provider boundary.
   const retired = type === 'interpreter_credits_exhausted';
-  if (!retired && recovery && recovery.kind !== 'review') {
+  const reviewSetup = !retired && recovery?.sandboxBlocked ? setup?.reopen : null;
+  if (reviewSetup) {
+    actions.push({ label: tr('threadError.action.windowsSetup'), onClick: reviewSetup });
+  }
+  if (!retired && recovery && recovery.kind !== 'review' && !(recovery.sandboxBlocked && setup?.awaitingResult)) {
     const retry = recovery.kind === 'retry';
     actions.push({
       label: retry ? tr('threadError.action.retry') : tr('threadError.action.continue'),
@@ -1299,7 +1305,10 @@ export const ThreadErrorWithLayout: FC<ThreadErrorWithLayoutProps> = ({
     <ThreadErrorDisplay
       title={title}
       message={message}
-      suggestion={recovery?.kind === 'review' ? [suggestion, tr('threadError.review')].filter(Boolean).join('\n') : suggestion}
+      suggestion={[
+        reviewSetup ? tr('threadError.windowsSetup') : suggestion,
+        recovery?.kind === 'review' ? tr('threadError.review') : null,
+      ].filter(Boolean).join('\n')}
       actions={actions}
       showReportBug={type !== 'session_expired' && type !== 'chatgpt_session_expired' && !retired && type !== 'local_runtime_outdated'}
       profileSwitchWarning={profileSwitchWarning}

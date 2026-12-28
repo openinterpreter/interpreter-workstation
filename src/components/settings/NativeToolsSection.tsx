@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
 import {
   CUA_ACCESS_PERMISSION_KINDS,
@@ -31,6 +31,8 @@ import {
   SelectItem,
   SelectTrigger,
 } from '../ui/select';
+import { tr } from '@/i18n';
+import { WindowsSetupContext } from '@/contexts/WindowsSetupContext';
 import { SettingsRow } from './SettingsSection';
 import { useAgentActivityMap } from '@/hooks/useAgentActivityMap';
 import { getRuntimeSystemInfo, nativeTools } from '@/ipc';
@@ -283,6 +285,7 @@ export function NativeToolsSection() {
   "use no memo";
 
   const isMac = getRuntimeSystemInfo().platform === 'darwin';
+  const setup = useContext(WindowsSetupContext);
   const agentActivityMap = useAgentActivityMap();
   const [codexNetworkAccess, setCodexNetworkAccess] = useState(true);
   const [approvalPolicy, setApprovalPolicy] = useState<ApprovalPolicy>('on-request');
@@ -551,6 +554,11 @@ export function NativeToolsSection() {
 
   return (
     <>
+      {setup?.reopen && (
+        <SettingsRow label="Windows sandbox setup" description="Review setup for sandboxed commands.">
+          <Button variant="outline" onClick={setup.reopen}>{tr('threadError.action.windowsSetup')}</Button>
+        </SettingsRow>
+      )}
       <SettingsRow
         label="View files"
         description={
