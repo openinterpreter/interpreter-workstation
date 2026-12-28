@@ -64,12 +64,20 @@ test('the installed builder still provides the one-click status and completion h
   const root = dirname(fromBuilder.resolve('app-builder-lib/package.json'));
   const template = (name) => readFileSync(join(root, 'templates/nsis', name), 'utf8');
   assertInOrder(template('installer.nsi'),
-    '!include "allowOnlyOneInstallerInstance.nsh"', 'RequestExecutionLevel admin',
+    'Var newDesktopLink', '!include "allowOnlyOneInstallerInstance.nsh"', 'RequestExecutionLevel admin',
     '!insertmacro customHeader', '!insertmacro initMultiUser', '!insertmacro customInit');
+  assertInOrder(template('oneClick.nsh'),
+    '!macro initMultiUser', '!ifdef INSTALL_MODE_PER_ALL_USERS', '!insertmacro setInstallModePerAllUsers');
+  assertInOrder(template('multiUser.nsh'), '!macro setInstallModePerAllUsers', 'SetShellVarContext all');
+  assertInOrder(template('common.nsh'),
+    '!macro setLinkVars', 'StrCpy $newDesktopLink "$DESKTOP\\${SHORTCUT_NAME}.lnk"');
+  assertInOrder(template('include/installer.nsh'),
+    '!macro addDesktopLink', 'CreateShortCut "$newDesktopLink" "$appExe"');
   assertInOrder(template('installSection.nsh'),
-    'GetDlgItem $0 $0 1000', 'SendMessage $0 ${WM_SETTEXT}', '!insertmacro CHECK_APP_RUNNING',
+    '!insertmacro setLinkVars', 'GetDlgItem $0 $0 1000', 'SendMessage $0 ${WM_SETTEXT}',
+    '!insertmacro CHECK_APP_RUNNING',
     '!insertmacro installApplicationFiles', '!insertmacro addStartMenuLink',
-    '!insertmacro customInstall', '!insertmacro quitSuccess');
+    '!insertmacro addDesktopLink', '!insertmacro customInstall', '!insertmacro quitSuccess');
   assertInOrder(template('include/extractAppPackage.nsh'),
     '!insertmacro decompress', '!insertmacro custom_files_post_decompression');
   const checks = /!insertmacro IS_POWERSHELL_AVAILABLE\s+!insertmacro _CHECK_APP_RUNNING/;
@@ -91,4 +99,17 @@ test('only fresh interactive installs get status, file checks and manual opening
   assert.match(status, /!macro customInstall\s+\$\{If\} \$showFirstInstall == 1/);
   assertInOrder(status, '!macro customInstall', '$appExe', 'app.asar', 'UNINSTALL_FILENAME',
     'SetErrorLevel 2', 'Quit', '$newStartMenuLink', 'open Start', '${SHORTCUT_NAME}', 'File Explorer');
+});
+
+test('first install gives an unpacking estimate and recommends only a newly observed desktop link', () => {
+  assertInOrder(status, '!macro customCheckAppRunning', '!insertmacro _CHECK_APP_RUNNING',
+    '${If} $showFirstInstall == 1', '${AndIfNot} ${FileExists} "$newDesktopLink"',
+    'StrCpy $desktopLinkWasMissing 1', '${EndIf}',
+    '!insertmacro showInstallStage "Unpacking may take a few minutes"');
+  assertInOrder(status, '!macro customInstall', 'Quit', '${If} ${FileExists} "$newStartMenuLink"',
+    '${If} $desktopLinkWasMissing == 1', '${AndIf} ${FileExists} "$newDesktopLink"',
+    '${AndIfNot} ${FileExists} "$newDesktopLink\\*.*"',
+    'double-click the ${SHORTCUT_NAME} shortcut on your desktop', 'open Start and search for ${SHORTCUT_NAME}',
+    '${Else}', 'open Start, search for ${SHORTCUT_NAME}', '${EndIf}',
+    '${Else}', 'Start menu shortcut is missing', 'File Explorer');
 });

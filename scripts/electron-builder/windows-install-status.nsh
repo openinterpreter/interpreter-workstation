@@ -2,6 +2,7 @@
 ; and install directory, before removing a previous version or writing keys.
 Var showFirstInstall
 Var installStatus
+Var desktopLinkWasMissing
 
 !macro customInit
   IfSilent skipFirstInstall
@@ -40,7 +41,12 @@ Var installStatus
   !insertmacro showInstallStage "Checking for a running copy..."
   !insertmacro IS_POWERSHELL_AVAILABLE
   !insertmacro _CHECK_APP_RUNNING
-  !insertmacro showInstallStage "Unpacking and copying files..."
+  ; setLinkVars has run. Don't mistake a leftover link for one setup created.
+  ${If} $showFirstInstall == 1
+  ${AndIfNot} ${FileExists} "$newDesktopLink"
+    StrCpy $desktopLinkWasMissing 1
+  ${EndIf}
+  !insertmacro showInstallStage "Unpacking may take a few minutes"
 !macroend
 
 ; These slots run after extraction, before the installer is cached and
@@ -70,7 +76,13 @@ Var installStatus
       Quit
     ${EndIf}
     ${If} ${FileExists} "$newStartMenuLink"
-      MessageBox MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND "${PRODUCT_NAME} is installed.$\r$\n$\r$\nTo open it, select OK, then open Start, search for ${SHORTCUT_NAME} and select the app."
+      ${If} $desktopLinkWasMissing == 1
+      ${AndIf} ${FileExists} "$newDesktopLink"
+      ${AndIfNot} ${FileExists} "$newDesktopLink\*.*"
+        MessageBox MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND "${PRODUCT_NAME} is installed.$\r$\n$\r$\nSelect OK, then double-click the ${SHORTCUT_NAME} shortcut on your desktop.$\r$\n$\r$\nIf you don't see it, open Start and search for ${SHORTCUT_NAME}."
+      ${Else}
+        MessageBox MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND "${PRODUCT_NAME} is installed.$\r$\n$\r$\nTo open it, select OK, then open Start, search for ${SHORTCUT_NAME} and select the app."
+      ${EndIf}
     ${Else}
       MessageBox MB_OK|MB_ICONEXCLAMATION|MB_SETFOREGROUND "${PRODUCT_NAME} is installed, but its Start menu shortcut is missing.$\r$\n$\r$\nSelect OK, then open $INSTDIR in File Explorer and double-click ${APP_EXECUTABLE_FILENAME}."
     ${EndIf}
