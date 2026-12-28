@@ -6,9 +6,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { macUnpackedDirectory } from './mac-unpacked-directory.mjs';
 
-const workflow = await readFile('.github/workflows/release.yml', 'utf8');
+const workflow = await readFile('.github/archived-workflows/release.yml', 'utf8');
 const ciWorkflow = await readFile('.github/workflows/ci.yml', 'utf8');
-const signedTestWorkflow = await readFile('.github/workflows/signed-macos-test-build.yml', 'utf8');
+const signedTestWorkflow = await readFile('.github/archived-workflows/signed-macos-test-build.yml', 'utf8');
 const electronBuilderConfig = await readFile('electron-builder.yml', 'utf8');
 const publishedVerifier = await readFile('scripts/ci/verify-published-release.mjs', 'utf8');
 const draftReconciler = await readFile('scripts/ci/reconcile-release-draft.mjs', 'utf8');
