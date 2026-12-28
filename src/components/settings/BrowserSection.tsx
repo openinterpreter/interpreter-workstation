@@ -278,6 +278,9 @@ export function BrowserSectionContent() {
   const [policyError, setPolicyError] = useState<string | null>(null);
   const [showPolicyRefreshHint, setShowPolicyRefreshHint] = useState(false);
   const requestIdRef = useRef(0);
+  // Full and status-only refreshes share status ordering. Only a full
+  // refresh owns the policy read and the loading indicators.
+  const statusRequestIdRef = useRef(0);
 
   const applyLoadedPolicy = useCallback((nextPolicy: BrowserAccessPolicy) => {
     setPolicy(nextPolicy);
@@ -302,6 +305,7 @@ export function BrowserSectionContent() {
   const refreshAll = useCallback(async (background = false) => {
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
+    const statusRequestId = ++statusRequestIdRef.current;
 
     if (background) {
       setRefreshing(true);
@@ -318,11 +322,13 @@ export function BrowserSectionContent() {
         return;
       }
 
-      setStatus(nextStatus);
+      if (statusRequestId === statusRequestIdRef.current) {
+        setStatus(nextStatus);
+        setLoadError(null);
+      }
       applyLoadedPolicy(nextPolicy.policy);
-      setLoadError(null);
     } catch (error) {
-      if (requestId !== requestIdRef.current) {
+      if (requestId !== requestIdRef.current || statusRequestId !== statusRequestIdRef.current) {
         return;
       }
 
@@ -332,22 +338,23 @@ export function BrowserSectionContent() {
         details: 'Browser settings failed to load browser-control state.',
       });
       setLoadError(message);
+    } finally {
+      if (requestId === requestIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-
-    if (requestId !== requestIdRef.current) {
-      return;
-    }
-
-    setLoading(false);
-    setRefreshing(false);
   }, [applyLoadedPolicy, t]);
 
   const refreshStatus = useCallback(async () => {
+    const statusRequestId = ++statusRequestIdRef.current;
     try {
       const nextStatus = await browserControl.getStatus();
+      if (statusRequestId !== statusRequestIdRef.current) return;
       setStatus(nextStatus);
       setLoadError(null);
     } catch (error) {
+      if (statusRequestId !== statusRequestIdRef.current) return;
       const message = error instanceof Error ? error.message : t('settings.browser.loadErrorFallback');
       logUserVisibleError('settings', {
         message,
@@ -481,6 +488,13 @@ export function BrowserSectionContent() {
   const relay = status?.relay ?? null;
   const browserAccessBadge = relay ? getBrowserAccessBadge(relay) : null;
   const connections = status?.connections ?? [];
+  // The 0.0.88 extension reports Playwriter 0.0.106, before listBrowserTabs.
+  // Ask can also hide every tab on a current connection. Never infer a version from counts.
+  const needsInventoryUpdate = new Set(connections
+    .filter((connection) => connection.version === '0.0.106'
+      && connection.activeSessions === 0 && connection.targets.length === 0
+      && connection.browserWindows.length === 0)
+    .map((connection) => connection.extensionId));
   const browserProfiles = (status?.profiles ?? []).length > 0
     ? status!.profiles
     : browserProfilesFromConnections(connections);
@@ -690,9 +704,11 @@ export function BrowserSectionContent() {
                           </Badge>
                         </div>
                         <p className="text-ui-xs leading-5 text-muted-foreground text-pretty">
-                          {policyProfileId
-                            ? t('settings.browser.policy.profileInventory', { windows, tabs })
-                            : t('settings.browser.policy.profileNotConnected')}
+                          {!policyProfileId
+                            ? t('settings.browser.policy.profileNotConnected')
+                            : profile.extensionId && needsInventoryUpdate.has(profile.extensionId)
+                              ? t('settings.browser.policy.inventoryUnavailable')
+                              : t('settings.browser.policy.profileInventory', { windows, tabs })}
                         </p>
                         {profile.profilePath ? (
                           <p className="truncate text-ui-xs leading-5 text-muted-foreground">
@@ -1087,7 +1103,9 @@ export function BrowserSectionContent() {
                     </div>
                   ) : (
                     <p className="px-4 pb-4 text-ui-sm text-muted-foreground">
-                      {t('settings.browser.connection.noSessions')}
+                      {needsInventoryUpdate.has(connection.extensionId)
+                        ? t('settings.browser.connection.updateExtension')
+                        : t('settings.browser.connection.noSessions')}
                     </p>
                   )}
 

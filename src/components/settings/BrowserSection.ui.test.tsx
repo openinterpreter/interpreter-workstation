@@ -1,4 +1,5 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import * as translations from 'react-i18next';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -130,6 +131,95 @@ describe('BrowserSectionContent', () => {
     expect(modeRow).not.toBeNull();
     expect(within(modeRow as HTMLElement).getByRole('button', { name: 'Ask before use' })).toBeVisible();
     expect(await screen.findByText('Browser pages will ask before Interpreter uses them.')).toBeVisible();
+  });
+
+  const connection = (extensionId: string, version: string | null) => ({
+    extensionId, profileId: extensionId, stableKey: null, browserName: 'chrome',
+    version, activeSessions: 0, targets: [], browserWindows: [],
+    focusedWindowId: null, activeTabRef: null, focusedWindow: null, activeTab: null,
+  });
+
+  test.each(['replacement', 'disconnect', 'late error', 'current error', 'focus last'])(
+    'keeps the latest browser status across overlapping refreshes (%s)', async scenario => {
+      // The suite's translation stub creates a new t on every render, which
+      // triggers extra refresh effects. Real i18next already keeps t stable.
+      const { result, rerender } = renderHook(() => translations.useTranslation());
+      const translation = result.current;
+      rerender();
+      if (result.current.t !== translation.t) {
+        vi.spyOn(translations, 'useTranslation').mockReturnValue(translation);
+      }
+      const status = (version: string | null) => ({
+        relay: { phase: 'ready', reachable: true },
+        connections: version ? [connection('same', version)] : [],
+        profiles: [], connectedBrowsers: version ? 1 : 0, activeSessions: 0,
+      });
+      const legacy = status('0.0.106');
+      const modern = status('0.0.124');
+      const unavailable = "Browser access isn't available right now";
+      browserControlMocks.getStatus.mockResolvedValue(scenario === 'current error' ? modern : legacy);
+      render(<BrowserSectionContent />);
+      const refresh = await screen.findByRole('button', { name: 'Refresh status' });
+      let finish!: () => void;
+      const late = new Promise((resolve, reject) => {
+        finish = () => scenario === 'late error' ? reject(new Error('stale')) : resolve(legacy);
+      });
+      browserControlMocks.getStatus.mockReturnValueOnce(late);
+      if (scenario === 'current error') browserControlMocks.getStatus.mockRejectedValueOnce(new Error('current'));
+      else browserControlMocks.getStatus.mockResolvedValueOnce(scenario === 'disconnect' ? status(null) : modern);
+
+      const focus = () => fireEvent.focus(window);
+      const manual = () => fireEvent.click(refresh);
+      if (scenario === 'focus last') {
+        manual();
+        focus();
+      } else {
+        focus();
+        manual();
+      }
+      const current = scenario === 'current error' ? unavailable : scenario === 'disconnect'
+        ? 'No browser is connected' : 'No active browser pages are available right now.';
+      expect(await screen.findByText(current)).toBeVisible();
+      await act(async () => finish());
+      expect(screen.getByText(current)).toBeVisible();
+      expect(screen.queryByText(/^Update the extension/)).toBeNull();
+      expect(screen.queryByText('Tab list unavailable with this extension version.')).toBeNull();
+      if (scenario !== 'current error') expect(screen.queryByText(unavailable)).toBeNull();
+      expect(refresh).toBeEnabled();
+      expect(browserControlMocks.getStatus).toHaveBeenCalledTimes(3);
+      expect(browserControlMocks.getPolicy).toHaveBeenCalledTimes(2);
+      expect(browserControlMocks.setPolicy).not.toHaveBeenCalled();
+    },
+  );
+
+  test('shows update guidance only for the legacy connection and clears it after refresh', async () => {
+    const user = userEvent.setup();
+    const status = {
+      relay: { phase: 'ready', reachable: true, version: '0.0.124' },
+      connections: [
+        connection('legacy', '0.0.106'),
+        connection('modern', '0.0.124'),
+        connection('unknown', null),
+      ],
+      profiles: [], connectedBrowsers: 3, activeSessions: 0,
+    };
+    browserControlMocks.getPolicy.mockResolvedValue({ policy: browserPolicy('ask') });
+    browserControlMocks.getStatus.mockResolvedValue(status);
+    render(<BrowserSectionContent />);
+
+    expect(await screen.findByText(/^Update the extension if available\./)).toBeVisible();
+    expect(screen.getByText('Tab list unavailable with this extension version.')).toBeVisible();
+    expect(screen.getAllByText('No active browser pages are available right now.')).toHaveLength(2);
+    expect(screen.getAllByText('0 windows, 0 tabs detected')).toHaveLength(2);
+
+    browserControlMocks.getStatus.mockResolvedValue({
+      ...status, connectedBrowsers: 1, connections: [connection('legacy', '0.0.124')],
+    });
+    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await waitFor(() => expect(screen.queryByText(/^Update the extension if available\./)).toBeNull());
+    expect(screen.getByText('0 windows, 0 tabs detected')).toBeVisible();
+    expect(browserControlMocks.setPolicy).not.toHaveBeenCalled();
+    expect(ipcMocks.openExternal).not.toHaveBeenCalled();
   });
 
   test('renders deny browser policy mode', async () => {
