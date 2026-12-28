@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 const script = path.resolve('scripts/ci/diagnose-release-object-list.mjs');
-const workflow = await readFile('.github/workflows/release-object-list-diagnostic.yml', 'utf8');
+const workflow = await readFile('.github/archived-workflows/release-object-list-diagnostic.yml', 'utf8');
 
 test('diagnostic is exact-key, read-only, App-only, and production-scoped', () => {
   assert.match(workflow, /github.actor == 'interpreterwork-automation\[bot\]'/);

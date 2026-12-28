@@ -4,7 +4,7 @@ import { test } from 'node:test';
 
 const script = readFileSync(new URL('./install-windows-deps.ps1', import.meta.url), 'utf8');
 const ci = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-const release = readFileSync(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8');
+const release = readFileSync(new URL('../../.github/archived-workflows/release.yml', import.meta.url), 'utf8');
 
 test('Windows native install uses local hoisted dependencies without a long virtual-store path', () => {
   assert.match(script, /Test-Path -LiteralPath \$env:GITHUB_WORKSPACE -PathType Container/);

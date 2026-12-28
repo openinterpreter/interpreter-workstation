@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 const script = path.resolve('scripts/ci/select-ubuntu-apt-mirror.sh');
-const workflow = await readFile('.github/workflows/release.yml', 'utf8');
+const workflow = await readFile('.github/archived-workflows/release.yml', 'utf8');
 
 test('release uses the scoped mirror selector only for Linux package installation', () => {
   assert.match(workflow, /name: Install Linux package dependencies\s+if: matrix\.os == 'linux'\s+run: \|\s+bash scripts\/ci\/select-ubuntu-apt-mirror\.sh\s+sudo apt-get update/);
