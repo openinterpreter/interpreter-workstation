@@ -385,6 +385,7 @@ export interface RunCodexAgentTurnOptions {
   config?: Record<string, JsonValue> | null;
   idleTimeoutMs?: number | null;
   signal?: AbortSignal;
+  beforeFreshDispatch?: () => void;
   onEvent?: (event: StreamEvent) => void;
   turnErrorContext?: TurnErrorFormattingContext;
 }
@@ -2187,6 +2188,7 @@ export async function runCodexAgentTurn(
           summary: options.reasoningSummary ?? null,
           idleTimeoutMs: options.idleTimeoutMs,
           signal: options.signal,
+          beforeFreshDispatch: options.beforeFreshDispatch,
           onEvent: (event) => {
             recordTurnAttemptDiagnostics(attemptDiagnostics, event);
             logStructuredAgentRuntimeEvent(event, turnErrorContext);

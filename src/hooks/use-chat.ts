@@ -86,6 +86,7 @@ export type ChatMessagePart =
   | { kind: "text"; content: string }
   | { kind: "tool-call"; toolCall: ToolCallInfo };
 
+const UNCONFIRMED_LOCAL_STOP = "Could not confirm Stop. This input may still run.";
 const RUNTIME_RESTART_CONTINUE_MESSAGE =
   "Continue the previous task now that Interpreter restarted. Continue from where you left off and verify the MCP/tool changes are available.";
 const RUNTIME_RESTART_CONTINUATION_STORAGE_PREFIX =
@@ -827,7 +828,7 @@ export type UseChatReturn = {
     messageOverride?: string,
     overrides?: SendMessageOverrides,
   ) => void | false;
-  stopGeneration: () => void;
+  stopGeneration: (threadIdOverride?: string | null, explicitStop?: boolean) => void;
   stopBackgroundProcess: (toolCallIds?: string[]) => Promise<void>;
   threadId: string | null;
   /** In-progress turn seen in the thread's saved history, including one this
@@ -1272,6 +1273,8 @@ export function useChat(
   // rejected immediately.
   const sendInFlightRef = useRef(false);
   const existingThreadStreamRef = useRef(false);
+  const freshLocalStop = useRef<{ generation: object; requested: boolean; run: () => Promise<void> } | null>(null);
+  const [stopReview, setStopReview] = useState<{ owner: object } | null>(null);
   const [slowFirstReply, setSlowFirstReply] = useState(false);
   const desktopSendInFlight = useRef(false);
   const destination = useMemo(() => ({}), [generation, options.verifyRecovery, options.system, options.reasoningEffort]);
@@ -1923,6 +1926,7 @@ export function useChat(
       ) return false as const;
       sendInFlightRef.current = true;
       setFailed(null);
+      setStopReview(null);
 
       window.dispatchEvent(new Event("assistant-tts:stop"));
 
@@ -1961,6 +1965,7 @@ export function useChat(
 
       const abortController = new AbortController();
       rendererReloadingRef.current = false;
+      freshLocalStop.current = null;
       abortRef.current = abortController;
       setIsStreaming(true);
       if (shouldShowUserMessage) {
@@ -2274,6 +2279,9 @@ export function useChat(
       let scheduledFrame: number | null = null;
       let boundTurnId: string | null = null;
       let sawBoundTurnEnd = false;
+      // A Stop receipt and stream EOF can arrive in either order. Keep any
+      // provisional feedback separate from failures and scoped to this attempt.
+      let localStop: { owner: object } | "confirmed" | undefined;
       let submitted = false;
       let completed = false;
       let replyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2409,13 +2417,57 @@ export function useChat(
             }
             submitted = true;
             nativeAdmissionMayBePending = true;
-            response = await fetch(url, {
+            const opening = fetch(url, {
               method: "POST",
               credentials: "include",
               headers: { "Content-Type": "application/json" },
               signal: abortController.signal,
               body,
             });
+            if (desktopSend && nativeLocal && !requestBody.threadId) {
+              // Keep observing until the server confirms no turn could start.
+              // Closing the observer alone must never cancel a request.
+              const pending = {
+                generation, requested: false,
+                run: async () => {
+                  if (pending.requested) return;
+                  pending.requested = true;
+                  const attempt = { owner };
+                  localStop = attempt;
+                  const current = () => freshLocalStop.current === pending && abortRef.current === abortController;
+                  try {
+                    const pendingLocalId = (await opening).headers.get("X-Local-Stop");
+                    if (!pendingLocalId) throw new Error();
+                    // Stay on this stream's original origin and window session.
+                    const stopUrl = new URL(url);
+                    if (stopUrl.pathname !== "/api/agent/chat/stream") throw new Error();
+                    stopUrl.pathname = "/api/agent/chat/stop";
+                    if (!current()) return;
+                    const result = await fetch(stopUrl.href, {
+                      method: "POST", credentials: "include", redirect: "error",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ pendingLocalId, agentId: requestBody.agentId, callerToken: requestBody.callerToken }),
+                    });
+                    if (result.status === 200 && (await result.json()).cancelled === true) {
+                      localStop = "confirmed";
+                      setStopReview(previous => previous === attempt ? null : previous);
+                      if (current()) abortController.abort();
+                      return;
+                    }
+                    if (result.status === 202) {
+                      if (current()) setError("Stop requested. The turn may still be running.");
+                      return;
+                    }
+                  } catch { /* A missing receipt does not establish cancellation. */ }
+                  if (current()) {
+                    pending.requested = false;
+                    setError(UNCONFIRMED_LOCAL_STOP);
+                  }
+                },
+              };
+              freshLocalStop.current = pending;
+            }
+            response = await opening;
             delivery?.finish(response.ok);
             if (!response.ok) {
               nativeAdmissionMayBePending = false;
@@ -2512,6 +2564,10 @@ export function useChat(
           // Closing this stream is not evidence that the input ran or failed.
           if (reportUnconfirmedOutcomeAtStreamEnd()) return;
           if (desktopSend && !requestBody.threadId && !completed && !sawBoundTurnEnd && !stateRef.current.error) {
+            if (localStop) {
+              if (localStop !== "confirmed") setStopReview(localStop);
+              return;
+            }
             showError(tr(nativeLocal ? "local.unknown" : "errors.chat.connectionLost"));
             return;
           }
@@ -2657,17 +2713,21 @@ export function useChat(
           }
           clearTimeout(replyTimer);
           setSlowFirstReply(false);
-          desktopSendInFlight.current = false;
-          abortRef.current = null;
-          sendInFlightRef.current = false;
-          existingThreadStreamRef.current = false;
-          streamStopTargetRef.current = null;
-          setIsStreaming(false);
+          if (abortRef.current === abortController) {
+            freshLocalStop.current = null;
+            desktopSendInFlight.current = false;
+            abortRef.current = null;
+            sendInFlightRef.current = false;
+            existingThreadStreamRef.current = false;
+            streamStopTargetRef.current = null;
+            setIsStreaming(false);
+          }
         }
       })();
     },
     [
       input,
+      generation,
       destination,
       nativeLocal,
       owner,
@@ -2723,8 +2783,17 @@ export function useChat(
     : current && current.kind !== "review" && options.verifyRecovery
       ? { kind: current.kind, run: recover } : { kind: "review" };
 
-  const stopGeneration = useCallback((threadIdOverride?: string | null) => {
-    const streamStopTarget = existingThreadStreamRef.current ? streamStopTargetRef.current : null;
+  const stopGeneration = useCallback((threadIdOverride?: string | null, explicitStop = false) => {
+    const pending = explicitStop && freshLocalStop.current;
+    if (pending && pending.generation !== generation) {
+      setError("The conversation changed. Stop could not be confirmed.");
+      return;
+    }
+    const streamStopTarget = existingThreadStreamRef.current || pending ? streamStopTargetRef.current : null;
+    if (pending && !streamStopTarget) {
+      void pending.run();
+      return;
+    }
     if (existingThreadStreamRef.current && !streamStopTarget) {
       // Leave the observer attached: a pending submission may still produce
       // its exact receipt, but it cannot authorize stopping a different turn.
@@ -2795,7 +2864,7 @@ export function useChat(
     setStreamingMessage(null);
     setMessages(nextMessages);
     setIsStreaming(false);
-  }, [nativeLocal, clearMarketingDemoTimers, marketingDemoMode, options.browserSession, threadId]);
+  }, [generation, nativeLocal, clearMarketingDemoTimers, marketingDemoMode, options.browserSession, threadId]);
 
   useEffect(() => {
     if (nativeLocal) return;
@@ -2927,8 +2996,9 @@ export function useChat(
     [marketingDemoMode, messages, streamingMessage, threadId],
   );
 
+  const unconfirmedStop = stopReview?.owner === owner && !isStreaming;
   return {
-    recovery,
+    recovery: recovery ?? (unconfirmedStop ? { kind: "review" } : undefined),
     slowFirstReply: slowFirstReply && isStreaming && !error,
     messages,
     streamingMessage,
@@ -2940,7 +3010,7 @@ export function useChat(
     loadingOlderHistory,
     loadOlderHistory,
     isStreaming,
-    error: retiredThread ? RETIRED_MODEL_MESSAGE : error,
+    error: retiredThread ? RETIRED_MODEL_MESSAGE : error ?? (unconfirmedStop ? UNCONFIRMED_LOCAL_STOP : null),
     errorDetails,
     errorEndpointBaseUrl,
     retrying,

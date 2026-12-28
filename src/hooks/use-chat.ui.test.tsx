@@ -1326,6 +1326,115 @@ describe('Local diagnostics', () => {
   const profile = 'onboarding:native-local:synthetic';
   const options = { agentId: 'fixture', callerToken: 'fixture', model: 'synthetic', codexProfileId: 'local' };
 
+  test.each([200, 202, 409])('explicit Stop waits for a fresh Local cancellation receipt (%i)', async status => {
+    let close!: () => void;
+    let signal!: AbortSignal;
+    const posts: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url.endsWith('/chat/stop')) {
+        posts.push(JSON.parse(String(init.body)));
+        return Response.json({ cancelled: status === 200 }, { status });
+      }
+      signal = init.signal!;
+      return new Response(new ReadableStream({
+        start(controller) {
+          close = () => controller.close();
+          signal.addEventListener('abort', () => controller.error(new DOMException('Stopped', 'AbortError')));
+        },
+      }), { headers: { 'X-Local-Stop': 'one-use' } });
+    });
+    const { result } = renderHook(() => useChat(profile, options));
+    act(() => { result.current.sendMessage('synthetic'); });
+    await waitFor(() => expect(signal).toBeDefined());
+    act(() => {
+      result.current.stopGeneration(undefined, true);
+      result.current.stopGeneration(undefined, true);
+    });
+    await waitFor(() => expect(posts).toEqual([{ pendingLocalId: 'one-use', agentId: 'fixture', callerToken: 'fixture' }]));
+    await waitFor(() => expect(status === 200 ? !result.current.isStreaming : !!result.current.error).toBe(true));
+    expect(signal.aborted).toBe(status === 200);
+    if (status !== 200) {
+      expect(result.current.isStreaming).toBe(true);
+      await act(async () => close());
+    }
+  });
+
+  test.each(['confirmed', 'receipt first', 'rejected', 'lost', 'missing', 'new send', 'new Stop', 'other error', 'other chat'])(
+    'fresh Local Stop feedback belongs to its request (%s)', async scenario => {
+      let close!: () => void;
+      let reply!: (response: Response) => void;
+      let lose!: () => void;
+      const receipt = new Promise<Response>((resolve, reject) => {
+        reply = resolve;
+        lose = () => reject(new Error('offline'));
+      });
+      let sends = 0;
+      let stops = 0;
+      vi.stubGlobal('fetch', async (url: string) => {
+        if (url.endsWith('/chat/stop')) {
+          stops++;
+          return stops === 1 ? receipt : new Promise<Response>(() => {});
+        }
+        sends++;
+        if (sends === 2 && scenario === 'new send') return streamResponse([]);
+        return new Response(new ReadableStream({
+          start(controller) { close = () => controller.close(); },
+        }), { headers: { 'X-Local-Stop': `one-use-${sends}` } });
+      });
+      const { result, rerender } = renderHook((agentId: string) => useChat(profile, { ...options, agentId }),
+        { initialProps: options.agentId });
+      act(() => { result.current.sendMessage('synthetic'); });
+      await waitFor(() => expect(sends).toBe(1));
+      act(() => result.current.stopGeneration(undefined, true));
+      await waitFor(() => expect(stops).toBe(1));
+      const confirm = () => reply(Response.json({ cancelled: true }));
+      // Simulate a reader whose EOF is already queued even if abort wins.
+      if (scenario === 'receipt first') await act(async () => confirm());
+      await act(async () => close());
+      expect(result.current.isStreaming).toBe(false);
+      if (scenario !== 'receipt first') {
+        expect(result.current.error).toBeTruthy();
+        expect(result.current.recovery?.kind).toBe('review');
+        if (scenario === 'new send' || scenario === 'new Stop') {
+          await act(async () => { result.current.sendMessage('next'); });
+          expect(sends).toBe(2);
+          if (scenario === 'new Stop') {
+            act(() => result.current.stopGeneration(undefined, true));
+            await waitFor(() => expect(stops).toBe(2));
+            await act(async () => close());
+          }
+          expect(result.current.isStreaming).toBe(false);
+        }
+        if (scenario === 'other chat') {
+          rerender('another');
+          expect(result.current.error).toBeNull();
+          expect(result.current.recovery).toBeUndefined();
+        }
+        if (scenario === 'other error' || scenario === 'other chat') {
+          act(() => result.current.showError('Independent failure'));
+        }
+        act(() => result.current.setInput('unsent draft'));
+        await act(async () => {
+          if (scenario === 'lost') lose();
+          else if (scenario === 'rejected') reply(Response.json({ cancelled: false }, { status: 409 }));
+          else if (scenario !== 'missing') confirm();
+        });
+        expect(result.current.input).toBe('unsent draft');
+      }
+      if (scenario === 'confirmed' || scenario === 'receipt first') {
+        expect(result.current.error).toBeNull();
+        expect(result.current.recovery).toBeUndefined();
+      } else if (scenario === 'other error' || scenario === 'other chat') {
+        expect(result.current.error).toBe('Independent failure');
+      } else {
+        expect(result.current.error).toContain(scenario === 'new send' ? 'could not finish' : 'Could not confirm Stop');
+        expect(result.current.recovery?.kind).toBe('review');
+      }
+      expect(stops).toBe(scenario === 'new Stop' ? 2 : 1);
+      expect(sends).toBe(scenario === 'new send' || scenario === 'new Stop' ? 2 : 1);
+    },
+  );
+
   test('an actual read failure stays distinct from a readable, unverified conversation', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('private fixture'); }));
     const { result } = renderHook(() => useChat(profile, { ...options, initialThreadId: 'saved' }));

@@ -80,6 +80,8 @@ class Wire implements JsonRpcTransport {
   catalog = offer;
   lists: { model?: string }[] = [];
   onList?: (id: number) => void;
+  onTurnStart?: (id: number) => void;
+  interrupted?: { threadId: string; turnId: string };
   preparations: { model: string | null; prefix?: string }[] = [];
   settings: Record<string, unknown> = {};
   version = 1;
@@ -131,7 +133,11 @@ class Wire implements JsonRpcTransport {
         this.turnVerified = params.threadId === 'fresh' && params.model === this.startFields?.model
           && params.input?.length === 1 && params.input[0].type === 'text' && params.input[0].text === 'synthetic'
           && !params.additionalContext && !params.clientUserMessageId;
+        if (this.onTurnStart) return this.onTurnStart(id);
         return this.reply(id, { turn: { id: 'intentional', status: 'completed', items: [] } });
+      case 'turn/interrupt':
+        this.interrupted = params;
+        return this.reply(id, {});
       case 'thread/read':
         return this.reply(id, { thread: { id: params.threadId, modelProvider: 'other', model: model.id } });
       case 'thread/start':
@@ -374,7 +380,8 @@ test.each(['before', 'after'] as const)('a lost receipt %s commit publishes only
 });
 
 // Exercise the registered Express handler directly. No HTTP listener or provider.
-async function fresh(profile = local, stored = profile, agentId = 'simple-primary-agent') {
+const loopback = { socket: { remoteAddress: '127.0.0.1' }, headers: {} };
+async function fresh(profile = local, stored = profile, agentId = 'simple-primary-agent', stop?: (id: string) => void) {
   const { buildStreamRequestBody } = await import('../../src/hooks/use-chat');
   const { default: router } = await import('../routes/agent');
   const handler = router.stack.find(layer => layer.route?.path === '/chat/stream')!.route!.stack[0].handle;
@@ -384,7 +391,8 @@ async function fresh(profile = local, stored = profile, agentId = 'simple-primar
   wire.confirmStart = true;
   const events: string[] = [];
   const response = {
-    setHeader() {}, flushHeaders() {}, on() {}, end() {},
+    setHeader(name: string, value: string) { if (name === 'X-Local-Stop') stop?.(value); },
+    flushHeaders() {}, on() {}, end() {},
     write(line: string) { events.push(line.split('\n', 1)[0]); },
   };
   const config = profileToModelConfig(profile);
@@ -393,7 +401,7 @@ async function fresh(profile = local, stored = profile, agentId = 'simple-primar
     options: { model: config.modelId, codexProfileId: config.codexProfileId, workspacePath,
       agentId, callerToken: 'agtok_synthetic_fixture_001', customEndpoint: config.baseURL },
   });
-  await Reflect.apply(handler, undefined, [{ body: JSON.parse(JSON.stringify(body)) }, response, () => {}]);
+  await Reflect.apply(handler, undefined, [{ ...loopback, body: JSON.parse(JSON.stringify(body)) }, response, () => {}]);
   return events;
 }
 
@@ -608,6 +616,74 @@ function holdList() {
     wire.onList = id => { wire.onList = undefined; resolve(id); };
   });
 }
+
+async function stopFresh(pendingLocalId: string, session = 'origin', callerToken = 'agtok_synthetic_fixture_001') {
+  const { default: router } = await import('../routes/agent');
+  const handler = router.stack.find(layer => layer.route?.path === '/chat/stop')!.route!.stack[0].handle;
+  let status = 0;
+  const response = { status(n: number) { status = n; return this; }, json() {} };
+  const body = { pendingLocalId, agentId: 'sample', callerToken };
+  await runWithWindowSessionOverride(session, async () =>
+    Reflect.apply(handler, undefined, [{ ...loopback, body }, response, () => {}]));
+  return status;
+}
+
+test('fresh Local Stop belongs to one window, caller and send, even when the same tab sends again', async () => {
+  const ids: string[] = [];
+  const send = () => runWithWindowSessionOverride('origin', () => fresh(local, local, 'sample', id => ids.push(id)));
+  registerWindowSession({ windowId: 1, sessionKey: 'origin', workspacePath: null });
+  registerWindowSession({ windowId: 2, sessionKey: 'peer', workspacePath: null });
+  try {
+    const firstList = holdList();
+    const first = send();
+    const firstId = await firstList;
+    const secondList = holdList();
+    const secondSend = send();
+    const secondId = await secondList;
+    expect(new Set(ids).size).toBe(2);
+    expect(await stopFresh(ids[0], 'peer')).toBe(409);
+    expect(await stopFresh(ids[0], 'origin', 'other')).toBe(409);
+    expect(await stopFresh(ids[0])).toBe(200);
+    expect(await stopFresh(ids[0])).toBe(409);
+    wire.catalog = { ...offer, models: [verified] };
+    wire.reply(firstId, wire.catalog);
+    await first;
+    expect(wire.methods).not.toContain('thread/start');
+    wire.reply(secondId, wire.catalog);
+    expect(await secondSend).toContain('event: turn');
+    expect(await stopFresh(ids[1])).toBe(409);
+    expect(wire.turnVerified).toBe(true);
+    expect(wire.methods.filter(m => m.startsWith('turn/'))).toEqual(['turn/start']);
+    expect(wire.preparations).toEqual([]);
+  } finally {
+    unregisterWindowSession(1);
+    unregisterWindowSession(2);
+  }
+});
+
+test.each(['inProgress', 'completed'])('Local Stop after dispatch waits for the exact %s receipt', async status => {
+  registerWindowSession({ windowId: 1, sessionKey: 'origin', workspacePath: null });
+  try {
+    wire.catalog = { ...offer, models: [verified] };
+    const receipt = new Promise<number>(resolve => { wire.onTurnStart = resolve; });
+    let handle = '';
+    const send = runWithWindowSessionOverride('origin', () =>
+      fresh(local, local, 'sample', id => { handle = id; }));
+    const id = await receipt;
+    expect(await stopFresh(handle)).toBe(202);
+    expect(wire.interrupted).toBeUndefined();
+    wire.reply(id, { turn: { id: 'intentional', status, items: [] } });
+    if (status === 'inProgress') {
+      await vi.waitFor(() => expect(wire.interrupted).toEqual({ threadId: 'fresh', turnId: 'intentional' }));
+      wire.receive(JSON.stringify({ method: 'turn/completed', params: {
+        threadId: 'fresh', turn: { id: 'intentional', status: 'interrupted', items: [] },
+      } }));
+    }
+    await send;
+    expect(wire.methods.filter(m => m.startsWith('turn/'))).toEqual(
+      status === 'inProgress' ? ['turn/start', 'turn/interrupt'] : ['turn/start']);
+  } finally { unregisterWindowSession(1); }
+});
 
 test('foreground Send leaves active preparation alone', async () => {
   const f = await handover();

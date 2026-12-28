@@ -299,6 +299,7 @@ type RunTurnOptions = {
   idleTimeoutMs?: number | null;
   onEvent: (event: StreamEvent) => void;
   signal?: AbortSignal;
+  beforeFreshDispatch?: () => void;
   dynamicTools?: v2.DynamicToolSpec[] | null;
   additionalWritableRoots?: string[];
 };
@@ -1023,6 +1024,7 @@ export class CodexService {
 
   private async submitAdmittedNativeInput(
     input: { checkOffer?: () => void } & ({ kind: 'start'; params: Parameters<CodexClient['startTurn']>[0];
+      beforeFreshDispatch?: () => void;
       existingThread?: { config?: Record<string, JsonValue>;
         model?: string | null; modelProvider?: string | null;
         baseInstructions?: string; developerInstructions?: string;
@@ -1102,6 +1104,12 @@ export class CodexService {
                 throw error;
               }
             });
+          } else if (!input.existingThread && input.beforeFreshDispatch) {
+            // The client calls this guard after its last policy read. Pin the
+            // connection so no reconnect can slip between the guard and write.
+            const current = this.client.connectedRuntimeGeneration?.();
+            if (current === undefined) throw new Error('Local runtime disconnected.');
+            turn = await this.client.startTurn(input.params, current, undefined, input.beforeFreshDispatch);
           } else {
             turn = input.checkOffer
               ? await this.client.startTurn(input.params, generation, undefined, input.checkOffer)
@@ -2103,7 +2111,7 @@ export class CodexService {
     });
 
     try {
-      const turn = await this.submitNativeInput({ kind: 'start', params: {
+      const turn = await this.submitNativeInput({ kind: 'start', beforeFreshDispatch: options.beforeFreshDispatch, params: {
         threadId,
         message: options.message,
         clientUserMessageId: options.clientUserMessageId,

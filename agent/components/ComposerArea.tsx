@@ -1479,7 +1479,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
 
     if (agentId) {
       window.dispatchEvent(new CustomEvent('agent-runtime:cancel', {
-        detail: { tabId: agentId }
+        detail: { tabId: agentId, explicitStop: true }
       }));
     }
   }, [isTerminal, agentId]);

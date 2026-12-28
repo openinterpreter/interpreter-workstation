@@ -46,6 +46,7 @@ import { taskStore } from '../tools/builtin-tools/tasks/taskStore';
 import { buildAgentTurnErrorTrace } from '../utils/agentTurnErrorTrace';
 import { LocalPreflightError } from '../handlers/nativeLocal';
 import { LOCAL_PROFILE_PREFIX } from '../../shared/nativeLocal';
+import { getCurrentWindowSessionKey, getWindowSessionByKey } from '../utils/windowSessions';
 import {
   forkAgentTaskThread,
   coldBindAgentTaskThread,
@@ -2076,6 +2077,19 @@ router.all('/groq-proxy/{*path}', async (req: Request<WildcardParams>, res: Resp
   }
 });
 
+// Only the originating desktop stream receives this one-use handle. Keep it
+// separate from registry IDs, which can target descendants.
+const pendingLocalStops = new Map<string, {
+  sessionKey: string; agentId: string; callerToken: string;
+  controller: AbortController; dispatched: boolean; cancelled: boolean;
+}>();
+
+function desktopSession(req: Request) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress ?? '')
+    || isRelayedRequest(req)) return null;
+  return getWindowSessionByKey(getCurrentWindowSessionKey())?.sessionKey;
+}
+
 router.post('/chat/stream', async (req: Request, res: Response) => {
   let body: StreamRequestBody;
   let request: NormalizedStreamRequest;
@@ -2120,6 +2134,15 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
   let turnMessageId: string | null = null;
   const runningAgentId = `chat:${request.agentId ?? 'stream'}:${randomUUID()}`;
   let targetThreadId: string | undefined = request.threadId ?? undefined;
+  const sessionKey = nativeLocal && !targetThreadId && desktopSession(req);
+  const pending = sessionKey && request.agentId && request.callerToken ? {
+    sessionKey, agentId: request.agentId, callerToken: request.callerToken,
+    controller: abortController, dispatched: false, cancelled: false, id: randomUUID(),
+  } : undefined;
+  if (pending) {
+    res.setHeader('X-Local-Stop', pending.id);
+    res.setHeader('Access-Control-Expose-Headers', 'X-Local-Stop');
+  }
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2145,9 +2168,11 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
   // The stream's signal is the sole registry-stop path. Only the service can
   // bind that signal to the acknowledged native turn for this request.
   registerRunningAgent(runningAgentId, abortController);
+  if (pending) pendingLocalStops.set(pending.id, pending);
 
   try {
     const resolvedRequest = await resolveCodexProfileForStreamRequest(request, abortController.signal);
+    if (pending?.cancelled) return;
     const workspacePath = requireExistingWorkspacePath(
       resolveStreamWorkspacePathForAgentRequest(request),
     );
@@ -2191,7 +2216,12 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     if (activeProfileProvider !== 'local') console.log(
       `[AGENT] runtime_resolved selection=${request.selection} profileId=${request.selection === 'stored-profile' ? request.profileId : 'none'} agentId=${request.agentId ?? 'none'} threadId=${targetThreadId ?? 'new'} model=${resolvedRequest.requestedModel ?? resolvedRequest.profile.model ?? 'unknown'} provider=${resolvedRequest.profile.modelProvider} workspacePath=${JSON.stringify(workspacePath)}`,
     );
+    if (pending?.cancelled) return;
     const runtimeResult = await runCodexAgentTurn({
+      beforeFreshDispatch: pending ? () => {
+        if (pending.cancelled) throw new Error('Local send cancelled before dispatch.');
+        pending.dispatched = true;
+      } : undefined,
       service,
       profile: resolvedRequest.profile,
       requestedModel: resolvedRequest.requestedModel,
@@ -2304,6 +2334,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     );
     emit('error', createAgentStreamErrorPayload(formattedMessage, errorTrace, error));
   } finally {
+    if (pending) pendingLocalStops.delete(pending.id);
     unregisterRunningAgent(runningAgentId);
     setCurrentTurnMessageId(null);
     if (!streamClosed) {
@@ -2313,6 +2344,19 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
 });
 
 router.post('/chat/stop', async (req: Request, res: Response) => {
+  if (req.body?.pendingLocalId !== undefined) {
+    const { pendingLocalId, agentId, callerToken } = req.body;
+    const pending = pendingLocalStops.get(pendingLocalId);
+    if (!pending || pending.sessionKey !== desktopSession(req)
+      || pending.agentId !== agentId || pending.callerToken !== callerToken) {
+      return res.status(409).json({ cancelled: false });
+    }
+    pendingLocalStops.delete(pendingLocalId);
+    pending.cancelled = true;
+    pending.controller.abort();
+    // After dispatch only the exact live receipt can authorize an interrupt.
+    return res.status(pending.dispatched ? 202 : 200).json({ cancelled: !pending.dispatched });
+  }
   let body: StopRequestBody;
 
   if (!validateStopRequestBody(req.body)) {

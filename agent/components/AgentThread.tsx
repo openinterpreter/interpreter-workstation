@@ -1144,10 +1144,10 @@ function AgentThreadWithRuntime({
       });
     };
 
-    const handleCancel = (e: CustomEvent<{ tabId: string }>) => {
+    const handleCancel = (e: CustomEvent<{ tabId: string; explicitStop?: boolean }>) => {
       if (e.detail.tabId !== agentId) return;
       updateAgentPendingInputs(agentId, moveUnlockedAfterNextToolInputsToEndOfTurn);
-      stopGeneration();
+      stopGeneration(undefined, e.detail.explicitStop === true);
     };
 
     window.addEventListener('agent-runtime:send', handleSend as EventListener);
