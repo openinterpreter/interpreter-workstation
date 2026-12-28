@@ -56,6 +56,28 @@ test('maps invalid credentials, missing models and unavailable servers without f
   }
 });
 
+test.each([
+  ['ECONNREFUSED', 'refused'],
+  ['ENETUNREACH', 'network'],
+  ['ENETDOWN', 'network'],
+  ['EHOSTUNREACH', 'network'],
+  ['ENOTFOUND', 'dns'],
+  ['EAI_AGAIN', 'dns'],
+  ['ETIMEDOUT', 'timeout'],
+  ['UND_ERR_CONNECT_TIMEOUT', 'timeout'],
+  ['UNKNOWN', 'unavailable'],
+] as const)('classifies %s without returning private details or probing another endpoint', async (code, result) => {
+  const cause = Object.assign(new Error('synthetic detail'), { code });
+  const request = vi.fn()
+    .mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause }))
+    .mockRejectedValueOnce(cause);
+  vi.stubGlobal('fetch', request);
+  expect(await checkSetupConnection('check', input)).toBe(result);
+  expect(request).toHaveBeenCalledOnce();
+  expect(await checkSetupConnection('check', input)).toBe(result);
+  expect(request.mock.calls.map(([url]) => url)).toEqual(Array(2).fill('https://example.invalid/v1/models'));
+});
+
 test.each(['cancelled', 'timeout'])('aborts the actual request on %s and allows retry', async expected => {
   const timeout = new AbortController();
   vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal);

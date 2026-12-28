@@ -73,6 +73,9 @@ export function setupDestinations({ baseURL, apiKey, runtime }: SetupConnection)
 export const setupErrors = {
   endpoint: 'Use an HTTPS base URL or a loopback server, without credentials, query or fragment.',
   credentials: 'Check the API key and its permissions, then retry.',
+  refused: 'The server refused the connection. Check the address and port, start the server if it’s local, then retry.',
+  network: 'The server is unreachable. Check your network connection and retry.',
+  dns: 'Could not resolve the server name. Check the address and your network connection, then retry.',
   unavailable: 'Check the server address and connection. For a local model, start the server and refresh.',
   timeout: 'The check timed out. Check the server and retry.',
   missing: 'Model not listed. Choose another model or install it locally and refresh.',

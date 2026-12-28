@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, expect, test, vi } from 'vitest';
+import { checkSetupConnection } from '../../../../server/handlers/setupConnection';
 import { createDefaultOnboardingState } from '../../../../shared/types/onboardingState';
 import type { SetupSelection, SetupSaveResult } from '../../../../shared/types/setupConnection';
 import { DESKTOP_HOST_CAPABILITIES } from '../../../../shared/types/hostCapabilities';
@@ -22,7 +23,7 @@ const ipcMock = vi.hoisted(() => ({
   models: vi.fn(async () => ({
     models: [{ id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', isDefault: true }],
   })),
-  check: vi.fn(async (): Promise<import('../../../../shared/types/setupConnection').SetupCheckResult> => 'ok'),
+  check: vi.fn<typeof checkSetupConnection>(async () => 'ok'),
   cancel: vi.fn(async () => ({ success: true })),
   native: vi.fn<() => import('../../../../shared/nativeLocal').NativeLocalIpc | null>(() => null),
   download: vi.fn(() => undefined),
@@ -199,6 +200,50 @@ test('failed checks leave settings intact and can be retried', async () => {
   expect(apiMock.setDefaultProfile).not.toHaveBeenCalled();
   await user.click(screen.getByRole('button', { name: 'Retry' }));
   await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+});
+
+test.each([
+  ['ECONNREFUSED', /refused.*port/i],
+  ['ENETUNREACH', /network.*connection/i],
+  ['ENOTFOUND', /resolve.*address/i],
+  ['ETIMEDOUT', /timed out.*retry/i],
+  ['401', /check the API key.*permissions/i],
+  ['missing', /model not listed.*choose another/i],
+])('setup explains %s and only rechecks the same model on deliberate retry', async (code, guidance) => {
+  const { submit, user, onComplete } = await openReview();
+  const request = vi.fn()
+    .mockImplementationOnce(async () => {
+      if (code === '401') return new Response('synthetic private detail', { status: 401 });
+      if (code === 'missing') return Response.json({ data: [{ id: 'another-model' }] });
+      const cause = Object.assign(new Error('synthetic private detail'), { code });
+      throw Object.assign(new TypeError('fetch failed'), { cause });
+    })
+    .mockResolvedValueOnce(Response.json({ data: [{ id: 'gpt-6.3-astra' }] }));
+  vi.stubEnv('OPENAI_API_KEY', 'synthetic');
+  vi.stubGlobal('fetch', request);
+  ipcMock.check.mockImplementationOnce(checkSetupConnection).mockImplementationOnce(checkSetupConnection);
+  try {
+    await user.click(submit);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/OpenAI/);
+    expect(alert).toHaveTextContent(guidance);
+    expect(alert).not.toHaveTextContent(/synthetic|fetch failed/i);
+    expect(request).toHaveBeenCalledOnce();
+    expect(ipcMock.save).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+    expect(ipcMock.save).toHaveBeenCalledOnce();
+    expect(ipcMock.check.mock.calls[1][1]).toEqual(ipcMock.check.mock.calls[0][1]);
+    expect(request.mock.calls.map(([url]) => url)).toEqual(Array(2).fill('https://api.openai.com/v1/models'));
+    for (const [, options] of request.mock.calls) {
+      expect(options.body).toBeUndefined();
+      expect(options.redirect).toBe('error');
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });
 
 test('cancelling a pending check ignores a late success', async () => {

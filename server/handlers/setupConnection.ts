@@ -85,7 +85,26 @@ export async function checkSetupConnection(id: string, input: SetupConnection): 
   } catch (error) {
     if (timeout.aborted) return 'timeout';
     if (controller.signal.aborted) return 'cancelled';
-    return error instanceof SyntaxError ? 'catalog' : 'unavailable';
+    if (error instanceof SyntaxError) return 'catalog';
+    // Node fetch wraps transport errors in a TypeError. Only classify known
+    // codes, never the message (which may contain the request destination).
+    const failure = error as { cause?: { code?: unknown }; code?: unknown } | null;
+    switch (failure?.cause?.code ?? failure?.code) {
+      case 'ECONNREFUSED':
+        return 'refused';
+      case 'ENETDOWN':
+      case 'ENETUNREACH':
+      case 'EHOSTUNREACH':
+        return 'network';
+      case 'ENOTFOUND':
+      case 'EAI_AGAIN':
+        return 'dns';
+      case 'ETIMEDOUT':
+      case 'UND_ERR_CONNECT_TIMEOUT':
+        return 'timeout';
+      default:
+        return 'unavailable';
+    }
   } finally {
     pending.delete(id);
   }
