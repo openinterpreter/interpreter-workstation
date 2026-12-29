@@ -15,9 +15,10 @@ on:
 permissions:
   contents: read
 
-# Unset until the dispatch privacy gate and source pins have passed review.
+# Keep closed until dispatch privacy and the selected stage have been approved.
 env:
-  BUNDLE_SHA256: ''
+  BUILD_STAGE: closed
+  BUNDLE_SHA256: 'c3a477beaaf74cccf29ebaeefc31450703e9164e2311eb205f3667b10d4da0ff'
 
 jobs:
   build-arm64:
@@ -33,6 +34,7 @@ jobs:
       ARCH: arm64
       FETCH_BUNDLE: 'yes'
     outputs: &outputs
+      engine_only: ${{ steps.build.outputs.engine_only }}
       manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
       zip_sha256: ${{ steps.build.outputs.zip_sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -60,6 +62,8 @@ jobs:
                   return False
               mask(value)
               mask(value.partition("?")[2])
+              if os.environ.get("BUILD_STAGE") not in ("engine", "app"):
+                  return False
               if os.environ.get("RUNNER_DEBUG") == "1" or not re.fullmatch(r"[!-~]{1,8192}", value):
                   return False
               if sys.version_info < (3, 12):
@@ -79,7 +83,8 @@ jobs:
               if os.environ.get("FETCH_BUNDLE") != "yes":
                   return True
               root = Path(os.environ["RUNNER_TEMP"])
-              if shutil.disk_usage(root).free < 13 * 2**30:
+              minimum = 8 if os.environ["BUILD_STAGE"] == "engine" else 13
+              if shutil.disk_usage(root).free < minimum * 2**30:
                   return False
               os.umask(0o077)
               # No redirect handler, proxy discovery, subprocess, or URL on a command line.
@@ -115,16 +120,32 @@ jobs:
         run: |
           python3 -I scripts/ci/mac-unsigned.py preflight >/dev/null 2>&1 || { echo 'Preflight failed.'; exit 1; }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: env.BUILD_STAGE == 'app'
         with:
           node-version: '22.22.1'
           package-manager-cache: false
-      - name: Build and verify the unsigned app
+      - name: Build the selected unsigned output
         id: build
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           python3 -I scripts/ci/mac-unsigned.py build >/dev/null 2>&1 || { echo 'Unsigned build or verification failed.'; exit 1; }
+      - name: Save only the engine review set
+        if: env.BUILD_STAGE == 'engine'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: metal-review-${{ env.ARCH }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/metal/llama-server-*-apple-darwin
+            ${{ runner.temp }}/metal/LICENSE-llama.cpp
+            ${{ runner.temp }}/metal/LICENSE-httplib
+            ${{ runner.temp }}/metal/LICENSE-jsonhpp
+            ${{ runner.temp }}/metal/LICENSE-vendors
+            ${{ runner.temp }}/metal/receipt.json
+          if-no-files-found: error
+          retention-days: 1
       - name: Save the verified zip, manifests and signing rules
+        if: env.BUILD_STAGE == 'app'
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -140,6 +161,7 @@ jobs:
 
   smoke-arm64:
     needs: build-arm64
+    if: needs.build-arm64.outputs.engine_only != 'true'
     runs-on: macos-26
     timeout-minutes: 55
     env:
@@ -193,6 +215,7 @@ jobs:
 
   smoke-x64:
     needs: build-x64
+    if: needs.build-x64.outputs.engine_only != 'true'
     runs-on: macos-15-intel
     timeout-minutes: 55
     env:

@@ -58,7 +58,8 @@ def valid(value, length=64):
 
 
 def check_pins(arch):
-    require(valid(os.environ.get("BUNDLE_SHA256", "")), "Missing archive pin")
+    require(valid(mac_source.ARCHIVE_SHA256) and os.environ.get("BUNDLE_SHA256") == mac_source.ARCHIVE_SHA256,
+            "Archive pins disagree")
     mac_source.pins()
     require("support" in mac_source.EXPORT_TREES, "Missing reviewed shell payload")
     require(all(valid(x, 40) for x in ENGINE), "Missing engine revision")
@@ -119,7 +120,108 @@ def v8(oi, work, target):
     return {"RUSTY_V8_ARCHIVE": str(work / files[0]), "RUSTY_V8_SRC_BINDING_PATH": str(work / files[1])}
 
 
+# The producer and consumer have separate trust boundaries. A bootstrap receipt
+# is evidence for review, never authority to package its own output.
+PRODUCER = {
+    ".github/scripts/build-llama-server-artifact.sh": "d85bd80828e6f695b181d2aa8e0ff1faa2b53b70a7b7485f1a699c20d6e1254f",
+    ".github/scripts/llama_server_artifacts.py": "c551e0f10f24d5838493ecb39c42ee07cbc625001d3f2d4b598bad53ffe7f23f",
+    ".github/scripts/llama_linux_link.py": "f21312a12aa198ecc8f94d99e92cd5ae9b4dadd0c0dee4f279d71c34aa2b4de7",
+}
+ENGINE_NOTICES = {
+    "LICENSE-httplib": "4b45cbe16d7b71b89ae6127e26e0d90a029198ca5e958ad8e3d0b8bbed364d8b",
+    "LICENSE-jsonhpp": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86",
+    "LICENSE-llama.cpp": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+    "LICENSE-vendors": "b5e6fce0cb719fc4bc877b1b5c9e2363ad2008ed0279b88cd55f99a4007fb0cc",
+}
+ZSH_NOTICES = {
+    "LICENCE-zsh": "d06fdf3ef9b1ec69d6b9e170b0a9516fbad3523261ff1668bde3bfea6e0ef5f5",
+    "LICENSE": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+    "NOTICE": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
+    "NOTICE-Zsh-headers.txt": "b0390f1fa753eb6d0a24f37cbbee1f18b69ca9c0ffd63556f2f6ae33ec8aad6e",
+}
+
+
+def check_files(root, expected):
+    require(root.is_dir() and not root.is_symlink(), "Invalid resource directory")
+    for name, sha in expected.items():
+        path = root / name
+        require(path.is_file() and not path.is_symlink() and path.resolve() == path
+                and digest(path) == sha, "Resource identity mismatch")
+
+
+def stage_shell(support, runtime, arch):
+    shell = runtime / "codex-resources/zsh"
+    source = support / arch / "zsh"
+    notices = support / "licenses/zsh"
+    expected = {"bin/zsh": ZSH_SHA256[arch]}
+    check_files(source, expected)
+    check_files(notices, ZSH_NOTICES)
+    require(set(inventory(source)) == set(expected) and set(inventory(notices)) == set(ZSH_NOTICES),
+            "Shell inventory mismatch")
+    shutil.copytree(source, shell)
+    shutil.copytree(notices, shell / "licenses")
+    check_files(shell, expected)
+    check_files(shell / "licenses", ZSH_NOTICES)
+    return shell
+
+
+def verify_metal(directory, target, machine):
+    binary = directory / f"llama-server-{target}"
+    require({p.name for p in directory.iterdir()} == {*ENGINE_NOTICES, binary.name},
+            "Unexpected engine contents")
+    check_files(directory, ENGINE_NOTICES)
+    require(binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK)
+            and read("lipo", "-archs", binary) == machine, "Expected a native thin executable")
+    libs = [line.strip().split(" (", 1)[0] for line in read("otool", "-L", binary).splitlines()[1:]]
+    require(all(lib.startswith(("/System/Library/", "/usr/lib/")) for lib in libs)
+            and any("/Metal.framework/" in lib for lib in libs), "Unexpected engine linkage")
+    commands = read("otool", "-l", binary)
+    sections = re.findall(r"sectname __ggml_metallib\s+segname __DATA\s+addr 0x[0-9a-fA-F]+"
+                          r"\s+size (0x[0-9a-fA-F]+)\s+offset ([0-9]+)", commands)
+    require(len(sections) == 1, "Missing embedded Metal kernels")
+    size, offset = int(sections[0][0], 16), int(sections[0][1])
+    require(0 < size <= binary.stat().st_size - offset and offset > 0, "Invalid Metal section")
+    with binary.open("rb") as stream:
+        stream.seek(offset)
+        section = stream.read(size)
+    require(len(section) == size and b"kernel " in section, "Empty Metal kernels")
+    return {"bytes": size, "sha256": hashlib.sha256(section).hexdigest()}
+
+
+def bootstrap_engine(oi, work, output, target, machine):
+    check_files(oi, PRODUCER)
+    space(work, 4)
+    checkout(oi / "llama.cpp", "ggml-org/llama.cpp", *ENGINE)
+    run("bash", ".github/scripts/build-llama-server-artifact.sh", cwd=oi, TARGET=target,
+        CODEX_REPO_ROOT=str(oi), GITHUB_WORKSPACE=str(oi), RUNNER_TEMP=str(work))
+    build_dir = work / f"llama-server-build-{target}"
+    flags = {"CMAKE_BUILD_TYPE": "Release", "GGML_METAL": "ON", "GGML_METAL_EMBED_LIBRARY": "ON",
+             "LLAMA_BUILD_SERVER": "ON"}
+    for key in ("BUILD_SHARED_LIBS", "GGML_BACKEND_DL", "GGML_NATIVE", "GGML_OPENMP", "GGML_BLAS",
+                "GGML_LLAMAFILE", "LLAMA_OPENSSL", "LLAMA_BUILD_TESTS", "LLAMA_BUILD_APP",
+                "LLAMA_BUILD_UI", "LLAMA_USE_PREBUILT_UI", "LLAMA_BUILD_EXAMPLES"):
+        flags[key] = "OFF"
+    cache = (build_dir / "CMakeCache.txt").read_text().splitlines()
+    for key, value in flags.items():
+        require([line.partition("=")[2] for line in cache if line.startswith(key + ":")] == [value],
+                "Engine configuration mismatch")
+    files = oi / "dist/llama-server" / target
+    metal = verify_metal(files, target, machine)
+    receipt = {"target": target, "sourceTag": "b12774", "sourceCommit": ENGINE[0], "sourceTree": ENGINE[1],
+               "producerSha256": PRODUCER[".github/scripts/build-llama-server-artifact.sh"],
+               "flags": flags, "strip": "-x", "embeddedMetal": metal,
+               "files": {p.name: {"sha256": digest(p), "bytes": p.stat().st_size}
+                         for p in sorted(files.iterdir())}}
+    # Keep the exact stripped bytes. The review set cannot flow to an app job.
+    files.rename(output)
+    (output / "receipt.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
+
+
 def native(oi, ws, work, arch, target):
+    # Only a new reviewed source set can supply these exact approved bytes and
+    # the complete release manifest. A locally generated receipt is insufficient.
+    engine = work / "source/support" / arch / "engine"
+    verify_metal(engine, target, MACHINES[arch][0])
     import tomllib
     rust = oi / "codex-rs"
     require(tomllib.loads((rust / "rust-toolchain.toml").read_text())["toolchain"]["channel"] == "1.99.1",
@@ -128,32 +230,20 @@ def native(oi, ws, work, arch, target):
     run("python3", "-c", """
 from pathlib import Path
 from codex_package.oix_candidate import validate_source_version, validate_source_brand
-from codex_package.oix_engine import reviewed_engine
+from codex_package.oix_engine import reviewed_engine, verify_engine_source
 from codex_package.targets import TARGET_SPECS
 import sys
 validate_source_version(Path('codex-rs'), sys.argv[1])
 validate_source_brand(Path.cwd(), 'brand/brand.toml')
-reviewed_engine(TARGET_SPECS[sys.argv[2]])
-""", RUNTIME, target, cwd=oi, PYTHONPATH=str(oi / "scripts"))
+spec = TARGET_SPECS[sys.argv[2]]
+reviewed_engine(spec)
+verify_engine_source(Path(sys.argv[3]), spec)
+""", RUNTIME, target, engine, cwd=oi, PYTHONPATH=str(oi / "scripts"))
     rg = (oi / "scripts/codex_package/rg").read_text().split("\n", 1)[1]
     spec = json.loads(rg)["platforms"]["macos-" + target.split("-")[0]]
     url = f"https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-{target}.tar.gz"
     require(spec["providers"][0]["url"] == url and spec["hash"] == "sha256"
             and spec["digest"] == RG_SHA256[target], "Unreviewed ripgrep input")
-
-    def metal():
-        space(work, 3)
-        run("bash", ".github/scripts/build-llama-server-artifact.sh", cwd=oi,
-            GITHUB_WORKSPACE=str(oi), RUNNER_TEMP=str(work))
-        build = work / f"llama-server-build-{target}"
-        config = (build / "CMakeCache.txt").read_text().splitlines()
-        for key in ("GGML_METAL", "GGML_METAL_EMBED_LIBRARY"):
-            require(f"{key}:BOOL=ON" in config, "Metal configuration mismatch")
-        engine = oi / "dist/llama-server" / target
-        require("Metal.framework" in read("otool", "-L", engine / f"llama-server-{target}"), "Metal missing")
-        shutil.rmtree(build)
-        shutil.rmtree(oi / "llama.cpp")
-        return engine
 
     space(work, 11)
     run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal")
@@ -173,13 +263,10 @@ reviewed_engine(TARGET_SPECS[sys.argv[2]])
              and shutil.disk_usage(work).free >= 22 * 2**30)
     if roomy:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            engine_job = pool.submit(metal)
             install_job = pool.submit(install, ws, work)
             compile_runtime()
-            engine = engine_job.result()
             install_job.result()
     else:
-        engine = metal()
         compile_runtime()
     release = target_dir / target / "release"
     package = ws / "resources/oix" / f"darwin-{arch}"
@@ -207,13 +294,7 @@ def desktop_inputs(ws, work, arch, machine, runtime, jobs):
     driver = work / "cua-driver"
     shutil.copy2(target / "release/cua-driver", driver)
     shutil.rmtree(target)
-    shell = runtime / "codex-resources/zsh"
-    source = work / "source/support" / arch / "zsh"
-    require(digest(source / "bin/zsh") == ZSH_SHA256[arch], "Unexpected shell binary")
-    require(any(p.is_file() and p.name.upper().startswith(("LICENSE", "NOTICE", "COPYING"))
-                for p in source.rglob("*")), "Missing shell notices")
-    shutil.copytree(source, shell)
-    require(inventory(shell) == inventory(source), "Shell package mismatch")
+    shell = stage_shell(work / "source/support", runtime, arch)
     for dest in (driver, shell / "bin/zsh"):
         require(os.access(dest, os.X_OK), "Missing required executable")
         run("lipo", dest, "-verify_arch", machine)
@@ -347,6 +428,7 @@ if (pkg.version !== process.argv[2] || !pkg.main || !asar.statFile(process.argv[
     for path in paths:
         require(os.access(path, os.X_OK), "Non-executable program")
         run("lipo", path, "-verify_arch", machine)
+    check_files(oix / "codex-resources/zsh/licenses", ZSH_NOTICES)
     require(digest(oix / "codex-resources/zsh/bin/zsh") == ZSH_SHA256[arch], "Packaged shell mismatch")
     require(read("lipo", "-archs", paths[0]) == machine, "Wrong Electron architecture")
     require(not (contents / "_CodeSignature").exists(), "Unexpected app signature")
@@ -389,6 +471,7 @@ def build(temp, arch, machine, target, zip_name):
         work = Path(scratch)
         job_output = os.environ["GITHUB_OUTPUT"]
         expected = os.environ["BUNDLE_SHA256"]
+        stage = os.environ["BUILD_STAGE"]
         # Do not pass runner command channels, GitHub event or action variables
         # to the build. Put package-manager scratch in this job's own directory.
         path = os.environ["PATH"]
@@ -405,7 +488,12 @@ def build(temp, arch, machine, target, zip_name):
         mac_source.unpack(archive, root, expected)
         archive.unlink()
         ws, oi = root / "desktop", root / "native"
-        checkout(oi / "llama.cpp", "ggml-org/llama.cpp", *ENGINE)
+        if stage == "engine":
+            bootstrap_engine(oi, work, temp / "metal", target, machine)
+            with open(job_output, "a") as out:
+                print("engine_only=true", file=out)
+            return
+        require(stage == "app", "Application build is closed")
         run("corepack", "enable", "pnpm", "--install-directory", work)
         pkg = json.loads((ws / "package.json").read_text())
         require((ws / ".nvmrc").read_text().strip() == "22.22.1" and
@@ -478,21 +566,25 @@ def main(mode):
     require(sys.platform == "darwin" and platform.machine() == machine and
             read("git", "rev-parse", "HEAD") == os.environ["GITHUB_WORKFLOW_SHA"] == os.environ["GITHUB_SHA"],
             "Runner or workflow commit mismatch")
+    stage = os.environ["BUILD_STAGE"]
+    require(stage in ("engine", "app"), "Build stage is closed")
     check_pins(arch)
     for helper in ("smoke-mac.sh", "smoke-mac.mjs"):
         require((TOOLS / helper).is_file(), "Missing smoke helper")
     name = f"Interpreter-mac-{arch}-{VERSION}.zip"
     if mode in ("preflight", "build"):
-        space(temp, 12)
+        space(temp, 7 if stage == "engine" else 12)
         if mode == "build":
             build(temp, arch, machine, target, name)
     else:
-        require(mode in ("smoke-preflight", "smoke"), "Unexpected operation")
+        require(stage == "app" and mode in ("smoke-preflight", "smoke"), "Unexpected operation")
         expected = os.environ["MAC_APP_ZIP_SHA256"]
         require(valid(expected) and valid(os.environ["MANIFEST_SHA256"])
                 and re.fullmatch("[1-9][0-9]*", os.environ["ARTIFACT_ID"]), "Missing builder proof")
         space(temp, 5)
         if mode == "smoke":
+            require(read("node", "--version") == "v22.24.0" and read("node", "-p", "process.arch") == arch,
+                    "Smoke runtime mismatch")
             smoke(temp, arch, name, expected)
 
 
