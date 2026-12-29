@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tarfile
 import unicodedata
@@ -13,6 +14,7 @@ import unicodedata
 # Filtered exports are measured directly. Never restore omitted upstream files
 # or accept an exclusion list from the archive. Parent links retain their commits.
 EXPORT_TREES = {}
+PARENT_TREES = {}
 MOUNTS = (
     ("extension", "playwright", "playwright"),
     ("desktop", "apps/interpreter-extension", "extension"),
@@ -30,8 +32,9 @@ def check(condition):
 
 def pins():
     check(set(EXPORT_TREES) in (ROOTS, ROOTS | {"support"}))
+    check(set(PARENT_TREES) == {owner for owner, _, _ in MOUNTS})
     check(set(GITLINKS) == {child for _, _, child in MOUNTS})
-    for oid in [*EXPORT_TREES.values(), *GITLINKS.values()]:
+    for oid in [*EXPORT_TREES.values(), *PARENT_TREES.values(), *GITLINKS.values()]:
         check(re.fullmatch("[0-9a-f]{40}", oid) and oid != "0" * 40)
 
 
@@ -48,18 +51,38 @@ def git(root, *args, data=None):
                           check=True).stdout.decode().strip()
 
 
+def verify_written(path, mode, expected):
+    info = path.lstat()
+    if mode == "120000":
+        check(stat.S_ISLNK(info.st_mode))
+        target = os.readlink(path).encode()
+        oid = hashlib.sha1(b"blob %d\0" % len(target) + target)
+    else:
+        check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        check(stat.S_IMODE(info.st_mode) == int(mode[-3:], 8))
+        oid = hashlib.sha1(b"blob %d\0" % info.st_size)
+        with path.open("rb") as src:
+            while chunk := src.read(1024 * 1024):
+                oid.update(chunk)
+    check(oid.hexdigest() == expected)
+
+
 def verify_tree(directory, root, entries):
-    # --index-info represents a gitlink as a commit, never a populated folder.
-    for owner, path, child in MOUNTS:
-        if owner == root:
-            check(path not in entries)
-            entries[path] = ("160000", GITLINKS[child])
     db = directory / (root + ".git")
     git(db, "init", "-q", "--bare", "--template=", db)
     records = b"".join(f"{mode} {oid}\t{name}\0".encode()
                        for name, (mode, oid) in sorted(entries.items()))
     git(db, "update-index", "-z", "--index-info", data=records)
     check(git(db, "write-tree", "--missing-ok") == EXPORT_TREES[root])
+    # Check the raw export first, then the parent with the original gitlinks.
+    # Nothing in the tar can select either a mount or a commit.
+    if root in PARENT_TREES:
+        for owner, path, child in MOUNTS:
+            if owner == root:
+                check(path not in entries)
+                record = f"160000 {GITLINKS[child]}\t{path}\0".encode()
+                git(db, "update-index", "-z", "--index-info", data=record)
+        check(git(db, "write-tree", "--missing-ok") == PARENT_TREES[root])
     if root == "native":
         # Candidate branding checks HEAD:path. Supply only the verified tree
         # and the two checked blobs. No invented commit, tags, remote or history.
@@ -110,6 +133,7 @@ def unpack(archive, directory, expected):
                     check(member.size == 0 and root != "support" and member.mode == 0o777)
                     target = member.linkname
                     check(target and not target.startswith("/") and not re.search(r"[\\:\x00-\x1f\x7f]", target))
+                    check(".git" not in target.casefold().split("/"))
                     check((dest.parent / target).resolve().is_relative_to(directory / root))
                     links[dest] = target
                     content = target.encode()
@@ -126,6 +150,7 @@ def unpack(archive, directory, expected):
                             out.write(chunk)
                         check(out.tell() == member.size)
                     dest.chmod(member.mode)
+                    verify_written(dest, mode, oid.hexdigest())
                 entries[root]["/".join(relative)] = mode, oid.hexdigest()
 
     # No link exists during file writes. A file or directory at a link or
@@ -143,8 +168,9 @@ def unpack(archive, directory, expected):
     for path, target in links.items():
         path.symlink_to(target)
     for path in links:
-        root = directory / path.relative_to(directory).parts[0]
-        check(path.resolve(strict=True).is_relative_to(root))
+        root, name = path.relative_to(directory).as_posix().split("/", 1)
+        verify_written(path, *entries[root][name])
+        check(path.resolve(strict=True).is_relative_to(directory / root))
     for owner, mount, child in MOUNTS:
         path = directory / owner / mount
         check(path.resolve() == path and not os.path.lexists(path))
