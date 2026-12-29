@@ -1,5 +1,6 @@
 """Manual unsigned Mac builds. The workflow checkout supplies tools only."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -15,13 +16,18 @@ import tempfile
 VERSION = "0.2.283"
 RUNTIME = "0.0.73"
 ENGINE = ("171527522610996f5f0acf12334e185156ca8f44", "edfc268afdd23857cea6dca0bc97dae637b7f811")
-# Enable only in a reviewed change with publicly reproducible commit/tree pairs.
-# Never use the workflow revision, a dispatch argument or a moving ref as a fallback.
-WORKSTATION = ("", "")
-OI = ("", "")
-# Per architecture: immutable release asset URLs and SHA-256 for the locked
-# CUA workspace's release driver and the standalone zsh payload. No local PATH fallback.
-SUPPORT = {}
+V8_MANIFEST_SHA256 = {
+    "aarch64-apple-darwin": "5cebc5830127b460ae8af23004430fd70b535bb22d599d68d024b60df08400d8",
+    "x86_64-apple-darwin": "f9259abda68c50bfd71d856ece97d272832ac9c18e91fdc892fa9625a003b7bc",
+}
+RG_SHA256 = {
+    "aarch64-apple-darwin": "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1",
+    "x86_64-apple-darwin": "aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa",
+}
+ZSH_SHA256 = {
+    "arm64": "b69893d9da08786211bac0862212e26a8a31af24eb77da21692671c58d388b8d",
+    "x64": "901782b34a9742b9962199332934ac77229073760bf837bc86b156ce4b86b9fa",
+}
 PDFCPU_SHA256 = {
     "arm64": "3646af50f8ae12dccdabc73df52506029c52370ed741c28635667022fd00263c",
     "x64": "c62514a50f88cfe5d90b0232f1d61863f0e6e1c91136332e4704e65e95b1321f",
@@ -29,6 +35,9 @@ PDFCPU_SHA256 = {
 PLAYWRIGHT_SHA512 = "86eb6b6b29f29f7d45f8189f99ef8fb3d56ae7d84ab940b3ec7d640ce701b3eda81a0b8a9164d4e746c15abb73df83945a6230a414d60f16913d7ac85e482f99"
 MACHINES = {"arm64": ("arm64", "aarch64-apple-darwin"), "x64": ("x86_64", "x86_64-apple-darwin")}
 TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+import mac_source
+
 
 
 def require(ok, message):
@@ -49,13 +58,13 @@ def valid(value, length=64):
 
 
 def check_pins(arch):
-    for name, pair in (("Workstation", WORKSTATION), ("Open Interpreter", OI), ("llama.cpp", ENGINE)):
-        require(len(pair) == 2 and all(valid(x, 40) for x in pair), f"Missing reviewed {name} commit/tree")
-    require(valid(PDFCPU_SHA256.get(arch, "")) and valid(PLAYWRIGHT_SHA512, 128), "Missing dependency pins")
-    for name in ("cua-driver", "zsh"):
-        url, sha = SUPPORT.get(arch, {}).get(name, ("", ""))
-        require(re.fullmatch(r"https://github.com/openinterpreter/(interpreter-cua|openinterpreter)/"
-                             r"releases/download/[\w.-]+/[\w.-]+", url) and valid(sha), f"Missing {name} pin")
+    require(valid(os.environ.get("BUNDLE_SHA256", "")), "Missing archive pin")
+    mac_source.pins()
+    require("support" in mac_source.EXPORT_TREES, "Missing reviewed shell payload")
+    require(all(valid(x, 40) for x in ENGINE), "Missing engine revision")
+    target = MACHINES[arch][1]
+    require(valid(V8_MANIFEST_SHA256[target]) and valid(RG_SHA256[target]) and
+            valid(ZSH_SHA256[arch]) and valid(PDFCPU_SHA256[arch]) and valid(PLAYWRIGHT_SHA512, 128), "Missing dependency pins")
 
 
 def read(*args, cwd=None):
@@ -72,25 +81,17 @@ def space(root, gib):
     require(free >= gib * 2**30, "Insufficient free space")
 
 
-def checkout(dest, repo, commit, tree=None):
+def checkout(dest, repo, commit, tree):
     require(valid(commit, 40), "Invalid source revision")
     run("git", "init", "-q", dest)
     run("git", "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
         f"https://github.com/{repo}.git", commit, cwd=dest)
+    require(read("git", "rev-parse", "FETCH_HEAD", cwd=dest) == commit, "Fetch mismatch")
     run("git", "checkout", "-q", "--detach", commit, cwd=dest)
     require(read("git", "rev-parse", "HEAD", cwd=dest) == commit, "Commit mismatch")
     actual = read("git", "rev-parse", "HEAD^{tree}", cwd=dest)
-    require(actual == (tree or read("git", "rev-parse", commit + "^{tree}", cwd=dest))
+    require(actual == tree
             and not read("git", "status", "--porcelain", cwd=dest), "Source tree mismatch")
-    return actual
-
-
-def gitlink(parent, path, repo):
-    record = read("git", "ls-tree", "HEAD", "--", path, cwd=parent)
-    match = re.fullmatch(r"160000 commit ([a-f0-9]{40})\t" + re.escape(path), record)
-    require(match, "Missing reviewed gitlink")
-    checkout(parent / path, repo, match[1])
-    return match[1]
 
 
 def fetch(url, dest, sha, algorithm="sha256"):
@@ -108,7 +109,7 @@ def v8(oi, work, target):
     url = "https://github.com/openai/codex/releases/download/rusty-v8-v152.2.0/"
     trusted = oi / "third_party/v8/rusty_v8_152_2_0_release_manifests.sha256"
     pins = [line.split()[0] for line in trusted.read_text().splitlines() if line.endswith("  " + sums)]
-    require(len(pins) == 1, "V8 manifest pin missing or ambiguous")
+    require(pins == [V8_MANIFEST_SHA256[target]], "V8 manifest pin missing or changed")
     fetch(url + sums, work / sums, pins[0])
     files = ["lib" + name + ".a.gz", f"src_binding_ptrcomp_sandbox_release_{target}.rs"]
     rows = [line.split() for line in (work / sums).read_text().splitlines()]
@@ -134,27 +135,52 @@ validate_source_version(Path('codex-rs'), sys.argv[1])
 validate_source_brand(Path.cwd(), 'brand/brand.toml')
 reviewed_engine(TARGET_SPECS[sys.argv[2]])
 """, RUNTIME, target, cwd=oi, PYTHONPATH=str(oi / "scripts"))
-    space(work, 3)
-    run("bash", ".github/scripts/build-llama-server-artifact.sh", cwd=oi,
-        GITHUB_WORKSPACE=str(oi), RUNNER_TEMP=str(work))
-    build = work / f"llama-server-build-{target}"
-    config = (build / "CMakeCache.txt").read_text().splitlines()
-    for key in ("GGML_METAL", "GGML_METAL_EMBED_LIBRARY"):
-        require(f"{key}:BOOL=ON" in config, "Metal configuration mismatch")
-    engine = oi / "dist/llama-server" / target
-    require("Metal.framework" in read("otool", "-L", engine / f"llama-server-{target}"), "Metal missing")
-    shutil.rmtree(build)
-    shutil.rmtree(oi / "llama.cpp")
+    rg = (oi / "scripts/codex_package/rg").read_text().split("\n", 1)[1]
+    spec = json.loads(rg)["platforms"]["macos-" + target.split("-")[0]]
+    url = f"https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-{target}.tar.gz"
+    require(spec["providers"][0]["url"] == url and spec["hash"] == "sha256"
+            and spec["digest"] == RG_SHA256[target], "Unreviewed ripgrep input")
+
+    def metal():
+        space(work, 3)
+        run("bash", ".github/scripts/build-llama-server-artifact.sh", cwd=oi,
+            GITHUB_WORKSPACE=str(oi), RUNNER_TEMP=str(work))
+        build = work / f"llama-server-build-{target}"
+        config = (build / "CMakeCache.txt").read_text().splitlines()
+        for key in ("GGML_METAL", "GGML_METAL_EMBED_LIBRARY"):
+            require(f"{key}:BOOL=ON" in config, "Metal configuration mismatch")
+        engine = oi / "dist/llama-server" / target
+        require("Metal.framework" in read("otool", "-L", engine / f"llama-server-{target}"), "Metal missing")
+        shutil.rmtree(build)
+        shutil.rmtree(oi / "llama.cpp")
+        return engine
+
     space(work, 11)
     run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal")
     jobs = read("sysctl", "-n", "hw.logicalcpu")
     require(jobs.isdecimal() and int(jobs) > 0, "Invalid CPU count")
     target_dir = work / "target"
-    run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs, "--target", target,
-        "--features", "codex-brand/candidate", "--bin", "codex", "--bin", "codex-app-server",
-        "--bin", "codex-code-mode-host", "--bin", "codex-exec-server", cwd=rust,
-        CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
-        CARGO_TARGET_DIR=str(target_dir), **v8(oi, work, target))
+
+    def compile_runtime():
+        space(work, 9)
+        run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs, "--target", target,
+            "--features", "codex-brand/candidate", "--bin", "codex", "--bin", "codex-app-server",
+            "--bin", "codex-code-mode-host", "--bin", "codex-exec-server", cwd=rust,
+            CARGO_TARGET_DIR=str(target_dir), **v8(oi, work, target))
+
+    # Avoid overlapping compiler working sets on small hosted runners.
+    roomy = (int(jobs) >= 4 and int(read("sysctl", "-n", "hw.memsize")) >= 12 * 2**30
+             and shutil.disk_usage(work).free >= 22 * 2**30)
+    if roomy:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            engine_job = pool.submit(metal)
+            install_job = pool.submit(install, ws, work)
+            compile_runtime()
+            engine = engine_job.result()
+            install_job.result()
+    else:
+        engine = metal()
+        compile_runtime()
     release = target_dir / target / "release"
     package = ws / "resources/oix" / f"darwin-{arch}"
     run("python3", "scripts/build_codex_package.py", "--target", target, "--variant", "open-interpreter",
@@ -164,21 +190,32 @@ reviewed_engine(TARGET_SPECS[sys.argv[2]])
     # macOS starts the CLI's app-server subcommand. Keep the standalone binary
     # with its matching resources, not in a platform-specific server override.
     shutil.copy2(release / "codex-app-server", package / "bin/codex-app-server")
+    require(digest(package / "bin/interpreter") == digest(package / "bin/i"), "Different CLI aliases")
     for name in ("interpreter", "i"):
         require(read(package / "bin" / name, "--version") == f"interpreter {RUNTIME}", "CLI version mismatch")
     shutil.rmtree(target_dir)
-    return package
+    return package, roomy, jobs
 
 
-def desktop_inputs(ws, work, arch, machine, runtime):
+def desktop_inputs(ws, work, arch, machine, runtime, jobs):
     import tarfile
+    space(work, 4)
+    cua = ws / "submodules/interpreter-cua/libs/cua-driver/rust"
+    target = work / "driver-target"
+    run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs,
+        "--package", "cua-driver", "--bin", "cua-driver", cwd=cua, CARGO_TARGET_DIR=str(target))
     driver = work / "cua-driver"
-    shell = runtime / "codex-resources/zsh/bin/zsh"
-    for name, dest in (("cua-driver", driver), ("zsh", shell)):
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        url, sha = SUPPORT[arch][name]
-        fetch(url, dest, sha)
-        dest.chmod(0o755)
+    shutil.copy2(target / "release/cua-driver", driver)
+    shutil.rmtree(target)
+    shell = runtime / "codex-resources/zsh"
+    source = work / "source/support" / arch / "zsh"
+    require(digest(source / "bin/zsh") == ZSH_SHA256[arch], "Unexpected shell binary")
+    require(any(p.is_file() and p.name.upper().startswith(("LICENSE", "NOTICE", "COPYING"))
+                for p in source.rglob("*")), "Missing shell notices")
+    shutil.copytree(source, shell)
+    require(inventory(shell) == inventory(source), "Shell package mismatch")
+    for dest in (driver, shell / "bin/zsh"):
+        require(os.access(dest, os.X_OK), "Missing required executable")
         run("lipo", dest, "-verify_arch", machine)
 
     # Authenticate the archive before extracting even a single member.
@@ -208,14 +245,17 @@ def desktop_inputs(ws, work, arch, machine, runtime):
     return driver
 
 
-def desktop(ws, work, arch, driver):
+def install(ws, work):
     space(work, 8)
-    run("corepack", "enable", "pnpm", "--install-directory", work)
-    os.environ.update(PATH=f"{work}:{os.environ['PATH']}", INTERPRETER_CUA_DRIVER_PREBUILT_PATH=str(driver))
     require(read("pnpm", "--version", cwd=ws) == "9.15.9", "pnpm version mismatch")
     run("pnpm", "install", "--frozen-lockfile", cwd=ws)
     extension = ws / "apps/interpreter-extension"
     run("pnpm", "install", "--frozen-lockfile", "--prod=false", cwd=extension)
+
+
+def desktop(ws, work, arch, driver):
+    os.environ["INTERPRETER_CUA_DRIVER_PREBUILT_PATH"] = str(driver)
+    extension = ws / "apps/interpreter-extension"
     run("node", "playwright/utils/generate_injected.js", cwd=extension)
     run("node", "playwright/packages/playwright-core/build.mjs", cwd=extension)
     run("pnpm", "run", "download:qwen-asr", "--", "--current-platform", cwd=ws,
@@ -257,6 +297,19 @@ def inventory(root):
     return entries
 
 
+def deployment_floor(paths, machine, info):
+    # Read the actual selected slice rather than inferring a deployment target
+    # from a runner label, SDK version, or the compiler host.
+    versions = [info.get("LSMinimumSystemVersion", "0")]
+    for path in paths:
+        commands = read("otool", "-arch", machine, "-l", path)
+        matches = re.findall(r"cmd LC_(?:BUILD_VERSION|VERSION_MIN_MACOSX)\s+"
+                             r"cmdsize \d+\s+(?:platform \w+\s+)?(?:minos|version) ([0-9.]+)", commands)
+        require(len(matches) == 1, "Missing deployment version")
+        versions.extend(matches)
+    return max(versions, key=lambda version: tuple(map(int, version.split("."))))
+
+
 def verify_app(ws, app, runtime, arch, machine, target):
     contents = app / "Contents"
     resources = contents / "Resources"
@@ -275,7 +328,7 @@ if (pkg.version !== process.argv[2] || !pkg.main || !asar.statFile(process.argv[
     require(metadata["target"] == target and metadata["version"] == RUNTIME
             and metadata["entrypoint"] == "bin/interpreter" and metadata["llamaServer"] == engine
             and metadata["llamaServerSha256"] == digest(oix / engine), "Invalid native runtime")
-    expected = inventory(runtime)
+    expected = runtime.copy()
     expected["bin/i"] = {"link": "interpreter"}
     require(inventory(oix) == expected, "Runtime changed during packaging")
     for name in ("interpreter", "i", "codex-code-mode-host", "codex-exec-server", "codex-app-server"):
@@ -285,27 +338,39 @@ if (pkg.version !== process.argv[2] || !pkg.main || !asar.statFile(process.argv[
              resources / "cua-driver/cua-driver", resources / "pdfcpu/pdfcpu",
              resources / f"qwen-asr/darwin-{arch}/qwen_asr", oix / engine,
              oix / "codex-path/rg", oix / "codex-resources/zsh/bin/zsh", *(oix / "bin").iterdir()]
+    overlay = resources / "interpreter-overlay"
+    paths.extend(overlay / name for name in (
+        "accessibility-tree", "ax-set-focused-text", "focus-window", "keyboard-monitor",
+        "progressive-blur", "speech-recognizer", "verified-point", "window-tracker",
+        "native/window_pin.node"))
+    paths.append(contents / "Frameworks/Electron Framework.framework/Electron Framework")
     for path in paths:
         require(os.access(path, os.X_OK), "Non-executable program")
         run("lipo", path, "-verify_arch", machine)
+    require(digest(oix / "codex-resources/zsh/bin/zsh") == ZSH_SHA256[arch], "Packaged shell mismatch")
     require(read("lipo", "-archs", paths[0]) == machine, "Wrong Electron architecture")
     require(not (contents / "_CodeSignature").exists(), "Unexpected app signature")
+    return deployment_floor(paths, machine, info)
 
 
-def freeze(ws, app, output, zip_name, pins):
+def freeze(ws, app, output, zip_name, arch, job_output, floor):
     output.mkdir()
     rules = output / "signing-inputs"
     plists = list(ws.glob("build/azure-pipelines/darwin/*entitlements.plist"))
-    require({"app-entitlements.plist", "finder-sync-entitlements.plist"} <= {p.name for p in plists},
+    require({f"{name}-entitlements.plist" for name in
+             ("app", "finder-sync", "helper-gpu", "helper-plugin", "helper-renderer")} == {p.name for p in plists},
             "Missing entitlements")
-    for path in [*plists, *ws.glob("scripts/ci/codesign-bin/**/*"), ws / "scripts/ci/codesign-retry.mjs",
+    wrappers = list(ws.glob("scripts/ci/codesign-bin/**/*"))
+    require(wrappers == [ws / "scripts/ci/codesign-bin/codesign"], "Signing rules changed")
+    for path in [*plists, *wrappers, ws / "scripts/ci/codesign-retry.mjs",
                  ws / "scripts/electron-builder/sign-mac.cjs"]:
         require(path.is_file() and not path.is_symlink(), "Unexpected signing input")
         dest = rules / path.relative_to(ws)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, dest)
     require((rules / "scripts/ci/codesign-bin/codesign").is_file(), "Missing codesign rule")
-    manifest = {"sources": pins, "files": inventory(app), "signingInputs": inventory(rules)}
+    manifest = {"sources": {"arch": arch, "version": VERSION, "runtime": RUNTIME},
+                "checkedMinimumMacOS": floor, "files": inventory(app), "signingInputs": inventory(rules)}
     (output / "bundle.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     space(output, 2)
     archive = output / zip_name
@@ -313,35 +378,55 @@ def freeze(ws, app, output, zip_name, pins):
     run("unzip", "-tqq", archive)
     sha = digest(archive)
     (output / "SHA256SUMS").write_text(f"{sha}  {zip_name}\n")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+    with open(job_output, "a") as out:
         print(f"zip_sha256={sha}", file=out)
+        print("manifest_sha256=" + digest(output / "bundle.json"), file=out)
 
 
 def build(temp, arch, machine, target, zip_name):
     require(os.environ.get("CSC_IDENTITY_AUTO_DISCOVERY") == "false", "Signing must be disabled")
     with tempfile.TemporaryDirectory(prefix="mac-build-", dir=temp) as scratch:
         work = Path(scratch)
-        ws, oi = work / "desktop", work / "native"
-        os.environ.update(GIT_ALLOW_PROTOCOL="https", GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                          CARGO_HOME=str(work / "cargo"), COREPACK_HOME=str(work / "corepack"),
-                          npm_config_store_dir=str(work / "store"), npm_config_cache=str(work / "npm"))
-        checkout(ws, "openinterpreter/interpreter-workstation", *WORKSTATION)
-        checkout(oi, "openinterpreter/openinterpreter", *OI)
+        job_output = os.environ["GITHUB_OUTPUT"]
+        expected = os.environ["BUNDLE_SHA256"]
+        # Do not pass runner command channels, GitHub event or action variables
+        # to the build. Put package-manager scratch in this job's own directory.
+        path = os.environ["PATH"]
+        os.environ.clear()
+        os.environ.update(PATH=f"{work}:{path}", HOME=str(work), TMPDIR=str(work), LANG="en_US.UTF-8",
+                          CSC_IDENTITY_AUTO_DISCOVERY="false", CI="true", GIT_ALLOW_PROTOCOL="https",
+                          GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                          CARGO_HOME=str(work / "cargo"), RUSTUP_HOME=str(work / "rustup"),
+                          CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
+                          COREPACK_HOME=str(work / "corepack"), npm_config_store_dir=str(work / "store"),
+                          npm_config_cache=str(work / "npm"))
+        root = work / "source"
+        archive = temp / "source.tgz"
+        mac_source.unpack(archive, root, expected)
+        archive.unlink()
+        ws, oi = root / "desktop", root / "native"
         checkout(oi / "llama.cpp", "ggml-org/llama.cpp", *ENGINE)
-        pins = {"desktop": WORKSTATION, "native": OI, "engine": ENGINE, "arch": arch,
-                "extension": gitlink(ws, "apps/interpreter-extension", "openinterpreter/interpreter-extension"),
-                "playwright": gitlink(ws / "apps/interpreter-extension", "playwright", "remorses/playwright"),
-                "cua": gitlink(ws, "submodules/interpreter-cua", "openinterpreter/interpreter-cua")}
+        run("corepack", "enable", "pnpm", "--install-directory", work)
         pkg = json.loads((ws / "package.json").read_text())
+        require((ws / ".nvmrc").read_text().strip() == "22.22.1" and
+                read("node", "--version") == "v22.22.1", "Unexpected builder Node")
+        require(pkg["devDependencies"]["electron"] == "42.11.16" and
+                pkg["devDependencies"]["electron-builder"] == "26.18.0", "Unreviewed Electron version")
         require(pkg["publicVersion"] == pkg["version"] == VERSION and pkg["packageManager"] == "pnpm@9.15.9"
                 and read("node", "-p", "process.arch") == arch, "Desktop or tool identity mismatch")
-        runtime = native(oi, ws, work, arch, target)
+        runtime, installed, jobs = native(oi, ws, work, arch, target)
         shutil.rmtree(oi)
+        for key in ("CODEX_REPO_ROOT", "BRAND_FILE", "TARGET"):
+            os.environ.pop(key)
+        driver = desktop_inputs(ws, work, arch, machine, runtime, jobs)
         shutil.rmtree(work / "cargo")
-        driver = desktop_inputs(ws, work, arch, machine, runtime)
+        shutil.rmtree(work / "rustup")
+        if not installed:
+            install(ws, work)
+        expected = inventory(runtime)
         app = desktop(ws, work, arch, driver)
-        verify_app(ws, app, runtime, arch, machine, target)
-        freeze(ws, app, temp / "verified", zip_name, pins)
+        floor = verify_app(ws, app, expected, arch, machine, target)
+        freeze(ws, app, temp / "verified", zip_name, arch, job_output, floor)
 
 
 def smoke(temp, arch, zip_name, expected):
@@ -349,18 +434,47 @@ def smoke(temp, arch, zip_name, expected):
     sums = archive.with_name("SHA256SUMS")
     require(archive.is_file() and not archive.is_symlink() and digest(archive) == expected
             and sums.read_bytes() == f"{expected}  {zip_name}\n".encode(), "Zip proof mismatch")
+    manifest = archive.with_name("bundle.json")
+    require(manifest.is_file() and not manifest.is_symlink() and
+            digest(manifest) == os.environ["MANIFEST_SHA256"], "Bundle proof mismatch")
+    bundle = json.loads(manifest.read_text())
+    require(bundle["sources"]["arch"] == arch, "Wrong bundle architecture")
     result = temp / "proof"
     require(not os.path.lexists(result), "Smoke destination already exists")
     run("bash", TOOLS / "smoke-mac.sh", archive, result, arch)
     image = result / "screenshot.png"
-    require(image.is_file() and image.resolve() == image and image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
-            "Missing screenshot proof")
+    status = result / "status.json"
+    require(status.is_file() and status.resolve() == status and status.stat().st_size < 16384,
+            "Missing smoke receipt")
+    proof = json.loads(status.read_text())
+    files = bundle["files"]
+    prefix = "Contents/Resources/oix/"
+    fields = {"arch", "version", "ok", "started", "stages", "bytes", "sha256", "cliSha256",
+              "engineSha256", "screenshotSha256", "modelSha256", "finished"}
+    stages = "receipt host extract architecture model launch window signed-out-server screenshot selection answer engine quit process-exit result"
+    require(set(proof) == fields and [step["name"] for step in proof["stages"]] == stages.split()
+            and all(set(step) == {"name", "utc"} for step in proof["stages"]), "Unexpected smoke metadata")
+    times = [proof["started"], proof["finished"], *(step["utc"] for step in proof["stages"])]
+    require(all(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", t) for t in times),
+            "Invalid smoke timestamps")
+    require(proof["ok"] is True and proof["arch"] == arch and proof["version"] == VERSION
+            and proof["sha256"] == expected and proof["bytes"] == archive.stat().st_size
+            and proof["cliSha256"] == files[prefix + "bin/interpreter"]["sha256"]
+            and proof["engineSha256"] == files[prefix + "codex-resources/llama.cpp/llama-server"]["sha256"]
+            and proof["modelSha256"] == "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+            "Incomplete smoke proof")
+    require(image.is_file() and image.resolve() == image and image.stat().st_nlink == 1 and 1024 < image.stat().st_size < 16_000_000
+            and image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+            and digest(image) == proof["screenshotSha256"], "Missing or invalid screenshot")
 
 
 def main(mode):
     arch = os.environ["ARCH"]
     machine, target = MACHINES[arch]
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    import tarfile, tomllib
+    require(sys.version_info >= (3, 12) and callable(tarfile.data_filter) and callable(tomllib.loads),
+            "Runner Python lacks required archive protections")
     require(sys.platform == "darwin" and platform.machine() == machine and
             read("git", "rev-parse", "HEAD") == os.environ["GITHUB_WORKFLOW_SHA"] == os.environ["GITHUB_SHA"],
             "Runner or workflow commit mismatch")
@@ -369,13 +483,14 @@ def main(mode):
         require((TOOLS / helper).is_file(), "Missing smoke helper")
     name = f"Interpreter-mac-{arch}-{VERSION}.zip"
     if mode in ("preflight", "build"):
-        space(temp, 13)
+        space(temp, 12)
         if mode == "build":
             build(temp, arch, machine, target, name)
     else:
         require(mode in ("smoke-preflight", "smoke"), "Unexpected operation")
         expected = os.environ["MAC_APP_ZIP_SHA256"]
-        require(valid(expected) and re.fullmatch("[1-9][0-9]*", os.environ["ARTIFACT_ID"]), "Missing builder proof")
+        require(valid(expected) and valid(os.environ["MANIFEST_SHA256"])
+                and re.fullmatch("[1-9][0-9]*", os.environ["ARTIFACT_ID"]), "Missing builder proof")
         space(temp, 5)
         if mode == "smoke":
             smoke(temp, arch, name, expected)

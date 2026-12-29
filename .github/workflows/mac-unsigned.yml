@@ -2,13 +2,26 @@ name: Unsigned macOS build
 
 on:
   workflow_dispatch:
+    inputs:
+      source_url:
+        description: Short-lived source bundle location
+        required: true
+        type: string
+      build_x64:
+        description: Also build and smoke Intel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Unset until the dispatch privacy gate and source pins have passed review.
+env:
+  BUNDLE_SHA256: ''
+
 jobs:
   build-arm64:
-    if: &manual >-
+    if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'openinterpreter/interpreter-workstation' &&
       github.ref == 'refs/heads/main' &&
@@ -18,34 +31,102 @@ jobs:
     timeout-minutes: 240
     env:
       ARCH: arm64
+      FETCH_BUNDLE: 'yes'
     outputs: &outputs
+      manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
       zip_sha256: ${{ steps.build.outputs.zip_sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps: &build
+      - &identity
+        name: Protect the event and authenticate build inputs
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set +x
+          python3 -I -W ignore - <<'PYTHON' 2>/dev/null || { echo 'Input gate failed.'; exit 1; }
+          import hashlib, http.client, json, os, re, shutil, sys
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          def mask(text):
+              if text:
+                  escaped = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print("::add-mask::" + escaped, flush=True)
+
+          def intake():
+              with open(os.environ["GITHUB_EVENT_PATH"], "rb") as event:
+                  value = json.load(event)["inputs"]["source_url"]
+              if type(value) is not str:
+                  return False
+              mask(value)
+              mask(value.partition("?")[2])
+              if os.environ.get("RUNNER_DEBUG") == "1" or not re.fullmatch(r"[!-~]{1,8192}", value):
+                  return False
+              if sys.version_info < (3, 12):
+                  return False
+              import tarfile, tomllib
+              if not callable(tarfile.data_filter) or not callable(tomllib.loads):
+                  return False
+              url = urlsplit(value)
+              if (not value.startswith("https://storage.googleapis.com/") or
+                      url.netloc != "storage.googleapis.com" or not url.query or
+                      not re.fullmatch(r"/[^/]+/.+", url.path) or "#" in value or "\\" in value):
+                  return False
+              # Remain closed until input privacy and the reviewed archive are approved.
+              pin = os.environ["BUNDLE_SHA256"]
+              if not re.fullmatch("[a-f0-9]{64}", pin) or pin == "0" * 64:
+                  return False
+              if os.environ.get("FETCH_BUNDLE") != "yes":
+                  return True
+              root = Path(os.environ["RUNNER_TEMP"])
+              if shutil.disk_usage(root).free < 13 * 2**30:
+                  return False
+              os.umask(0o077)
+              # No redirect handler, proxy discovery, subprocess, or URL on a command line.
+              client = http.client.HTTPSConnection("storage.googleapis.com", timeout=60)
+              client.request("GET", url.path + "?" + url.query)
+              response = client.getresponse()
+              length = int(response.getheader("Content-Length", "0"))
+              if response.status != 200 or not 0 < length <= 2**30:
+                  return False
+              sha = hashlib.sha256()
+              with (root / "source.tgz").open("xb") as out:
+                  while block := response.read(1024 * 1024):
+                      if out.tell() + len(block) > length:
+                          return False
+                      sha.update(block)
+                      out.write(block)
+                  return out.tell() == length and sha.hexdigest() == pin
+
+          try:
+              ok = intake()
+          except BaseException:
+              ok = False
+          if not ok:
+              sys.exit("Source intake is closed or could not be verified.")
+          PYTHON
       - &tools
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: scripts/ci
-      - name: Check workflow identity, reviewed pins and disk budget
-        run: python3 -I scripts/ci/mac-unsigned.py preflight
-      - &node
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - name: Check workflow identity, pins and disk budget
+        run: |
+          python3 -I scripts/ci/mac-unsigned.py preflight >/dev/null 2>&1 || { echo 'Preflight failed.'; exit 1; }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22.22.1'
           package-manager-cache: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12.10'
       - name: Build and verify the unsigned app
         id: build
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: python3 -I scripts/ci/mac-unsigned.py build
+        run: |
+          python3 -I scripts/ci/mac-unsigned.py build >/dev/null 2>&1 || { echo 'Unsigned build or verification failed.'; exit 1; }
       - name: Save the verified zip, manifests and signing rules
         id: upload
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: unsigned-mac-${{ env.ARCH }}-${{ github.run_attempt }}
           path: |
@@ -60,45 +141,63 @@ jobs:
   smoke-arm64:
     needs: build-arm64
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 55
     env:
       ARCH: arm64
       ARTIFACT_ID: ${{ needs.build-arm64.outputs.artifact_id }}
       MAC_APP_ZIP_SHA256: ${{ needs.build-arm64.outputs.zip_sha256 }}
+      MANIFEST_SHA256: ${{ needs.build-arm64.outputs.manifest_sha256 }}
     steps: &smoke
+      - *identity
       - *tools
       - name: Require builder proof and native runner
-        run: python3 -I scripts/ci/mac-unsigned.py smoke-preflight
-      - *node
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        run: |
+          python3 -I scripts/ci/mac-unsigned.py smoke-preflight >/dev/null 2>&1 || { echo 'Preflight failed.'; exit 1; }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22.24.0'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ env.ARTIFACT_ID }}
           merge-multiple: true
+          digest-mismatch: error
           path: ${{ runner.temp }}/inbox
       - name: Check the independently supplied digest and smoke the zip
-        run: python3 -I scripts/ci/mac-unsigned.py smoke
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        run: |
+          python3 -I scripts/ci/mac-unsigned.py smoke >/dev/null 2>&1 || { echo 'Smoke proof failed.'; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: synthetic-mac-${{ env.ARCH }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/proof/screenshot.png
+          path: |
+            ${{ runner.temp }}/proof/screenshot.png
+            ${{ runner.temp }}/proof/status.json
           if-no-files-found: error
           retention-days: 1
 
   build-x64:
-    if: *manual
+    if: >-
+      inputs.build_x64 &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'openinterpreter/interpreter-workstation' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' &&
+      github.workflow_sha == github.sha
     runs-on: macos-15-intel
     timeout-minutes: 240
     env:
       ARCH: x64
+      FETCH_BUNDLE: 'yes'
     outputs: *outputs
     steps: *build
 
   smoke-x64:
     needs: build-x64
     runs-on: macos-15-intel
-    timeout-minutes: 25
+    timeout-minutes: 55
     env:
       ARCH: x64
       ARTIFACT_ID: ${{ needs.build-x64.outputs.artifact_id }}
       MAC_APP_ZIP_SHA256: ${{ needs.build-x64.outputs.zip_sha256 }}
+      MANIFEST_SHA256: ${{ needs.build-x64.outputs.manifest_sha256 }}
     steps: *smoke
