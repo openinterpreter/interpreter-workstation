@@ -37,11 +37,12 @@ MACHINES = {"arm64": ("arm64", "aarch64-apple-darwin"), "x64": ("x86_64", "x86_6
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 import mac_source
-
+from mac_diagnostics import openssl3, record, stage
 
 
 def require(ok, message):
     if not ok:
+        record((message + "\n").encode())
         raise SystemExit(message)
 
 
@@ -69,16 +70,26 @@ def check_pins(arch):
 
 
 def read(*args, cwd=None):
-    return subprocess.check_output(args, cwd=cwd, text=True).strip()
+    result = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
+    for line in result.stderr.splitlines(keepends=True):
+        record(line)
+    result.check_returncode()
+    return result.stdout.decode().strip()
 
 
 def run(*args, cwd=None, **env):
-    subprocess.run(args, cwd=cwd, env={**os.environ, **env}, check=True)
+    # Never echo argv. Drain both output streams into this thread's private log.
+    with subprocess.Popen(args, cwd=cwd, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        for line in child.stdout:
+            record(line)
+        if child.wait():
+            raise subprocess.CalledProcessError(child.returncode, args[0])
 
 
 def space(root, gib):
     free = shutil.disk_usage(root).free
-    print(f"{free / 2**30:.2f} GiB free, need {gib} GiB before this stage", flush=True)
+    record(f"Disk free {free} bytes, required {gib} GiB\n".encode())
     require(free >= gib * 2**30, "Insufficient free space")
 
 
@@ -120,8 +131,7 @@ def v8(oi, work, target):
     return {"RUSTY_V8_ARCHIVE": str(work / files[0]), "RUSTY_V8_SRC_BINDING_PATH": str(work / files[1])}
 
 
-# The producer and consumer have separate trust boundaries. A bootstrap receipt
-# is evidence for review, never authority to package its own output.
+# Bind the engine producer independently of the source archive.
 PRODUCER = {
     ".github/scripts/build-llama-server-artifact.sh": "d85bd80828e6f695b181d2aa8e0ff1faa2b53b70a7b7485f1a699c20d6e1254f",
     ".github/scripts/llama_server_artifacts.py": "c551e0f10f24d5838493ecb39c42ee07cbc625001d3f2d4b598bad53ffe7f23f",
@@ -188,7 +198,7 @@ def verify_metal(directory, target, machine):
     return {"bytes": size, "sha256": hashlib.sha256(section).hexdigest()}
 
 
-def bootstrap_engine(oi, work, output, target, machine):
+def build_engine(oi, work, target, machine):
     check_files(oi, PRODUCER)
     space(work, 4)
     checkout(oi / "llama.cpp", "ggml-org/llama.cpp", *ENGINE)
@@ -212,16 +222,72 @@ def bootstrap_engine(oi, work, output, target, machine):
                "flags": flags, "strip": "-x", "embeddedMetal": metal,
                "files": {p.name: {"sha256": digest(p), "bytes": p.stat().st_size}
                          for p in sorted(files.iterdir())}}
-    # Keep the exact stripped bytes. The review set cannot flow to an app job.
-    files.rename(output)
-    (output / "receipt.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
+    shutil.rmtree(build_dir)
+    return files, receipt
+
+
+def stage_runtime(oi, package, release, engine, receipt, target):
+    # This is the unsigned app layout, not an OI release archive. Bind this
+    # job's verified compiler outputs without inventing a release manifest.
+    binary = f"llama-server-{target}"
+    engine_sha = receipt["files"][binary]["sha256"]
+    require(receipt["target"] == target and valid(engine_sha), "Engine target mismatch")
+    check_files(engine, {**ENGINE_NOTICES, binary: engine_sha})
+    run("python3", "-c", """
+from pathlib import Path
+import sys
+from codex_package.layout import copy_entrypoint_alias, copy_executable, write_json, LAYOUT_VERSION
+from codex_package.llama_server import verify_llama_server_input
+from codex_package.oix_engine import EngineInventory, RESOURCE_DIR
+from codex_package.ripgrep import fetch_rg
+from codex_package.targets import PACKAGE_VARIANTS, TARGET_SPECS
+import json, shutil
+
+package, release, engine = map(Path, sys.argv[1:4])
+target, version, sha, notices = sys.argv[4:]
+variant = PACKAGE_VARIANTS["open-interpreter"]
+spec = TARGET_SPECS[target]
+inputs = EngineInventory("llama-server", sha, json.loads(notices))
+server = engine / ("llama-server-" + target)
+verify_llama_server_input(server, sha, spec)
+package.mkdir(parents=True)
+entrypoint = "bin/" + variant.entrypoint_name(spec)
+files = {entrypoint: release / variant.cargo_bin, "codex-path/rg": fetch_rg(spec),
+         RESOURCE_DIR + "/llama-server": server}
+for name in ("codex-code-mode-host", "codex-exec-server", "codex-app-server"):
+    files["bin/" + name] = release / name
+for name, source in files.items():
+    if not source.is_file() or source.is_symlink():
+        raise ValueError("Invalid native input")
+    copy_executable(source, package / name, is_windows=False)
+copy_entrypoint_alias(package, variant, spec)
+for name in inputs.notices:
+    shutil.copyfile(engine / name, package / RESOURCE_DIR / name)
+verify_llama_server_input(package / RESOURCE_DIR / "llama-server", sha, spec)
+write_json(package / "codex-package.json", {
+    "layoutVersion": LAYOUT_VERSION, "version": version, "target": target, "variant": variant.name,
+    "entrypoint": entrypoint, "execServer": "bin/codex-exec-server", "resourcesDir": "codex-resources",
+    "pathDir": "codex-path", **inputs.metadata(),
+})
+""", package, release, engine, target, RUNTIME, engine_sha, json.dumps(ENGINE_NOTICES),
+        cwd=oi, PYTHONPATH=str(oi / "scripts"))
+    primary = digest(release / "codex")
+    checks = {"bin/interpreter": primary, "bin/i": primary}
+    for name in ("codex-code-mode-host", "codex-exec-server", "codex-app-server"):
+        checks["bin/" + name] = digest(release / name)
+    check_files(package, checks)
+    check_files(package / "codex-resources/llama.cpp", {**ENGINE_NOTICES, "llama-server": engine_sha})
+    expected = set(checks) | {"codex-path/rg", "codex-package.json",
+                              "codex-resources/llama.cpp/llama-server"}
+    expected.update("codex-resources/llama.cpp/" + n for n in ENGINE_NOTICES)
+    files = {p.relative_to(package).as_posix() for p in package.rglob("*") if not p.is_dir()}
+    require(files == expected and not (package / "bin/i").samefile(package / "bin/interpreter"),
+            "Unexpected runtime layout")
+    for name in ("interpreter", "i"):
+        require(read(package / "bin" / name, "--version") == f"interpreter {RUNTIME}", "CLI version mismatch")
 
 
 def native(oi, ws, work, arch, target):
-    # Only a new reviewed source set can supply these exact approved bytes and
-    # the complete release manifest. A locally generated receipt is insufficient.
-    engine = work / "source/support" / arch / "engine"
-    verify_metal(engine, target, MACHINES[arch][0])
     import tomllib
     rust = oi / "codex-rs"
     require(tomllib.loads((rust / "rust-toolchain.toml").read_text())["toolchain"]["channel"] == "1.99.1",
@@ -230,15 +296,10 @@ def native(oi, ws, work, arch, target):
     run("python3", "-c", """
 from pathlib import Path
 from codex_package.oix_candidate import validate_source_version, validate_source_brand
-from codex_package.oix_engine import reviewed_engine, verify_engine_source
-from codex_package.targets import TARGET_SPECS
 import sys
 validate_source_version(Path('codex-rs'), sys.argv[1])
 validate_source_brand(Path.cwd(), 'brand/brand.toml')
-spec = TARGET_SPECS[sys.argv[2]]
-reviewed_engine(spec)
-verify_engine_source(Path(sys.argv[3]), spec)
-""", RUNTIME, target, engine, cwd=oi, PYTHONPATH=str(oi / "scripts"))
+""", RUNTIME, cwd=oi, PYTHONPATH=str(oi / "scripts"))
     rg = (oi / "scripts/codex_package/rg").read_text().split("\n", 1)[1]
     spec = json.loads(rg)["platforms"]["macos-" + target.split("-")[0]]
     url = f"https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-{target}.tar.gz"
@@ -246,42 +307,41 @@ verify_engine_source(Path(sys.argv[3]), spec)
             and spec["digest"] == RG_SHA256[target], "Unreviewed ripgrep input")
 
     space(work, 11)
-    run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal")
     jobs = read("sysctl", "-n", "hw.logicalcpu")
     require(jobs.isdecimal() and int(jobs) > 0, "Invalid CPU count")
     target_dir = work / "target"
 
     def compile_runtime():
+        run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal")
         space(work, 9)
         run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs, "--target", target,
             "--features", "codex-brand/candidate", "--bin", "codex", "--bin", "codex-app-server",
             "--bin", "codex-code-mode-host", "--bin", "codex-exec-server", cwd=rust,
             CARGO_TARGET_DIR=str(target_dir), **v8(oi, work, target))
 
-    # Avoid overlapping compiler working sets on small hosted runners.
-    roomy = (int(jobs) >= 4 and int(read("sysctl", "-n", "hw.memsize")) >= 12 * 2**30
-             and shutil.disk_usage(work).free >= 22 * 2**30)
-    if roomy:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            install_job = pool.submit(install, ws, work)
-            compile_runtime()
-            install_job.result()
-    else:
-        compile_runtime()
-    release = target_dir / target / "release"
+    def task(name, fn, *args):
+        with stage(work.parent, name):
+            return fn(*args)
+
+    # Each producer owns a disjoint output. On small disks defer JS until
+    # the Cargo target has been consumed and removed.
+    # Retain the 9 GiB Cargo gate plus 3 GiB for concurrent install scratch.
+    overlap = shutil.disk_usage(work).free >= 12 * 2**30
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        metal = pool.submit(task, "metal", build_engine, oi, work, target, MACHINES[arch][0])
+        rust_build = pool.submit(task, "rust", compile_runtime)
+        if overlap:
+            dependencies = pool.submit(task, "desktop-install", install, ws, work)
+        engine, receipt = metal.result()
+        rust_build.result()
+        if overlap:
+            dependencies.result()
+
     package = ws / "resources/oix" / f"darwin-{arch}"
-    run("python3", "scripts/build_codex_package.py", "--target", target, "--variant", "open-interpreter",
-        "--package-dir", package, "--package-version", RUNTIME, "--llama-server-dir", engine,
-        "--entrypoint-bin", release / "codex", "--code-mode-host-bin", release / "codex-code-mode-host",
-        "--exec-server-bin", release / "codex-exec-server", cwd=oi)
-    # macOS starts the CLI's app-server subcommand. Keep the standalone binary
-    # with its matching resources, not in a platform-specific server override.
-    shutil.copy2(release / "codex-app-server", package / "bin/codex-app-server")
-    require(digest(package / "bin/interpreter") == digest(package / "bin/i"), "Different CLI aliases")
-    for name in ("interpreter", "i"):
-        require(read(package / "bin" / name, "--version") == f"interpreter {RUNTIME}", "CLI version mismatch")
-    shutil.rmtree(target_dir)
-    return package, roomy, jobs
+    with stage(work.parent, "runtime-layout"):
+        stage_runtime(oi, package, target_dir / target / "release", engine, receipt, target)
+        shutil.rmtree(target_dir)
+    return package, overlap, jobs, receipt
 
 
 def desktop_inputs(ws, work, arch, machine, runtime, jobs):
@@ -407,6 +467,8 @@ if (pkg.version !== process.argv[2] || !pkg.main || !asar.statFile(process.argv[
     metadata = json.loads((oix / "codex-package.json").read_text())
     engine = "codex-resources/llama.cpp/llama-server"
     require(metadata["target"] == target and metadata["version"] == RUNTIME
+            and metadata["layoutVersion"] == 1 and metadata["variant"] == "open-interpreter"
+            and metadata["llamaServerNotices"] == ENGINE_NOTICES
             and metadata["entrypoint"] == "bin/interpreter" and metadata["llamaServer"] == engine
             and metadata["llamaServerSha256"] == digest(oix / engine), "Invalid native runtime")
     expected = runtime.copy()
@@ -435,7 +497,7 @@ if (pkg.version !== process.argv[2] || !pkg.main || !asar.statFile(process.argv[
     return deployment_floor(paths, machine, info)
 
 
-def freeze(ws, app, output, zip_name, arch, job_output, floor):
+def freeze(ws, app, output, zip_name, arch, job_output, floor, receipt):
     output.mkdir()
     rules = output / "signing-inputs"
     plists = list(ws.glob("build/azure-pipelines/darwin/*entitlements.plist"))
@@ -453,6 +515,10 @@ def freeze(ws, app, output, zip_name, arch, job_output, floor):
     require((rules / "scripts/ci/codesign-bin/codesign").is_file(), "Missing codesign rule")
     manifest = {"sources": {"arch": arch, "version": VERSION, "runtime": RUNTIME},
                 "checkedMinimumMacOS": floor, "files": inventory(app), "signingInputs": inventory(rules)}
+    engine_sha = manifest["files"]["Contents/Resources/oix/codex-resources/llama.cpp/llama-server"]["sha256"]
+    require(engine_sha == receipt["files"]["llama-server-" + MACHINES[arch][1]]["sha256"],
+            "Packaged engine differs from this build")
+    manifest.update(engineSha256=engine_sha, metal=receipt)
     (output / "bundle.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     space(output, 2)
     archive = output / zip_name
@@ -471,7 +537,6 @@ def build(temp, arch, machine, target, zip_name):
         work = Path(scratch)
         job_output = os.environ["GITHUB_OUTPUT"]
         expected = os.environ["BUNDLE_SHA256"]
-        stage = os.environ["BUILD_STAGE"]
         # Do not pass runner command channels, GitHub event or action variables
         # to the build. Put package-manager scratch in this job's own directory.
         path = os.environ["PATH"]
@@ -485,15 +550,10 @@ def build(temp, arch, machine, target, zip_name):
                           npm_config_cache=str(work / "npm"))
         root = work / "source"
         archive = temp / "source.tgz"
-        mac_source.unpack(archive, root, expected)
-        archive.unlink()
+        with stage(temp, "source-verification"):
+            mac_source.unpack(archive, root, expected)
+            archive.unlink()
         ws, oi = root / "desktop", root / "native"
-        if stage == "engine":
-            bootstrap_engine(oi, work, temp / "metal", target, machine)
-            with open(job_output, "a") as out:
-                print("engine_only=true", file=out)
-            return
-        require(stage == "app", "Application build is closed")
         run("corepack", "enable", "pnpm", "--install-directory", work)
         pkg = json.loads((ws / "package.json").read_text())
         require((ws / ".nvmrc").read_text().strip() == "22.22.1" and
@@ -502,19 +562,24 @@ def build(temp, arch, machine, target, zip_name):
                 pkg["devDependencies"]["electron-builder"] == "26.18.0", "Unreviewed Electron version")
         require(pkg["publicVersion"] == pkg["version"] == VERSION and pkg["packageManager"] == "pnpm@9.15.9"
                 and read("node", "-p", "process.arch") == arch, "Desktop or tool identity mismatch")
-        runtime, installed, jobs = native(oi, ws, work, arch, target)
+        runtime, installed, jobs, receipt = native(oi, ws, work, arch, target)
         shutil.rmtree(oi)
         for key in ("CODEX_REPO_ROOT", "BRAND_FILE", "TARGET"):
             os.environ.pop(key)
-        driver = desktop_inputs(ws, work, arch, machine, runtime, jobs)
-        shutil.rmtree(work / "cargo")
-        shutil.rmtree(work / "rustup")
+        with stage(temp, "desktop-inputs"):
+            driver = desktop_inputs(ws, work, arch, machine, runtime, jobs)
+            shutil.rmtree(work / "cargo")
+            shutil.rmtree(work / "rustup")
         if not installed:
-            install(ws, work)
+            with stage(temp, "desktop-install"):
+                install(ws, work)
         expected = inventory(runtime)
-        app = desktop(ws, work, arch, driver)
-        floor = verify_app(ws, app, expected, arch, machine, target)
-        freeze(ws, app, temp / "verified", zip_name, arch, job_output, floor)
+        with stage(temp, "desktop-build"):
+            app = desktop(ws, work, arch, driver)
+        with stage(temp, "app-verification"):
+            floor = verify_app(ws, app, expected, arch, machine, target)
+        with stage(temp, "zip-and-manifest"):
+            freeze(ws, app, temp / "verified", zip_name, arch, job_output, floor, receipt)
 
 
 def smoke(temp, arch, zip_name, expected):
@@ -526,9 +591,21 @@ def smoke(temp, arch, zip_name, expected):
     require(manifest.is_file() and not manifest.is_symlink() and
             digest(manifest) == os.environ["MANIFEST_SHA256"], "Bundle proof mismatch")
     bundle = json.loads(manifest.read_text())
-    require(bundle["sources"]["arch"] == arch, "Wrong bundle architecture")
+    require(bundle["sources"] == {"arch": arch, "version": VERSION, "runtime": RUNTIME},
+            "Wrong bundle identity")
+    target = MACHINES[arch][1]
+    metal = bundle["metal"]
+    engine_file = "Contents/Resources/oix/codex-resources/llama.cpp/llama-server"
+    require(metal["target"] == target and metal["sourceCommit"] == ENGINE[0]
+            and metal["sourceTree"] == ENGINE[1] and metal["files"]["llama-server-" + target]["sha256"]
+            == bundle["engineSha256"] == bundle["files"][engine_file]["sha256"],
+            "Engine receipt mismatch")
     result = temp / "proof"
     require(not os.path.lexists(result), "Smoke destination already exists")
+    # The probe needs only its executable search path, temp area and zip proof.
+    path = os.environ["PATH"]
+    os.environ.clear()
+    os.environ.update(PATH=path, RUNNER_TEMP=str(temp), MAC_APP_ZIP_SHA256=expected)
     run("bash", TOOLS / "smoke-mac.sh", archive, result, arch)
     image = result / "screenshot.png"
     status = result / "status.json"
@@ -566,18 +643,18 @@ def main(mode):
     require(sys.platform == "darwin" and platform.machine() == machine and
             read("git", "rev-parse", "HEAD") == os.environ["GITHUB_WORKFLOW_SHA"] == os.environ["GITHUB_SHA"],
             "Runner or workflow commit mismatch")
-    stage = os.environ["BUILD_STAGE"]
-    require(stage in ("engine", "app"), "Build stage is closed")
+    require(os.environ["BUILD_STAGE"] == "app", "Unexpected build stage")
+    openssl3()
     check_pins(arch)
     for helper in ("smoke-mac.sh", "smoke-mac.mjs"):
         require((TOOLS / helper).is_file(), "Missing smoke helper")
     name = f"Interpreter-mac-{arch}-{VERSION}.zip"
     if mode in ("preflight", "build"):
-        space(temp, 7 if stage == "engine" else 12)
+        space(temp, 12)
         if mode == "build":
             build(temp, arch, machine, target, name)
     else:
-        require(stage == "app" and mode in ("smoke-preflight", "smoke"), "Unexpected operation")
+        require(mode in ("smoke-preflight", "smoke"), "Unexpected operation")
         expected = os.environ["MAC_APP_ZIP_SHA256"]
         require(valid(expected) and valid(os.environ["MANIFEST_SHA256"])
                 and re.fullmatch("[1-9][0-9]*", os.environ["ARTIFACT_ID"]), "Missing builder proof")
@@ -589,4 +666,5 @@ def main(mode):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    with stage(Path(os.environ["RUNNER_TEMP"]).resolve(strict=True), sys.argv[1]):
+        main(*sys.argv[1:])

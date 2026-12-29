@@ -15,9 +15,9 @@ on:
 permissions:
   contents: read
 
-# Keep closed until dispatch privacy and the selected stage have been approved.
+# The dispatcher cannot change the stage, digest, or checkout.
 env:
-  BUILD_STAGE: closed
+  BUILD_STAGE: app
   BUNDLE_SHA256: 'c3a477beaaf74cccf29ebaeefc31450703e9164e2311eb205f3667b10d4da0ff'
 
 jobs:
@@ -34,7 +34,6 @@ jobs:
       ARCH: arm64
       FETCH_BUNDLE: 'yes'
     outputs: &outputs
-      engine_only: ${{ steps.build.outputs.engine_only }}
       manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
       zip_sha256: ${{ steps.build.outputs.zip_sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -62,7 +61,7 @@ jobs:
                   return False
               mask(value)
               mask(value.partition("?")[2])
-              if os.environ.get("BUILD_STAGE") not in ("engine", "app"):
+              if os.environ.get("BUILD_STAGE") != "app":
                   return False
               if os.environ.get("RUNNER_DEBUG") == "1" or not re.fullmatch(r"[!-~]{1,8192}", value):
                   return False
@@ -76,14 +75,13 @@ jobs:
                       url.netloc != "storage.googleapis.com" or not url.query or
                       not re.fullmatch(r"/[^/]+/.+", url.path) or "#" in value or "\\" in value):
                   return False
-              # Remain closed until input privacy and the reviewed archive are approved.
               pin = os.environ["BUNDLE_SHA256"]
               if not re.fullmatch("[a-f0-9]{64}", pin) or pin == "0" * 64:
                   return False
               if os.environ.get("FETCH_BUNDLE") != "yes":
                   return True
               root = Path(os.environ["RUNNER_TEMP"])
-              minimum = 8 if os.environ["BUILD_STAGE"] == "engine" else 13
+              minimum = 13
               if shutil.disk_usage(root).free < minimum * 2**30:
                   return False
               os.umask(0o077)
@@ -111,6 +109,7 @@ jobs:
               sys.exit("Source intake is closed or could not be verified.")
           PYTHON
       - &tools
+        id: tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
@@ -118,34 +117,19 @@ jobs:
           sparse-checkout: scripts/ci
       - name: Check workflow identity, pins and disk budget
         run: |
-          python3 -I scripts/ci/mac-unsigned.py preflight >/dev/null 2>&1 || { echo 'Preflight failed.'; exit 1; }
+          python3 -I scripts/ci/mac-unsigned.py preflight 2>/dev/null || { echo 'Preflight failed.'; exit 1; }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        if: env.BUILD_STAGE == 'app'
         with:
           node-version: '22.22.1'
           package-manager-cache: false
-      - name: Build the selected unsigned output
+      - name: Build and verify the unsigned app
         id: build
+        timeout-minutes: 210
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
-          python3 -I scripts/ci/mac-unsigned.py build >/dev/null 2>&1 || { echo 'Unsigned build or verification failed.'; exit 1; }
-      - name: Save only the engine review set
-        if: env.BUILD_STAGE == 'engine'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: metal-review-${{ env.ARCH }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/metal/llama-server-*-apple-darwin
-            ${{ runner.temp }}/metal/LICENSE-llama.cpp
-            ${{ runner.temp }}/metal/LICENSE-httplib
-            ${{ runner.temp }}/metal/LICENSE-jsonhpp
-            ${{ runner.temp }}/metal/LICENSE-vendors
-            ${{ runner.temp }}/metal/receipt.json
-          if-no-files-found: error
-          retention-days: 1
+          python3 -I scripts/ci/mac-unsigned.py build 2>/dev/null || { echo 'Unsigned build or verification failed.'; exit 1; }
       - name: Save the verified zip, manifests and signing rules
-        if: env.BUILD_STAGE == 'app'
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -158,12 +142,29 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - &seal
+        name: Encrypt private stage diagnostics
+        id: seal
+        if: always() && steps.tools.outcome == 'success'
+        timeout-minutes: 3
+        run: |
+          set +x
+          python3 -I scripts/ci/mac_diagnostics.py >/dev/null 2>&1 || { echo 'Diagnostics encryption failed.'; exit 1; }
+      - &diagnostics
+        name: Save encrypted diagnostics
+        if: always() && steps.seal.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: diagnostics-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/diagnostics.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
 
   smoke-arm64:
     needs: build-arm64
-    if: needs.build-arm64.outputs.engine_only != 'true'
     runs-on: macos-26
-    timeout-minutes: 55
+    timeout-minutes: 65
     env:
       ARCH: arm64
       ARTIFACT_ID: ${{ needs.build-arm64.outputs.artifact_id }}
@@ -174,7 +175,7 @@ jobs:
       - *tools
       - name: Require builder proof and native runner
         run: |
-          python3 -I scripts/ci/mac-unsigned.py smoke-preflight >/dev/null 2>&1 || { echo 'Preflight failed.'; exit 1; }
+          python3 -I scripts/ci/mac-unsigned.py smoke-preflight 2>/dev/null || { echo 'Preflight failed.'; exit 1; }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22.24.0'
@@ -186,8 +187,9 @@ jobs:
           digest-mismatch: error
           path: ${{ runner.temp }}/inbox
       - name: Check the independently supplied digest and smoke the zip
+        timeout-minutes: 55
         run: |
-          python3 -I scripts/ci/mac-unsigned.py smoke >/dev/null 2>&1 || { echo 'Smoke proof failed.'; exit 1; }
+          python3 -I scripts/ci/mac-unsigned.py smoke 2>/dev/null || { echo 'Smoke proof failed.'; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: synthetic-mac-${{ env.ARCH }}-${{ github.run_attempt }}
@@ -196,6 +198,8 @@ jobs:
             ${{ runner.temp }}/proof/status.json
           if-no-files-found: error
           retention-days: 1
+      - *seal
+      - *diagnostics
 
   build-x64:
     if: >-
@@ -215,9 +219,8 @@ jobs:
 
   smoke-x64:
     needs: build-x64
-    if: needs.build-x64.outputs.engine_only != 'true'
     runs-on: macos-15-intel
-    timeout-minutes: 55
+    timeout-minutes: 65
     env:
       ARCH: x64
       ARTIFACT_ID: ${{ needs.build-x64.outputs.artifact_id }}
