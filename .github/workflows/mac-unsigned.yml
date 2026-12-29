@@ -1,0 +1,104 @@
+name: Unsigned macOS build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64:
+    if: &manual >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'openinterpreter/interpreter-workstation' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' &&
+      github.workflow_sha == github.sha
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      ARCH: arm64
+    outputs: &outputs
+      zip_sha256: ${{ steps.build.outputs.zip_sha256 }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps: &build
+      - &tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Check workflow identity, reviewed pins and disk budget
+        run: python3 -I scripts/ci/mac-unsigned.py preflight
+      - &node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.22.1'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.10'
+      - name: Build and verify the unsigned app
+        id: build
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: python3 -I scripts/ci/mac-unsigned.py build
+      - name: Save the verified zip, manifests and signing rules
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: unsigned-mac-${{ env.ARCH }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/verified/Interpreter-mac-${{ env.ARCH }}-0.2.283.zip
+            ${{ runner.temp }}/verified/SHA256SUMS
+            ${{ runner.temp }}/verified/bundle.json
+            ${{ runner.temp }}/verified/signing-inputs/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke-arm64:
+    needs: build-arm64
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      ARCH: arm64
+      ARTIFACT_ID: ${{ needs.build-arm64.outputs.artifact_id }}
+      MAC_APP_ZIP_SHA256: ${{ needs.build-arm64.outputs.zip_sha256 }}
+    steps: &smoke
+      - *tools
+      - name: Require builder proof and native runner
+        run: python3 -I scripts/ci/mac-unsigned.py smoke-preflight
+      - *node
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ env.ARTIFACT_ID }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/inbox
+      - name: Check the independently supplied digest and smoke the zip
+        run: python3 -I scripts/ci/mac-unsigned.py smoke
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: synthetic-mac-${{ env.ARCH }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/screenshot.png
+          if-no-files-found: error
+          retention-days: 1
+
+  build-x64:
+    if: *manual
+    runs-on: macos-15-intel
+    timeout-minutes: 240
+    env:
+      ARCH: x64
+    outputs: *outputs
+    steps: *build
+
+  smoke-x64:
+    needs: build-x64
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    env:
+      ARCH: x64
+      ARTIFACT_ID: ${{ needs.build-x64.outputs.artifact_id }}
+      MAC_APP_ZIP_SHA256: ${{ needs.build-x64.outputs.zip_sha256 }}
+    steps: *smoke
