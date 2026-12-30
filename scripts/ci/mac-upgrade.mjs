@@ -1,13 +1,13 @@
 // Old chats must survive an update. Drives the packaged app, unmodified, the
 // way its own window does. A model server on this machine answers, so no
 // account, key or outside service is involved.
-// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome <app executable> <state.json>
+// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome|next <app executable> <state.json>
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [mode, bin, stateFile] = process.argv.slice(2);
@@ -57,10 +57,11 @@ const NEXT_FEED = () => {
 const seen = (name, count) => reply(Array.from({ length: count }, (_, i) => 'CODE-' + name + '-' + (i + 1)).join());
 
 // Answers a request to write a file with the command tool that the app offers.
-const PROOF = join(homedir(), 'upgrade-check', 'asked-first.txt');
+// The file is inside the chat's own folder. The app refuses other places by itself.
+let PROOF;
 function writeCall(request, body) {
   if (!body.includes('WRITE-THE-FILE') || body.includes('call_write')) return null;
-  return commandCall(request, 'echo yes > ' + PROOF);
+  return commandCall(request, 'echo yes > "' + PROOF + '"');
 }
 
 let calls = 0;
@@ -95,12 +96,25 @@ function chromeCall(request) {
   return button ? tool('interpreter_browser_page_click', { tab_ref: tab, ref_id: button[1] }) : null;
 }
 
+function serve(res, file) {
+  if (!/\.(yml|zip)$/.test(file) || !fs.existsSync(file)) {
+    res.statusCode = 404;
+    res.end();
+    return;
+  }
+  console.log('Fetched: ' + basename(file));
+  res.setHeader('content-length', fs.statSync(file).size);
+  fs.createReadStream(file).pipe(res);
+}
+
 function modelServer() {
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
     if (req.url.startsWith('/feed/')) {
       const file = req.url.split('?')[0];
+      // A real newer app, prepared by the caller.
+      if (mode === 'next') return serve(res, join(process.argv[5], basename(file)));
       res.statusCode = /\.(yml|zip)$/.test(file) ? 200 : 404;
       res.end(file.endsWith('.yml') ? NEXT_FEED() : file.endsWith('.zip') ? PACKAGE : '');
       return;
@@ -310,6 +324,9 @@ async function inWindow(step, arg) {
     return button?.innerText.trim() ?? null;
   }
   if (step === 'text') return document.body.innerText;
+  if (step === 'folder') {
+    return (await wait('folder', () => document.querySelector('button[data-help-title="Work in a folder"][data-path]'), 10)).dataset.path;
+  }
   if (step === 'stop') {
     const button = [...document.querySelectorAll('button[data-help-title="Stop"]')].find(visible);
     button?.click();
@@ -343,7 +360,7 @@ async function inWindow(step, arg) {
   throw Error(step);
 }
 
-async function app(work) {
+async function app(work, closesItself = false) {
   const child = spawn(bin, ['--inspect=127.0.0.1:0', ...(process.env.EXTRA_ARGS?.split(' ') ?? [])],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
   const exit = new Promise(ok => child.once('exit', ok));
@@ -385,7 +402,8 @@ async function app(work) {
     console.log('App answers');
     await work(page, picture, type, main, () => client.evaluate('(' + simplePage + ")(require('electron')," + id + ')', true));
     // Answer first, then quit. The process waits for the inspector to leave.
-    await client.evaluate("setTimeout(() => require('electron').app.quit(), 500), 1");
+    if (!closesItself) await client.evaluate("setTimeout(() => require('electron').app.quit(), 500), 1");
+    else await delay(2000);
     client.close();
     await bounded(90_000, 'quit', exit);
   } finally {
@@ -520,7 +538,6 @@ try {
     fs.writeFileSync(stateFile, JSON.stringify({ threads }));
   } else if (mode === 'ask-create' || mode === 'ask-check') {
     const name = 'ALPHA';
-    fs.mkdirSync(dirname(PROOF), { recursive: true });
     if (mode === 'ask-create') {
       await app(async page => { await page('setup', [CHATS[name]]); await page('ask-first'); });
       await app(async (page, picture, type) => { await say(page, type, name, 1); });
@@ -531,6 +548,8 @@ try {
         check(opened === 'ok', 'The old chat shows an error: ' + opened);
         await say(page, type, name, 2);
         console.log('The app starts and answers.');
+        PROOF = join(await page('folder'), 'asked-first.txt');
+        fs.rmSync(PROOF, { force: true });
         check(await page('focus') === true, 'No message box');
         await type('Please WRITE-THE-FILE now, CODE-' + name + '-3.');
         await delay(15_000);
@@ -559,6 +578,21 @@ try {
       check(next.ready === NEXT, 'A newer version is not fetched: ' + JSON.stringify(next));
       console.log('The app finds, fetches and offers a newer version.');
     });
+  } else if (mode === 'next') {
+    // A person presses the button of the update message. The app then quits,
+    // replaces itself and opens again without this script.
+    await app(async (page, picture, type, main) => {
+      check(await main(localFeed, 'http://127.0.0.1:' + PORT + '/feed') > 0, 'The app does not listen for updates');
+      const next = await bounded(600_000, 'update download', page('check-for-updates'));
+      check(next.ready, 'The newer version is not offered: ' + JSON.stringify(next));
+      console.log('Offered: ' + next.ready);
+      await delay(3000);
+      await picture(stateFile + '.offer.png');
+      const pressed = await page('press', '^restart');
+      check(pressed, 'No button to update. The window says: ' + (await page('text')).replace(/\s+/g, ' ').slice(-400));
+      console.log('Pressed: ' + pressed);
+    }, true);
+    console.log('The app closed itself to update.');
   } else if (mode === 'simple') {
     // The page must run on what the app brings along, not on a node of this computer.
     const found = spawnSync(process.env.SHELL ?? '/bin/sh', ['-lc', 'command -v node'], { encoding: 'utf8' });
