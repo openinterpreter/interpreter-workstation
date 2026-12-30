@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.284"
+VERSION = "0.2.285"
 RUNTIME = "0.0.74"
 ENGINE = ("171527522610996f5f0acf12334e185156ca8f44", "edfc268afdd23857cea6dca0bc97dae637b7f811")
 # The oldest macOS that llama.cpp itself is released for.
@@ -525,6 +525,50 @@ def deployment_floor(paths, machine, info):
     return max(versions, key=lambda version: tuple(map(int, version.split("."))))
 
 
+# Programs that need a newer macOS than the app promises. Every other program
+# in the app must start on the promised version. Paths are below Contents/Resources.
+NEWER = {
+    "cua-driver/cua-driver": "13.0",
+    "oix/codex-resources/llama.cpp/llama-server": ENGINE_MACOS,
+    "app.asar.unpacked/node_modules/uiohook-napi/": "13.5",
+    "app.asar.unpacked/node_modules/onnxruntime-node/": "14.0",
+    "app.asar.unpacked/node_modules/@nut-tree-fork/libnut-darwin/": "14.0",
+    "oix/codex-resources/zsh/bin/zsh": "15.0",
+}
+
+
+def number(version):
+    parts = [int(part) for part in version.split(".")]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def promised_macos(contents, info):
+    promise = info.get("LSMinimumSystemVersion")
+    require(promise and number(promise) >= (12, 0, 0), "No promised macOS version")
+    refused = 0
+    for path in sorted(contents.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            if stream.read(4) not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+                continue
+        name = path.relative_to(contents).as_posix()
+        limit = max((version for prefix, version in NEWER.items()
+                     if name.removeprefix("Resources/").startswith(prefix)), key=number, default=promise)
+        found = []
+        for command in read("otool", "-arch", "all", "-l", path).split("Load command")[1:]:
+            if re.search(r"\bcmd LC_(?:BUILD_VERSION|VERSION_MIN_MACOSX)\b", command):
+                found += re.findall(r"\b(?:minos|version) ([0-9.]+)", command)[:1]
+        if not found:
+            refused += 1
+            record(f"{name} names no macOS version\n".encode())
+        for version in found:
+            if number(version) > number(limit):
+                refused += 1
+                record(f"{name} needs macOS {version}, allowed {limit}\n".encode())
+    require(not refused, "A program needs a newer macOS than the app promises")
+
+
 def verify_app(ws, app, runtime, arch, machine, target):
     contents = app / "Contents"
     resources = contents / "Resources"
@@ -532,6 +576,7 @@ def verify_app(ws, app, runtime, arch, machine, target):
     info = plistlib.loads((contents / "Info.plist").read_bytes())
     require(info["CFBundleShortVersionString"] == VERSION and info["CFBundleExecutable"] == "Interpreter",
             "Wrong application identity")
+    promised_macos(contents, info)
     run("node", "-e", """
 const asar = require('@electron/asar');
 const pkg = JSON.parse(asar.extractFile(process.argv[1], 'package.json'));

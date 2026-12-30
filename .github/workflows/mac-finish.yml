@@ -22,7 +22,12 @@ on:
         options: [arm64, x64]
       kind:
         type: choice
-        options: [app, disk-image]
+        options: [app, disk-image, chrome]
+      macos:
+        description: Version of macOS for Apple silicon. Intel always gets 15.
+        type: choice
+        options: ['26', '15']
+        default: '26'
 
 permissions:
   contents: read
@@ -36,7 +41,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.event.repository.default_branch == 'main' &&
       github.workflow_sha == github.sha
-    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-26' }}
+    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || inputs.macos == '15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 100
     steps:
       # This step reads the location from the event file and masks it before
@@ -72,9 +77,10 @@ jobs:
                   return False
               pin, version, arch, kind = (inputs[k] for k in ("sha256", "version", "arch", "kind"))
               if (not re.fullmatch("[a-f0-9]{64}", pin) or not re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,4}", version)
-                      or arch not in ("arm64", "x64") or kind not in ("app", "disk-image")):
+                      or arch not in ("arm64", "x64") or kind not in ("app", "disk-image", "chrome")):
                   return False
-              name = f"Interpreter-mac-{arch}-{version}.zip" if kind == "app" else f"Interpreter-{arch}-{version}.dmg"
+              name = {"app": f"Interpreter-mac-{arch}-{version}.zip", "disk-image": f"Interpreter-{arch}-{version}.dmg",
+                      "chrome": "chrome-test.zip"}[kind]
               os.umask(0o077)
               folder = Path(os.environ["RUNNER_TEMP"]) / "signed"
               folder.mkdir()
@@ -115,6 +121,10 @@ jobs:
         id: apple
         timeout-minutes: 15
         run: python3 -I scripts/ci/mac-finish.py apple
+      - name: Control two tabs of Google Chrome with the test extension
+        if: always() && steps.apple.outcome != 'skipped' && inputs.kind == 'chrome'
+        timeout-minutes: 25
+        run: python3 -I scripts/ci/mac-finish.py chrome
       - name: Start the app, answer with a local model and quit
         if: always() && steps.apple.outcome != 'skipped' && inputs.kind == 'app'
         timeout-minutes: 50

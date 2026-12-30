@@ -96,11 +96,15 @@ def codesign(name, app):
 def unpacked():
     app = temp / "app/Interpreter.app"
     if not app.is_dir():
-        run("unpack", "/usr/bin/ditto", "-x", "-k", source, app.parent)
+        file = source
+        if source.name == "chrome-test.zip":
+            run("unpack-test", "/usr/bin/ditto", "-x", "-k", source, temp / "test")
+            file = temp / "test" / f"Interpreter-mac-{arch}-{version}.zip"
+        run("unpack", "/usr/bin/ditto", "-x", "-k", file, app.parent)
     return app
 
 
-def chrome():
+def browser():
     # What Chrome control needs to know about the real browser. For information only.
     app = Path("/Applications/Google Chrome.app")
     run("chrome-details", "/usr/bin/codesign", "--display", "--verbose=4", "--requirements", "-", app, required=False)
@@ -111,7 +115,7 @@ def chrome():
 
 def apple():
     run("host", "/usr/bin/sw_vers")
-    chrome()
+    browser()
     # Hosted runners may have Gatekeeper switched off. Then its answer proves nothing.
     run("gatekeeper-status", "/usr/sbin/spctl", "--status", needs="assessments enabled", required=False)
     if source.suffix == ".dmg":
@@ -142,6 +146,23 @@ def smoke():
     engine = [line for line in (results / "smoke.txt").read_text(errors="replace").splitlines() if "engine alone" in line]
     if engine:
         print(engine[0], flush=True)
+
+
+def chrome():
+    # One private file holds the signed app, the test extension and the two pages.
+    if INSTALLED.exists():
+        raise SystemExit("An app is already installed")
+    run("chrome-install", "/usr/bin/ditto", unpacked(), INSTALLED)
+    test = temp / "test"
+    run("chrome-unpack-extension", "/usr/bin/ditto", "-x", "-k", test / "extension.zip", test / "extension")
+    helper = INSTALLED / "Contents/Resources/chrome-control/InterpreterChromeHost"
+    run("chrome-helper", "/usr/bin/codesign", "--display", "--verbose=4", "--entitlements", "-", helper,
+        needs="Identifier=InterpreterChromeHost\n")
+    run("chrome-control", shutil.which("node"), TOOLS / "mac-upgrade.mjs", "chrome", PROGRAM, results / "chrome.json",
+        test / "extension", test / "tabs.mjs", seconds=15 * 60)
+    # The helper explains a refusal only in the system log.
+    run("chrome-log", "/usr/bin/log", "show", "--last", "30m", "--style", "compact", "--predicate",
+        'eventMessage CONTAINS "InterpreterChromeHost"', seconds=240, required=False)
 
 
 def running():
@@ -301,7 +322,7 @@ def main(mode):
     results.mkdir(mode=0o700, exist_ok=True)
     if mode != "seal" and digest(source) != pin:
         raise SystemExit("The file changed")
-    {"apple": apple, "smoke": smoke, "update": update, "image": image, "seal": seal}[mode]()
+    {"apple": apple, "chrome": chrome, "smoke": smoke, "update": update, "image": image, "seal": seal}[mode]()
     if failures:
         raise SystemExit("Not passed: " + ", ".join(failures))
 

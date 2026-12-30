@@ -1,7 +1,7 @@
 // Old chats must survive an update. Drives the packaged app, unmodified, the
 // way its own window does. A model server on this machine answers, so no
 // account, key or outside service is involved.
-// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates <app executable> <state.json>
+// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome <app executable> <state.json>
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -60,12 +60,39 @@ const seen = (name, count) => reply(Array.from({ length: count }, (_, i) => 'COD
 const PROOF = join(homedir(), 'upgrade-check', 'asked-first.txt');
 function writeCall(request, body) {
   if (!body.includes('WRITE-THE-FILE') || body.includes('call_write')) return null;
-  const command = 'echo yes > ' + PROOF;
+  return commandCall(request, 'echo yes > ' + PROOF);
+}
+
+let calls = 0;
+function commandCall(request, command) {
   const forms = { exec_command: { cmd: command }, shell_command: { command }, shell: { command: ['/bin/sh', '-c', command] } };
   const names = (request.tools ?? []).map(tool => tool.function?.name ?? tool.name);
   const name = Object.keys(forms).find(form => names.includes(form));
   if (!name) console.log('No command tool offered: ' + names.join(', '));
   return name ? { name, arguments: JSON.stringify(forms[name]) } : null;
+}
+
+// Controls Chrome the way a model does: list the tabs, read each one, press its
+// button. What it does next follows from what the last commands returned.
+let chromeRounds = 1;
+function chromeCall(request) {
+  const items = [...(request.messages ?? []), ...(Array.isArray(request.input) ? request.input : [])];
+  const start = items.findLastIndex(item => item.role === 'user' && JSON.stringify(item).includes('CONTROL-CHROME'));
+  if (start < 0) return null;
+  const tool = (name, args) => 'interpreter-app tools builtin-interpreter ' + name + " --json '" + JSON.stringify(args) + "'";
+  const results = items.slice(start).filter(item => item.role === 'tool' || item.type === 'function_call_output')
+    .map(item => JSON.stringify(item.content ?? item.output).replaceAll('\\', ''));
+  const steps = [];
+  if (!results.length) return tool('interpreter_whole_computer_state_get', { chrome: true });
+  const tabs = [...results[0].matchAll(/"tab_ref":"([0-9a-f-]{36})"/g)].map(match => match[1]);
+  // Reading and pressing alternate, so result 1 belongs to the first tab.
+  for (let round = 0; round < chromeRounds; round++) for (const tab of tabs) steps.push(tab);
+  const done = results.length - 1;
+  const tab = steps[Math.floor(done / 2)];
+  if (!tab) return null;
+  if (done % 2 === 0) return tool('interpreter_browser_page_inspect', { tab_ref: tab });
+  const button = /"ref_id":"([0-9a-f-]{36})","name":"Add one"/.exec(results.at(-1));
+  return button ? tool('interpreter_browser_page_click', { tab_ref: tab, ref_id: button[1] }) : null;
 }
 
 function modelServer() {
@@ -94,11 +121,21 @@ function modelServer() {
       return;
     }
     const request = JSON.parse(body);
-    const call = writeCall(request, body);
+    const result = [...(request.messages ?? []), ...(Array.isArray(request.input) ? request.input : [])]
+      .findLast(item => (item.tool_call_id ?? item.call_id) === 'call_write' && (item.role === 'tool' || 'output' in item));
+    if (result) console.log('The command came back with: ' + JSON.stringify(result.content ?? result.output).slice(0, 300));
+    const control = mode === 'chrome' ? chromeCall(request) : null;
+    if (mode === 'chrome') {
+      const last = (request.messages ?? []).at(-1);
+      if (last?.role === 'tool') console.log('Returned: ' + JSON.stringify(last.content).slice(0, 400));
+      if (control) console.log('Asked: ' + control);
+    }
+    const call = control ? commandCall(request, control) : writeCall(request, body);
+    if (call) console.log('The model asks for ' + call.name);
     if (call) {
       res.setHeader('content-type', 'text/event-stream');
       const chunk = { id: 'chatcmpl-' + Date.now(), object: 'chat.completion.chunk', created: 1, model: request.model };
-      for (const choice of [{ delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_write', type: 'function', function: call }] },
+      for (const choice of [{ delta: { role: 'assistant', tool_calls: [{ index: 0, id: mode === 'chrome' ? 'call_' + ++calls : 'call_write', type: 'function', function: call }] },
         finish_reason: null }, { delta: {}, finish_reason: 'tool_calls' }]) {
         res.write('data: ' + JSON.stringify({ ...chunk, choices: [{ index: 0, ...choice }] }) + '\n\n');
       }
@@ -273,6 +310,11 @@ async function inWindow(step, arg) {
     return button?.innerText.trim() ?? null;
   }
   if (step === 'text') return document.body.innerText;
+  if (step === 'stop') {
+    const button = [...document.querySelectorAll('button[data-help-title="Stop"]')].find(visible);
+    button?.click();
+    return Boolean(button);
+  }
   if (step === 'open') {
     const row = await wait('chat ' + arg.title, () => [...document.querySelectorAll('body *')]
       .findLast(e => e.textContent.trim().startsWith(arg.title) && !e.children.length && visible(e)), 30);
@@ -354,6 +396,97 @@ async function app(work) {
   }
 }
 
+// The app, the real Google Chrome with the test extension, and two local pages
+// that log every press with the time.
+async function controlChrome({ page, picture, type, extension, pages }) {
+  const { openChrome } = await import('./mac-chrome.mjs');
+  const log = stateFile + '.pages.log';
+  fs.writeFileSync(log, '');
+  const lines = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+  const presses = name => lines().filter(line => line.includes(name + ': click')).length;
+  const until = async (what, look, seconds) => {
+    for (const end = Date.now() + seconds * 1000; Date.now() < end; await delay(500)) if (await look()) return;
+    throw new Error('Did not happen: ' + what);
+  };
+  const site = spawn(process.execPath, [pages, log], { stdio: 'ignore' });
+  let chrome;
+  try {
+    await page('setup', [CHATS.ALPHA]);
+    // The app itself has to register its helper with Chrome.
+    const file = join('NativeMessagingHosts', 'com.interpreter.chrome_control.json');
+    const registered = join(homedir(), 'Library/Application Support/Google/Chrome', file);
+    await until('the app registers its Chrome helper', () => fs.existsSync(registered), 60);
+    console.log('Registered: ' + fs.readFileSync(registered, 'utf8').trim());
+    chrome = await openChrome('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    fs.mkdirSync(join(chrome.profile, 'NativeMessagingHosts'), { recursive: true });
+    fs.copyFileSync(registered, join(chrome.profile, file));
+    const id = await chrome.load(extension);
+    check(registered && fs.readFileSync(registered, 'utf8').includes('chrome-extension://' + id + '/'), 'Another extension: ' + id);
+    await chrome.open('http://127.0.0.1:8099/orders');
+    await chrome.open('http://127.0.0.1:8099/form');
+    // Stands in for the press on the extension's button in Chrome's toolbar.
+    await chrome.evaluate(id, 'chrome.action.onClicked.dispatch({ incognito: false })');
+    await delay(5000);
+    check(await chrome.evaluate(id, "chrome.action.getTitle({}).then(title => title.startsWith('Disconnect'))"), 'Chrome does not stay connected');
+    console.log('Chrome is connected.');
+    const ask = async text => {
+      await delay(3000);
+      check(await page('focus') === true, 'No message box');
+      await type(text);
+    };
+    const question = () => page('text').then(text => /allow once/i.test(text) && /control chrome/i.test(text));
+
+    await ask('Please CONTROL-CHROME, first no.');
+    await until('the app asks', question, 60);
+    await picture(stateFile + '.question.png');
+    check(presses('Orders') + presses('Form') === 0, 'Pressed before the answer');
+    check(await page('press', "^don.t allow"), 'No way to refuse');
+    await delay(10_000);
+    check(presses('Orders') + presses('Form') === 0, 'Pressed after a refusal');
+    console.log('PASS refused, nothing pressed');
+
+    await ask('Please CONTROL-CHROME, now yes.');
+    await until('the app asks again', question, 60);
+    await page('press', '^allow (for this session|once)');
+    let asked = 0;
+    await until('both pages are pressed', async () => {
+      if (await question()) { asked++; await page('press', '^allow'); }
+      return presses('Orders') === 1 && presses('Form') === 1;
+    }, 90);
+    await picture(stateFile + '.pressed.png');
+    check(!asked, 'Asked ' + asked + ' more times');
+    console.log('PASS allowed once, one press in each tab');
+
+    await chrome.open('http://127.0.0.1:8099/orders');
+    chromeRounds = 30;
+    await ask('Please CONTROL-CHROME, all tabs.');
+    let again = false;
+    await until('all three tabs are pressed', async () => {
+      if (await question()) { again = true; await page('press', '^allow'); }
+      return presses('Orders') >= 3 && presses('Form') >= 2;
+    }, 120);
+    console.log('PASS third tab pressed, ' + (again ? 'asked again for the new message' : 'no new question'));
+    check(await page('stop'), 'No stop button');
+    const stopped = Date.now();
+    await delay(20_000);
+    const late = lines().map(line => Date.parse(line.split(' ')[0]) - stopped).filter(ms => ms > 0);
+    console.log('Presses after Stop, in milliseconds: ' + JSON.stringify(late));
+    await picture(stateFile + '.stopped.png');
+    check(!late.length, 'Pressed after Stop');
+    console.log('PASS nothing after Stop');
+    check(!lines().some(line => line.includes('password')), 'The password field changed');
+    console.log('PASS password field untouched');
+  } catch (error) {
+    await picture(stateFile + '.failed.png').catch(() => {});
+    console.log('The window says: ' + String(await page('text').catch(() => '')).replace(/\s+/g, ' ').slice(-600));
+    throw error;
+  } finally {
+    console.log('Page log: ' + JSON.stringify(lines()));
+    await chrome?.close();
+    site.kill();
+  }
+}
+
 // Types a message like a person and waits until the answer is on screen.
 async function say(page, type, name, count) {
   await delay(3000); // the box takes text again a moment after an answer
@@ -412,6 +545,9 @@ try {
         console.log('It asks before it writes, and writes after "' + pressed + '".');
       });
     }
+  } else if (mode === 'chrome') {
+    const [extension, pages] = process.argv.slice(5);
+    await app((page, picture, type) => controlChrome({ page, picture, type, extension, pages }));
   } else if (mode === 'updates') {
     await app(async (page, picture, type, main) => {
       const real = await bounded(90_000, 'update check', page('check-for-updates'));
