@@ -136,6 +136,28 @@ def running():
     return [int(pid) for pid in found]
 
 
+def restarted(name):
+    # The update script opens the new app. See it, then close it.
+    for _ in range(60):
+        if running():
+            break
+        time.sleep(1)
+    time.sleep(20)
+    pids = running()
+    print(f"{name}-restarted-the-app: {'passed' if pids else 'FAILED'}", flush=True)
+    if not pids:
+        failures.append(name + "-restarted-the-app")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    for _ in range(60):
+        if not running():
+            break
+        time.sleep(1)
+
+
 def update():
     if INSTALLED.exists():
         raise SystemExit("An app is already installed")
@@ -146,7 +168,6 @@ def update():
     if digest(old) != OLD[arch]:
         raise SystemExit("Wrong public app")
     run("old-install", "/usr/bin/ditto", "-x", "-k", old, "/Applications")
-    old.unlink()
     state = results / "chats.json"
     chats = TOOLS / "mac-upgrade.mjs"
     node = shutil.which("node")
@@ -164,24 +185,7 @@ process.stdout.write(buildMacUpdateInstallScript({
     if not ok:
         return
     run("update-install", "/bin/bash", "-lc", script)
-    for _ in range(60):
-        if running():
-            break
-        time.sleep(1)
-    time.sleep(20)
-    pids = running()
-    print(f"update-restarted-the-app: {'passed' if pids else 'FAILED'}", flush=True)
-    if not pids:
-        failures.append("update-restarted-the-app")
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    for _ in range(60):
-        if not running():
-            break
-        time.sleep(1)
+    restarted("update")
     run("update-version", "/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw",
         INSTALLED / "Contents/Info.plist", needs=version)
     codesign("updated", INSTALLED)
@@ -189,6 +193,42 @@ process.stdout.write(buildMacUpdateInstallScript({
     if made:
         run("chats-continue-in-new-app", node, chats, "check", PROGRAM, state)
         run("chats-continue-after-restart", node, chats, "again", PROGRAM, state)
+    run("update-address", "/usr/bin/grep", "-x", "url: https://downloads.openinterpreter.com/releases/",
+        INSTALLED / "Contents/Resources/app-update.yml")
+    run("next-update", node, chats, "updates", PROGRAM, state)
+    shutil.rmtree(pending)
+    simple(node, chats)
+    pending.mkdir()
+    shutil.copy2(source, pending / source.name)
+    ask_first(node, chats, old, script)
+
+
+def ask_first(node, chats, old, script):
+    # The same update once more, for a person who saved "Ask first" in the old app.
+    home = Path.home()
+    for path in (INSTALLED, home / "Library/Application Support/Interpreter", home / "Library/Application Support/interpreter",
+                 home / ".openinterpreter", home / "upgrade-check"):
+        shutil.rmtree(path, ignore_errors=True)
+    run("old-install-again", "/usr/bin/ditto", "-x", "-k", old, "/Applications")
+    state = results / "ask.json"
+    made, _ = run("ask-first-saved-in-old-app", node, chats, "ask-create", PROGRAM, state)
+    run("ask-first-update", "/bin/bash", "-lc", script)
+    restarted("ask-first-update")
+    if made:
+        run("ask-first-works-in-new-app", node, chats, "ask-check", PROGRAM, state)
+
+
+def simple(node, chats):
+    # Most computers have no node. Take this one's away, so the page can only
+    # run on what the app brings along. The probe itself uses a full path.
+    system = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/zsh"}
+    for _ in range(6):
+        found = subprocess.run(["/bin/zsh", "-lc", "command -v node"], capture_output=True, text=True,
+                               env={**clean(), **system}).stdout.strip()
+        if not found.startswith("/") or found == node:
+            break
+        subprocess.run(["/usr/bin/sudo", "-n", "/bin/mv", found, found + ".hidden"], check=True)
+    run("simple-page-without-node", node, chats, "simple", PROGRAM, results / "simple", env=system)
 
 
 def look_inside(image):

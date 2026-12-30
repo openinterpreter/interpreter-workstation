@@ -39,6 +39,7 @@ PDFCPU_SHA256 = {
     "x64": "c62514a50f88cfe5d90b0232f1d61863f0e6e1c91136332e4704e65e95b1321f",
 }
 PLAYWRIGHT_SHA512 = "86eb6b6b29f29f7d45f8189f99ef8fb3d56ae7d84ab940b3ec7d640ce701b3eda81a0b8a9164d4e746c15abb73df83945a6230a414d60f16913d7ac85e482f99"
+UPDATE_URL = "https://downloads.openinterpreter.com/releases/"
 MACHINES = {"arm64": ("arm64", "aarch64-apple-darwin"), "x64": ("x86_64", "x86_64-apple-darwin")}
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -478,7 +479,15 @@ fs.writeFileSync(process.argv[1], JSON.stringify(config), {flag: 'wx'});
         "pnpm", "exec", "electron-builder", "--config", config, "--mac", "dir", "--" + arch,
         "--publish", "never", cwd=ws)
     directory = "mac-arm64" if arch == "arm64" else "mac"
-    return ws / "dist" / directory / "Interpreter.app"
+    app = ws / "dist" / directory / "Interpreter.app"
+    # electron-builder writes this file only for zip and disk image targets. The
+    # app cannot fetch its next version without it.
+    product = json.loads((ws / "distribution/product.official.json").read_text())
+    require(UPDATE_URL in json.dumps(product), "Unexpected update address")
+    with (app / "Contents/Resources/app-update.yml").open("x") as out:
+        out.write(f"provider: generic\nurl: {UPDATE_URL}\nchannel: latest\n"
+                  "useMultipleRangeRequest: false\nupdaterCacheDirName: interpreter-updater\n")
+    return app
 
 
 def inventory(root):
@@ -548,6 +557,7 @@ if (pkg.version !== process.argv[2] || !pkg.main || !asar.statFile(process.argv[
     for path in paths:
         require(os.access(path, os.X_OK), "Non-executable program")
         run("lipo", path, "-verify_arch", machine)
+    require(f"url: {UPDATE_URL}\n" in (resources / "app-update.yml").read_text(), "Missing update address")
     check_files(oix / "codex-resources/zsh/licenses", ZSH_NOTICES)
     require(digest(oix / "codex-resources/zsh/bin/zsh") == ZSH_SHA256[arch], "Packaged shell mismatch")
     require(read("lipo", "-archs", paths[0]) == machine, "Wrong Electron architecture")
