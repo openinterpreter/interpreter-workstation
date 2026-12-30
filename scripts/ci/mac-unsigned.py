@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 VERSION = "0.2.284"
 RUNTIME = "0.0.73"
@@ -109,7 +110,7 @@ def checkout(dest, repo, commit, tree):
 def fetch(url, dest, sha, algorithm="sha256"):
     require(valid(sha, hashlib.new(algorithm).digest_size * 2) and not dest.exists(), "Invalid asset pin or occupied destination")
     run("curl", "-qfsSL", "--proto", "=https", "--proto-redir", "=https",
-        "--max-time", "300", "--output", dest, url)
+        "--max-time", "300", "--retry", "5", "--retry-all-errors", "--output", dest, url)
     with dest.open("rb") as stream:
         require(hashlib.file_digest(stream, algorithm).hexdigest() == sha, "Asset digest mismatch")
 
@@ -314,6 +315,14 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
     def compile_runtime():
         run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal")
         space(work, 9)
+        for left in (2, 1, 0):
+            try:
+                run("cargo", "+1.99.1", "fetch", "--locked", "--target", target, cwd=rust)
+                break
+            except subprocess.CalledProcessError:
+                if not left:
+                    raise
+                time.sleep(30)
         run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs, "--target", target,
             "--features", "codex-brand/candidate", "--bin", "codex", "--bin", "codex-app-server",
             "--bin", "codex-code-mode-host", "--bin", "codex-exec-server", cwd=rust,
@@ -545,6 +554,8 @@ def build(temp, arch, machine, target, zip_name):
                           CSC_IDENTITY_AUTO_DISCOVERY="false", CI="true", GIT_ALLOW_PROTOCOL="https",
                           GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                           CARGO_HOME=str(work / "cargo"), RUSTUP_HOME=str(work / "rustup"),
+                          # Cargo's own transport drops the large V8 submodules on macOS.
+                          CARGO_NET_GIT_FETCH_WITH_CLI="true", CARGO_NET_RETRY="10",
                           CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
                           COREPACK_HOME=str(work / "corepack"), npm_config_store_dir=str(work / "store"),
                           npm_config_cache=str(work / "npm"),
