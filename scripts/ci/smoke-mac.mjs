@@ -1,6 +1,6 @@
 // Stock packaged application only. Run on an ephemeral, single-user Mac.
 // The only publishable results are status.json and a checked app-window PNG.
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { get } from 'node:https';
@@ -9,17 +9,17 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const VERSION = '0.2.283';
+const VERSION = process.env.MAC_APP_VERSION;
 const ENGINE = 'codex-resources/llama.cpp/llama-server';
 // Local provider in OI codex-rs/provider-catalog/provider_catalog.json.
 // Use the application cache layout and the same HTTPS redirect set as gguf-cache.
-const REPO = 'unsloth/Qwen3-1.7B-GGUF';
+const REPO = 'unsloth/Qwen3.5-2B-GGUF';
 const MODEL = REPO + ':Q4_K_M';
-const FILE = 'Qwen3-1.7B-Q4_K_M.gguf';
-const REV = 'd7f544eead698dbd1f15126ef60b45a1e1933222';
+const FILE = 'Qwen3.5-2B-Q4_K_M.gguf';
+const REV = 'f6d5376be1edb4d416d56da11e5397a961aca8ae';
 const ORIGIN = 'https://huggingface.co/' + REPO + '/resolve/' + REV + '/' + FILE;
-const SIZE = 1107409472;
-const SHA = 'b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897';
+const SIZE = 1280835840;
+const SHA = 'aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223';
 const CDN = new Set(['cas-bridge.xethub.hf.co', 'cdn-lfs.hf.co', 'cdn-lfs.huggingface.co',
   'us.gcp.cdn.hf.co', 'us.aws.cdn.hf.co', 'cdn-lfs-us-1.hf.co', 'cdn-lfs-eu-1.hf.co']);
 
@@ -120,7 +120,7 @@ function executable(file, arch) {
 }
 
 function checkManifest(meta, arch) {
-  check(meta.version === '0.0.73' && meta.variant === 'open-interpreter' &&
+  check(/^0\.0\.\d+$/.test(meta.version) && meta.variant === 'open-interpreter' &&
     meta.target === (arch === 'arm64' ? 'aarch64' : 'x86_64') + '-apple-darwin' &&
     meta.entrypoint === 'bin/interpreter' && meta.llamaServer === ENGINE &&
     /^[a-f0-9]{64}$/.test(meta.llamaServerSha256));
@@ -169,11 +169,13 @@ async function inspector(child) {
     if (message.error || message.result?.exceptionDetails) p.fail(new Error('Inspector error'));
     else p.ok(message.result.result?.value);
   };
-  function evaluate(expression) {
+  function evaluate(expression, wait = true) {
     return new Promise((ok, fail) => {
       pending.set(++id, { ok, fail });
       socket.send(JSON.stringify({ id, method: 'Runtime.evaluate',
-        params: { expression, includeCommandLineAPI: true, awaitPromise: true, returnByValue: true } }));
+        // Keep a waiting promise referenced, or V8 may collect it.
+        params: { expression: wait ? 'globalThis.smokeCheck' + id + ' = ' + expression : expression,
+          includeCommandLineAPI: true, awaitPromise: wait, returnByValue: true } }));
     });
   }
   return { evaluate, close: () => socket.close() };
@@ -186,22 +188,15 @@ async function findWindow({ app, BrowserWindow }, expected) {
   if (!app.isPackaged || process.arch !== expected.arch || app.getVersion() !== expected.version ||
       process.versions.electron !== '42.11.16' || process.execPath !== expected.bin ||
       app.getPath('userData') !== expected.data || app.getAppPath() !== expected.asar) throw Error();
-  return new Promise(resolveWindow => {
-    function watch(w) {
-      const ready = () => {
-        if (w.isDestroyed() || !w.isVisible() || w.isMinimized() || w.webContents.isLoadingMainFrame()) return;
-        const url = new URL(w.webContents.getURL() || 'about:blank');
-        if (url.protocol === 'file:' && !url.host && decodeURIComponent(url.pathname) === expected.page) {
-          resolveWindow(w.id);
-        }
-      };
-      w.on('show', ready);
-      w.webContents.on('did-finish-load', ready);
-      ready();
+  // Look again and again. A load event can come before the loading state changes.
+  for (;;) {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (w.isDestroyed() || !w.isVisible() || w.isMinimized() || w.webContents.isLoadingMainFrame()) continue;
+      const url = new URL(w.webContents.getURL() || 'about:blank');
+      if (url.protocol === 'file:' && !url.host && decodeURIComponent(url.pathname) === expected.page) return w.id;
     }
-    app.on('browser-window-created', (_, w) => watch(w));
-    BrowserWindow.getAllWindows().forEach(watch);
-  });
+    await new Promise(again => setTimeout(again, 250));
+  }
 }
 
 async function render({ BrowserWindow }, id, page, script) {
@@ -227,6 +222,8 @@ async function desktop(step, model, size, workspace) {
     if (!response.ok || response.status !== 200) throw Error();
     return response.data;
   }
+  // The app offers a coding tool it finds on the computer as a terminal. That is no model.
+  const chosen = list => list.filter(p => p.provider !== 'terminal');
   const profileId = 'onboarding:native-local:' + encodeURIComponent(model);
   if (step === 'ready') {
     await new Promise(done => {
@@ -246,7 +243,7 @@ async function desktop(step, model, size, workspace) {
       visible();
     });
     const profiles = await ipc('profiles/list');
-    if (profiles.profiles.length || profiles.defaultProfileId || profiles.fastProfileId || profiles.retiredSelections) throw Error();
+    if (chosen(profiles.profiles).length || profiles.defaultProfileId || profiles.fastProfileId || profiles.retiredSelections) throw Error();
     if ((await ipc('providers/getOAuthStatus', 'openai')).isConnected !== false) throw Error();
     const catalog = await ipc('nativeLocal/list');
     const matches = catalog.models.filter(m => m.id === model && m.sizeBytes === size && m.downloaded === true);
@@ -254,13 +251,14 @@ async function desktop(step, model, size, workspace) {
     return true;
   }
   if (step === 'select') {
-    const profile = { id: profileId, name: 'Qwen3 1.7B (Local)', provider: 'local',
+    const profile = { id: profileId, name: 'Qwen3.5 2B (Local)', provider: 'local',
       codexProfileId: 'local', modelId: model, wireApi: 'chat', useResponsesApi: false, isBuiltin: false };
     if (await ipc('providers/saveSetupSelection', { profiles: [profile], defaultProfileId: profileId,
-      previousDefaultId: null, existingIds: [] }) !== 'saved') throw Error();
+      previousDefaultId: null,
+      existingIds: (await ipc('profiles/list')).profiles.map(p => p.id) }) !== 'saved') throw Error();
     const saved = await ipc('profiles/list');
-    const [p] = saved.profiles;
-    return saved.profiles.length === 1 && saved.defaultProfileId === profileId && p.id === profileId &&
+    const [p, ...others] = chosen(saved.profiles);
+    return others.length === 0 && saved.defaultProfileId === profileId && p.id === profileId &&
       p.provider === 'local' && p.modelId === model && p.codexProfileId === 'local' && !p.baseURL && !p.providerId;
   }
   if (step !== 'chat') throw Error();
@@ -326,10 +324,18 @@ function processTree(pid) {
   return rows.filter(([p]) => owned.has(p)).map(([p]) => p);
 }
 
-function assertRunning(pids, files) {
-  check(pids.length > 1);
-  const paths = system('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-d', 'txt', '-Fn', '--', ...files]);
-  for (const file of files) check(paths.split('\n').includes('n' + file));
+// Each entry lists the places a program may run from.
+async function waitRunning(remember, programs) {
+  for (let tries = 0; ; tries++) {
+    const pids = remember();
+    // lsof also reports 1 when a single process has nothing to show.
+    const { stdout } = spawnSync('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-d', 'txt', '-Fn'],
+      { encoding: 'utf8', timeout: 20_000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+    const open = new Set((stdout ?? '').split('\n'));
+    if (pids.length > 1 && programs.every(places => places.some(file => open.has('n' + file)))) return;
+    check(tries < 30);
+    await delay(1000);
+  }
 }
 
 async function smoke(stage, dir, zip, arch) {
@@ -378,6 +384,11 @@ async function smoke(stage, dir, zip, arch) {
   let quitting = false;
   try {
     client = await bounded(90_000, inspector(child));
+    // The inspector listens before Electron's own modules exist, and an early
+    // promise does not outlive the start. Ask plain questions until a window exists.
+    await bounded(60_000, (async () => {
+      while (!await client.evaluate("(() => { try { const e = require('electron'); return e.app.isReady() && e.BrowserWindow.getAllWindows().length > 0; } catch { return false; } })()", false)) await delay(250);
+    })());
     const main = (fn, ...args) => client.evaluate('(' + fn + ")(require('electron'),..." + JSON.stringify(args) + ')');
     stage('window');
     const id = await bounded(150_000, main(findWindow, { bin, arch, asar, data, page, version: VERSION }));
@@ -396,7 +407,7 @@ async function smoke(stage, dir, zip, arch) {
       for (const pid of pids) seen.add(pid);
       return pids;
     };
-    assertRunning(remember(), [managed[0]]);
+    await waitRunning(remember, [[managed[0], cli]]);
     stage('screenshot');
     png = Buffer.from(await bounded(30_000, main(render, id, page)), 'base64');
     check(png.length > 1024 && png.length < 16_000_000 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a');
@@ -405,7 +416,7 @@ async function smoke(stage, dir, zip, arch) {
     stage('answer');
     answer(await bounded(12 * 60_000, invoke('chat')));
     stage('engine');
-    assertRunning(remember(), managed);
+    await waitRunning(remember, [[managed[0], cli], [managed[1], engine]]);
     stage('quit');
     quitting = true;
     check(await bounded(15_000, main(({ app }) => {
@@ -444,7 +455,7 @@ async function smoke(stage, dir, zip, arch) {
 async function run() {
   const [input, output, arch] = process.argv.slice(2);
   const expected = process.env.MAC_APP_ZIP_SHA256;
-  check(process.argv.length === 5 && process.platform === 'darwin' && process.getuid() !== 0 &&
+  check(/^\d+\.\d+\.\d+$/.test(VERSION) && process.argv.length === 5 && process.platform === 'darwin' && process.getuid() !== 0 &&
     process.arch === arch && ['x64', 'arm64'].includes(arch) && typeof WebSocket === 'function');
   const zip = join(fs.realpathSync(dirname(resolve(input))), basename(input));
   const result = join(fs.realpathSync(dirname(resolve(output))), basename(resolve(output)));

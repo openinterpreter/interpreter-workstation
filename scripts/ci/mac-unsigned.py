@@ -547,7 +547,9 @@ def build(temp, arch, machine, target, zip_name):
                           CARGO_HOME=str(work / "cargo"), RUSTUP_HOME=str(work / "rustup"),
                           CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
                           COREPACK_HOME=str(work / "corepack"), npm_config_store_dir=str(work / "store"),
-                          npm_config_cache=str(work / "npm"))
+                          npm_config_cache=str(work / "npm"),
+                          # Two install scripts can fetch the same Node headers at once and read a half-written file.
+                          npm_config_child_concurrency="1")
         root = work / "source"
         archive = temp / "source.tgz"
         with stage(temp, "source-verification"):
