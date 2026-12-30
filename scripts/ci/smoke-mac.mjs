@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { openChrome } from './mac-chrome.mjs';
 
 const VERSION = process.env.MAC_APP_VERSION;
 const ENGINE = 'codex-resources/llama.cpp/llama-server';
@@ -415,7 +416,7 @@ async function smoke(stage, dir, zip, arch, result) {
     child.once('error', () => resolveExit(null));
     child.once('exit', (code, signal) => resolveExit(signal ? null : code));
   });
-  let client, png;
+  let client, png, chrome;
   const seen = new Set();
   let quitting = false;
   try {
@@ -449,8 +450,19 @@ async function smoke(stage, dir, zip, arch, result) {
     check(png.length > 1024 && png.length < 16_000_000 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a');
     stage('selection');
     check(await bounded(120_000, invoke('select')) === true);
+    // Most people have a browser open. The built-in model must still answer.
+    stage('browser');
+    chrome = await openChrome('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    for (const url of ['https://en.wikipedia.org/wiki/Main_Page', 'https://github.com/', 'https://www.google.com/']) await chrome.open(url);
+    await delay(15_000);
+    const memory = () => spawnSync('/bin/sh', ['-c', '/usr/sbin/sysctl hw.memsize vm.swapusage; /usr/bin/vm_stat; /usr/bin/memory_pressure -Q'],
+      { encoding: 'utf8' }).stdout ?? '';
+    const before = memory();
     stage('answer');
+    const start = Date.now();
     const said = await bounded(12 * 60_000, invoke('chat'));
+    fs.writeFileSync(join(result, 'memory-with-browser.txt'), 'Before the answer\n' + before + '\nAfter ' + (Date.now() - start) + ' ms\n' + memory(),
+      { flag: 'wx', mode: 0o600 });
     try {
       answer(said);
     } catch (error) {
@@ -491,6 +503,8 @@ async function smoke(stage, dir, zip, arch, result) {
       }
     }
     throw error;
+    } finally {
+    await chrome?.close();
   }
 }
 
