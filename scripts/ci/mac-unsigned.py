@@ -22,6 +22,8 @@ import time
 VERSION = "0.2.284"
 RUNTIME = "0.0.74"
 ENGINE = ("171527522610996f5f0acf12334e185156ca8f44", "edfc268afdd23857cea6dca0bc97dae637b7f811")
+# The oldest macOS that llama.cpp itself is released for.
+ENGINE_MACOS = "13.3"
 V8_MANIFEST_SHA256 = {
     "aarch64-apple-darwin": "5cebc5830127b460ae8af23004430fd70b535bb22d599d68d024b60df08400d8",
     "x86_64-apple-darwin": "f9259abda68c50bfd71d856ece97d272832ac9c18e91fdc892fa9625a003b7bc",
@@ -210,7 +212,8 @@ def build_engine(oi, work, target, machine):
     space(work, 4)
     checkout(oi / "llama.cpp", "ggml-org/llama.cpp", *ENGINE)
     run("bash", ".github/scripts/build-llama-server-artifact.sh", cwd=oi, TARGET=target,
-        CODEX_REPO_ROOT=str(oi), GITHUB_WORKSPACE=str(oi), RUNNER_TEMP=str(work))
+        CODEX_REPO_ROOT=str(oi), GITHUB_WORKSPACE=str(oi), RUNNER_TEMP=str(work),
+        MACOSX_DEPLOYMENT_TARGET=ENGINE_MACOS)
     build_dir = work / f"llama-server-build-{target}"
     flags = {"CMAKE_BUILD_TYPE": "Release", "GGML_METAL": "ON", "GGML_METAL_EMBED_LIBRARY": "ON",
              "LLAMA_BUILD_SERVER": "ON"}
@@ -224,6 +227,10 @@ def build_engine(oi, work, target, machine):
                 "Engine configuration mismatch")
     files = oi / "dist/llama-server" / target
     metal = verify_metal(files, target, machine)
+    # Without this the engine is made for the macOS of the runner. It then expects
+    # Metal classes that older versions do not have and does not start there.
+    commands = read("otool", "-l", files / f"llama-server-{target}")
+    require(re.findall(r"\bminos ([0-9.]+)", commands) == [ENGINE_MACOS], "Engine needs a newer macOS")
     receipt = {"target": target, "sourceTag": "b12774", "sourceCommit": ENGINE[0], "sourceTree": ENGINE[1],
                "producerSha256": PRODUCER[".github/scripts/build-llama-server-artifact.sh"],
                "flags": flags, "strip": "-x", "embeddedMetal": metal,
