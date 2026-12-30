@@ -196,6 +196,11 @@ async function inWindow(step, arg) {
     await new Promise(r => setTimeout(r, 4000));
     return document.body.innerText.includes('Request failed') ? /Request failed[^]{0,120}/.exec(document.body.innerText)[0].replace(/\s+/g, ' ') : 'ok';
   }
+  if (step === 'order') {
+    const text = document.body.innerText;
+    const places = arg.map(answer => text.lastIndexOf(answer));
+    return places.every((place, i) => place >= 0 && (i === 0 || place > places[i - 1]));
+  }
   if (step === 'focus') {
     const box = await wait('message box', () => [...document.querySelectorAll('textarea, [contenteditable="true"]')].filter(visible).at(-1), 10);
     box.focus();
@@ -316,6 +321,8 @@ try {
           if (opened !== 'ok') problems.push(name + ': the old chat shows an error. ' + opened);
           await say(page, type, name, count + 1);
           console.log('Old chat continued: ' + name);
+          const answers = Array.from({ length: count + 1 }, (_, i) => seen(name, i + 1));
+          if (!await page('order', answers)) problems.push(name + ': the answers are not under their own questions');
         } catch (error) { problems.push(name + ': cannot be continued. ' + error.message.split('\n')[0]); }
         await picture(stateFile + '.' + mode + '.' + name + '.png');
       }
