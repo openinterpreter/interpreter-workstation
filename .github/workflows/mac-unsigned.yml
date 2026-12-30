@@ -7,10 +7,21 @@ on:
         description: Short-lived source bundle location
         required: true
         type: string
-      build_x64:
-        description: Also build Intel
-        type: boolean
-        default: false
+      part:
+        description: native takes hours and is reused, app builds the desktop around it
+        type: choice
+        options: [native, app]
+      arch:
+        type: choice
+        options: [arm64, x64]
+      native_url:
+        description: Short-lived location of an earlier native part, for app
+        type: string
+        default: ''
+      native_sha256:
+        description: Its SHA-256
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -18,10 +29,10 @@ permissions:
 # The dispatcher cannot change the stage, digest, or checkout.
 env:
   BUILD_STAGE: app
-  BUNDLE_SHA256: 'a6abd9db39a7b71f1403e8fa9ac3a5718af3a2cbb1685273614bc3df17fd25f2'
+  BUNDLE_SHA256: '797e4b21eb197e035fb1111ea59a316fb7718834e173caca65e91e6a619dda99'
 
 jobs:
-  build-arm64:
+  build:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'openinterpreter/interpreter-workstation' &&
@@ -29,12 +40,13 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.event.repository.default_branch == 'main' &&
       github.workflow_sha == github.sha
-    runs-on: macos-26
-    timeout-minutes: 240
+    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-26' }}
+    timeout-minutes: 355
     env:
-      ARCH: arm64
-      FETCH_BUNDLE: 'yes'
-    steps: &build
+      ARCH: ${{ inputs.arch }}
+      PART: ${{ inputs.part }}
+      NATIVE_SHA256: ${{ inputs.native_sha256 }}
+    steps:
       - name: Protect the event and authenticate build inputs
         timeout-minutes: 10
         shell: bash
@@ -50,37 +62,20 @@ jobs:
                   escaped = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
                   print("::add-mask::" + escaped, flush=True)
 
-          def intake():
-              with open(os.environ["GITHUB_EVENT_PATH"], "rb") as event:
-                  value = json.load(event)["inputs"]["source_url"]
-              if type(value) is not str:
+          def fetch(value, pin, dest):
+              if type(value) is not str or type(pin) is not str:
                   return False
               mask(value)
               mask(value.partition("?")[2])
-              if os.environ.get("BUILD_STAGE") != "app":
-                  return False
               if os.environ.get("RUNNER_DEBUG") == "1" or not re.fullmatch(r"[!-~]{1,8192}", value):
-                  return False
-              if sys.version_info < (3, 12):
-                  return False
-              import tarfile, tomllib
-              if not callable(tarfile.data_filter) or not callable(tomllib.loads):
                   return False
               url = urlsplit(value)
               if (not value.startswith("https://storage.googleapis.com/") or
                       url.netloc != "storage.googleapis.com" or not url.query or
                       not re.fullmatch(r"/[^/]+/.+", url.path) or "#" in value or "\\" in value):
                   return False
-              pin = os.environ["BUNDLE_SHA256"]
               if not re.fullmatch("[a-f0-9]{64}", pin) or pin == "0" * 64:
                   return False
-              if os.environ.get("FETCH_BUNDLE") != "yes":
-                  return True
-              root = Path(os.environ["RUNNER_TEMP"])
-              minimum = 13
-              if shutil.disk_usage(root).free < minimum * 2**30:
-                  return False
-              os.umask(0o077)
               # No redirect handler, proxy discovery, subprocess, or URL on a command line.
               client = http.client.HTTPSConnection("storage.googleapis.com", timeout=60)
               client.request("GET", url.path + "?" + url.query)
@@ -89,13 +84,36 @@ jobs:
               if response.status != 200 or not 0 < length <= 2**30:
                   return False
               sha = hashlib.sha256()
-              with (root / "source.tgz").open("xb") as out:
+              with dest.open("xb") as out:
                   while block := response.read(1024 * 1024):
                       if out.tell() + len(block) > length:
                           return False
                       sha.update(block)
                       out.write(block)
                   return out.tell() == length and sha.hexdigest() == pin
+
+          def intake():
+              with open(os.environ["GITHUB_EVENT_PATH"], "rb") as event:
+                  inputs = json.load(event)["inputs"]
+              # Mask everything first, whatever happens next.
+              for name in ("source_url", "native_url"):
+                  mask(inputs.get(name) or "")
+                  mask((inputs.get(name) or "").partition("?")[2])
+              if os.environ.get("BUILD_STAGE") != "app" or os.environ.get("PART") not in ("native", "app"):
+                  return False
+              if sys.version_info < (3, 12):
+                  return False
+              import tarfile, tomllib
+              if not callable(tarfile.data_filter) or not callable(tomllib.loads):
+                  return False
+              root = Path(os.environ["RUNNER_TEMP"])
+              if shutil.disk_usage(root).free < 13 * 2**30:
+                  return False
+              os.umask(0o077)
+              if not fetch(inputs["source_url"], os.environ["BUNDLE_SHA256"], root / "source.tgz"):
+                  return False
+              return os.environ["PART"] == "native" or fetch(
+                  inputs.get("native_url"), os.environ["NATIVE_SHA256"], root / "native.tar")
 
           try:
               ok = intake()
@@ -119,12 +137,12 @@ jobs:
           package-manager-cache: false
       - name: Build and verify the unsigned app
         id: build
-        timeout-minutes: 210
+        timeout-minutes: 340
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           python3 -I scripts/ci/mac-unsigned.py build 2>/dev/null || { echo 'Unsigned build or verification failed.'; exit 1; }
-      - name: Encrypt the zip, manifests and signing rules
+      - name: Encrypt the result
         timeout-minutes: 10
         run: |
           set +x
@@ -132,7 +150,7 @@ jobs:
       - name: Save the encrypted bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: unsigned-mac-${{ env.ARCH }}-${{ github.run_attempt }}
+          name: unsigned-mac-${{ env.PART }}-${{ env.ARCH }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bundle.tar
           compression-level: 0
           if-no-files-found: error
@@ -148,24 +166,8 @@ jobs:
         if: always() && steps.seal.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: diagnostics-${{ github.job }}-${{ github.run_attempt }}
+          name: diagnostics-${{ env.PART }}-${{ env.ARCH }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/diagnostics.tar
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
-
-  build-x64:
-    if: >-
-      inputs.build_x64 &&
-      github.event_name == 'workflow_dispatch' &&
-      github.repository == 'openinterpreter/interpreter-workstation' &&
-      github.actor == 'interpreterwork' && github.triggering_actor == 'interpreterwork' &&
-      github.ref == 'refs/heads/main' &&
-      github.event.repository.default_branch == 'main' &&
-      github.workflow_sha == github.sha
-    runs-on: macos-15-intel
-    timeout-minutes: 240
-    env:
-      ARCH: x64
-      FETCH_BUNDLE: 'yes'
-    steps: *build

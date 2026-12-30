@@ -1,4 +1,9 @@
-"""Manual unsigned Mac builds. The workflow checkout supplies tools only."""
+"""Manual unsigned Mac builds. The workflow checkout supplies tools only.
+
+The build has two parts. "native" compiles the runtime, the model engine and the
+computer use driver, which takes hours and rarely changes. "app" builds the
+desktop around the result of an earlier native part, given back as one pinned file.
+"""
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -288,7 +293,7 @@ write_json(package / "codex-package.json", {
         require(read(package / "bin" / name, "--version") == f"interpreter {RUNTIME}", "CLI version mismatch")
 
 
-def native(oi, ws, work, arch, target):
+def native(oi, work, arch, target):
     import tomllib
     rust = oi / "codex-rs"
     require(tomllib.loads((rust / "rust-toolchain.toml").read_text())["toolchain"]["channel"] == "1.99.1",
@@ -332,37 +337,78 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
         with stage(work.parent, name):
             return fn(*args)
 
-    # Each producer owns a disjoint output. On small disks defer JS until
-    # the Cargo target has been consumed and removed.
-    # Retain the 9 GiB Cargo gate plus 3 GiB for concurrent install scratch.
-    overlap = shutil.disk_usage(work).free >= 12 * 2**30
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    # Each producer owns a disjoint output.
+    with ThreadPoolExecutor(max_workers=2) as pool:
         metal = pool.submit(task, "metal", build_engine, oi, work, target, MACHINES[arch][0])
         rust_build = pool.submit(task, "rust", compile_runtime)
-        if overlap:
-            dependencies = pool.submit(task, "desktop-install", install, ws, work)
         engine, receipt = metal.result()
         rust_build.result()
-        if overlap:
-            dependencies.result()
 
-    package = ws / "resources/oix" / f"darwin-{arch}"
+    package = work / "native/oix"
+    package.parent.mkdir()
     with stage(work.parent, "runtime-layout"):
         stage_runtime(oi, package, target_dir / target / "release", engine, receipt, target)
         shutil.rmtree(target_dir)
-    return package, overlap, jobs, receipt
+    return jobs, receipt
 
 
-def desktop_inputs(ws, work, arch, machine, runtime, jobs):
-    import tarfile
+def compile_driver(ws, work, machine, jobs):
     space(work, 4)
     cua = ws / "submodules/interpreter-cua/libs/cua-driver/rust"
     target = work / "driver-target"
     run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs,
         "--package", "cua-driver", "--bin", "cua-driver", cwd=cua, CARGO_TARGET_DIR=str(target))
-    driver = work / "cua-driver"
+    driver = work / "native/cua-driver"
     shutil.copy2(target / "release/cua-driver", driver)
+    run("lipo", driver, "-verify_arch", machine)
     shutil.rmtree(target)
+
+
+def native_identity(arch):
+    # The sources and the recipe that decide these binaries. A later app part
+    # accepts the file only while all of them are still the reviewed ones.
+    return {"arch": arch, "runtime": RUNTIME, "engine": list(ENGINE),
+            "trees": {name: mac_source.EXPORT_TREES[name] for name in ("native", "cua")}}
+
+
+def pack_native(work, output, arch, receipt):
+    import tarfile
+    root = work / "native"
+    (root / "receipt.json").write_text(json.dumps(
+        {"identity": native_identity(arch), "metal": receipt, "files": inventory(root)}, sort_keys=True) + "\n")
+    output.mkdir()
+    dest = output / "native.tar"
+    with tarfile.open(dest, "x") as archive:
+        for path in sorted(root.rglob("*")):
+            archive.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
+    # Not secret. It ties the file that comes back later to this run.
+    print("Native part SHA-256 " + digest(dest), flush=True)
+
+
+def unpack_native(archive, work, ws, arch):
+    import tarfile
+    require(digest(archive) == os.environ["NATIVE_SHA256"], "Native part changed")
+    root = work / "native"
+    root.mkdir()
+    with tarfile.open(archive) as source:
+        require(all(m.isfile() or m.isdir() for m in source), "Unexpected native part")
+        source.extractall(root, filter="data")
+    archive.unlink()
+    receipt_file = root / "receipt.json"
+    receipt = json.loads(receipt_file.read_text())
+    receipt_file.unlink()
+    require(receipt["identity"] == native_identity(arch), "Native part belongs to other sources")
+    require(inventory(root) == receipt["files"], "Native part is incomplete")
+    package = ws / "resources/oix" / f"darwin-{arch}"
+    package.parent.mkdir(parents=True, exist_ok=True)
+    (root / "oix").rename(package)
+    for name in ("interpreter", "i"):
+        require(read(package / "bin" / name, "--version") == f"interpreter {RUNTIME}", "CLI version mismatch")
+    return package, root / "cua-driver", receipt["metal"]
+
+
+def desktop_inputs(ws, work, arch, machine, runtime, driver):
+    import tarfile
     shell = stage_shell(work / "source/support", runtime, arch)
     for dest in (driver, shell / "bin/zsh"):
         require(os.access(dest, os.X_OK), "Missing required executable")
@@ -392,7 +438,6 @@ def desktop_inputs(ws, work, arch, machine, runtime, jobs):
                 "Unexpected Playwright archive layout")
         archive.extractall(modules, filter="data")
     (modules / "package").rename(modules / "playwright-core")
-    return driver
 
 
 def install(ws, work):
@@ -401,6 +446,10 @@ def install(ws, work):
     run("pnpm", "install", "--frozen-lockfile", cwd=ws)
     extension = ws / "apps/interpreter-extension"
     run("pnpm", "install", "--frozen-lockfile", "--prod=false", cwd=extension)
+    # The browser part is bundled with Bun, which the runner does not have.
+    run("npm", "install", "--prefix", work / "ci-tools", "--no-save", "--no-package-lock", "--no-audit", "--no-fund",
+        "bun@1.2.20", cwd=work)
+    require(read("bun", "--version", cwd=ws) == "1.2.20", "Bun version mismatch")
 
 
 def desktop(ws, work, arch, driver):
@@ -540,23 +589,27 @@ def freeze(ws, app, output, zip_name, arch, job_output, floor, receipt):
         print("manifest_sha256=" + digest(output / "bundle.json"), file=out)
 
 
-def build(temp, arch, machine, target, zip_name):
+def build(temp, arch, machine, target, zip_name, part):
     require(os.environ.get("CSC_IDENTITY_AUTO_DISCOVERY") == "false", "Signing must be disabled")
     with tempfile.TemporaryDirectory(prefix="mac-build-", dir=temp) as scratch:
         work = Path(scratch)
         job_output = os.environ["GITHUB_OUTPUT"]
         expected = os.environ["BUNDLE_SHA256"]
+        native_sha = os.environ.get("NATIVE_SHA256", "")
         # Do not pass runner command channels, GitHub event or action variables
         # to the build. Put package-manager scratch in this job's own directory.
         path = os.environ["PATH"]
         os.environ.clear()
-        os.environ.update(PATH=f"{work}:{path}", HOME=str(work), TMPDIR=str(work), LANG="en_US.UTF-8",
+        os.environ.update(PATH=f"{work}:{work}/ci-tools/node_modules/.bin:{path}", HOME=str(work), TMPDIR=str(work), LANG="en_US.UTF-8",
                           CSC_IDENTITY_AUTO_DISCOVERY="false", CI="true", GIT_ALLOW_PROTOCOL="https",
                           GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                           CARGO_HOME=str(work / "cargo"), RUSTUP_HOME=str(work / "rustup"),
                           # Cargo's own transport drops the large V8 submodules on macOS.
                           CARGO_NET_GIT_FETCH_WITH_CLI="true", CARGO_NET_RETRY="10",
                           CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
+                          # No symbols are archived for this build. Do not spend time and space on them.
+                          CARGO_PROFILE_RELEASE_DEBUG="none", CARGO_PROFILE_RELEASE_STRIP="symbols",
+                          NATIVE_SHA256=native_sha,
                           COREPACK_HOME=str(work / "corepack"), npm_config_store_dir=str(work / "store"),
                           npm_config_cache=str(work / "npm"),
                           # Two install scripts can fetch the same Node headers at once and read a half-written file.
@@ -575,17 +628,22 @@ def build(temp, arch, machine, target, zip_name):
                 pkg["devDependencies"]["electron-builder"] == "26.18.0", "Unreviewed Electron version")
         require(pkg["publicVersion"] == pkg["version"] == VERSION and pkg["packageManager"] == "pnpm@9.15.9"
                 and read("node", "-p", "process.arch") == arch, "Desktop or tool identity mismatch")
-        runtime, installed, jobs, receipt = native(oi, ws, work, arch, target)
+        if part == "native":
+            jobs, receipt = native(oi, work, arch, target)
+            for key in ("CODEX_REPO_ROOT", "BRAND_FILE", "TARGET"):
+                os.environ.pop(key)
+            with stage(temp, "driver"):
+                compile_driver(ws, work, machine, jobs)
+            with stage(temp, "native-pack"):
+                pack_native(work, temp / "verified", arch, receipt)
+            return
         shutil.rmtree(oi)
-        for key in ("CODEX_REPO_ROOT", "BRAND_FILE", "TARGET"):
-            os.environ.pop(key)
+        with stage(temp, "native-input"):
+            runtime, driver, receipt = unpack_native(temp / "native.tar", work, ws, arch)
+        with stage(temp, "desktop-install"):
+            install(ws, work)
         with stage(temp, "desktop-inputs"):
-            driver = desktop_inputs(ws, work, arch, machine, runtime, jobs)
-            shutil.rmtree(work / "cargo")
-            shutil.rmtree(work / "rustup")
-        if not installed:
-            with stage(temp, "desktop-install"):
-                install(ws, work)
+            desktop_inputs(ws, work, arch, machine, runtime, driver)
         expected = inventory(runtime)
         with stage(temp, "desktop-build"):
             app = desktop(ws, work, arch, driver)
@@ -609,10 +667,12 @@ def main(mode):
     openssl3()
     check_pins(arch)
     name = f"Interpreter-mac-{arch}-{VERSION}.zip"
-    require(mode in ("preflight", "build"), "Unexpected operation")
+    part = os.environ["PART"]
+    require(mode in ("preflight", "build") and part in ("native", "app"), "Unexpected operation")
+    require(part == "native" or valid(os.environ.get("NATIVE_SHA256", "")), "Missing native part")
     space(temp, 12)
     if mode == "build":
-        build(temp, arch, machine, target, name)
+        build(temp, arch, machine, target, name, part)
 
 
 if __name__ == "__main__":
