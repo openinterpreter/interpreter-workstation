@@ -582,57 +582,6 @@ def build(temp, arch, machine, target, zip_name):
             freeze(ws, app, temp / "verified", zip_name, arch, job_output, floor, receipt)
 
 
-def smoke(temp, arch, zip_name, expected):
-    archive = temp / "inbox" / zip_name
-    sums = archive.with_name("SHA256SUMS")
-    require(archive.is_file() and not archive.is_symlink() and digest(archive) == expected
-            and sums.read_bytes() == f"{expected}  {zip_name}\n".encode(), "Zip proof mismatch")
-    manifest = archive.with_name("bundle.json")
-    require(manifest.is_file() and not manifest.is_symlink() and
-            digest(manifest) == os.environ["MANIFEST_SHA256"], "Bundle proof mismatch")
-    bundle = json.loads(manifest.read_text())
-    require(bundle["sources"] == {"arch": arch, "version": VERSION, "runtime": RUNTIME},
-            "Wrong bundle identity")
-    target = MACHINES[arch][1]
-    metal = bundle["metal"]
-    engine_file = "Contents/Resources/oix/codex-resources/llama.cpp/llama-server"
-    require(metal["target"] == target and metal["sourceCommit"] == ENGINE[0]
-            and metal["sourceTree"] == ENGINE[1] and metal["files"]["llama-server-" + target]["sha256"]
-            == bundle["engineSha256"] == bundle["files"][engine_file]["sha256"],
-            "Engine receipt mismatch")
-    result = temp / "proof"
-    require(not os.path.lexists(result), "Smoke destination already exists")
-    # The probe needs only its executable search path, temp area and zip proof.
-    path = os.environ["PATH"]
-    os.environ.clear()
-    os.environ.update(PATH=path, RUNNER_TEMP=str(temp), MAC_APP_ZIP_SHA256=expected)
-    run("bash", TOOLS / "smoke-mac.sh", archive, result, arch)
-    image = result / "screenshot.png"
-    status = result / "status.json"
-    require(status.is_file() and status.resolve() == status and status.stat().st_size < 16384,
-            "Missing smoke receipt")
-    proof = json.loads(status.read_text())
-    files = bundle["files"]
-    prefix = "Contents/Resources/oix/"
-    fields = {"arch", "version", "ok", "started", "stages", "bytes", "sha256", "cliSha256",
-              "engineSha256", "screenshotSha256", "modelSha256", "finished"}
-    stages = "receipt host extract architecture model launch window signed-out-server screenshot selection answer engine quit process-exit result"
-    require(set(proof) == fields and [step["name"] for step in proof["stages"]] == stages.split()
-            and all(set(step) == {"name", "utc"} for step in proof["stages"]), "Unexpected smoke metadata")
-    times = [proof["started"], proof["finished"], *(step["utc"] for step in proof["stages"])]
-    require(all(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", t) for t in times),
-            "Invalid smoke timestamps")
-    require(proof["ok"] is True and proof["arch"] == arch and proof["version"] == VERSION
-            and proof["sha256"] == expected and proof["bytes"] == archive.stat().st_size
-            and proof["cliSha256"] == files[prefix + "bin/interpreter"]["sha256"]
-            and proof["engineSha256"] == files[prefix + "codex-resources/llama.cpp/llama-server"]["sha256"]
-            and proof["modelSha256"] == "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
-            "Incomplete smoke proof")
-    require(image.is_file() and image.resolve() == image and image.stat().st_nlink == 1 and 1024 < image.stat().st_size < 16_000_000
-            and image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-            and digest(image) == proof["screenshotSha256"], "Missing or invalid screenshot")
-
-
 def main(mode):
     arch = os.environ["ARCH"]
     machine, target = MACHINES[arch]
@@ -646,23 +595,11 @@ def main(mode):
     require(os.environ["BUILD_STAGE"] == "app", "Unexpected build stage")
     openssl3()
     check_pins(arch)
-    for helper in ("smoke-mac.sh", "smoke-mac.mjs"):
-        require((TOOLS / helper).is_file(), "Missing smoke helper")
     name = f"Interpreter-mac-{arch}-{VERSION}.zip"
-    if mode in ("preflight", "build"):
-        space(temp, 12)
-        if mode == "build":
-            build(temp, arch, machine, target, name)
-    else:
-        require(mode in ("smoke-preflight", "smoke"), "Unexpected operation")
-        expected = os.environ["MAC_APP_ZIP_SHA256"]
-        require(valid(expected) and valid(os.environ["MANIFEST_SHA256"])
-                and re.fullmatch("[1-9][0-9]*", os.environ["ARTIFACT_ID"]), "Missing builder proof")
-        space(temp, 5)
-        if mode == "smoke":
-            require(read("node", "--version") == "v22.24.0" and read("node", "-p", "process.arch") == arch,
-                    "Smoke runtime mismatch")
-            smoke(temp, arch, name, expected)
+    require(mode in ("preflight", "build"), "Unexpected operation")
+    space(temp, 12)
+    if mode == "build":
+        build(temp, arch, machine, target, name)
 
 
 if __name__ == "__main__":

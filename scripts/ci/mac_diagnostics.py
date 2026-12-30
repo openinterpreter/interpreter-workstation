@@ -1,4 +1,4 @@
-"""Private stage logs and a one-job encrypted diagnostics envelope."""
+"""Private stage logs and encrypted envelopes for everything a job hands over."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -9,6 +9,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -84,62 +85,89 @@ def openssl3():
     raise RuntimeError("OpenSSL 3 required")
 
 
+def regular(path):
+    src = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    info = os.fstat(src.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        src.close()
+        raise ValueError("Unsafe file")
+    return src, info.st_size
+
+
+def envelope(root, dest, files):
+    """Encrypt files, given as {archive name: path}, to the release owner's key."""
+    if os.path.lexists(dest):
+        raise FileExistsError("Occupied output")
+    if not files:
+        raise ValueError("Nothing to encrypt")
+    exe = openssl3()
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        work = Path(tmp)
+        pub = work / "recipient.pem"
+        pub.write_bytes(RECIPIENT)
+        password = secrets.token_hex(48).encode()
+        wrapped = work / "password.oaep"
+        cipher = work / "files.tar.gz.enc"
+        subprocess.run([exe, "pkeyutl", "-encrypt", "-pubin", "-inkey", pub,
+                        "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
+                        "-pkeyopt", "rsa_mgf1_md:sha256", "-out", wrapped],
+                       input=password, check=True, env={})
+        # Keep both the password and the unencrypted tar off disk.
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader:
+            with os.fdopen(write_fd, "wb") as writer:
+                writer.write(password + b"\n")
+            cmd = [exe, "enc", "-aes-256-cbc", "-salt", "-pbkdf2", "-iter", "200000",
+                   "-md", "sha256", "-pass", f"fd:{reader.fileno()}", "-out", cipher]
+            with subprocess.Popen(cmd, pass_fds=(read_fd,), stdin=subprocess.PIPE, env={}) as enc:
+                with enc.stdin, tarfile.open(fileobj=enc.stdin, mode="w|gz", compresslevel=1) as archive:
+                    for name, path in sorted(files.items()):
+                        src, size = regular(path)
+                        with src:
+                            member = tarfile.TarInfo(name)
+                            member.mode = 0o600
+                            member.size = size
+                            archive.addfile(member, src)
+                if enc.wait() != 0:
+                    raise RuntimeError("Encryption failed")
+        with cipher.open("rb") as stream:
+            if stream.read(8) != b"Salted__" or wrapped.stat().st_size != 384:
+                raise RuntimeError("Bad envelope")
+        with tarfile.open(work / "output.tar", "x") as archive:
+            for path in (wrapped, cipher):
+                archive.add(path, arcname=path.name, recursive=False)
+        (work / "output.tar").rename(dest)
+
+
 def seal(root):
     logs = root / LOGS
-    dest = root / "diagnostics.tar"
     if logs.is_symlink() or not logs.is_dir() or logs.stat().st_mode & 0o077:
         raise ValueError("No safe logs")
     try:
-        if os.path.lexists(dest):
-            raise FileExistsError("Occupied output")
-        exe = openssl3()
-        with tempfile.TemporaryDirectory(dir=root) as tmp:
-            work = Path(tmp)
-            pub = work / "recipient.pem"
-            pub.write_bytes(RECIPIENT)
-            password = secrets.token_hex(48).encode()
-            wrapped = work / "password.oaep"
-            cipher = work / "logs.tar.gz.enc"
-            subprocess.run([exe, "pkeyutl", "-encrypt", "-pubin", "-inkey", pub,
-                            "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
-                            "-pkeyopt", "rsa_mgf1_md:sha256", "-out", wrapped],
-                           input=password, check=True, env={})
-            # Keep both the password and the unencrypted tar off disk.
-            read_fd, write_fd = os.pipe()
-            with os.fdopen(read_fd, "rb") as reader:
-                with os.fdopen(write_fd, "wb") as writer:
-                    writer.write(password + b"\n")
-                cmd = [exe, "enc", "-aes-256-cbc", "-salt", "-pbkdf2", "-iter", "200000",
-                       "-md", "sha256", "-pass", f"fd:{reader.fileno()}", "-out", cipher]
-                with subprocess.Popen(cmd, pass_fds=(read_fd,), stdin=subprocess.PIPE, env={}) as enc:
-                    with enc.stdin, tarfile.open(fileobj=enc.stdin, mode="w|gz") as archive:
-                        paths = sorted(logs.iterdir())
-                        if not paths:
-                            raise ValueError("Empty diagnostics")
-                        for path in paths:
-                            if not re.fullmatch(r"[a-z-]+\.log", path.name):
-                                raise ValueError("Unexpected log")
-                            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
-                                info = os.fstat(src.fileno())
-                                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                                    raise ValueError("Unsafe log")
-                                member = tarfile.TarInfo(path.name)
-                                member.mode = 0o600
-                                member.size = info.st_size
-                                archive.addfile(member, src)
-                    if enc.wait() != 0:
-                        raise RuntimeError("Encryption failed")
-            with cipher.open("rb") as stream:
-                if stream.read(8) != b"Salted__" or wrapped.stat().st_size != 384:
-                    raise RuntimeError("Bad envelope")
-            with tarfile.open(work / "output.tar", "x") as archive:
-                for path in (wrapped, cipher):
-                    archive.add(path, arcname=path.name, recursive=False)
-            (work / "output.tar").rename(dest)
+        files = {path.name: path for path in logs.iterdir()}
+        if not all(re.fullmatch(r"[a-z-]+\.log", name) for name in files):
+            raise ValueError("Unexpected log")
+        envelope(root, root / "diagnostics.tar", files)
     finally:
         shutil.rmtree(logs)
 
 
+def seal_bundle(root):
+    # The app is not public before its release. Run files of a public
+    # repository can be downloaded by any signed-in user.
+    bundle = root / "verified"
+    files = {path.relative_to(bundle).as_posix(): path
+             for path in bundle.rglob("*") if not path.is_dir() or path.is_symlink()}
+    envelope(root, root / "bundle.tar", files)
+    shutil.rmtree(bundle)
+
+
 if __name__ == "__main__":
     os.umask(0o077)
-    seal(Path(os.environ["RUNNER_TEMP"]).resolve(strict=True))
+    temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    if sys.argv[1:] == ["bundle"]:
+        seal_bundle(temp)
+    elif not sys.argv[1:]:
+        seal(temp)
+    else:
+        raise SystemExit("Unknown mode")
