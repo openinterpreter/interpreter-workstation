@@ -100,8 +100,18 @@ def unpacked():
     return app
 
 
+def chrome():
+    # What Chrome control needs to know about the real browser. For information only.
+    app = Path("/Applications/Google Chrome.app")
+    run("chrome-details", "/usr/bin/codesign", "--display", "--verbose=4", "--requirements", "-", app, required=False)
+    run("chrome-signature", "/usr/bin/codesign", "--verify", "--strict", "--verbose=2", app, required=False)
+    run("chrome-extension", shutil.which("node"), TOOLS / "mac-chrome.mjs", app / "Contents/MacOS/Google Chrome",
+        seconds=240, required=False)
+
+
 def apple():
     run("host", "/usr/bin/sw_vers")
+    chrome()
     # Hosted runners may have Gatekeeper switched off. Then its answer proves nothing.
     run("gatekeeper-status", "/usr/sbin/spctl", "--status", needs="assessments enabled", required=False)
     if source.suffix == ".dmg":
