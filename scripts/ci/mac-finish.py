@@ -129,6 +129,9 @@ def smoke():
         env={"RUNNER_TEMP": str(temp), "MAC_APP_ZIP_SHA256": pin, "MAC_APP_VERSION": version})
     if out.is_dir():
         shutil.copytree(out, results / "smoke")
+    engine = [line for line in (results / "smoke.txt").read_text(errors="replace").splitlines() if "engine alone" in line]
+    if engine:
+        print(engine[0], flush=True)
 
 
 def running():
