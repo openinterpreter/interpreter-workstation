@@ -18,7 +18,7 @@ permissions:
 # The dispatcher cannot change the stage, digest, or checkout.
 env:
   BUILD_STAGE: app
-  BUNDLE_SHA256: '2eb7b9ea593eea6199fd1da84f0f4526082a6a4914c5d6df18ce60f1b338ce72'
+  BUNDLE_SHA256: 'a6abd9db39a7b71f1403e8fa9ac3a5718af3a2cbb1685273614bc3df17fd25f2'
 
 jobs:
   build-arm64:
