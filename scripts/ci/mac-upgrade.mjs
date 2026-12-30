@@ -3,11 +3,8 @@
 // account, key or outside service is involved.
 // usage: node mac-upgrade.mjs create|check|again <app executable> <state.json>
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [mode, bin, stateFile] = process.argv.slice(2);
@@ -19,9 +16,9 @@ const common = { modelId: MODEL, isBuiltin: false };
 const CHATS = {
   ALPHA: { ...common, id: 'upgrade-check-ollama', name: 'Upgrade check Ollama', provider: 'local',
     providerId: 'builtin:local', codexProfileId: 'ollama', baseURL: 'http://localhost:' + PORT + '/v1' },
-  BRAVO: { ...common, id: 'upgrade-check-chat', name: 'Upgrade check chat', provider: 'api', apiFormat: 'openai',
+  BRAVO: { ...common, modelId: MODEL + '-chat', id: 'custom:1700000000001', name: 'Upgrade check chat', provider: 'api', apiFormat: 'openai',
     baseURL: URL_V1, apiKey: 'local', wireApi: 'chat', useResponsesApi: false },
-  CHARLIE: { ...common, id: 'upgrade-check-responses', name: 'Upgrade check responses', provider: 'api',
+  CHARLIE: { ...common, modelId: MODEL + '-responses', id: 'custom:1700000000002', name: 'Upgrade check responses', provider: 'api',
     apiFormat: 'openai', baseURL: URL_V1, apiKey: 'local', wireApi: 'responses', useResponsesApi: true },
 };
 
@@ -63,7 +60,7 @@ function modelServer() {
     }
     if (req.method === 'GET') {
       res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'local' }] }));
+      res.end(JSON.stringify({ object: 'list', data: ['', '-chat', '-responses'].map(kind => ({ id: MODEL + kind, object: 'model', owned_by: 'local' })) }));
       return;
     }
     const text = reply(body);
@@ -168,6 +165,7 @@ async function inWindow(step, arg) {
     await ipc('profiles/setDefault', arg[0].id);
     return true;
   }
+  if (step === 'default') return ipc('profiles/setDefault', arg).then(() => true);
   if (step === 'read') {
     const out = {};
     for (const suffix of ['', '?limit=20']) {
@@ -179,11 +177,6 @@ async function inWindow(step, arg) {
   if (step === 'list') {
     const response = await http('/api/agent/threads');
     return { status: response.status, text: (await response.text()).slice(0, 400_000) };
-  }
-  if (step === 'chat') {
-    const response = await http('/api/agent/chat/stream', { method: 'POST',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(arg) });
-    return { status: response.status, text: await response.text() };
   }
   // From here on only what a person sees and does.
   const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
@@ -209,7 +202,10 @@ async function inWindow(step, arg) {
     return document.activeElement === box;
   }
   if (step === 'answered') {
-    await wait(arg, () => document.body.innerText.includes(arg), 60);
+    await wait(arg, () => document.body.innerText.includes(arg), 60).catch(error => {
+      const why = /This chat is read-only[^.]*\./.exec(document.body.innerText);
+      throw why ? Error(why[0]) : error;
+    });
     return document.body.innerText.includes('Request failed') ? /Request failed[^]{0,120}/.exec(document.body.innerText)[0].replace(/\s+/g, ' ') : 'ok';
   }
   throw Error(step);
@@ -268,50 +264,40 @@ async function app(work) {
   }
 }
 
-function events(text) {
-  return text.trim().split(/\r?\n\r?\n/).flatMap(block => {
-    const found = /^event: (\w+)\r?\ndata: (.+)$/.exec(block);
-    return found ? [{ event: found[1], data: JSON.parse(found[2]) }] : [];
-  });
-}
-
-async function say(page, workspace, profile, message, threadId) {
-  const result = await bounded(240_000, 'answer', page('chat', {
-    profileId: profile, model: MODEL, workspacePath: workspace, message, clientUserMessageId: randomUUID(),
-    ...(threadId ? { threadId } : {}),
-  }));
-  const all = events(result.text);
-  const last = all.at(-1);
-  check(result.status === 200 && last?.event === 'completed' && !last.data.error,
-    'No answer: ' + result.status + ' ' + result.text.slice(-600));
-  const final = all.findLast(e => e.event === 'final')?.data.text ?? '';
-  return { thread: all.find(e => e.event === 'thread')?.data.threadId ?? threadId, final };
+// Types a message like a person and waits until the answer is on screen.
+async function say(page, type, name, count) {
+  await delay(3000); // the box takes text again a moment after an answer
+  check(await page('focus') === true, 'No message box');
+  await type((count === 1 ? 'Remember' : 'And') + ' CODE-' + name + '-' + count + '.');
+  const answered = await bounded(90_000, 'answer', page('answered', seen(name, count)));
+  check(answered === 'ok', answered);
 }
 
 const server = await modelServer();
 let code = 0;
 try {
   if (mode === 'create') {
-    const workspace = join(homedir(), 'upgrade-check');
-    fs.mkdirSync(workspace, { recursive: true });
     const threads = [];
-    await app(async (page, picture) => {
-      await page('setup', Object.values(CHATS));
-      for (const [name, { id: profile }] of Object.entries(CHATS)) {
-        const first = await say(page, workspace, profile, 'Remember CODE-' + name + '-1.');
-        check(first.final.includes('CODE-' + name + '-1'), 'Wrong first answer: ' + first.final);
-        const second = await say(page, workspace, profile, 'And CODE-' + name + '-2.', first.thread);
-        check(second.thread === first.thread && second.final.includes('CODE-' + name + '-1') &&
-          second.final.includes('CODE-' + name + '-2'), 'Wrong second answer: ' + second.final);
-        threads.push({ name, id: first.thread });
-        console.log('Chat created: ' + name);
-      }
-      await picture(stateFile + '.png');
-    });
-    fs.writeFileSync(stateFile, JSON.stringify({ workspace, threads }));
+    const kinds = Object.entries(CHATS);
+    await app(page => page('setup', kinds.map(([, profile]) => profile)));
+    // One start for each kind of model. A new chat uses the default model.
+    for (const [i, [name]] of kinds.entries()) {
+      await app(async (page, picture, type) => {
+        await say(page, type, name, 1);
+        await say(page, type, name, 2);
+        const { data = [], threads: list = data } = JSON.parse((await page('list')).text);
+        const id = list.find(t => JSON.stringify(t).includes('CODE-' + name + '-1'))?.id;
+        check(id, 'The new chat is not in the list: ' + name);
+        threads.push({ name, id });
+        await picture(stateFile + '.create.' + name + '.png');
+        if (kinds[i + 1]) await page('default', kinds[i + 1][1].id);
+      });
+      console.log('Chat created: ' + name);
+    }
+    fs.writeFileSync(stateFile, JSON.stringify({ threads }));
   } else if (mode === 'check' || mode === 'again') {
     const count = mode === 'check' ? 2 : 3; // messages already in each chat
-    const { workspace, threads } = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    const { threads } = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     const problems = [];
     await app(async (page, picture, type) => {
       const { profiles } = await page('profiles');
@@ -328,11 +314,8 @@ try {
           const title = 'Remember CODE-' + name + '-1.';
           const opened = await bounded(90_000, 'open', page('open', { title, answer: seen(name, count) }));
           if (opened !== 'ok') problems.push(name + ': the old chat shows an error. ' + opened);
-          check(await page('focus') === true, 'No message box');
-          await type('Now CODE-' + name + '-' + (count + 1) + '.');
-          const answered = await bounded(90_000, 'answer', page('answered', seen(name, count + 1)));
-          if (answered !== 'ok') problems.push(name + ': error after continuing. ' + answered);
-          else console.log('Old chat continued: ' + name);
+          await say(page, type, name, count + 1);
+          console.log('Old chat continued: ' + name);
         } catch (error) { problems.push(name + ': cannot be continued. ' + error.message.split('\n')[0]); }
         await picture(stateFile + '.' + mode + '.' + name + '.png');
       }
