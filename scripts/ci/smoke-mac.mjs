@@ -13,13 +13,13 @@ const VERSION = process.env.MAC_APP_VERSION;
 const ENGINE = 'codex-resources/llama.cpp/llama-server';
 // Local provider in OI codex-rs/provider-catalog/provider_catalog.json.
 // Use the application cache layout and the same HTTPS redirect set as gguf-cache.
-const REPO = 'unsloth/Qwen3-1.7B-GGUF';
+const REPO = 'unsloth/Qwen3.5-2B-GGUF';
 const MODEL = REPO + ':Q4_K_M';
-const FILE = 'Qwen3-1.7B-Q4_K_M.gguf';
-const REV = 'd7f544eead698dbd1f15126ef60b45a1e1933222';
+const FILE = 'Qwen3.5-2B-Q4_K_M.gguf';
+const REV = 'f6d5376be1edb4d416d56da11e5397a961aca8ae';
 const ORIGIN = 'https://huggingface.co/' + REPO + '/resolve/' + REV + '/' + FILE;
-const SIZE = 1107409472;
-const SHA = 'b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897';
+const SIZE = 1280835840;
+const SHA = 'aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223';
 const CDN = new Set(['cas-bridge.xethub.hf.co', 'cdn-lfs.hf.co', 'cdn-lfs.huggingface.co',
   'us.gcp.cdn.hf.co', 'us.aws.cdn.hf.co', 'cdn-lfs-us-1.hf.co', 'cdn-lfs-eu-1.hf.co']);
 
@@ -254,7 +254,7 @@ async function desktop(step, model, size, workspace) {
     return true;
   }
   if (step === 'select') {
-    const profile = { id: profileId, name: 'Qwen3 1.7B (Local)', provider: 'local',
+    const profile = { id: profileId, name: 'Qwen3.5 2B (Local)', provider: 'local',
       codexProfileId: 'local', modelId: model, wireApi: 'chat', useResponsesApi: false, isBuiltin: false };
     if (await ipc('providers/saveSetupSelection', { profiles: [profile], defaultProfileId: profileId,
       previousDefaultId: null, existingIds: [] }) !== 'saved') throw Error();
