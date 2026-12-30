@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const VERSION = '0.2.283';
+const VERSION = process.env.MAC_APP_VERSION;
 const ENGINE = 'codex-resources/llama.cpp/llama-server';
 // Local provider in OI codex-rs/provider-catalog/provider_catalog.json.
 // Use the application cache layout and the same HTTPS redirect set as gguf-cache.
@@ -120,7 +120,7 @@ function executable(file, arch) {
 }
 
 function checkManifest(meta, arch) {
-  check(meta.version === '0.0.73' && meta.variant === 'open-interpreter' &&
+  check(/^0\.0\.\d+$/.test(meta.version) && meta.variant === 'open-interpreter' &&
     meta.target === (arch === 'arm64' ? 'aarch64' : 'x86_64') + '-apple-darwin' &&
     meta.entrypoint === 'bin/interpreter' && meta.llamaServer === ENGINE &&
     /^[a-f0-9]{64}$/.test(meta.llamaServerSha256));
@@ -378,6 +378,10 @@ async function smoke(stage, dir, zip, arch) {
   let quitting = false;
   try {
     client = await bounded(90_000, inspector(child));
+    // The inspector listens before Electron's own modules exist.
+    await bounded(60_000, (async () => {
+      while (!await client.evaluate("(() => { try { return !!require('electron').app; } catch { return false; } })()")) await delay(250);
+    })());
     const main = (fn, ...args) => client.evaluate('(' + fn + ")(require('electron'),..." + JSON.stringify(args) + ')');
     stage('window');
     const id = await bounded(150_000, main(findWindow, { bin, arch, asar, data, page, version: VERSION }));
@@ -444,7 +448,7 @@ async function smoke(stage, dir, zip, arch) {
 async function run() {
   const [input, output, arch] = process.argv.slice(2);
   const expected = process.env.MAC_APP_ZIP_SHA256;
-  check(process.argv.length === 5 && process.platform === 'darwin' && process.getuid() !== 0 &&
+  check(/^\d+\.\d+\.\d+$/.test(VERSION) && process.argv.length === 5 && process.platform === 'darwin' && process.getuid() !== 0 &&
     process.arch === arch && ['x64', 'arm64'].includes(arch) && typeof WebSocket === 'function');
   const zip = join(fs.realpathSync(dirname(resolve(input))), basename(input));
   const result = join(fs.realpathSync(dirname(resolve(output))), basename(resolve(output)));

@@ -1,0 +1,261 @@
+"""Checks on a real Mac for an app that was signed and notarized elsewhere.
+
+The public log shows only the name of each check and passed or failed. The
+output of the tools goes into the encrypted results.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+TOOLS = Path(__file__).resolve().parent
+REPO = TOOLS.parent.parent
+sys.path.insert(0, str(TOOLS))
+from mac_diagnostics import envelope
+
+TEAM = "TR959V4Z23"
+# The rule stored in the public 0.2.281, which macOS uses to recognize an update.
+REQUIREMENT = ('=identifier "interpreter" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
+               f'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{TEAM}"')
+OLD = {
+    "arm64": "9bc2efeac95a84e91e8c9f85741f7ba10df1993e7e804cb6a29d4e1598c57dc1",
+    "x64": "af038b21f41b8be939923c6175a523f1297089a3ac14ff4496d9567cfcb4ff6c",
+}
+OLD_VERSION = "0.2.281"
+INSTALLED = Path("/Applications/Interpreter.app")
+PROGRAM = INSTALLED / "Contents/MacOS/Interpreter"
+
+temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+arch, version, pin = (os.environ["FINISH_" + key] for key in ("ARCH", "VERSION", "SHA256"))
+source = temp / "signed" / os.environ["FINISH_FILE"]
+results = temp / "results"
+failures = []
+
+
+def clean():
+    # Neither the app nor a tool needs anything of the runner.
+    keep = {key: os.environ[key] for key in ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "SHELL") if key in os.environ}
+    return {**keep, "LANG": "en_US.UTF-8"}
+
+
+def run(name, *args, needs="", seconds=600, cwd=None, env=None, required=True):
+    """Run a tool, keep its output and say in public only whether it passed."""
+    with (results / (name + ".txt")).open("xb") as out:
+        try:
+            code = subprocess.run([str(a) for a in args], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                  timeout=seconds, cwd=cwd, env={**clean(), **(env or {})}).returncode
+        except (OSError, subprocess.TimeoutExpired) as error:
+            out.write(type(error).__name__.encode())
+            code = -1
+    text = (results / (name + ".txt")).read_text(errors="replace")
+    ok = code == 0 and needs in text
+    print(f"{name}: {'passed' if ok else 'FAILED' if required else 'not passed, for information'}", flush=True)
+    if not ok and required:
+        failures.append(name)
+    return ok, text
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def listing(root):
+    found = {}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            found[name] = "link " + os.readlink(path)
+        elif path.is_file():
+            found[name] = f"{path.stat().st_mode & 0o777:o} {digest(path)}"
+    return found
+
+
+def same(name, left, right):
+    ok = left == right
+    (results / (name + ".txt")).write_text("same\n" if ok else json.dumps(
+        sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))[:200], indent=1))
+    print(f"{name}: {'passed' if ok else 'FAILED'}", flush=True)
+    if not ok:
+        failures.append(name)
+
+
+def codesign(name, app):
+    run(name + "-codesign", "/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app)
+    run(name + "-same-publisher", "/usr/bin/codesign", "--verify", "-R", REQUIREMENT, app)
+    run(name + "-stapler", "/usr/bin/xcrun", "stapler", "validate", app)
+
+
+def unpacked():
+    app = temp / "app/Interpreter.app"
+    if not app.is_dir():
+        run("unpack", "/usr/bin/ditto", "-x", "-k", source, app.parent)
+    return app
+
+
+def apple():
+    run("host", "/usr/bin/sw_vers")
+    # Hosted runners may have Gatekeeper switched off. Then its answer proves nothing.
+    run("gatekeeper-status", "/usr/sbin/spctl", "--status", needs="assessments enabled", required=False)
+    if source.suffix == ".dmg":
+        run("image-verify", "/usr/bin/hdiutil", "verify", source)
+        run("image-codesign", "/usr/bin/codesign", "--verify", "--strict", "--verbose=2", source)
+        run("image-stapler", "/usr/bin/xcrun", "stapler", "validate", source)
+        run("image-gatekeeper", "/usr/sbin/spctl", "--assess", "--type", "open", "--context", "context:primary-signature",
+            "--verbose=4", source, needs="source=Notarized Developer ID")
+        look_inside(source)
+        return
+    app = unpacked()
+    codesign("app", app)
+    run("app-details", "/usr/bin/codesign", "--display", "--verbose=4", "--requirements", "-", "--entitlements", "-", app)
+    # As if it had just been downloaded with a browser.
+    run("quarantine", "/usr/bin/xattr", "-w", "com.apple.quarantine", f"0081;{int(time.time()):x};Safari;", app)
+    run("app-gatekeeper", "/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=4", app,
+        needs="source=Notarized Developer ID")
+    run("app-distribution", "/usr/bin/syspolicy_check", "distribution", app, required=False)
+    run("quarantine-off", "/usr/bin/xattr", "-d", "com.apple.quarantine", app)
+
+
+def smoke():
+    out = temp / "smoke"
+    run("smoke", "/bin/bash", TOOLS / "smoke-mac.sh", source, out, arch, seconds=48 * 60,
+        env={"RUNNER_TEMP": str(temp), "MAC_APP_ZIP_SHA256": pin, "MAC_APP_VERSION": version})
+    if out.is_dir():
+        shutil.copytree(out, results / "smoke")
+
+
+def running():
+    found = subprocess.run(["/usr/bin/pgrep", "-f", str(PROGRAM)], capture_output=True, text=True).stdout.split()
+    return [int(pid) for pid in found]
+
+
+def update():
+    if INSTALLED.exists():
+        raise SystemExit("An app is already installed")
+    old = temp / "old.zip"
+    run("old-download", "/usr/bin/curl", "-qfsSL", "--proto", "=https", "--proto-redir", "=https", "--output", old,
+        "https://github.com/openinterpreter/interpreter-workstation/releases/download/"
+        f"v{OLD_VERSION}/Interpreter-mac-{arch}-{OLD_VERSION}.zip")
+    if digest(old) != OLD[arch]:
+        raise SystemExit("Wrong public app")
+    run("old-install", "/usr/bin/ditto", "-x", "-k", old, "/Applications")
+    old.unlink()
+    state = results / "chats.json"
+    chats = TOOLS / "mac-upgrade.mjs"
+    node = shutil.which("node")
+    made, _ = run("chats-create-in-old-app", node, chats, "create", PROGRAM, state)
+
+    # The same script the old app runs when a person chooses to update.
+    pending = Path.home() / "Library/Caches/interpreter-updater/pending"
+    pending.mkdir(parents=True)
+    shutil.copy2(source, pending / source.name)
+    ok, script = run("update-script", node, "--input-type=module", "--no-warnings", "-e", """
+const { buildMacUpdateInstallScript } = await import(process.argv[1]);
+process.stdout.write(buildMacUpdateInstallScript({
+  appName: 'Interpreter', currentPid: 99999999, updaterPendingDir: process.argv[2] }));
+""", (REPO / "electron/utils/macUpdateInstall.ts").as_uri(), pending)
+    if not ok:
+        return
+    run("update-install", "/bin/bash", "-lc", script)
+    for _ in range(60):
+        if running():
+            break
+        time.sleep(1)
+    time.sleep(20)
+    pids = running()
+    print(f"update-restarted-the-app: {'passed' if pids else 'FAILED'}", flush=True)
+    if not pids:
+        failures.append("update-restarted-the-app")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    for _ in range(60):
+        if not running():
+            break
+        time.sleep(1)
+    run("update-version", "/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw",
+        INSTALLED / "Contents/Info.plist", needs=version)
+    codesign("updated", INSTALLED)
+    same("updated-app-is-the-new-app", listing(INSTALLED), listing(unpacked()))
+    if made:
+        run("chats-continue-in-new-app", node, chats, "check", PROGRAM, state)
+        run("chats-continue-after-restart", node, chats, "again", PROGRAM, state)
+
+
+def look_inside(image):
+    mount = temp / "mount"
+    mount.mkdir(exist_ok=True)
+    name = "image-app"
+    ok, _ = run(name + "-mount", "/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, image)
+    if ok:
+        try:
+            codesign(name, mount / "Interpreter.app")
+            link = mount / "Applications"
+            if not link.is_symlink() or os.readlink(link) != "/Applications":
+                failures.append(name + "-applications-link")
+            if (temp / "app/Interpreter.app").is_dir():
+                same(name + "-is-the-same-app", listing(mount / "Interpreter.app"), listing(temp / "app/Interpreter.app"))
+        finally:
+            run(name + "-unmount", "/usr/bin/hdiutil", "detach", "-force", mount)
+
+
+def image():
+    app = unpacked()
+    out = temp / "image"
+    out.mkdir()
+    name = f"Interpreter-{arch}-{version}.dmg"
+    tools = temp / "ci-tools"
+    run("image-pnpm", "npm", "install", "--prefix", tools, "--no-save", "--no-package-lock", "--no-audit", "--no-fund",
+        "pnpm@9.15.9")
+    path = {"PATH": f"{tools / 'node_modules/.bin'}:{os.environ['PATH']}", "CSC_IDENTITY_AUTO_DISCOVERY": "false", "CI": "true"}
+    # Install scripts are not needed to wrap a finished app.
+    run("image-tools", "pnpm", "install", "--frozen-lockfile", "--ignore-scripts", cwd=REPO, env=path)
+    config = temp / "image.json"
+    config.write_text(json.dumps({
+        "extends": str(REPO / "electron-builder.yml"), "afterPack": None, "publish": None,
+        "extraMetadata": {"version": version}, "directories": {"output": str(out), "buildResources": "resources"}}))
+    ok, _ = run("image-build", "pnpm", "exec", "electron-builder", "--config", config, "--prepackaged", app,
+                "--mac", "dmg", "--" + arch, "--publish", "never", cwd=REPO, env=path, required=False)
+    if not ok or not (out / name).is_file():
+        # Same content without the picture and the icon positions.
+        failures.append("image-layout")
+        plain = temp / "plain"
+        plain.mkdir()
+        run("image-plain-copy", "/usr/bin/ditto", app, plain / "Interpreter.app")
+        (plain / "Applications").symlink_to("/Applications")
+        run("image-plain", "/usr/bin/hdiutil", "create", "-volname", f"Interpreter {version}", "-srcfolder", plain,
+            "-fs", "APFS", "-format", "UDZO", "-ov", out / name)
+    look_inside(out / name)
+    shutil.copy2(out / name, results / name)
+
+
+def seal():
+    files = {path.relative_to(results).as_posix(): path for path in results.rglob("*") if path.is_file()}
+    envelope(temp, temp / "finished.tar", files)
+
+
+def main(mode):
+    os.umask(0o077 if mode == "seal" else 0o022)
+    results.mkdir(mode=0o700, exist_ok=True)
+    if mode != "seal" and digest(source) != pin:
+        raise SystemExit("The file changed")
+    {"apple": apple, "smoke": smoke, "update": update, "image": image, "seal": seal}[mode]()
+    if failures:
+        raise SystemExit("Not passed: " + ", ".join(failures))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1])
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        # Never print paths or commands in public.
+        raise SystemExit("Stopped: " + type(error).__name__) from None
