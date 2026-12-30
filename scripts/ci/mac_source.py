@@ -12,17 +12,17 @@ import unicodedata
 
 # Independent of the early workflow check. Bind each Git tree by SHA-256 of
 # its lowercase hexadecimal object ID, without printing private object names.
-ARCHIVE_SHA256 = "c3a477beaaf74cccf29ebaeefc31450703e9164e2311eb205f3667b10d4da0ff"
+ARCHIVE_SHA256 = "a6abd9db39a7b71f1403e8fa9ac3a5718af3a2cbb1685273614bc3df17fd25f2"
 EXPORT_TREES = {
     "cua": "07cb96412a4d0a3ca7463f76a7774b9c6aace0dbafb2555c26e2bde00a48e9eb",
-    "desktop": "a514661a00aa805c7e7de22b43982da61fb9bcb32709a3f8dee2a65df66e67b4",
+    "desktop": "07e1e5d5801d7a9d90189cd685d86c1a4b980c52fd3324c18996d5ac1dcc1d9d",
     "extension": "4b8da4fe18669ac5009a05f83f450f74b6a80bc46a2f9ede98d3974f3eae154d",
-    "native": "5d9b70ef7147fc0a11ddb1f6e95df90a955c008207fe89ac623b44a765a885fe",
+    "native": "9fb1fb3488f785e651e0a34e43b5193fb4b28e55520db7584306d5ec5f13e65f",
     "playwright": "8903cf28104f5f87ec5cbd5d89fc75e6f198a255e379c0a82a69cddfe8c4d927",
     "support": "d97abd249717b4a0e8e1bcabb22eddfcc458cdbd63170238dd9b9c40a3932677"
 }
 PARENT_TREES = {
-    "desktop": "093600bf1545c05264069b77123cadbae8be512277876e868d08dceaddd918d6",
+    "desktop": "c213a8e47bbf28da41af883a6ac295237062cbc9eda181baa966e5cf1309c732",
     "extension": "628233bca953f200f90e825c02e14962312743b1e7e347dd6f63d7630a4eb166"
 }
 MOUNTS = (
