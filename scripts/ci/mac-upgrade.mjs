@@ -201,10 +201,12 @@ async function inspector(child) {
   const socket = new WebSocket(url);
   await new Promise((ok, fail) => { socket.onopen = ok; socket.onerror = fail; });
   let id = 0;
+  let stopped;
   const pending = new Map();
   socket.onclose = () => { for (const p of pending.values()) p.fail(new Error('Disconnected')); };
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
+    if (message.method === 'Debugger.paused') stopped?.(message.params.callFrames[0].callFrameId);
     const p = pending.get(message.id);
     if (!p) return;
     pending.delete(message.id);
@@ -220,6 +222,19 @@ async function inspector(child) {
         params: { expression: wait ? 'globalThis.upgradeCheck' + id + ' = ' + expression : expression,
           includeCommandLineAPI: true, awaitPromise: wait, returnByValue: true } }));
     }),
+    async pretend(version) {
+      const command = (method, params = {}) => new Promise((ok, fail) => {
+        pending.set(++id, { ok, fail });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+      const paused = new Promise(ok => { stopped = ok; });
+      await command('Debugger.enable');
+      await command('Runtime.runIfWaitingForDebugger');
+      const frame = await bounded(30_000, 'first line', paused);
+      await command('Debugger.evaluateOnCallFrame', { callFrameId: frame, expression:
+        'process.getSystemVersion = () => ' + JSON.stringify(version) });
+      await command('Debugger.disable');
+    },
     close: () => socket.close(),
   };
 }
@@ -361,12 +376,16 @@ async function inWindow(step, arg) {
 }
 
 async function app(work, closesItself = false) {
-  const child = spawn(bin, ['--inspect=127.0.0.1:0', ...(process.env.EXTRA_ARGS?.split(' ') ?? [])],
+  // With OLD_MACOS the app believes it runs on that version. It stops before its
+  // first line, so nothing of it can have looked at the real version yet.
+  const pretend = process.env.OLD_MACOS;
+  const child = spawn(bin, [(pretend ? '--inspect-brk' : '--inspect') + '=127.0.0.1:0', ...(process.env.EXTRA_ARGS?.split(' ') ?? [])],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
   const exit = new Promise(ok => child.once('exit', ok));
   let client;
   try {
     client = await bounded(90_000, 'start', inspector(child));
+    if (pretend) await client.pretend(pretend);
     // The inspector listens before Electron's own modules exist.
     for (let i = 0; i < 120 && !await client.evaluate("(() => { try { return !!require('electron').app } catch { return false } })()"); i++) {
       await delay(500);
