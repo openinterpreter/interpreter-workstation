@@ -20,7 +20,7 @@ import tempfile
 import time
 
 VERSION = "0.2.284"
-RUNTIME = "0.0.73"
+RUNTIME = "0.0.74"
 ENGINE = ("171527522610996f5f0acf12334e185156ca8f44", "edfc268afdd23857cea6dca0bc97dae637b7f811")
 V8_MANIFEST_SHA256 = {
     "aarch64-apple-darwin": "5cebc5830127b460ae8af23004430fd70b535bb22d599d68d024b60df08400d8",
