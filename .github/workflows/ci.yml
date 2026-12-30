@@ -13,40 +13,29 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  # @vscode/ripgrep resolves its prebuilt release through the GitHub API during
-  # pnpm install. Authenticate that read so clean jobs do not consume the
-  # shared anonymous API quota and fail intermittently with HTTP 403.
-  GITHUB_TOKEN: ${{ github.token }}
-
 jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: recursive
           fetch-depth: 2
-          token: ${{ github.token }}
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9.15.9
-      - uses: actions/setup-node@v7
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: .nvmrc
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: 1.2.20
-      - name: Cache OIX & Electron binaries for typecheck and unit tests
-        uses: actions/cache@v6
-        with:
-          path: |
-            resources/oix
-            ~/.cache/electron
-          key: verify-binaries-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/download-oix.mjs', 'package.json', 'pnpm-lock.yaml') }}
-          restore-keys: verify-binaries-${{ runner.os }}-${{ runner.arch }}-
+          package-manager-cache: false
+      - &tools
+        name: Prepare pinned pnpm and Bun with runner npm
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --prefix ./ci-tools --no-save --no-package-lock --no-audit --no-fund pnpm@9.15.9 bun@1.2.20
+          node -p "require('node:path').resolve('ci-tools/node_modules/.bin')" >> "$GITHUB_PATH"
+          # Node cannot start bun through the npm .cmd shim on Windows.
+          node -p "require('node:path').resolve('ci-tools/node_modules/bun/bin')" >> "$GITHUB_PATH"
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - name: Run CI & packaging contract tests concurrently
@@ -59,7 +48,7 @@ jobs:
       - run: pnpm audit --audit-level=high
       - name: Verify the standalone shadcn preset when changed or on main
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]] && git rev-parse HEAD^ >/dev/null 2>&1; then
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]] && git rev-parse HEAD^ >/dev/null 2>&1; then
             if ! git diff --name-only HEAD^ HEAD | grep -Eq '^(shadcn-preset/|\.github/workflows/ci\.yml$)'; then
               echo "Skipping standalone shadcn-preset build (no preset files changed in this PR)."
               exit 0
@@ -77,7 +66,7 @@ jobs:
           node --test scripts/release-license-cli.test.mjs
           pnpm run release:licenses:check -- production-license-inventory.json
       - name: Upload production dependency license inventory
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: production-license-inventory
           path: production-license-inventory.json
@@ -94,68 +83,26 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: recursive
-          token: ${{ github.token }}
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9.15.9
-      - uses: actions/setup-node@v7
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: .nvmrc
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: 1.2.20
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Restore runtime & Electron binary cache
-        id: runtime_cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            resources/oix
-            resources/simple-interface-runtime/node_modules
-            resources/simple-interface-runtime/runtime-manifest.json
-            ~/Library/Caches/electron
-          key: e2e-runtimes-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/download-oix.mjs', 'resources/simple-interface-runtime/package.json', 'resources/simple-interface-runtime/pnpm-lock.yaml', 'package.json') }}
-          restore-keys: e2e-runtimes-${{ runner.os }}-${{ runner.arch }}-
+          package-manager-cache: false
+      - *tools
+      - run: rustup run stable cargo --version
+      - run: rustup default stable
       - run: pnpm install --frozen-lockfile
       - run: pnpm run download:oix -- --current-platform
       - run: node scripts/ci/retry-transient-download.mjs node_modules/electron/install.js
-      - name: Restore native build cache
-        id: native_cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            .cache/trycua-cua-driver
-            .cache/native-builds
-          key: native-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-electron.mjs', 'apps/interpreter-overlay/runtime/infra/**/*.swift', 'apps/interpreter-overlay/native/**', 'submodules/interpreter-cua/Cargo.lock', 'submodules/interpreter-cua/crates/**') }}
-          restore-keys: native-builds-${{ runner.os }}-${{ runner.arch }}-
       - run: pnpm run test:e2e:ci
         env:
           E2E_SHARD: ${{ matrix.shard }}/3
-      - name: Save runtime & Electron binary cache (shard 1)
-        if: success() && matrix.shard == 1 && steps.runtime_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            resources/oix
-            resources/simple-interface-runtime/node_modules
-            resources/simple-interface-runtime/runtime-manifest.json
-            ~/Library/Caches/electron
-          key: ${{ steps.runtime_cache.outputs.cache-primary-key }}
-      - name: Save native build cache (shard 1)
-        if: success() && matrix.shard == 1 && steps.native_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            .cache/trycua-cua-driver
-            .cache/native-builds
-          key: ${{ steps.native_cache.outputs.cache-primary-key }}
       - name: Upload Electron E2E failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: electron-e2e-diagnostics-shard-${{ matrix.shard }}
           path: |
@@ -172,51 +119,38 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Require every Electron shard to pass
-        run: test "${{ needs.electron-e2e-shard.result }}" = "success"
+        env:
+          SHARD_RESULT: ${{ needs.electron-e2e-shard.result }}
+        run: test "$SHARD_RESULT" = "success"
 
   voice-e2e:
     runs-on: windows-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: recursive
-          token: ${{ github.token }}
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9.15.9
-      - uses: actions/setup-node@v7
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: .nvmrc
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: 1.2.20
-      - uses: dtolnay/rust-toolchain@stable
+          package-manager-cache: false
+      - *tools
+      - run: rustup run stable cargo --version
+      - run: rustup default stable
       - name: Use a Visual Studio 2026-compatible node-gyp
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           npm install --global node-gyp@12.3.0
           "npm_config_node_gyp=$(npm root --global)\node-gyp\bin\node-gyp.js" >> $env:GITHUB_ENV
-      - name: Cache Windows native & runtime assets
-        uses: actions/cache@v6
-        with:
-          path: |
-            .cache/trycua-cua-driver
-            .cache/native-builds
-            resources/oix
-            resources/simple-interface-runtime/node_modules
-            resources/simple-interface-runtime/runtime-manifest.json
-          key: win-voice-assets-${{ runner.arch }}-${{ hashFiles('build-electron.mjs', 'scripts/download-oix.mjs', 'resources/simple-interface-runtime/pnpm-lock.yaml', 'submodules/interpreter-cua/Cargo.lock', 'submodules/interpreter-cua/crates/**') }}
-          restore-keys: win-voice-assets-${{ runner.arch }}-
       - run: ./scripts/ci/install-windows-deps.ps1
         shell: pwsh
       - run: pnpm run download:oix -- --current-platform
       - run: pnpm run test:e2e:voice:ci
       - name: Upload voice test diagnostics
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: voice-e2e-diagnostics
           path: |
@@ -233,21 +167,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: recursive
-          token: ${{ github.token }}
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9.15.9
-      - uses: actions/setup-node@v7
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: .nvmrc
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: 1.2.20
-      - uses: dtolnay/rust-toolchain@stable
+          package-manager-cache: false
+      - *tools
+      - run: rustup run stable cargo --version
+      - run: rustup default stable
       - name: Use a Visual Studio 2026-compatible node-gyp
         if: runner.os == 'Windows'
         shell: pwsh
@@ -259,19 +189,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends             libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev             libopenblas-dev
-      - name: Cache cross-platform native builds & downloaded runtimes
-        uses: actions/cache@v6
-        with:
-          path: |
-            .cache/trycua-cua-driver
-            .cache/native-builds
-            resources/oix
-            resources/pdfcpu
-            resources/qwen-asr
-            resources/simple-interface-runtime/node_modules
-            resources/simple-interface-runtime/runtime-manifest.json
-          key: pkg-smoke-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-electron.mjs', 'scripts/download-oix.mjs', 'scripts/download-pdfcpu.mjs', 'scripts/download-qwen-asr.mjs', 'resources/simple-interface-runtime/pnpm-lock.yaml', 'apps/interpreter-overlay/runtime/infra/**/*.swift', 'submodules/interpreter-cua/Cargo.lock', 'submodules/interpreter-cua/crates/**') }}
-          restore-keys: pkg-smoke-assets-${{ runner.os }}-${{ runner.arch }}-
       - run: ./scripts/ci/install-windows-deps.ps1
         if: runner.os == 'Windows'
         shell: pwsh

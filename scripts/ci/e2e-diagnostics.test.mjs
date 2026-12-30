@@ -10,7 +10,7 @@ test('Electron E2E retains first-attempt failure traces, screenshots, and consol
   assert.match(config, /trace:\s*["']retain-on-failure["']/);
   assert.match(config, /screenshot:\s*["']only-on-failure["']/);
   assert.match(shard, /- run: pnpm run test:e2e:ci/);
-  assert.match(shard, /- name: Upload Electron E2E failure diagnostics\n\s+if: failure\(\)\n\s+uses: actions\/upload-artifact@v7/);
+  assert.match(shard, /- name: Upload Electron E2E failure diagnostics\n\s+if: failure\(\)\n\s+uses: actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9$/m);
   assert.match(shard, /name: electron-e2e-diagnostics-shard-\$\{\{ matrix\.shard \}\}/);
   assert.match(shard, /test-runs\/\*\*\/logs/);
   assert.match(shard, /test-runs\/\*\*\/test-results/);
