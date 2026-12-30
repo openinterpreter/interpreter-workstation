@@ -34,6 +34,8 @@ jobs:
         run: |
           npm install --prefix ./ci-tools --no-save --no-package-lock --no-audit --no-fund pnpm@9.15.9 bun@1.2.20
           node -p "require('node:path').resolve('ci-tools/node_modules/.bin')" >> "$GITHUB_PATH"
+          # Node cannot start bun through the npm .cmd shim on Windows.
+          node -p "require('node:path').resolve('ci-tools/node_modules/bun/bin')" >> "$GITHUB_PATH"
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - name: Run CI & packaging contract tests concurrently
