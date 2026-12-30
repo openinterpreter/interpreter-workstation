@@ -173,7 +173,8 @@ async function inspector(child) {
     return new Promise((ok, fail) => {
       pending.set(++id, { ok, fail });
       socket.send(JSON.stringify({ id, method: 'Runtime.evaluate',
-        params: { expression, includeCommandLineAPI: true, awaitPromise: true, returnByValue: true } }));
+        // Keep a waiting promise referenced, or V8 may collect it.
+        params: { expression: 'globalThis.smokeCheck' + id + ' = ' + expression, includeCommandLineAPI: true, awaitPromise: true, returnByValue: true } }));
     });
   }
   return { evaluate, close: () => socket.close() };
