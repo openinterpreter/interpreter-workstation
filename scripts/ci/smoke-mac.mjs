@@ -338,7 +338,43 @@ async function waitRunning(remember, programs) {
   }
 }
 
-async function smoke(stage, dir, zip, arch) {
+// A failed answer needs its reason. The caller encrypts the result directory.
+// Then ask the packaged engine itself, without the app's own rules in between.
+async function explain(result, said, oi, engine) {
+  const save = (name, text) => fs.writeFileSync(join(result, name), text, { flag: 'wx', mode: 0o600 });
+  save('answer.txt', said.slice(0, 200_000));
+  const sessions = join(oi, 'sessions');
+  const lines = fs.existsSync(sessions) ? fs.readdirSync(sessions, { recursive: true })
+    .filter(name => name.endsWith('.jsonl')).flatMap(name => fs.readFileSync(join(sessions, name), 'utf8').split('\n')) : [];
+  save('reason.txt', lines.filter(line => line.includes('"error"')).join('\n').slice(0, 20_000));
+  save('memory.txt', spawnSync('/usr/bin/vm_stat', { encoding: 'utf8' }).stdout ?? '');
+  const port = 18080;
+  const child = spawn(engine, ['--model', join(oi, 'models/huggingface', REPO, FILE), '--host', '127.0.0.1',
+    '--port', String(port), '--jinja', '--no-webui', '--ctx-size', '4096'], { stdio: 'ignore' });
+  let reply = 'The engine did not start.';
+  try {
+    for (let i = 0; i < 120; i++) {
+      await delay(1000);
+      if (child.exitCode !== null || child.signalCode) { reply = 'The engine stopped: ' + (child.signalCode ?? child.exitCode); break; }
+      const ready = await fetch('http://127.0.0.1:' + port + '/health').catch(() => null);
+      if (!ready?.ok) continue;
+      const response = await fetch('http://127.0.0.1:' + port + '/v1/chat/completions', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(180_000),
+        body: JSON.stringify({ max_tokens: 20, chat_template_kwargs: { enable_thinking: false },
+          messages: [{ role: 'user', content: 'What is 7 plus 5? Reply with only the integer.' }] }) });
+      reply = (await response.text()).slice(0, 4000);
+      break;
+    }
+  } catch (error) {
+    reply = String(error);
+  } finally {
+    child.kill('SIGKILL');
+  }
+  save('engine.txt', reply);
+  console.log('Mac smoke: engine alone ' + (/"content":"12/.test(reply) ? 'answers' : 'does not answer'));
+}
+
+async function smoke(stage, dir, zip, arch, result) {
   const folder = join(dir, 'unpacked');
   const home = join(dir, 'home');
   const workspace = join(home, 'project');
@@ -414,7 +450,13 @@ async function smoke(stage, dir, zip, arch) {
     stage('selection');
     check(await bounded(120_000, invoke('select')) === true);
     stage('answer');
-    answer(await bounded(12 * 60_000, invoke('chat')));
+    const said = await bounded(12 * 60_000, invoke('chat'));
+    try {
+      answer(said);
+    } catch (error) {
+      await explain(result, said, oi, engine);
+      throw error;
+    }
     stage('engine');
     await waitRunning(remember, [[managed[0], cli], [managed[1], engine]]);
     stage('quit');
@@ -473,7 +515,7 @@ async function run() {
     check(system('/usr/bin/uname', ['-m']) === (arch === 'arm64' ? 'arm64' : 'x86_64'));
     check(system('/usr/sbin/sysctl', ['-in', 'sysctl.proc_translated']) !== '1');
     const dir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'interpreter-smoke-'));
-    const { png, cliHash, engineHash } = await smoke(stage, dir, zip, arch);
+    const { png, cliHash, engineHash } = await smoke(stage, dir, zip, arch, result);
     status.cliSha256 = cliHash;
     status.engineSha256 = engineHash;
     stage('result');

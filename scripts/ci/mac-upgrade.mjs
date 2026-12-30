@@ -1,10 +1,13 @@
 // Old chats must survive an update. Drives the packaged app, unmodified, the
 // way its own window does. A model server on this machine answers, so no
 // account, key or outside service is involved.
-// usage: node mac-upgrade.mjs create|check|again <app executable> <state.json>
-import { spawn } from 'node:child_process';
+// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates <app executable> <state.json>
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [mode, bin, stateFile] = process.argv.slice(2);
@@ -42,12 +45,39 @@ function reply(body) {
   return 'Seen ' + words.join(' ') + ' end';
 }
 
+// A newer version for the update check. It is never opened.
+const NEXT = '9.9.9';
+const PACKAGE = Buffer.alloc(200_000, 'not an app');
+const NEXT_FEED = () => {
+  const file = 'Interpreter-mac-' + process.arch + '-' + NEXT + '.zip';
+  const sha512 = createHash('sha512').update(PACKAGE).digest('base64');
+  return `version: ${NEXT}\nfiles:\n  - url: ${file}\n    sha512: ${sha512}\n    size: ${PACKAGE.length}\npath: ${file}\nsha512: ${sha512}\nreleaseDate: '2026-12-30T00:00:00.000Z'\n`;
+};
+
 const seen = (name, count) => reply(Array.from({ length: count }, (_, i) => 'CODE-' + name + '-' + (i + 1)).join());
+
+// Answers a request to write a file with the command tool that the app offers.
+const PROOF = join(homedir(), 'upgrade-check', 'asked-first.txt');
+function writeCall(request, body) {
+  if (!body.includes('WRITE-THE-FILE') || body.includes('call_write')) return null;
+  const command = 'echo yes > ' + PROOF;
+  const forms = { exec_command: { cmd: command }, shell_command: { command }, shell: { command: ['/bin/sh', '-c', command] } };
+  const names = (request.tools ?? []).map(tool => tool.function?.name ?? tool.name);
+  const name = Object.keys(forms).find(form => names.includes(form));
+  if (!name) console.log('No command tool offered: ' + names.join(', '));
+  return name ? { name, arguments: JSON.stringify(forms[name]) } : null;
+}
 
 function modelServer() {
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
+    if (req.url.startsWith('/feed/')) {
+      const file = req.url.split('?')[0];
+      res.statusCode = /\.(yml|zip)$/.test(file) ? 200 : 404;
+      res.end(file.endsWith('.yml') ? NEXT_FEED() : file.endsWith('.zip') ? PACKAGE : '');
+      return;
+    }
     const ollama = { '/api/version': { version: '0.30.0' },
       '/api/tags': { models: [{ name: MODEL + ':latest', model: MODEL + ':latest', size: 1000, digest: 'a'.repeat(64),
         modified_at: '2026-12-01T00:00:00Z', details: { family: 'qwen3', parameter_size: '1B', quantization_level: 'Q4' } }] },
@@ -61,6 +91,18 @@ function modelServer() {
     if (req.method === 'GET') {
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ object: 'list', data: ['', '-chat', '-responses'].map(kind => ({ id: MODEL + kind, object: 'model', owned_by: 'local' })) }));
+      return;
+    }
+    const request = JSON.parse(body);
+    const call = writeCall(request, body);
+    if (call) {
+      res.setHeader('content-type', 'text/event-stream');
+      const chunk = { id: 'chatcmpl-' + Date.now(), object: 'chat.completion.chunk', created: 1, model: request.model };
+      for (const choice of [{ delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_write', type: 'function', function: call }] },
+        finish_reason: null }, { delta: {}, finish_reason: 'tool_calls' }]) {
+        res.write('data: ' + JSON.stringify({ ...chunk, choices: [{ index: 0, ...choice }] }) + '\n\n');
+      }
+      res.end('data: [DONE]\n\n');
       return;
     }
     const text = reply(body);
@@ -142,6 +184,22 @@ function mainWindow({ app, BrowserWindow }) {
   return null;
 }
 
+// Runs in the main process. The text of the Simple page inside the window.
+async function simplePage({ BrowserWindow }, id) {
+  const { mainFrame } = BrowserWindow.fromId(id).webContents;
+  const frame = mainFrame.framesInSubtree.find(f => f !== mainFrame && /^http:\/\/127\.0\.0\.1:\d+\//.test(f.url));
+  if (!frame) return { text: '' };
+  return frame.executeJavaScript('({ text: document.body.innerText })');
+}
+
+// Runs in the main process. Points the app's own updater at this computer,
+// where a newer version waits, to see that it can fetch one at all.
+function localFeed({ app }, url) {
+  const updater = require(app.getAppPath() + '/node_modules/electron-updater').autoUpdater;
+  updater.setFeedURL({ provider: 'generic', url });
+  return updater.listenerCount('update-downloaded');
+}
+
 // Runs in the app's own window.
 async function inWindow(step, arg) {
   const bridge = window.electron;
@@ -163,6 +221,27 @@ async function inWindow(step, arg) {
     await ipc('onboardingState/set', { ...state, completed: true });
     for (const profile of arg) await ipc('profiles/create', profile);
     await ipc('profiles/setDefault', arg[0].id);
+    return true;
+  }
+  if (step === 'check-for-updates') {
+    return new Promise(done => {
+      bridge.appUpdate.onError(event => done({ error: event.message }));
+      bridge.appUpdate.onUpToDate(() => done({ upToDate: true }));
+      bridge.appUpdate.onReady(event => done({ ready: event.version }));
+      bridge.appUpdate.checkNow().catch(error => done({ error: String(error) }));
+    });
+  }
+  if (step === 'ask-first') {
+    // What the old app's Settings > Permissions > Change files > Ask first saves.
+    await ipc('nativeTools/setApprovalPolicy', 'untrusted');
+    await ipc('nativeTools/setSandboxMode', 'workspace-write');
+    return true;
+  }
+  if (step === 'simple') {
+    await ipc('userName/set', 'Test');
+    const { state } = await ipc('onboardingState/get');
+    await ipc('onboardingState/set', { ...state, completed: true });
+    await ipc('uiSettings/setAdvancedMode', false);
     return true;
   }
   if (step === 'default') return ipc('profiles/setDefault', arg).then(() => true);
@@ -188,6 +267,12 @@ async function inWindow(step, arg) {
     }
     throw Error('Not on screen: ' + what);
   };
+  if (step === 'press') {
+    const button = [...document.querySelectorAll('button')].filter(visible).find(e => new RegExp(arg, 'i').test(e.innerText.trim()));
+    button?.click();
+    return button?.innerText.trim() ?? null;
+  }
+  if (step === 'text') return document.body.innerText;
   if (step === 'open') {
     const row = await wait('chat ' + arg.title, () => [...document.querySelectorAll('body *')]
       .findLast(e => e.textContent.trim().startsWith(arg.title) && !e.children.length && visible(e)), 30);
@@ -256,7 +341,7 @@ async function app(work) {
       }
     }
     console.log('App answers');
-    await work(page, picture, type);
+    await work(page, picture, type, main, () => client.evaluate('(' + simplePage + ")(require('electron')," + id + ')', true));
     // Answer first, then quit. The process waits for the inspector to leave.
     await client.evaluate("setTimeout(() => require('electron').app.quit(), 500), 1");
     client.close();
@@ -300,6 +385,61 @@ try {
       console.log('Chat created: ' + name);
     }
     fs.writeFileSync(stateFile, JSON.stringify({ threads }));
+  } else if (mode === 'ask-create' || mode === 'ask-check') {
+    const name = 'ALPHA';
+    fs.mkdirSync(dirname(PROOF), { recursive: true });
+    if (mode === 'ask-create') {
+      await app(async page => { await page('setup', [CHATS[name]]); await page('ask-first'); });
+      await app(async (page, picture, type) => { await say(page, type, name, 1); });
+      console.log('Ask first saved, chat created.');
+    } else {
+      await app(async (page, picture, type) => {
+        const opened = await bounded(90_000, 'open', page('open', { title: 'Remember CODE-' + name + '-1.', answer: seen(name, 1) }));
+        check(opened === 'ok', 'The old chat shows an error: ' + opened);
+        await say(page, type, name, 2);
+        console.log('The app starts and answers.');
+        check(await page('focus') === true, 'No message box');
+        await type('Please WRITE-THE-FILE now, CODE-' + name + '-3.');
+        await delay(15_000);
+        await picture(stateFile + '.asks.png');
+        const asked = await page('text');
+        check(!fs.existsSync(PROOF), 'The file was written without asking');
+        const pressed = await page('press', '^allow once') ?? await page('press', '^(allow|approve|yes|run)');
+        check(pressed, 'Nothing asks for permission. The window says: ' + asked.replace(/\s+/g, ' ').slice(-400));
+        for (let i = 0; i < 60 && !fs.existsSync(PROOF); i++) await delay(1000);
+        await picture(stateFile + '.allowed.png');
+        check(fs.existsSync(PROOF), 'The file is missing after pressing ' + pressed);
+        console.log('It asks before it writes, and writes after "' + pressed + '".');
+      });
+    }
+  } else if (mode === 'updates') {
+    await app(async (page, picture, type, main) => {
+      const real = await bounded(90_000, 'update check', page('check-for-updates'));
+      console.log('Real update address: ' + JSON.stringify(real));
+      // Until the first version is published there, the address has nothing to offer.
+      check(!real.error || /could not complete the request/.test(real.error), 'The update check fails: ' + real.error);
+      check(await main(localFeed, 'http://127.0.0.1:' + PORT + '/feed') > 0, 'The app does not listen for updates');
+      const next = await bounded(120_000, 'update download', page('check-for-updates'));
+      check(next.ready === NEXT, 'A newer version is not fetched: ' + JSON.stringify(next));
+      console.log('The app finds, fetches and offers a newer version.');
+    });
+  } else if (mode === 'simple') {
+    // The page must run on what the app brings along, not on a node of this computer.
+    const found = spawnSync(process.env.SHELL ?? '/bin/sh', ['-lc', 'command -v node'], { encoding: 'utf8' });
+    check(process.env.ALLOW_NODE || (found.status !== 0 && !found.stdout.trim()), 'This computer still has a node, the check would prove nothing');
+    await app(page => page('simple'));
+    await app(async (page, picture, type, main, simple) => {
+      let shown = { text: '' };
+      for (let i = 0; i < 90 && !shown.text.trim(); i++) {
+        await delay(2000);
+        shown = await simple().catch(() => shown);
+      }
+      await delay(3000);
+      await picture(stateFile + '.png');
+      check(shown.text.trim() && !/error occurred|failed to compile/i.test(shown.text),
+        'The Simple page does not load. The window says: ' + (await page('text')).replace(/\s+/g, ' ').slice(0, 300));
+      console.log('The Simple page loads: ' + shown.text.trim().replace(/\s+/g, ' ').slice(0, 80));
+    });
   } else if (mode === 'check' || mode === 'again') {
     const count = mode === 'check' ? 2 : 3; // messages already in each chat
     const { threads } = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
