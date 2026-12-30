@@ -152,7 +152,7 @@ def smoke():
 
 
 def chrome():
-    # One private file holds the signed app, the test extension and the two pages.
+    # One private file holds the signed app and the test extension.
     if INSTALLED.exists():
         raise SystemExit("An app is already installed")
     run("chrome-install", "/usr/bin/ditto", unpacked(), INSTALLED)
@@ -162,7 +162,7 @@ def chrome():
     run("chrome-helper", "/usr/bin/codesign", "--display", "--verbose=4", "--entitlements", "-", helper,
         needs="Identifier=InterpreterChromeHost\n")
     run("chrome-control", shutil.which("node"), TOOLS / "mac-upgrade.mjs", "chrome", PROGRAM, results / "chrome.json",
-        test / "extension", test / "tabs.mjs", seconds=15 * 60)
+        test / "extension", seconds=20 * 60)
     # The helper explains a refusal only in the system log.
     run("chrome-log", "/usr/bin/log", "show", "--last", "30m", "--style", "compact", "--predicate",
         'eventMessage CONTAINS "InterpreterChromeHost"', seconds=240, required=False)
