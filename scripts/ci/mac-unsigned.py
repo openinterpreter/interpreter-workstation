@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.2.283"
+VERSION = "0.2.284"
 RUNTIME = "0.0.73"
 ENGINE = ("171527522610996f5f0acf12334e185156ca8f44", "edfc268afdd23857cea6dca0bc97dae637b7f811")
 V8_MANIFEST_SHA256 = {
