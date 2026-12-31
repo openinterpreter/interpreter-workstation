@@ -259,6 +259,10 @@ def next_version():
         raise SystemExit("An app is already installed")
     app = unpacked()
     run("next-install-candidate", "/usr/bin/ditto", app, INSTALLED)
+    # The same app, told that it runs on an older macOS. This shows its own switches,
+    # not that it starts on such a system.
+    run("older-macos", shutil.which("node"), TOOLS / "mac-upgrade.mjs", "old-macos", PROGRAM, results / "older.json",
+        seconds=15 * 60)
     [good] = [path for path in (temp / "test").glob("Interpreter-mac-*.zip") if version not in path.name]
     higher = re.fullmatch(rf"Interpreter-mac-{arch}-([0-9.]+)[.]zip", good.name)[1]
     run("next-unpack", "/usr/bin/ditto", "-x", "-k", good, temp / "next")

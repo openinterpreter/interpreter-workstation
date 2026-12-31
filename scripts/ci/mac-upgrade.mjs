@@ -1,12 +1,12 @@
 // Old chats must survive an update. Drives the packaged app, unmodified, the
 // way its own window does. A model server on this machine answers, so no
 // account, key or outside service is involved.
-// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome|next <app executable> <state.json>
+// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome|next|old-macos <app executable> <state.json>
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -60,6 +60,7 @@ const seen = (name, count) => reply(Array.from({ length: count }, (_, i) => 'COD
 // The file is inside the chat's own folder. The app refuses other places by itself.
 let PROOF;
 function writeCall(request, body) {
+  if (body.includes('WHICH-SHELL') && !body.includes('call_write')) return commandCall(request, 'ps -o comm= -p $$; echo $0; command -v zsh');
   if (!body.includes('WRITE-THE-FILE') || body.includes('call_write')) return null;
   return commandCall(request, 'echo yes > "' + PROOF + '"');
 }
@@ -195,6 +196,10 @@ function modelServer() {
     const result = [...(request.messages ?? []), ...(Array.isArray(request.input) ? request.input : [])]
       .findLast(item => (item.tool_call_id ?? item.call_id) === 'call_write' && (item.role === 'tool' || 'output' in item));
     if (result) console.log('The command came back with: ' + JSON.stringify(result.content ?? result.output).slice(0, 300));
+    if (mode === 'old-macos' && body.includes('WHICH-SHELL') && request.tools?.length) {
+      const last = (request.messages ?? []).at(-1);
+      if (last?.role === 'tool') console.log((oldMacos ?? '') + ' shell: ' + JSON.stringify(last.content).slice(0, 400));
+    }
     const control = mode === 'chrome' && request.tools?.length ? await chromeCall(request) : null;
     const call = control ? commandCall(request, control) : writeCall(request, body);
     if (call) console.log('The model asks for ' + call.name);
@@ -238,6 +243,9 @@ function modelServer() {
   });
   return new Promise(ok => server.listen(PORT, '127.0.0.1', () => ok(server)));
 }
+
+// macOS versions around each switch, with the kernel version of each.
+const OLD = { '12.7.6': '21.6.0', '13.2.1': '22.3.0', '13.4.1': '22.5.0', '13.6.9': '22.6.0', '14.7.2': '23.6.0' };
 
 async function inspector(child) {
   const url = await new Promise((ok, fail) => {
@@ -283,8 +291,15 @@ async function inspector(child) {
       await command('Debugger.enable');
       await command('Runtime.runIfWaitingForDebugger');
       const frame = await bounded(30_000, 'first line', paused);
-      await command('Debugger.evaluateOnCallFrame', { callFrameId: frame, expression:
-        'process.getSystemVersion = () => ' + JSON.stringify(version) });
+      // The window asks Node for the kernel version instead, so it gets a matching one.
+      const kernel = OLD[version];
+      const preload = join(tmpdir(), 'old-macos-' + process.pid + '.cjs');
+      fs.writeFileSync(preload, "require('os').release = () => " + JSON.stringify(kernel) + ';\n');
+      await command('Debugger.evaluateOnCallFrame', { callFrameId: frame, expression: '(' + ((product, release, file) => {
+        process.getSystemVersion = () => product;
+        require('os').release = () => release;
+        require('electron').app.on('session-created', session => session.registerPreloadScript({ type: 'frame', filePath: file }));
+      }) + ')(...' + JSON.stringify([version, kernel, preload]) + ')' });
       await command('Debugger.disable');
     },
     close: () => socket.close(),
@@ -394,6 +409,25 @@ async function inWindow(step, arg) {
   if (step === 'folder') {
     return (await wait('folder', () => document.querySelector('button[data-help-title="Work in a folder"][data-path]'), 10)).dataset.path;
   }
+  if (step === 'settings') {
+    // Every page of the settings, as a person would click through them.
+    const open = [...document.querySelectorAll('button')].filter(visible).find(e => /^settings/i.test(e.innerText.trim()));
+    if (!open) throw Error('No settings button');
+    open.click();
+    await wait('settings', () => [...document.querySelectorAll('aside button')].filter(visible).length > 3, 15);
+    const pages = {};
+    const names = [...new Set([...document.querySelectorAll('aside button')].filter(visible).map(e => e.innerText.trim()).filter(Boolean))];
+    for (const name of names) {
+      const button = [...document.querySelectorAll('aside button')].filter(visible).find(e => e.innerText.trim() === name);
+      if (!button) continue;
+      button.click();
+      await new Promise(r => setTimeout(r, 1200));
+      pages[name] = document.body.innerText;
+    }
+    return pages;
+  }
+  if (step === 'models') return (await ipc('nativeLocal/list')).models?.slice(0, 4).map(model => model.id);
+  if (step === 'system') return window.electron.getOsRelease?.() ?? null;
   if (step === 'stop') {
     const button = [...document.querySelectorAll('button[data-help-title="Stop"]')].find(visible);
     button?.click();
@@ -427,10 +461,11 @@ async function inWindow(step, arg) {
   throw Error(step);
 }
 
+let oldMacos;
 async function app(work, closesItself = false) {
   // With OLD_MACOS the app believes it runs on that version. It stops before its
   // first line, so nothing of it can have looked at the real version yet.
-  const pretend = process.env.OLD_MACOS;
+  const pretend = process.env.OLD_MACOS ?? oldMacos;
   const child = spawn(bin, [(pretend ? '--inspect-brk' : '--inspect') + '=127.0.0.1:0', ...(process.env.EXTRA_ARGS?.split(' ') ?? [])],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
   const exit = new Promise(ok => child.once('exit', ok));
@@ -681,10 +716,53 @@ try {
         console.log('It asks before it writes, and writes after "' + pressed + '".');
       });
     }
+  } else if (mode === 'old-macos') {
+    // The line a person must find, and from which version on it must be gone.
+    const lines = {
+      'Built-in Local needs macOS 13.3': '13.3', 'press the shortcut to open the overlay, then type': '13.5',
+      'Voice input and spoken replies need macOS 14': '14.0', 'Computer Use needs macOS 14': '14.0' };
+    const older = (a, b) => a.localeCompare(b, 'en', { numeric: true }) < 0;
+    const wrong = [];
+    for (const version of Object.keys(OLD)) {
+      oldMacos = version;
+      try {
+        await app(async (page, picture, type, main) => {
+          await page('setup', [CHATS.ALPHA]);
+          check(await page('system') === OLD[version], 'The window does not believe the version: ' + await page('system'));
+        });
+        await app(async (page, picture, type, main) => {
+          await say(page, type, 'ALPHA', 1);
+          check(await page('focus') === true, 'No message box');
+          await type('Please WHICH-SHELL now.');
+          await delay(12_000);
+          for (let i = 0; i < 3 && await page('press', '^allow once'); i++) await delay(4000);
+          const pages = await page('settings');
+          await picture(stateFile + '.' + version + '.png');
+          const all = Object.values(pages).join('\n');
+          console.log(version + ' settings pages: ' + Object.keys(pages).join(', '));
+          for (const [line, from] of Object.entries(lines)) {
+            const shown = all.includes(line);
+            console.log(version + (shown ? ' shows: ' : ' does not show: ') + line);
+            if (shown !== older(version, from)) wrong.push(version + ': ' + line);
+          }
+          const loaded = await main(() => process.report.getReport().sharedObjects.filter(file => file.includes('.app/Contents/Resources')));
+          const extra = loaded.map(file => file.split('/').at(-1)).filter(name => /libnut|onnxruntime/.test(name) && older(version, '14.0') || /uiohook/.test(name) && older(version, '13.5'));
+          if (extra.length) wrong.push(version + ' loaded ' + extra.join(', '));
+          const programs = spawnSync('/bin/ps', ['-axo', 'comm='], { encoding: 'utf8' }).stdout.split('\n').filter(line => /cua-driver|llama-server/.test(line));
+          if (programs.length && older(version, '13.0')) wrong.push(version + ' runs ' + programs.join(', '));
+        });
+      } catch (error) {
+        wrong.push(version + ': ' + error.message);
+      }
+    }
+    check(!wrong.length, wrong.join(' | '));
+    console.log('Every switched-off feature says so, and nothing newer is loaded.');
   } else if (mode === 'chrome') {
     await controlChrome(process.argv[5]);
   } else if (mode === 'updates') {
     await app(async (page, picture, type, main) => {
+      // The app lists its suggestion for this computer first.
+      console.log('Local models offered: ' + JSON.stringify(await page('models').catch(String)));
       const real = await bounded(90_000, 'update check', page('check-for-updates'));
       console.log('Real update address: ' + JSON.stringify(real));
       // Until the first version is published there, the address has nothing to offer.
