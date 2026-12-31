@@ -586,8 +586,13 @@ async function controlChrome(extension) {
     throw new Error('Did not happen: ' + what);
   };
   let chrome, id;
-  const connected = () => until('Chrome connects by itself',
-    () => chrome.evaluate(id, 'chrome.action.getTitle({})').then(title => title === 'Disconnect Interpreter'), 120);
+  // The MV3 service worker can idle, so a probe may transiently throw before it
+  // is awake and connected. Treat any error as not-yet and keep polling.
+  const connected = () => until('Chrome connects to the app by itself',
+    async () => {
+      try { return /^Disconnect/.test(await chrome.evaluate(id, 'chrome.action.getTitle({})')); }
+      catch { try { await chrome.open(SITE + '/shop'); } catch {} return false; }
+    }, 120);
   let turn = 0;
   const step = (name, work) => app(async (page, picture, type) => {
     const question = () => page('text').then(text => /don.t allow/i.test(text) && /control chrome/i.test(text));
