@@ -1,7 +1,7 @@
 // Old chats must survive an update. Drives the packaged app, unmodified, the
 // way its own window does. A model server on this machine answers, so no
 // account, key or outside service is involved.
-// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome|next|old-macos <app executable> <state.json>
+// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome|next|old-macos|local <app executable> <state.json>
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -137,6 +137,7 @@ function answerOf(item) {
 
 // Requests can repeat, so each command is kept under its place in the turn.
 const runs = new Map();
+let pressAsked;
 async function chromeCall(request) {
   const items = request.messages ?? [];
   const start = items.findLastIndex(item => item.role === 'user' && /CONTROL-CHROME-[A-Z]+-\d+/.test(JSON.stringify(item)));
@@ -149,6 +150,7 @@ async function chromeCall(request) {
     const last = results.length ? answerOf(results.at(-1)) : undefined;
     if (results.length) console.log('Returned: ' + JSON.stringify(last ?? results.at(-1).content).slice(0, 300));
     given.push((await plan.next(last)).value ?? null);
+    if (given.at(-1)?.includes('"click"')) pressAsked = { at: Date.now(), command: given.at(-1) };
     if (given.at(-1)) console.log('Asked: ' + given.at(-1).split('builtin-interpreter ')[1]);
   }
   return given[results.length] ?? null;
@@ -356,6 +358,23 @@ async function inWindow(step, arg) {
     await ipc('profiles/setDefault', arg[0].id);
     return true;
   }
+  if (step === 'setup-local') {
+    // What the setup saves when a person picks the built-in model.
+    await ipc('userName/set', 'Test');
+    // The window is there before the engine is.
+    for (const end = Date.now() + 90_000; ;) {
+      const list = await ipc('nativeLocal/list').catch(() => null);
+      if (list?.models?.some(model => model.id === arg.modelId && model.downloaded)) break;
+      if (Date.now() > end) throw Error('The model is not in the list: ' + JSON.stringify(list));
+      await new Promise(r => setTimeout(r, 1000));
+    }
+    const existingIds = (await ipc('profiles/list')).profiles.map(p => p.id);
+    const saved = await ipc('providers/saveSetupSelection', { profiles: [arg], defaultProfileId: arg.id, previousDefaultId: null, existingIds });
+    if (saved !== 'saved') throw Error('Setup says ' + JSON.stringify(saved));
+    const { state } = await ipc('onboardingState/get');
+    await ipc('onboardingState/set', { ...state, completed: true });
+    return true;
+  }
   if (step === 'check-for-updates') {
     return new Promise(done => {
       bridge.appUpdate.onError(event => done({ error: event.message }));
@@ -430,8 +449,9 @@ async function inWindow(step, arg) {
   if (step === 'system') return window.electron.getOsRelease?.() ?? null;
   if (step === 'stop') {
     const button = [...document.querySelectorAll('button[data-help-title="Stop"]')].find(visible);
+    const at = Date.now();
     button?.click();
-    return Boolean(button);
+    return button ? at : null;
   }
   if (step === 'open') {
     const row = await wait('chat ' + arg.title, () => [...document.querySelectorAll('body *')]
@@ -462,13 +482,16 @@ async function inWindow(step, arg) {
 }
 
 let oldMacos;
+let launched;
+let windowAt;
 async function app(work, closesItself = false) {
   // With OLD_MACOS the app believes it runs on that version. It stops before its
   // first line, so nothing of it can have looked at the real version yet.
   const pretend = process.env.OLD_MACOS ?? oldMacos;
   const child = spawn(bin, [(pretend ? '--inspect-brk' : '--inspect') + '=127.0.0.1:0', ...(process.env.EXTRA_ARGS?.split(' ') ?? [])],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
-  const exit = new Promise(ok => child.once('exit', ok));
+  launched = Date.now();
+  const exit = new Promise(ok => child.once('exit', (code, signal) => ok(signal ?? code)));
   let client;
   try {
     client = await bounded(90_000, 'start', inspector(child));
@@ -484,7 +507,8 @@ async function app(work, closesItself = false) {
       if (!id) await delay(500);
     }
     check(id, 'No window');
-    console.log('Window open');
+    windowAt = Date.now();
+    console.log('Window open after ' + (Date.now() - launched) + ' ms');
     const page = (step, arg) => client.evaluate("require('electron').BrowserWindow.fromId(" + id +
       ').webContents.executeJavaScript(' + JSON.stringify('(' + inWindow + ')(...' + JSON.stringify([step, arg ?? null]) + ')') + ')', true);
     const picture = async file => {
@@ -505,13 +529,15 @@ async function app(work, closesItself = false) {
         await delay(3000);
       }
     }
-    console.log('App answers');
+    console.log('App answers after ' + (Date.now() - launched) + ' ms');
     await work(page, picture, type, main, () => client.evaluate('(' + simplePage + ")(require('electron')," + id + ')', true));
     // Answer first, then quit. The process waits for the inspector to leave.
-    if (!closesItself) await client.evaluate("setTimeout(() => require('electron').app.quit(), 500), 1");
+    if (!closesItself) await client.evaluate("(app => setTimeout(() => app.quit(), 500))(require('electron').app), 1");
     else await delay(2000);
     client.close();
-    await bounded(90_000, 'quit', exit);
+    const ended = await bounded(90_000, 'quit', exit);
+    // Anything else is a crash while quitting, and the next start asks about it.
+    check(ended === 0, 'The app ended with ' + ended);
   } finally {
     client?.close();
     if (child.exitCode === null) {
@@ -524,12 +550,14 @@ async function app(work, closesItself = false) {
 // them without reading the page. Every change is noted with its time.
 function pages(hours, notes) {
   const page = (name, body) => `<!doctype html><meta charset=utf-8><title>${name}</title><body style="font:18px sans-serif;margin:40px">
-<h1>${name}</h1>${body}<script>const n=document.getElementById('n');const s=t=>navigator.sendBeacon('/log','${name}: '+t)</script>`;
+<h1>${name}</h1>${body}<script>const n=document.getElementById('n');const s=t=>navigator.sendBeacon('/log',Date.now()+' ${name}: '+t)</script>`;
   const site = createServer(async (req, res) => {
     if (req.url === '/log') {
       let body = '';
       for await (const chunk of req) body += chunk;
-      notes.push({ at: Date.now(), text: body.slice(0, 200) });
+      // The time is the page's own, from the moment it changed. Same clock as everything here.
+      const [, at, text] = /^(\d+) ([^]*)$/.exec(body.slice(0, 200)) ?? [];
+      if (at) notes.push({ at: Number(at), text });
       return res.end();
     }
     res.setHeader('content-type', 'text/html');
@@ -558,8 +586,13 @@ async function controlChrome(extension) {
     throw new Error('Did not happen: ' + what);
   };
   let chrome, id;
-  const connected = () => until('Chrome connects by itself',
-    () => chrome.evaluate(id, 'chrome.action.getTitle({})').then(title => title === 'Disconnect Interpreter'), 120);
+  // The MV3 service worker can idle, so a probe may transiently throw before it
+  // is awake and connected. Treat any error as not-yet and keep polling.
+  const connected = () => until('Chrome connects to the app by itself',
+    async () => {
+      try { return /^Disconnect/.test(await chrome.evaluate(id, 'chrome.action.getTitle({})')); }
+      catch { try { await chrome.open(SITE + '/shop'); } catch {} return false; }
+    }, 120);
   let turn = 0;
   const step = (name, work) => app(async (page, picture, type) => {
     const question = () => page('text').then(text => /don.t allow/i.test(text) && /control chrome/i.test(text));
@@ -601,8 +634,9 @@ async function controlChrome(extension) {
     check(!more, 'Asked ' + more + ' more times');
   };
   try {
+    // The welcome screen goes away with the next start.
+    await app(page => page('setup', [CHATS.ALPHA]));
     await step('first', async one => {
-      await one.page('setup', [CHATS.ALPHA]);
       // The app itself has to register its helper with Chrome.
       const file = join('NativeMessagingHosts', 'com.interpreter.chrome_control.json');
       const registered = join(homedir(), 'Library/Application Support/Google/Chrome', file);
@@ -633,18 +667,33 @@ async function controlChrome(extension) {
       await task(one, 'again');
       console.log('PASS the same after quitting and opening the app');
 
-      const start = seenOn('Last step', 'press');
-      await one.ask('PRESS');
-      await until('three presses', async () => {
-        if (await one.question()) await one.allow();
-        return seenOn('Last step', 'press') >= start + 3;
-      }, 120);
-      check(await one.page('stop'), 'No stop button');
-      const stopped = Date.now();
-      await delay(20_000);
-      const late = notes.map(note => note.at - stopped).filter(ms => ms > 0);
-      console.log('Presses after Stop, in milliseconds: ' + JSON.stringify(late));
-      check(!late.length, 'Pressed after Stop');
+      // Stop while a press is on its way, at different moments. A Stop with
+      // nothing pending proves nothing, so each round says what was pending.
+      const rounds = [];
+      for (const wait of [0, 40, 80, 120, 200, 300, 450, 700]) {
+        const start = seenOn('Last step', 'press');
+        await one.ask('PRESS');
+        await until('two presses', async () => {
+          if (await one.question()) await one.allow();
+          return seenOn('Last step', 'press') >= start + 2;
+        }, 120);
+        const before = pressAsked;
+        await until('the next press command', () => pressAsked !== before, 60);
+        const asked = pressAsked;
+        await delay(wait);
+        const stopped = await one.page('stop');
+        check(stopped, 'No stop button');
+        await delay(12_000);
+        const presses = notes.filter(note => note.text.startsWith('Last step: press'));
+        // This press had landed before Stop if the page changed between the command and Stop.
+        const landed = presses.some(note => note.at >= asked.at && note.at <= stopped);
+        rounds.push({ wait, commandToStop: stopped - asked.at, pending: !landed, late: presses.filter(note => note.at > stopped).map(note => note.at - stopped) });
+        console.log('Stop round: ' + JSON.stringify(rounds.at(-1)));
+      }
+      const late = rounds.filter(round => round.late.length);
+      console.log('Stops with a press pending: ' + rounds.filter(round => round.pending).length + ' of ' + rounds.length);
+      check(rounds.some(round => round.pending), 'No Stop met a pending press');
+      check(!late.length, 'Pressed after Stop: ' + JSON.stringify(late));
       console.log('PASS nothing after Stop');
     });
     check(!seenOn('Listing form', 'password'), 'The password field changed');
@@ -661,8 +710,10 @@ async function controlChrome(extension) {
 async function say(page, type, name, count) {
   await delay(3000); // the box takes text again a moment after an answer
   check(await page('focus') === true, 'No message box');
+  const sent = Date.now();
   await type((count === 1 ? 'Remember' : 'And') + ' CODE-' + name + '-' + count + '.');
   const answered = await bounded(90_000, 'answer', page('answered', seen(name, count)));
+  console.log('Message sent ' + (sent - launched) + ' ms after the start, answer on screen ' + (Date.now() - sent) + ' ms later');
   check(answered === 'ok', answered);
 }
 
@@ -716,6 +767,60 @@ try {
         console.log('It asks before it writes, and writes after "' + pressed + '".');
       });
     }
+  } else if (mode === 'local') {
+    // Built-in Local with a browser open, five starts of the app. The model file
+    // is already where the app keeps it. The first start is a fresh setup.
+    const [browser, times = '5'] = process.argv.slice(5);
+    const model = 'unsloth/Qwen3.5-2B-GGUF:Q4_K_M';
+    const { openChrome } = await import('./mac-chrome.mjs');
+    const chrome = await openChrome(browser);
+    const read = (file, args) => spawnSync(file, args, { encoding: 'utf8' }).stdout ?? '';
+    const memory = () => {
+      const stat = read('/usr/bin/vm_stat', []);
+      const size = Number(/page size of (\d+)/.exec(stat)?.[1]);
+      const gib = names => Number((names.reduce((sum, name) => sum + Number(new RegExp(name + ':\\s+(\\d+)').exec(stat)?.[1]), 0) * size / 2 ** 30).toFixed(2));
+      return { counted: gib(['Pages free', 'Pages speculative', 'Pages inactive']), pressure: read('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level']).trim(),
+        swap: /used = (\S+)/.exec(read('/usr/sbin/sysctl', ['-n', 'vm.swapusage']))?.[1] };
+    };
+    const refused = [];
+    try {
+      for (const url of ['https://en.wikipedia.org/wiki/Main_Page', 'https://github.com/', 'https://www.google.com/']) await chrome.open(url);
+      await delay(15_000);
+      await app(page => page('setup-local', { isBuiltin: false, id: 'onboarding:native-local:' + encodeURIComponent(model), name: 'Qwen3.5 2B (Local)', provider: 'local',
+        codexProfileId: 'local', modelId: model, wireApi: 'chat', useResponsesApi: false }));
+      for (let i = 1; i <= Number(times); i++) {
+        await app(async (page, picture, type) => {
+          const result = { start: i, windowMs: windowAt - launched };
+          await delay(3000);
+          check(await page('focus') === true, 'No message box');
+          result.before = memory();
+          const sent = Date.now();
+          result.sentMs = sent - launched;
+          await type('What is 7 plus 5? Reply with only the number.');
+          let slowest = 0;
+          let text = '';
+          while (Date.now() - sent < 300_000) {
+            await delay(500);
+            const asked = Date.now();
+            text = (await page('text')).split('Reply with only the number.').at(-1);
+            slowest = Math.max(slowest, Date.now() - asked);
+            result.context ??= /--ctx-size (\d+)/.exec(read('/bin/ps', ['-axww', '-o', 'args=']))?.[1];
+            if (/not enough memory|close other apps|could not finish|request failed/i.test(text)) { result.refused = text.replace(/\s+/g, ' ').slice(0, 200); break; }
+            if (/(^|\s)12(\s|$)/.test(text)) { result.answered = true; break; }
+          }
+          result.ms = Date.now() - sent;
+          result.slowestWindowMs = slowest;
+          result.after = memory();
+          await picture(stateFile + '.' + i + '.png');
+          console.log(JSON.stringify(result));
+          if (!result.answered) refused.push(i);
+        });
+      }
+    } finally {
+      await chrome.close();
+    }
+    check(!refused.length, 'No answer in start ' + refused.join(', '));
+    console.log('Local answered in every start.');
   } else if (mode === 'old-macos') {
     // The line a person must find, and from which version on it must be gone.
     const lines = {
@@ -726,8 +831,8 @@ try {
     for (const version of Object.keys(OLD)) {
       oldMacos = version;
       try {
-        await app(async (page, picture, type, main) => {
-          await page('setup', [CHATS.ALPHA]);
+        await app(async page => {
+          if (version === Object.keys(OLD)[0]) await page('setup', [CHATS.ALPHA]);
           check(await page('system') === OLD[version], 'The window does not believe the version: ' + await page('system'));
         });
         await app(async (page, picture, type, main) => {
@@ -782,7 +887,7 @@ try {
       console.log('Offered: ' + next.ready);
       await delay(3000);
       await picture(stateFile + '.offer.png');
-      const pressed = await page('press', '^restart');
+      const pressed = await page('press', '^restart').catch(error => /context was destroyed|disconnected/i.test(error.message) ? 'Restart, and the window closed at once' : null);
       check(pressed, 'No button to update. The window says: ' + (await page('text')).replace(/\s+/g, ' ').slice(-400));
       console.log('Pressed: ' + pressed);
     }, true);
