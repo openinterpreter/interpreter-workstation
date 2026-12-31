@@ -358,6 +358,23 @@ async function inWindow(step, arg) {
     await ipc('profiles/setDefault', arg[0].id);
     return true;
   }
+  if (step === 'setup-local') {
+    // What the setup saves when a person picks the built-in model.
+    await ipc('userName/set', 'Test');
+    // The window is there before the engine is.
+    for (const end = Date.now() + 90_000; ;) {
+      const list = await ipc('nativeLocal/list').catch(() => null);
+      if (list?.models?.some(model => model.id === arg.modelId && model.downloaded)) break;
+      if (Date.now() > end) throw Error('The model is not in the list: ' + JSON.stringify(list));
+      await new Promise(r => setTimeout(r, 1000));
+    }
+    const existingIds = (await ipc('profiles/list')).profiles.map(p => p.id);
+    const saved = await ipc('providers/saveSetupSelection', { profiles: [arg], defaultProfileId: arg.id, previousDefaultId: null, existingIds });
+    if (saved !== 'saved') throw Error('Setup says ' + JSON.stringify(saved));
+    const { state } = await ipc('onboardingState/get');
+    await ipc('onboardingState/set', { ...state, completed: true });
+    return true;
+  }
   if (step === 'check-for-updates') {
     return new Promise(done => {
       bridge.appUpdate.onError(event => done({ error: event.message }));
@@ -764,8 +781,8 @@ try {
     try {
       for (const url of ['https://en.wikipedia.org/wiki/Main_Page', 'https://github.com/', 'https://www.google.com/']) await chrome.open(url);
       await delay(15_000);
-      await app(page => page('setup', [{ ...common, id: 'onboarding:native-local:' + encodeURIComponent(model), name: 'Qwen3.5 2B (Local)', provider: 'local',
-        codexProfileId: 'local', modelId: model, wireApi: 'chat', useResponsesApi: false }]));
+      await app(page => page('setup-local', { isBuiltin: false, id: 'onboarding:native-local:' + encodeURIComponent(model), name: 'Qwen3.5 2B (Local)', provider: 'local',
+        codexProfileId: 'local', modelId: model, wireApi: 'chat', useResponsesApi: false }));
       for (let i = 1; i <= Number(times); i++) {
         await app(async (page, picture, type) => {
           const result = { start: i, windowMs: windowAt - launched };

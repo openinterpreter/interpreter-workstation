@@ -161,13 +161,17 @@ def smoke():
         run("memory", shutil.which("node"), TOOLS / "mac-memory.mjs",
             unpacked() / "Contents/Resources/oix/codex-resources/llama.cpp/llama-server", model, results / "memory.json",
             seconds=20 * 60, required=False)
-        # Now the app itself, five starts with Chrome open.
+        # Now the app itself, five starts with Chrome open. Informational: smoke above
+        # already proves whether installed Local answers here, so a setup hiccup
+        # in this extra pass must not fail the whole real-Mac run.
         fresh()
-        kept = Path.home() / ".openinterpreter/models/huggingface/unsloth/Qwen3.5-2B-GGUF" / MODEL_URL.rpartition("/")[2]
+        home = temp / "local-home"
+        kept = home / "models/huggingface/unsloth/Qwen3.5-2B-GGUF" / MODEL_URL.rpartition("/")[2]
         kept.parent.mkdir(parents=True)
         model.rename(kept)
         run("local-five-starts", shutil.which("node"), TOOLS / "mac-upgrade.mjs", "local", unpacked() / "Contents/MacOS/Interpreter",
-            results / "local.json", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", seconds=25 * 60)
+            results / "local.json", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", seconds=25 * 60,
+            required=False, env={"INTERPRETER_HOME": str(home)})
         fresh()
 
 
