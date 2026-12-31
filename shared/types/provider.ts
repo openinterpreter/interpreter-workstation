@@ -435,6 +435,8 @@ export interface Provider {
  * OAuth connection status (queried at runtime, not stored in Provider)
  */
 export interface OAuthStatus {
+  /** Present only when checking a particular interactive login. */
+  flowId?: string;
   isConnected: boolean;
   email?: string;
   accountId?: string;  // OpenAI only - extracted from JWT
@@ -478,6 +480,7 @@ export interface OpenRouterModelCatalogResult {
  * Environment API key detection result
  */
 export interface EnvApiKey {
+  environmentKey?: string;
   found: boolean;
   masked?: string; // First 4 + ... + last 4 chars
 }
@@ -582,6 +585,7 @@ export interface LmStudioStatus {
   lmStudioModels?: LmStudioModelInfo[];
   totalChatModels?: number;
   inferenceAvailable?: boolean;
+  inferenceModelIds?: string[];
   error?: string;
 }
 

@@ -68,6 +68,7 @@ import {
   loadModelConfigStateWithIssues,
   mergeModelConfigState,
   repairModelConfigState,
+  retainRecoveredModelConfigState,
   saveModelConfigState,
   stripLegacyModelConfigFields,
   type ModelConfigState,
@@ -937,6 +938,7 @@ async function persistRecoveredModelConfigState(
     await saveModelConfigState(state);
     return null;
   } catch (error) {
+    retainRecoveredModelConfigState(state);
     const message = getErrorMessage(error);
     console.warn(
       `[ConfigStore] Could not persist ${label} model configuration during read recovery: ${message}. Using in-memory state for this session.`,
@@ -1599,6 +1601,46 @@ function validateProfileProviderRefs(profile: Partial<Profile>, config: AppConfi
   if (profile.fastModel?.providerId && !providerExists(profile.fastModel.providerId)) {
     throw new Error(`Fast model provider "${profile.fastModel.providerId}" not found. Create it in Settings > Providers first.`);
   }
+}
+
+// Setup must never commit a partial pack or replace a saved connection with a
+// different one that happens to have the same generated profile ID.
+export async function saveSetupSelection(selection: import('../shared/types/setupConnection').SetupSelection) {
+  const config = await loadConfigWithModelState();
+  if ((config.defaultProfileId ?? null) !== selection.previousDefaultId) return null;
+
+  const byId = new Map(config.profiles?.map(profile => [profile.id, profile]));
+  const existing = new Set(selection.existingIds);
+  const checked = new Set<string>();
+  for (const profile of selection.profiles) {
+    if (!profile.id || !profile.modelId || checked.has(profile.id)) return null;
+    checked.add(profile.id);
+    const stored = byId.get(profile.id);
+    if (existing.has(profile.id) !== Boolean(stored)) return null;
+    if (stored) {
+      const endpoint = stored.baseURL?.replace(/^http:\/\/localhost:/, 'http://127.0.0.1:');
+      if (stored.provider !== profile.provider || stored.modelId !== profile.modelId
+        || (profile.provider !== 'hosted' && stored.baseURL !== profile.baseURL && endpoint !== profile.baseURL)
+        || (profile.provider === 'api' && (stored.apiKey !== profile.apiKey
+          || stored.environmentKey !== profile.environmentKey || stored.apiFormat !== profile.apiFormat
+          || stored.providerId !== profile.providerId || stored.wireApi !== profile.wireApi))) {
+        return null;
+      }
+      continue;
+    }
+    if (isBuiltinProfile(profile.id) || !profile.id.startsWith('onboarding:')) return null;
+    validateProfileProviderRefs(profile, config);
+    byId.set(profile.id, { ...profile, isBuiltin: false });
+  }
+
+  const { defaultProfileId } = selection;
+  const fastProfileId = config.fastProfileId ?? selection.fastProfileId;
+  if (!checked.has(defaultProfileId) || (fastProfileId && !byId.has(fastProfileId))) return null;
+  const next = { ...config, profiles: Array.from(byId.values()), defaultProfileId, fastProfileId };
+  // The settings JSON is unrelated to this transaction.
+  if (overrideConfig) await saveConfig(next);
+  else await saveModelConfigState(extractModelConfigState(next));
+  return { defaultProfileId, fastProfileId: fastProfileId ?? null };
 }
 
 /**

@@ -463,6 +463,19 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
 
   // ========== Providers ==========
   providers: {
+    saveSetupSelection: async ([selection]: [import('../../shared/types/setupConnection').SetupSelection]) => {
+      const { saveSetupSelection } = await import('../handlers/profiles');
+      return saveSetupSelection(selection);
+    },
+    checkSetupConnection: async ([id, input]: [string, import('../../shared/types/setupConnection').SetupConnection]) => {
+      const { checkSetupConnection } = await import('../handlers/setupConnection');
+      return checkSetupConnection(id, input);
+    },
+    cancelSetupConnection: async ([id]: [string]) => {
+      const { cancelSetupConnection } = await import('../handlers/setupConnection');
+      cancelSetupConnection(id);
+      return { success: true };
+    },
     list: async () => {
       const { listProviders } = await import('../handlers/providers');
       return listProviders();
@@ -487,6 +500,11 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { resetProvider } = await import('../handlers/providers');
       return resetProvider(providerId);
     },
+    cancelOAuth: async ([flowId]: [string]) => {
+      const { cancelOAuth } = await import('../handlers/providers');
+      cancelOAuth(flowId);
+      return { success: true };
+    },
     initiateOAuth: async ([providerType]: ['openai' | 'claude']) => {
       const { initiateOAuth } = await import('../handlers/providers');
       return initiateOAuth(providerType);
@@ -495,9 +513,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { completeOAuth } = await import('../handlers/providers');
       return completeOAuth(providerType, code, flowId);
     },
-    getOAuthStatus: async ([providerType]: ['openai' | 'claude']) => {
+    getOAuthStatus: async ([providerType, flowId]: ['openai' | 'claude', string?]) => {
       const { getOAuthStatus } = await import('../handlers/providers');
-      return getOAuthStatus(providerType);
+      return getOAuthStatus(providerType, flowId);
     },
     listOpenAIOAuthModels: async () => {
       const { listOpenAIOAuthModels } = await import('../handlers/providers');
@@ -523,9 +541,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { listInterpreterModels } = await import('../handlers/providers');
       return listInterpreterModels(providerId, includeHidden);
     },
-    listLatestOnboardingModels: async ([providerId, limit]: [string, number?]) => {
+    listLatestOnboardingModels: async ([providerId, limit, offline]: [string, number?, boolean?]) => {
       const { listLatestOnboardingModels } = await import('../handlers/providers');
-      return listLatestOnboardingModels(providerId, limit);
+      return listLatestOnboardingModels(providerId, limit, offline);
     },
     setInterpreterModel: async ([model, reasoningEffort, profile]: [
       string,
