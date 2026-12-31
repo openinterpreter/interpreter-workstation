@@ -102,7 +102,7 @@ def unpacked():
     app = temp / "app/Interpreter.app"
     if not app.is_dir():
         file = source
-        if source.name in ("chrome-test.zip", "next-version.zip"):
+        if source.name in ("chrome-test.zip", "next-version.zip", "extra-test.zip"):
             run("unpack-test", "/usr/bin/ditto", "-x", "-k", source, temp / "test")
             file = temp / "test" / f"Interpreter-mac-{arch}-{version}.zip"
         run("unpack", "/usr/bin/ditto", "-x", "-k", file, app.parent)
@@ -190,6 +190,14 @@ def chrome():
     # The helper explains a refusal only in the system log.
     run("chrome-log", "/usr/bin/log", "show", "--last", "30m", "--style", "compact", "--predicate",
         'eventMessage CONTAINS "InterpreterChromeHost"', seconds=240, required=False)
+
+
+def extra():
+    # One private file holds the signed app and a check of its own.
+    if INSTALLED.exists():
+        raise SystemExit("An app is already installed")
+    run("extra-install", "/usr/bin/ditto", unpacked(), INSTALLED)
+    run("extra-check", shutil.which("node"), temp / "test/check.mjs", PROGRAM, results / "extra", seconds=40 * 60)
 
 
 def fresh():
@@ -427,7 +435,7 @@ def main(mode):
     results.mkdir(mode=0o700, exist_ok=True)
     if mode != "seal" and digest(source) != pin:
         raise SystemExit("The file changed")
-    {"apple": apple, "chrome": chrome, "next": next_version, "smoke": smoke, "update": update, "image": image, "seal": seal}[mode]()
+    {"apple": apple, "chrome": chrome, "next": next_version, "extra": extra, "smoke": smoke, "update": update, "image": image, "seal": seal}[mode]()
     if failures:
         raise SystemExit("Not passed: " + ", ".join(failures))
 
