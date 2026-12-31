@@ -379,11 +379,6 @@ def native_identity(arch):
             "trees": {name: mac_source.EXPORT_TREES[name] for name in ("native", "cua")}}
 
 
-# For private trials only: an earlier native part that this desktop may be tried
-# with. The bundle then says so. Empty it before a release candidate is built.
-TRIAL_NATIVE_TREES = ("93f203d009892a0d990bde3bc4dcba1c6047dc33ac9a3dbde279df658e2aea5b",)
-
-
 def pack_native(work, output, arch, receipt):
     import tarfile
     root = work / "native"
@@ -410,10 +405,7 @@ def unpack_native(archive, work, ws, arch):
     receipt_file = root / "receipt.json"
     receipt = json.loads(receipt_file.read_text())
     receipt_file.unlink()
-    current = native_identity(arch)
-    earlier = [{**current, "trees": {**current["trees"], "native": tree}} for tree in TRIAL_NATIVE_TREES]
-    require(receipt["identity"] in [current, *earlier], "Native part belongs to other sources")
-    receipt["metal"]["privateTrial"] = receipt["identity"] != current
+    require(receipt["identity"] == native_identity(arch), "Native part belongs to other sources")
     require(inventory(root) == receipt["files"], "Native part is incomplete")
     package = ws / "resources/oix" / f"darwin-{arch}"
     package.parent.mkdir(parents=True, exist_ok=True)
