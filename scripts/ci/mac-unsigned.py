@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.285"
+VERSION = "0.2.284"
 RUNTIME = "0.0.74"
 ENGINE = ("171527522610996f5f0acf12334e185156ca8f44", "edfc268afdd23857cea6dca0bc97dae637b7f811")
 # The oldest macOS that llama.cpp itself is released for.
@@ -379,6 +379,11 @@ def native_identity(arch):
             "trees": {name: mac_source.EXPORT_TREES[name] for name in ("native", "cua")}}
 
 
+# For private trials only: an earlier native part that this desktop may be tried
+# with. The bundle then says so. Empty it before a release candidate is built.
+TRIAL_NATIVE_TREES = ("93f203d009892a0d990bde3bc4dcba1c6047dc33ac9a3dbde279df658e2aea5b",)
+
+
 def pack_native(work, output, arch, receipt):
     import tarfile
     root = work / "native"
@@ -405,7 +410,10 @@ def unpack_native(archive, work, ws, arch):
     receipt_file = root / "receipt.json"
     receipt = json.loads(receipt_file.read_text())
     receipt_file.unlink()
-    require(receipt["identity"] == native_identity(arch), "Native part belongs to other sources")
+    current = native_identity(arch)
+    earlier = [{**current, "trees": {**current["trees"], "native": tree}} for tree in TRIAL_NATIVE_TREES]
+    require(receipt["identity"] in [current, *earlier], "Native part belongs to other sources")
+    receipt["metal"]["privateTrial"] = receipt["identity"] != current
     require(inventory(root) == receipt["files"], "Native part is incomplete")
     package = ws / "resources/oix" / f"darwin-{arch}"
     package.parent.mkdir(parents=True, exist_ok=True)
@@ -542,28 +550,51 @@ def number(version):
     return tuple(parts + [0] * (3 - len(parts)))
 
 
+def oldest_macos(path):
+    """The macOS version each part of a program was built for. Read from the file
+    itself, because otool takes the brackets in "Helper (GPU).app" for an archive."""
+    import struct
+    with path.open("rb") as stream:
+        head = stream.read(4096)
+        if head[:4] == b"\xcf\xfa\xed\xfe":
+            starts = [0]
+        elif head[:4] == b"\xca\xfe\xba\xbe" and 0 < struct.unpack(">I", head[4:8])[0] <= 20:
+            count = struct.unpack(">I", head[4:8])[0]
+            starts = [struct.unpack(">I", head[16 + 20 * k:20 + 20 * k])[0] for k in range(count)]
+        else:
+            return None
+        found = []
+        for start in starts:
+            stream.seek(start)
+            header = stream.read(32)
+            require(header[:4] == b"\xcf\xfa\xed\xfe", "Unexpected program format")
+            count, size = struct.unpack("<II", header[16:24])
+            commands, at, version = stream.read(size), 0, None
+            for _ in range(count):
+                kind, length = struct.unpack("<II", commands[at:at + 8])
+                # LC_BUILD_VERSION and LC_VERSION_MIN_MACOSX
+                if kind in (0x32, 0x24):
+                    where = at + (12 if kind == 0x32 else 8)
+                    value = struct.unpack("<I", commands[where:where + 4])[0]
+                    version = f"{value >> 16}.{value >> 8 & 255}.{value & 255}"
+                at += length
+            found.append(version)
+        return found
+
+
 def promised_macos(contents, info):
     promise = info.get("LSMinimumSystemVersion")
     require(promise and number(promise) >= (12, 0, 0), "No promised macOS version")
     refused = 0
     for path in sorted(contents.rglob("*")):
-        if path.is_symlink() or not path.is_file():
+        found = oldest_macos(path) if path.is_file() and not path.is_symlink() else None
+        if found is None:
             continue
-        with path.open("rb") as stream:
-            if stream.read(4) not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
-                continue
         name = path.relative_to(contents).as_posix()
         limit = max((version for prefix, version in NEWER.items()
                      if name.removeprefix("Resources/").startswith(prefix)), key=number, default=promise)
-        found = []
-        for command in read("otool", "-arch", "all", "-l", path).split("Load command")[1:]:
-            if re.search(r"\bcmd LC_(?:BUILD_VERSION|VERSION_MIN_MACOSX)\b", command):
-                found += re.findall(r"\b(?:minos|version) ([0-9.]+)", command)[:1]
-        if not found:
-            refused += 1
-            record(f"{name} names no macOS version\n".encode())
         for version in found:
-            if number(version) > number(limit):
+            if not version or number(version) > number(limit):
                 refused += 1
                 record(f"{name} needs macOS {version}, allowed {limit}\n".encode())
     require(not refused, "A program needs a newer macOS than the app promises")
