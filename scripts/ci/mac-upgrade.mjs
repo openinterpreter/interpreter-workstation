@@ -1,7 +1,7 @@
 // Old chats must survive an update. Drives the packaged app, unmodified, the
 // way its own window does. A model server on this machine answers, so no
 // account, key or outside service is involved.
-// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome|next|old-macos <app executable> <state.json>
+// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome|next|old-macos|local <app executable> <state.json>
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -466,6 +466,7 @@ async function inWindow(step, arg) {
 
 let oldMacos;
 let launched;
+let windowAt;
 async function app(work, closesItself = false) {
   // With OLD_MACOS the app believes it runs on that version. It stops before its
   // first line, so nothing of it can have looked at the real version yet.
@@ -489,6 +490,7 @@ async function app(work, closesItself = false) {
       if (!id) await delay(500);
     }
     check(id, 'No window');
+    windowAt = Date.now();
     console.log('Window open after ' + (Date.now() - launched) + ' ms');
     const page = (step, arg) => client.evaluate("require('electron').BrowserWindow.fromId(" + id +
       ').webContents.executeJavaScript(' + JSON.stringify('(' + inWindow + ')(...' + JSON.stringify([step, arg ?? null]) + ')') + ')', true);
@@ -743,6 +745,60 @@ try {
         console.log('It asks before it writes, and writes after "' + pressed + '".');
       });
     }
+  } else if (mode === 'local') {
+    // Built-in Local with a browser open, five starts of the app. The model file
+    // is already where the app keeps it. The first start is a fresh setup.
+    const [browser, times = '5'] = process.argv.slice(5);
+    const model = 'unsloth/Qwen3.5-2B-GGUF:Q4_K_M';
+    const { openChrome } = await import('./mac-chrome.mjs');
+    const chrome = await openChrome(browser);
+    const read = (file, args) => spawnSync(file, args, { encoding: 'utf8' }).stdout ?? '';
+    const memory = () => {
+      const stat = read('/usr/bin/vm_stat', []);
+      const size = Number(/page size of (\d+)/.exec(stat)?.[1]);
+      const gib = names => Number((names.reduce((sum, name) => sum + Number(new RegExp(name + ':\\s+(\\d+)').exec(stat)?.[1]), 0) * size / 2 ** 30).toFixed(2));
+      return { counted: gib(['Pages free', 'Pages speculative', 'Pages inactive']), pressure: read('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level']).trim(),
+        swap: /used = (\S+)/.exec(read('/usr/sbin/sysctl', ['-n', 'vm.swapusage']))?.[1] };
+    };
+    const refused = [];
+    try {
+      for (const url of ['https://en.wikipedia.org/wiki/Main_Page', 'https://github.com/', 'https://www.google.com/']) await chrome.open(url);
+      await delay(15_000);
+      await app(page => page('setup', [{ ...common, id: 'onboarding:native-local:' + encodeURIComponent(model), name: 'Qwen3.5 2B (Local)', provider: 'local',
+        codexProfileId: 'local', modelId: model, wireApi: 'chat', useResponsesApi: false }]));
+      for (let i = 1; i <= Number(times); i++) {
+        await app(async (page, picture, type) => {
+          const result = { start: i, windowMs: windowAt - launched };
+          await delay(3000);
+          check(await page('focus') === true, 'No message box');
+          result.before = memory();
+          const sent = Date.now();
+          result.sentMs = sent - launched;
+          await type('What is 7 plus 5? Reply with only the number.');
+          let slowest = 0;
+          let text = '';
+          while (Date.now() - sent < 300_000) {
+            await delay(500);
+            const asked = Date.now();
+            text = (await page('text')).split('Reply with only the number.').at(-1);
+            slowest = Math.max(slowest, Date.now() - asked);
+            result.context ??= /--ctx-size (\d+)/.exec(read('/bin/ps', ['-axww', '-o', 'args=']))?.[1];
+            if (/not enough memory|close other apps|could not finish|request failed/i.test(text)) { result.refused = text.replace(/\s+/g, ' ').slice(0, 200); break; }
+            if (/(^|\s)12(\s|$)/.test(text)) { result.answered = true; break; }
+          }
+          result.ms = Date.now() - sent;
+          result.slowestWindowMs = slowest;
+          result.after = memory();
+          await picture(stateFile + '.' + i + '.png');
+          console.log(JSON.stringify(result));
+          if (!result.answered) refused.push(i);
+        });
+      }
+    } finally {
+      await chrome.close();
+    }
+    check(!refused.length, 'No answer in start ' + refused.join(', '));
+    console.log('Local answered in every start.');
   } else if (mode === 'old-macos') {
     // The line a person must find, and from which version on it must be gone.
     const lines = {

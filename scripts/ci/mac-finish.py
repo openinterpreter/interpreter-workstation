@@ -146,7 +146,7 @@ def apple():
 
 def smoke():
     out = temp / "smoke"
-    run("smoke", "/bin/bash", TOOLS / "smoke-mac.sh", source, out, arch, seconds=20 * 60,
+    run("smoke", "/bin/bash", TOOLS / "smoke-mac.sh", source, out, arch, seconds=10 * 60,
         env={"RUNNER_TEMP": str(temp), "MAC_APP_ZIP_SHA256": pin, "MAC_APP_VERSION": version})
     if out.is_dir():
         shutil.copytree(out, results / "smoke")
@@ -160,7 +160,15 @@ def smoke():
     if model.is_file() and digest(model) == MODEL_SHA256:
         run("memory", shutil.which("node"), TOOLS / "mac-memory.mjs",
             unpacked() / "Contents/Resources/oix/codex-resources/llama.cpp/llama-server", model, results / "memory.json",
-            seconds=25 * 60, required=False)
+            seconds=20 * 60, required=False)
+        # Now the app itself, five starts with Chrome open.
+        fresh()
+        kept = Path.home() / ".openinterpreter/models/huggingface/unsloth/Qwen3.5-2B-GGUF" / MODEL_URL.rpartition("/")[2]
+        kept.parent.mkdir(parents=True)
+        model.rename(kept)
+        run("local-five-starts", shutil.which("node"), TOOLS / "mac-upgrade.mjs", "local", unpacked() / "Contents/MacOS/Interpreter",
+            results / "local.json", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", seconds=25 * 60)
+        fresh()
 
 
 def chrome():
@@ -178,6 +186,13 @@ def chrome():
     # The helper explains a refusal only in the system log.
     run("chrome-log", "/usr/bin/log", "show", "--last", "30m", "--style", "compact", "--predicate",
         'eventMessage CONTAINS "InterpreterChromeHost"', seconds=240, required=False)
+
+
+def fresh():
+    home = Path.home()
+    for path in ("Library/Application Support/Interpreter", "Library/Application Support/interpreter", ".openinterpreter",
+                 "Library/Caches/interpreter-updater"):
+        shutil.rmtree(home / path, ignore_errors=True)
 
 
 def running():
