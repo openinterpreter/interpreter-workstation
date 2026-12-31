@@ -213,7 +213,7 @@ def build_engine(oi, work, target, machine):
     checkout(oi / "llama.cpp", "ggml-org/llama.cpp", *ENGINE)
     run("bash", ".github/scripts/build-llama-server-artifact.sh", cwd=oi, TARGET=target,
         CODEX_REPO_ROOT=str(oi), GITHUB_WORKSPACE=str(oi), RUNNER_TEMP=str(work),
-        MACOSX_DEPLOYMENT_TARGET=ENGINE_MACOS)
+        MACOSX_DEPLOYMENT_TARGET=ENGINE_MACOS, CMAKE_OSX_ARCHITECTURES=machine)
     build_dir = work / f"llama-server-build-{target}"
     flags = {"CMAKE_BUILD_TYPE": "Release", "GGML_METAL": "ON", "GGML_METAL_EMBED_LIBRARY": "ON",
              "LLAMA_BUILD_SERVER": "ON"}
@@ -326,7 +326,7 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
     target_dir = work / "target"
 
     def compile_runtime():
-        run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal")
+        run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal", "--target", target)
         space(work, 9)
         for left in (2, 1, 0):
             try:
@@ -360,14 +360,14 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
     return jobs, receipt
 
 
-def compile_driver(ws, work, machine, jobs):
+def compile_driver(ws, work, machine, triple, jobs):
     space(work, 4)
     cua = ws / "submodules/interpreter-cua/libs/cua-driver/rust"
     target = work / "driver-target"
-    run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs,
+    run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs, "--target", triple,
         "--package", "cua-driver", "--bin", "cua-driver", cwd=cua, CARGO_TARGET_DIR=str(target))
     driver = work / "native/cua-driver"
-    shutil.copy2(target / "release/cua-driver", driver)
+    shutil.copy2(target / triple / "release/cua-driver", driver)
     run("lipo", driver, "-verify_arch", machine)
     shutil.rmtree(target)
 
@@ -689,13 +689,13 @@ def build(temp, arch, machine, target, zip_name, part):
         require(pkg["devDependencies"]["electron"] == "42.11.16" and
                 pkg["devDependencies"]["electron-builder"] == "26.18.0", "Unreviewed Electron version")
         require(pkg["publicVersion"] == pkg["version"] == VERSION and pkg["packageManager"] == "pnpm@9.15.9"
-                and read("node", "-p", "process.arch") == arch, "Desktop or tool identity mismatch")
+                and (part == "native" or read("node", "-p", "process.arch") == arch), "Desktop or tool identity mismatch")
         if part == "native":
             jobs, receipt = native(oi, work, arch, target)
             for key in ("CODEX_REPO_ROOT", "BRAND_FILE", "TARGET"):
                 os.environ.pop(key)
             with stage(temp, "driver"):
-                compile_driver(ws, work, machine, jobs)
+                compile_driver(ws, work, machine, target, jobs)
             with stage(temp, "native-pack"):
                 pack_native(work, temp / "verified", arch, receipt)
             return
@@ -722,7 +722,10 @@ def main(mode):
     import tarfile, tomllib
     require(sys.version_info >= (3, 12) and callable(tarfile.data_filter) and callable(tomllib.loads),
             "Runner Python lacks required archive protections")
-    require(sys.platform == "darwin" and platform.machine() == machine and
+    # The native part for Intel is cross-compiled on Apple silicon, like upstream's
+    # own releases. The Intel runners die before they are through with it.
+    host = "arm64" if os.environ["PART"] == "native" else machine
+    require(sys.platform == "darwin" and platform.machine() == host and
             read("git", "rev-parse", "HEAD") == os.environ["GITHUB_WORKFLOW_SHA"] == os.environ["GITHUB_SHA"],
             "Runner or workflow commit mismatch")
     require(os.environ["BUILD_STAGE"] == "app", "Unexpected build stage")
