@@ -30,6 +30,10 @@ OLD = {
     "x64": "af038b21f41b8be939923c6175a523f1297089a3ac14ff4496d9567cfcb4ff6c",
 }
 OLD_VERSION = "0.2.281"
+# The same file the app itself fetches for its smallest recommended model.
+MODEL_URL = ("https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/"
+             "f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf")
+MODEL_SHA256 = "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
 INSTALLED = Path("/Applications/Interpreter.app")
 PROGRAM = INSTALLED / "Contents/MacOS/Interpreter"
 
@@ -142,13 +146,21 @@ def apple():
 
 def smoke():
     out = temp / "smoke"
-    run("smoke", "/bin/bash", TOOLS / "smoke-mac.sh", source, out, arch, seconds=48 * 60,
+    run("smoke", "/bin/bash", TOOLS / "smoke-mac.sh", source, out, arch, seconds=20 * 60,
         env={"RUNNER_TEMP": str(temp), "MAC_APP_ZIP_SHA256": pin, "MAC_APP_VERSION": version})
     if out.is_dir():
         shutil.copytree(out, results / "smoke")
     engine = [line for line in (results / "smoke.txt").read_text(errors="replace").splitlines() if "engine alone" in line]
     if engine:
         print(engine[0], flush=True)
+    # How much memory the engine really takes here, with a browser open.
+    model = temp / "model.gguf"
+    run("memory-model", "/usr/bin/curl", "-qfsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+        "--output", model, MODEL_URL)
+    if model.is_file() and digest(model) == MODEL_SHA256:
+        run("memory", shutil.which("node"), TOOLS / "mac-memory.mjs",
+            unpacked() / "Contents/Resources/oix/codex-resources/llama.cpp/llama-server", model, results / "memory.json",
+            seconds=25 * 60, required=False)
 
 
 def chrome():
@@ -247,6 +259,10 @@ def next_version():
         raise SystemExit("An app is already installed")
     app = unpacked()
     run("next-install-candidate", "/usr/bin/ditto", app, INSTALLED)
+    # The same app, told that it runs on an older macOS. This shows its own switches,
+    # not that it starts on such a system.
+    run("older-macos", shutil.which("node"), TOOLS / "mac-upgrade.mjs", "old-macos", PROGRAM, results / "older.json",
+        seconds=15 * 60)
     [good] = [path for path in (temp / "test").glob("Interpreter-mac-*.zip") if version not in path.name]
     higher = re.fullmatch(rf"Interpreter-mac-{arch}-([0-9.]+)[.]zip", good.name)[1]
     run("next-unpack", "/usr/bin/ditto", "-x", "-k", good, temp / "next")

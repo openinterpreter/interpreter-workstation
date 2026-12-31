@@ -213,7 +213,7 @@ def build_engine(oi, work, target, machine):
     checkout(oi / "llama.cpp", "ggml-org/llama.cpp", *ENGINE)
     run("bash", ".github/scripts/build-llama-server-artifact.sh", cwd=oi, TARGET=target,
         CODEX_REPO_ROOT=str(oi), GITHUB_WORKSPACE=str(oi), RUNNER_TEMP=str(work),
-        MACOSX_DEPLOYMENT_TARGET=ENGINE_MACOS)
+        MACOSX_DEPLOYMENT_TARGET=ENGINE_MACOS, CMAKE_OSX_ARCHITECTURES=machine)
     build_dir = work / f"llama-server-build-{target}"
     flags = {"CMAKE_BUILD_TYPE": "Release", "GGML_METAL": "ON", "GGML_METAL_EMBED_LIBRARY": "ON",
              "LLAMA_BUILD_SERVER": "ON"}
@@ -326,7 +326,7 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
     target_dir = work / "target"
 
     def compile_runtime():
-        run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal")
+        run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal", "--target", target)
         space(work, 9)
         for left in (2, 1, 0):
             try:
@@ -360,14 +360,14 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
     return jobs, receipt
 
 
-def compile_driver(ws, work, machine, jobs):
+def compile_driver(ws, work, machine, triple, jobs):
     space(work, 4)
     cua = ws / "submodules/interpreter-cua/libs/cua-driver/rust"
     target = work / "driver-target"
-    run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs,
+    run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs, "--target", triple,
         "--package", "cua-driver", "--bin", "cua-driver", cwd=cua, CARGO_TARGET_DIR=str(target))
     driver = work / "native/cua-driver"
-    shutil.copy2(target / "release/cua-driver", driver)
+    shutil.copy2(target / triple / "release/cua-driver", driver)
     run("lipo", driver, "-verify_arch", machine)
     shutil.rmtree(target)
 
@@ -377,6 +377,11 @@ def native_identity(arch):
     # accepts the file only while all of them are still the reviewed ones.
     return {"arch": arch, "runtime": RUNTIME, "engine": list(ENGINE),
             "trees": {name: mac_source.EXPORT_TREES[name] for name in ("native", "cua")}}
+
+
+# For private trials only: an earlier native part that this desktop may be tried
+# with. The bundle then says so. Empty it before a release candidate is built.
+TRIAL_NATIVE_TREES = ("93f203d009892a0d990bde3bc4dcba1c6047dc33ac9a3dbde279df658e2aea5b",)
 
 
 def pack_native(work, output, arch, receipt):
@@ -405,7 +410,10 @@ def unpack_native(archive, work, ws, arch):
     receipt_file = root / "receipt.json"
     receipt = json.loads(receipt_file.read_text())
     receipt_file.unlink()
-    require(receipt["identity"] == native_identity(arch), "Native part belongs to other sources")
+    current = native_identity(arch)
+    earlier = [{**current, "trees": {**current["trees"], "native": tree}} for tree in TRIAL_NATIVE_TREES]
+    require(receipt["identity"] in [current, *earlier], "Native part belongs to other sources")
+    receipt["metal"]["privateTrial"] = receipt["identity"] != current
     require(inventory(root) == receipt["files"], "Native part is incomplete")
     package = ws / "resources/oix" / f"darwin-{arch}"
     package.parent.mkdir(parents=True, exist_ok=True)
@@ -542,28 +550,51 @@ def number(version):
     return tuple(parts + [0] * (3 - len(parts)))
 
 
+def oldest_macos(path):
+    """The macOS version each part of a program was built for. Read from the file
+    itself, because otool takes the brackets in "Helper (GPU).app" for an archive."""
+    import struct
+    with path.open("rb") as stream:
+        head = stream.read(4096)
+        if head[:4] == b"\xcf\xfa\xed\xfe":
+            starts = [0]
+        elif head[:4] == b"\xca\xfe\xba\xbe" and 0 < struct.unpack(">I", head[4:8])[0] <= 20:
+            count = struct.unpack(">I", head[4:8])[0]
+            starts = [struct.unpack(">I", head[16 + 20 * k:20 + 20 * k])[0] for k in range(count)]
+        else:
+            return None
+        found = []
+        for start in starts:
+            stream.seek(start)
+            header = stream.read(32)
+            require(header[:4] == b"\xcf\xfa\xed\xfe", "Unexpected program format")
+            count, size = struct.unpack("<II", header[16:24])
+            commands, at, version = stream.read(size), 0, None
+            for _ in range(count):
+                kind, length = struct.unpack("<II", commands[at:at + 8])
+                # LC_BUILD_VERSION and LC_VERSION_MIN_MACOSX
+                if kind in (0x32, 0x24):
+                    where = at + (12 if kind == 0x32 else 8)
+                    value = struct.unpack("<I", commands[where:where + 4])[0]
+                    version = f"{value >> 16}.{value >> 8 & 255}.{value & 255}"
+                at += length
+            found.append(version)
+        return found
+
+
 def promised_macos(contents, info):
     promise = info.get("LSMinimumSystemVersion")
     require(promise and number(promise) >= (12, 0, 0), "No promised macOS version")
     refused = 0
     for path in sorted(contents.rglob("*")):
-        if path.is_symlink() or not path.is_file():
+        found = oldest_macos(path) if path.is_file() and not path.is_symlink() else None
+        if found is None:
             continue
-        with path.open("rb") as stream:
-            if stream.read(4) not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
-                continue
         name = path.relative_to(contents).as_posix()
         limit = max((version for prefix, version in NEWER.items()
                      if name.removeprefix("Resources/").startswith(prefix)), key=number, default=promise)
-        found = []
-        for command in read("otool", "-arch", "all", "-l", path).split("Load command")[1:]:
-            if re.search(r"\bcmd LC_(?:BUILD_VERSION|VERSION_MIN_MACOSX)\b", command):
-                found += re.findall(r"\b(?:minos|version) ([0-9.]+)", command)[:1]
-        if not found:
-            refused += 1
-            record(f"{name} names no macOS version\n".encode())
         for version in found:
-            if number(version) > number(limit):
+            if not version or number(version) > number(limit):
                 refused += 1
                 record(f"{name} needs macOS {version}, allowed {limit}\n".encode())
     require(not refused, "A program needs a newer macOS than the app promises")
@@ -689,13 +720,13 @@ def build(temp, arch, machine, target, zip_name, part):
         require(pkg["devDependencies"]["electron"] == "42.11.16" and
                 pkg["devDependencies"]["electron-builder"] == "26.18.0", "Unreviewed Electron version")
         require(pkg["publicVersion"] == pkg["version"] == VERSION and pkg["packageManager"] == "pnpm@9.15.9"
-                and read("node", "-p", "process.arch") == arch, "Desktop or tool identity mismatch")
+                and (part == "native" or read("node", "-p", "process.arch") == arch), "Desktop or tool identity mismatch")
         if part == "native":
             jobs, receipt = native(oi, work, arch, target)
             for key in ("CODEX_REPO_ROOT", "BRAND_FILE", "TARGET"):
                 os.environ.pop(key)
             with stage(temp, "driver"):
-                compile_driver(ws, work, machine, jobs)
+                compile_driver(ws, work, machine, target, jobs)
             with stage(temp, "native-pack"):
                 pack_native(work, temp / "verified", arch, receipt)
             return
@@ -722,7 +753,10 @@ def main(mode):
     import tarfile, tomllib
     require(sys.version_info >= (3, 12) and callable(tarfile.data_filter) and callable(tomllib.loads),
             "Runner Python lacks required archive protections")
-    require(sys.platform == "darwin" and platform.machine() == machine and
+    # The native part for Intel is cross-compiled on Apple silicon, like upstream's
+    # own releases. The Intel runners die before they are through with it.
+    host = "arm64" if os.environ["PART"] == "native" else machine
+    require(sys.platform == "darwin" and platform.machine() == host and
             read("git", "rev-parse", "HEAD") == os.environ["GITHUB_WORKFLOW_SHA"] == os.environ["GITHUB_SHA"],
             "Runner or workflow commit mismatch")
     require(os.environ["BUILD_STAGE"] == "app", "Unexpected build stage")

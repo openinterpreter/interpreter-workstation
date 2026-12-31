@@ -29,7 +29,7 @@ permissions:
 # The dispatcher cannot change the stage, digest, or checkout.
 env:
   BUILD_STAGE: app
-  BUNDLE_SHA256: '4c68c4be91a92f7aaa9f4988183a0d0f50a0a98294ad4a27c6d198a71cf08822'
+  BUNDLE_SHA256: '5e4b4f86d6550f79f84ef9dcead195009b3b24d476597f3be8be3a2c2d317e48'
 
 jobs:
   build:
@@ -40,7 +40,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.event.repository.default_branch == 'main' &&
       github.workflow_sha == github.sha
-    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-26' }}
+    runs-on: ${{ inputs.arch == 'x64' && inputs.part == 'app' && 'macos-15-intel' || 'macos-26' }}
     timeout-minutes: 355
     env:
       ARCH: ${{ inputs.arch }}
