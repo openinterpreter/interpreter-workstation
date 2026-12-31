@@ -29,7 +29,7 @@ permissions:
 # The dispatcher cannot change the stage, digest, or checkout.
 env:
   BUILD_STAGE: app
-  BUNDLE_SHA256: 'beb82ab2f14a1d5c6d572dcd01bbea2f683bdcfcdb9994d8e4cd79631d5bd4a1'
+  BUNDLE_SHA256: '4c68c4be91a92f7aaa9f4988183a0d0f50a0a98294ad4a27c6d198a71cf08822'
 
 jobs:
   build:

@@ -4,6 +4,7 @@ The public log shows only the name of each check and passed or failed. The
 output of the tools goes into the encrypted results.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -97,7 +98,7 @@ def unpacked():
     app = temp / "app/Interpreter.app"
     if not app.is_dir():
         file = source
-        if source.name == "chrome-test.zip":
+        if source.name in ("chrome-test.zip", "next-version.zip"):
             run("unpack-test", "/usr/bin/ditto", "-x", "-k", source, temp / "test")
             file = temp / "test" / f"Interpreter-mac-{arch}-{version}.zip"
         run("unpack", "/usr/bin/ditto", "-x", "-k", file, app.parent)
@@ -115,6 +116,8 @@ def browser():
 
 def apple():
     run("host", "/usr/bin/sw_vers")
+    # Could this Mac run an older macOS inside itself?
+    run("host-virtual", "/usr/sbin/sysctl", "kern.hv_support", "machdep.cpu.brand_string", "hw.memsize", required=False)
     browser()
     # Hosted runners may have Gatekeeper switched off. Then its answer proves nothing.
     run("gatekeeper-status", "/usr/sbin/spctl", "--status", needs="assessments enabled", required=False)
@@ -149,7 +152,7 @@ def smoke():
 
 
 def chrome():
-    # One private file holds the signed app, the test extension and the two pages.
+    # One private file holds the signed app and the test extension.
     if INSTALLED.exists():
         raise SystemExit("An app is already installed")
     run("chrome-install", "/usr/bin/ditto", unpacked(), INSTALLED)
@@ -159,7 +162,7 @@ def chrome():
     run("chrome-helper", "/usr/bin/codesign", "--display", "--verbose=4", "--entitlements", "-", helper,
         needs="Identifier=InterpreterChromeHost\n")
     run("chrome-control", shutil.which("node"), TOOLS / "mac-upgrade.mjs", "chrome", PROGRAM, results / "chrome.json",
-        test / "extension", test / "tabs.mjs", seconds=15 * 60)
+        test / "extension", seconds=20 * 60)
     # The helper explains a refusal only in the system log.
     run("chrome-log", "/usr/bin/log", "show", "--last", "30m", "--style", "compact", "--predicate",
         'eventMessage CONTAINS "InterpreterChromeHost"', seconds=240, required=False)
@@ -235,6 +238,73 @@ process.stdout.write(buildMacUpdateInstallScript({
     pending.mkdir()
     shutil.copy2(source, pending / source.name)
     ask_first(node, chats, old, script)
+
+
+def next_version():
+    # The candidate must be able to leave itself again. One private file holds
+    # the candidate and the same app with a higher version, both signed.
+    if INSTALLED.exists():
+        raise SystemExit("An app is already installed")
+    app = unpacked()
+    run("next-install-candidate", "/usr/bin/ditto", app, INSTALLED)
+    [good] = [path for path in (temp / "test").glob("Interpreter-mac-*.zip") if version not in path.name]
+    higher = re.fullmatch(rf"Interpreter-mac-{arch}-([0-9.]+)[.]zip", good.name)[1]
+    run("next-unpack", "/usr/bin/ditto", "-x", "-k", good, temp / "next")
+    node = shutil.which("node")
+
+    def offer(name, package):
+        feed = temp / name
+        feed.mkdir()
+        shutil.copy2(package, feed / good.name)
+        with (feed / good.name).open("rb") as stream:
+            sha512 = base64.b64encode(hashlib.file_digest(stream, "sha512").digest()).decode()
+        size = (feed / good.name).stat().st_size
+        (feed / "latest-mac.yml").write_text(
+            f"version: {higher}\nfiles:\n  - url: {good.name}\n    sha512: {sha512}\n    size: {size}\n"
+            f"path: {good.name}\nsha512: {sha512}\nreleaseDate: '2026-12-31T00:00:00.000Z'\n")
+        ok, _ = run(name, node, TOOLS / "mac-upgrade.mjs", "next", PROGRAM, results / (name + ".json"), feed, seconds=20 * 60)
+        shutil.rmtree(feed)
+        return ok
+
+    # Two packages that are not ours. The app has to stay as it is.
+    def refuse(name, alter):
+        other = temp / "other/Interpreter.app"
+        run(name + "-copy", "/usr/bin/ditto", temp / "next/Interpreter.app", other)
+        alter(other)
+        package = temp / "other.zip"
+        run(name + "-pack", "/usr/bin/ditto", "-c", "-k", "--keepParent", other, package)
+        shutil.rmtree(other)
+        if offer(name, package):
+            time.sleep(60)
+            for pid in running():
+                os.kill(pid, signal.SIGTERM)
+            time.sleep(10)
+            same(name + "-refused", listing(INSTALLED), listing(app))
+        else:
+            for pid in running():
+                os.kill(pid, signal.SIGKILL)
+        package.unlink()
+        shutil.rmtree(INSTALLED, ignore_errors=True)
+        run(name + "-put-candidate-back", "/usr/bin/ditto", app, INSTALLED)
+
+    def change(other):
+        with (other / "Contents/Resources/app-update.yml").open("a") as out:
+            out.write("# changed\n")
+
+    def sign_again(other):
+        # A valid signature, but nobody's.
+        run("next-other-signature", "/usr/bin/codesign", "--force", "--deep", "--sign", "-", other)
+        run("next-other-signature-is-valid", "/usr/bin/codesign", "--verify", "--strict", "--deep", other)
+
+    refuse("next-changed-package", change)
+    refuse("next-other-publisher", sign_again)
+
+    if offer("next-package", good):
+        restarted("next")
+        run("next-version", "/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw",
+            INSTALLED / "Contents/Info.plist", needs=higher)
+        codesign("next", INSTALLED)
+        same("next-is-the-offered-app", listing(INSTALLED), listing(temp / "next/Interpreter.app"))
 
 
 def ask_first(node, chats, old, script):
@@ -322,7 +392,7 @@ def main(mode):
     results.mkdir(mode=0o700, exist_ok=True)
     if mode != "seal" and digest(source) != pin:
         raise SystemExit("The file changed")
-    {"apple": apple, "chrome": chrome, "smoke": smoke, "update": update, "image": image, "seal": seal}[mode]()
+    {"apple": apple, "chrome": chrome, "next": next_version, "smoke": smoke, "update": update, "image": image, "seal": seal}[mode]()
     if failures:
         raise SystemExit("Not passed: " + ", ".join(failures))
 

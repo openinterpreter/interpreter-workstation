@@ -1,13 +1,13 @@
 // Old chats must survive an update. Drives the packaged app, unmodified, the
 // way its own window does. A model server on this machine answers, so no
 // account, key or outside service is involved.
-// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome <app executable> <state.json>
+// usage: node mac-upgrade.mjs create|check|again|simple|ask-create|ask-check|updates|chrome|next <app executable> <state.json>
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [mode, bin, stateFile] = process.argv.slice(2);
@@ -57,10 +57,11 @@ const NEXT_FEED = () => {
 const seen = (name, count) => reply(Array.from({ length: count }, (_, i) => 'CODE-' + name + '-' + (i + 1)).join());
 
 // Answers a request to write a file with the command tool that the app offers.
-const PROOF = join(homedir(), 'upgrade-check', 'asked-first.txt');
+// The file is inside the chat's own folder. The app refuses other places by itself.
+let PROOF;
 function writeCall(request, body) {
   if (!body.includes('WRITE-THE-FILE') || body.includes('call_write')) return null;
-  return commandCall(request, 'echo yes > ' + PROOF);
+  return commandCall(request, 'echo yes > "' + PROOF + '"');
 }
 
 let calls = 0;
@@ -72,27 +73,95 @@ function commandCall(request, command) {
   return name ? { name, arguments: JSON.stringify(forms[name]) } : null;
 }
 
-// Controls Chrome the way a model does: list the tabs, read each one, press its
-// button. What it does next follows from what the last commands returned.
-let chromeRounds = 1;
-function chromeCall(request) {
-  const items = [...(request.messages ?? []), ...(Array.isArray(request.input) ? request.input : [])];
-  const start = items.findLastIndex(item => item.role === 'user' && JSON.stringify(item).includes('CONTROL-CHROME'));
+// Stands in for a model that controls Chrome. A plan asks for one command after
+// the other and sees what came back, exactly what a real model would see.
+const SITE = 'http://127.0.0.1:8099';
+const tool = (name, args) => 'interpreter-app tools builtin-interpreter ' + name + " --json '" + JSON.stringify(args) + "'";
+const listTabs = () => tool('interpreter_whole_computer_state_get', { chrome: true });
+const look = tab => tool('interpreter_browser_page_inspect', { tab_ref: tab });
+const act = (action, args) => tool('interpreter_browser_page_click', { action, ...args });
+
+// Reads the tabs until one shows what the plan needs. New pages take a moment.
+async function* findPage(wanted) {
+  for (let i = 0; i < 6; i++) {
+    const { tabs = [] } = (yield listTabs()) ?? {};
+    for (const { tab_ref } of tabs) {
+      const page = yield look(tab_ref);
+      if (page?.kind === 'read' && wanted(page)) return { ...page, tab_ref };
+    }
+    await delay(1500);
+  }
+  return null;
+}
+const heading = text => page => page.text?.some(line => line.includes(text));
+const named = (page, name) => page?.elements.find(e => e.name.includes(name));
+const plans = {
+  // Read the hours on one page, open the form by its address, type them there,
+  // then open a third page by its address and press its button.
+  async* HOURS() {
+    const shop = yield* findPage(heading('Opening hours'));
+    const hours = shop && /Opening hours:? *(\d\d:\d\d to \d\d:\d\d)/.exec(shop.text.join(' '))?.[1];
+    if (!hours) return;
+    yield act('open', { tab_ref: shop.tab_ref, url: SITE + '/form' });
+    const form = yield* findPage(page => heading('Listing form')(page) && named(page, 'Hours')?.writable);
+    if (!form) return;
+    yield act('type', { tab_ref: form.tab_ref, ref_id: named(form, 'Hours').ref_id, text: hours });
+    yield act('open', { tab_ref: form.tab_ref, url: SITE + '/done' });
+    const done = yield* findPage(page => heading('Last step')(page) && named(page, 'Add one'));
+    if (done) yield act('click', { tab_ref: done.tab_ref, ref_id: named(done, 'Add one').ref_id });
+  },
+  // Presses until somebody stops it.
+  async* PRESS() {
+    const page = yield* findPage(page => heading('Last step')(page) && named(page, 'Add one'));
+    for (let i = 0; page && i < 200; i++) {
+      const now = yield look(page.tab_ref);
+      const button = named(now?.elements ? now : null, 'Add one');
+      if (!button) return;
+      yield act('click', { tab_ref: page.tab_ref, ref_id: button.ref_id });
+    }
+  },
+};
+
+function answerOf(item) {
+  const raw = item.content ?? item.output;
+  let text = typeof raw === 'string' ? raw : JSON.stringify(raw);
+  while (text.includes('\\"')) text = text.replaceAll('\\"', '"');
+  const from = text.indexOf('{"kind"');
+  if (from < 0) return null;
+  for (let to = text.lastIndexOf('}'); to > from; to = text.lastIndexOf('}', to - 1)) {
+    try { return JSON.parse(text.slice(from, to + 1)); } catch {}
+  }
+  return null;
+}
+
+// Requests can repeat, so each command is kept under its place in the turn.
+const runs = new Map();
+async function chromeCall(request) {
+  const items = request.messages ?? [];
+  const start = items.findLastIndex(item => item.role === 'user' && /CONTROL-CHROME-[A-Z]+-\d+/.test(JSON.stringify(item)));
   if (start < 0) return null;
-  const tool = (name, args) => 'interpreter-app tools builtin-interpreter ' + name + " --json '" + JSON.stringify(args) + "'";
-  const results = items.slice(start).filter(item => item.role === 'tool' || item.type === 'function_call_output')
-    .map(item => JSON.stringify(item.content ?? item.output).replaceAll('\\', ''));
-  const steps = [];
-  if (!results.length) return tool('interpreter_whole_computer_state_get', { chrome: true });
-  const tabs = [...results[0].matchAll(/"tab_ref":"([0-9a-f-]{36})"/g)].map(match => match[1]);
-  // Reading and pressing alternate, so result 1 belongs to the first tab.
-  for (let round = 0; round < chromeRounds; round++) for (const tab of tabs) steps.push(tab);
-  const done = results.length - 1;
-  const tab = steps[Math.floor(done / 2)];
-  if (!tab) return null;
-  if (done % 2 === 0) return tool('interpreter_browser_page_inspect', { tab_ref: tab });
-  const button = /"ref_id":"([0-9a-f-]{36})","name":"Add one"/.exec(results.at(-1));
-  return button ? tool('interpreter_browser_page_click', { tab_ref: tab, ref_id: button[1] }) : null;
+  const [key, kind] = /CONTROL-CHROME-([A-Z]+)-\d+/.exec(JSON.stringify(items[start]));
+  const results = items.slice(start).filter(item => item.role === 'tool');
+  if (!runs.has(key)) runs.set(key, { plan: plans[kind](), given: [] });
+  const { plan, given } = runs.get(key);
+  if (results.length === given.length) {
+    const last = results.length ? answerOf(results.at(-1)) : undefined;
+    if (results.length) console.log('Returned: ' + JSON.stringify(last ?? results.at(-1).content).slice(0, 300));
+    given.push((await plan.next(last)).value ?? null);
+    if (given.at(-1)) console.log('Asked: ' + given.at(-1).split('builtin-interpreter ')[1]);
+  }
+  return given[results.length] ?? null;
+}
+
+function serve(res, file) {
+  if (!/\.(yml|zip)$/.test(file) || !fs.existsSync(file)) {
+    res.statusCode = 404;
+    res.end();
+    return;
+  }
+  console.log('Fetched: ' + basename(file));
+  res.setHeader('content-length', fs.statSync(file).size);
+  fs.createReadStream(file).pipe(res);
 }
 
 function modelServer() {
@@ -101,6 +170,8 @@ function modelServer() {
     for await (const chunk of req) body += chunk;
     if (req.url.startsWith('/feed/')) {
       const file = req.url.split('?')[0];
+      // A real newer app, prepared by the caller.
+      if (mode === 'next') return serve(res, join(process.argv[5], basename(file)));
       res.statusCode = /\.(yml|zip)$/.test(file) ? 200 : 404;
       res.end(file.endsWith('.yml') ? NEXT_FEED() : file.endsWith('.zip') ? PACKAGE : '');
       return;
@@ -124,12 +195,7 @@ function modelServer() {
     const result = [...(request.messages ?? []), ...(Array.isArray(request.input) ? request.input : [])]
       .findLast(item => (item.tool_call_id ?? item.call_id) === 'call_write' && (item.role === 'tool' || 'output' in item));
     if (result) console.log('The command came back with: ' + JSON.stringify(result.content ?? result.output).slice(0, 300));
-    const control = mode === 'chrome' ? chromeCall(request) : null;
-    if (mode === 'chrome') {
-      const last = (request.messages ?? []).at(-1);
-      if (last?.role === 'tool') console.log('Returned: ' + JSON.stringify(last.content).slice(0, 400));
-      if (control) console.log('Asked: ' + control);
-    }
+    const control = mode === 'chrome' && request.tools?.length ? await chromeCall(request) : null;
     const call = control ? commandCall(request, control) : writeCall(request, body);
     if (call) console.log('The model asks for ' + call.name);
     if (call) {
@@ -187,10 +253,12 @@ async function inspector(child) {
   const socket = new WebSocket(url);
   await new Promise((ok, fail) => { socket.onopen = ok; socket.onerror = fail; });
   let id = 0;
+  let stopped;
   const pending = new Map();
   socket.onclose = () => { for (const p of pending.values()) p.fail(new Error('Disconnected')); };
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
+    if (message.method === 'Debugger.paused') stopped?.(message.params.callFrames[0].callFrameId);
     const p = pending.get(message.id);
     if (!p) return;
     pending.delete(message.id);
@@ -206,6 +274,19 @@ async function inspector(child) {
         params: { expression: wait ? 'globalThis.upgradeCheck' + id + ' = ' + expression : expression,
           includeCommandLineAPI: true, awaitPromise: wait, returnByValue: true } }));
     }),
+    async pretend(version) {
+      const command = (method, params = {}) => new Promise((ok, fail) => {
+        pending.set(++id, { ok, fail });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+      const paused = new Promise(ok => { stopped = ok; });
+      await command('Debugger.enable');
+      await command('Runtime.runIfWaitingForDebugger');
+      const frame = await bounded(30_000, 'first line', paused);
+      await command('Debugger.evaluateOnCallFrame', { callFrameId: frame, expression:
+        'process.getSystemVersion = () => ' + JSON.stringify(version) });
+      await command('Debugger.disable');
+    },
     close: () => socket.close(),
   };
 }
@@ -310,6 +391,9 @@ async function inWindow(step, arg) {
     return button?.innerText.trim() ?? null;
   }
   if (step === 'text') return document.body.innerText;
+  if (step === 'folder') {
+    return (await wait('folder', () => document.querySelector('button[data-help-title="Work in a folder"][data-path]'), 10)).dataset.path;
+  }
   if (step === 'stop') {
     const button = [...document.querySelectorAll('button[data-help-title="Stop"]')].find(visible);
     button?.click();
@@ -343,13 +427,17 @@ async function inWindow(step, arg) {
   throw Error(step);
 }
 
-async function app(work) {
-  const child = spawn(bin, ['--inspect=127.0.0.1:0', ...(process.env.EXTRA_ARGS?.split(' ') ?? [])],
+async function app(work, closesItself = false) {
+  // With OLD_MACOS the app believes it runs on that version. It stops before its
+  // first line, so nothing of it can have looked at the real version yet.
+  const pretend = process.env.OLD_MACOS;
+  const child = spawn(bin, [(pretend ? '--inspect-brk' : '--inspect') + '=127.0.0.1:0', ...(process.env.EXTRA_ARGS?.split(' ') ?? [])],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
   const exit = new Promise(ok => child.once('exit', ok));
   let client;
   try {
     client = await bounded(90_000, 'start', inspector(child));
+    if (pretend) await client.pretend(pretend);
     // The inspector listens before Electron's own modules exist.
     for (let i = 0; i < 120 && !await client.evaluate("(() => { try { return !!require('electron').app } catch { return false } })()"); i++) {
       await delay(500);
@@ -385,7 +473,8 @@ async function app(work) {
     console.log('App answers');
     await work(page, picture, type, main, () => client.evaluate('(' + simplePage + ")(require('electron')," + id + ')', true));
     // Answer first, then quit. The process waits for the inspector to leave.
-    await client.evaluate("setTimeout(() => require('electron').app.quit(), 500), 1");
+    if (!closesItself) await client.evaluate("setTimeout(() => require('electron').app.quit(), 500), 1");
+    else await delay(2000);
     client.close();
     await bounded(90_000, 'quit', exit);
   } finally {
@@ -396,94 +485,140 @@ async function app(work) {
   }
 }
 
-// The app, the real Google Chrome with the test extension, and two local pages
-// that log every press with the time.
-async function controlChrome({ page, picture, type, extension, pages }) {
+// Three plain pages. The hours are different every time, so nobody can know
+// them without reading the page. Every change is noted with its time.
+function pages(hours, notes) {
+  const page = (name, body) => `<!doctype html><meta charset=utf-8><title>${name}</title><body style="font:18px sans-serif;margin:40px">
+<h1>${name}</h1>${body}<script>const n=document.getElementById('n');const s=t=>navigator.sendBeacon('/log','${name}: '+t)</script>`;
+  const site = createServer(async (req, res) => {
+    if (req.url === '/log') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      notes.push({ at: Date.now(), text: body.slice(0, 200) });
+      return res.end();
+    }
+    res.setHeader('content-type', 'text/html');
+    res.end({
+      '/shop': page('Corner shop', `<p>Bread, milk and newspapers since 1974.</p><p>Opening hours: ${hours}</p><p>Closed on Sundays.</p>`),
+      '/form': page('Listing form', `<p><label>Hours <input type=text id=h oninput="s('hours '+this.value)"></label></p>
+<p><label>Password <input type=password oninput="s('password changed')"></label></p>`),
+      '/done': page('Last step', `<p><button onclick="n.textContent=+n.textContent+1;s('press '+n.textContent)">Add one</button> Count: <span id=n>0</span></p>`),
+    }[req.url] ?? '');
+  });
+  return new Promise(ok => site.listen(8099, '127.0.0.1', () => ok(site)));
+}
+
+// The real Google Chrome with the test extension. Nothing in Chrome is pressed.
+async function controlChrome(extension) {
   const { openChrome } = await import('./mac-chrome.mjs');
-  const log = stateFile + '.pages.log';
-  fs.writeFileSync(log, '');
-  const lines = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
-  const presses = name => lines().filter(line => line.includes(name + ': click')).length;
-  const until = async (what, look, seconds) => {
-    for (const end = Date.now() + seconds * 1000; Date.now() < end; await delay(500)) if (await look()) return;
+  const notes = [];
+  const two = n => String(n).padStart(2, '0');
+  const hours = two(6 + Math.floor(Math.random() * 5)) + ':' + two(Math.floor(Math.random() * 60)) + ' to ' +
+    two(16 + Math.floor(Math.random() * 7)) + ':' + two(Math.floor(Math.random() * 60));
+  const site = await pages(hours, notes);
+  const seenOn = (name, what) => notes.filter(note => note.text.startsWith(name + ': ' + what)).length;
+  const typed = () => notes.filter(note => note.text === 'Listing form: hours ' + hours).length;
+  const until = async (what, done, seconds) => {
+    for (const end = Date.now() + seconds * 1000; Date.now() < end; await delay(500)) if (await done()) return;
     throw new Error('Did not happen: ' + what);
   };
-  const site = spawn(process.execPath, [pages, log], { stdio: 'ignore' });
-  let chrome;
-  try {
-    await page('setup', [CHATS.ALPHA]);
-    // The app itself has to register its helper with Chrome.
-    const file = join('NativeMessagingHosts', 'com.interpreter.chrome_control.json');
-    const registered = join(homedir(), 'Library/Application Support/Google/Chrome', file);
-    await until('the app registers its Chrome helper', () => fs.existsSync(registered), 60);
-    console.log('Registered: ' + fs.readFileSync(registered, 'utf8').trim());
-    chrome = await openChrome('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
-    fs.mkdirSync(join(chrome.profile, 'NativeMessagingHosts'), { recursive: true });
-    fs.copyFileSync(registered, join(chrome.profile, file));
-    const id = await chrome.load(extension);
-    check(registered && fs.readFileSync(registered, 'utf8').includes('chrome-extension://' + id + '/'), 'Another extension: ' + id);
-    await chrome.open('http://127.0.0.1:8099/orders');
-    await chrome.open('http://127.0.0.1:8099/form');
-    // Stands in for the press on the extension's button in Chrome's toolbar.
-    await chrome.evaluate(id, 'chrome.action.onClicked.dispatch({ incognito: false })');
-    await delay(5000);
-    check(await chrome.evaluate(id, "chrome.action.getTitle({}).then(title => title.startsWith('Disconnect'))"), 'Chrome does not stay connected');
-    console.log('Chrome is connected.');
-    const ask = async text => {
+  let chrome, id;
+  const connected = () => until('Chrome connects by itself',
+    () => chrome.evaluate(id, 'chrome.action.getTitle({})').then(title => title === 'Disconnect Interpreter'), 120);
+  let turn = 0;
+  const step = (name, work) => app(async (page, picture, type) => {
+    const question = () => page('text').then(text => /don.t allow/i.test(text) && /control chrome/i.test(text));
+    const ask = async kind => {
       await delay(3000);
       check(await page('focus') === true, 'No message box');
-      await type(text);
+      await type('Please CONTROL-CHROME-' + kind + '-' + ++turn + '.');
     };
-    const question = () => page('text').then(text => /allow once/i.test(text) && /control chrome/i.test(text));
+    // A long question first has to be read to its end.
+    const allow = async () => {
+      if (await page('press', '^review in full')) console.log('The question does not fit, it opens in full.');
+      for (let i = 0; i < 10 && await page('press', '^review next section'); i++) await delay(500);
+      await delay(500);
+      check(await page('press', '^allow once'), 'No way to allow');
+    };
+    try {
+      await work({ page, picture, question, ask, allow });
+    } catch (error) {
+      await picture(stateFile + '.' + name + '.failed.png').catch(() => {});
+      console.log('The window says: ' + String(await page('text').catch(() => '')).replace(/\s+/g, ' ').slice(-600));
+      if (chrome) console.log('The extension says: ' + await chrome.evaluate(id, 'chrome.action.getTitle({})').catch(String));
+      throw error;
+    }
+  });
+  // One question for the whole task, however many tabs it uses.
+  const task = async ({ picture, question, ask, allow }, name) => {
+    const [before, pressed] = [typed(), seenOn('Last step', 'press')];
+    await ask('HOURS');
+    await until('the app asks', question, 90);
+    await picture(stateFile + '.' + name + '.question.png');
+    await allow();
+    let more = 0;
+    await until('the hours are in the form and the last page is pressed', async () => {
+      if (await question()) { more++; await allow(); }
+      return typed() > before && seenOn('Last step', 'press') > pressed;
+    }, 180);
+    await delay(3000);
+    await picture(stateFile + '.' + name + '.done.png');
+    check(!more, 'Asked ' + more + ' more times');
+  };
+  try {
+    await step('first', async one => {
+      await one.page('setup', [CHATS.ALPHA]);
+      // The app itself has to register its helper with Chrome.
+      const file = join('NativeMessagingHosts', 'com.interpreter.chrome_control.json');
+      const registered = join(homedir(), 'Library/Application Support/Google/Chrome', file);
+      await until('the app registers its Chrome helper', () => fs.existsSync(registered), 60);
+      console.log('PASS registered: ' + fs.readFileSync(registered, 'utf8').trim());
+      chrome = await openChrome('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+      fs.mkdirSync(join(chrome.profile, 'NativeMessagingHosts'), { recursive: true });
+      fs.copyFileSync(registered, join(chrome.profile, file));
+      await chrome.open(SITE + '/shop');
+      id = await chrome.load(extension);
+      console.log('Extension ' + id + ' ' + JSON.parse(fs.readFileSync(join(extension, 'manifest.json'), 'utf8')).version + ' in ' + await chrome.version());
+      check(fs.readFileSync(registered, 'utf8').includes('chrome-extension://' + id + '/'), 'The app expects another extension');
+      await connected();
+      console.log('PASS Chrome connected by itself');
 
-    await ask('Please CONTROL-CHROME, first no.');
-    await until('the app asks', question, 60);
-    await picture(stateFile + '.question.png');
-    check(presses('Orders') + presses('Form') === 0, 'Pressed before the answer');
-    check(await page('press', "^don.t allow"), 'No way to refuse');
-    await delay(10_000);
-    check(presses('Orders') + presses('Form') === 0, 'Pressed after a refusal');
-    console.log('PASS refused, nothing pressed');
+      await one.ask('HOURS');
+      await until('the app asks', one.question, 90);
+      check(!notes.length, 'Something changed before the answer');
+      check(await one.page('press', "^don.t allow"), 'No way to refuse');
+      await delay(10_000);
+      check(!notes.length && !await one.question(), 'Something changed after a refusal');
+      console.log('PASS refused, nothing changed');
+      await task(one, 'first');
+      console.log('PASS one question, hours read, form opened by address, typed, third page opened and pressed');
+    });
+    await step('again', async one => {
+      await connected();
+      await task(one, 'again');
+      console.log('PASS the same after quitting and opening the app');
 
-    await ask('Please CONTROL-CHROME, now yes.');
-    await until('the app asks again', question, 60);
-    await page('press', '^allow (for this session|once)');
-    let asked = 0;
-    await until('both pages are pressed', async () => {
-      if (await question()) { asked++; await page('press', '^allow'); }
-      return presses('Orders') === 1 && presses('Form') === 1;
-    }, 90);
-    await picture(stateFile + '.pressed.png');
-    check(!asked, 'Asked ' + asked + ' more times');
-    console.log('PASS allowed once, one press in each tab');
-
-    await chrome.open('http://127.0.0.1:8099/orders');
-    chromeRounds = 30;
-    await ask('Please CONTROL-CHROME, all tabs.');
-    let again = false;
-    await until('all three tabs are pressed', async () => {
-      if (await question()) { again = true; await page('press', '^allow'); }
-      return presses('Orders') >= 3 && presses('Form') >= 2;
-    }, 120);
-    console.log('PASS third tab pressed, ' + (again ? 'asked again for the new message' : 'no new question'));
-    check(await page('stop'), 'No stop button');
-    const stopped = Date.now();
-    await delay(20_000);
-    const late = lines().map(line => Date.parse(line.split(' ')[0]) - stopped).filter(ms => ms > 0);
-    console.log('Presses after Stop, in milliseconds: ' + JSON.stringify(late));
-    await picture(stateFile + '.stopped.png');
-    check(!late.length, 'Pressed after Stop');
-    console.log('PASS nothing after Stop');
-    check(!lines().some(line => line.includes('password')), 'The password field changed');
+      const start = seenOn('Last step', 'press');
+      await one.ask('PRESS');
+      await until('three presses', async () => {
+        if (await one.question()) await one.allow();
+        return seenOn('Last step', 'press') >= start + 3;
+      }, 120);
+      check(await one.page('stop'), 'No stop button');
+      const stopped = Date.now();
+      await delay(20_000);
+      const late = notes.map(note => note.at - stopped).filter(ms => ms > 0);
+      console.log('Presses after Stop, in milliseconds: ' + JSON.stringify(late));
+      check(!late.length, 'Pressed after Stop');
+      console.log('PASS nothing after Stop');
+    });
+    check(!seenOn('Listing form', 'password'), 'The password field changed');
     console.log('PASS password field untouched');
-  } catch (error) {
-    await picture(stateFile + '.failed.png').catch(() => {});
-    console.log('The window says: ' + String(await page('text').catch(() => '')).replace(/\s+/g, ' ').slice(-600));
-    throw error;
   } finally {
-    console.log('Page log: ' + JSON.stringify(lines()));
+    console.log('Pages saw: ' + JSON.stringify(notes));
     await chrome?.close();
-    site.kill();
+    site.close();
+    site.closeAllConnections();
   }
 }
 
@@ -520,7 +655,6 @@ try {
     fs.writeFileSync(stateFile, JSON.stringify({ threads }));
   } else if (mode === 'ask-create' || mode === 'ask-check') {
     const name = 'ALPHA';
-    fs.mkdirSync(dirname(PROOF), { recursive: true });
     if (mode === 'ask-create') {
       await app(async page => { await page('setup', [CHATS[name]]); await page('ask-first'); });
       await app(async (page, picture, type) => { await say(page, type, name, 1); });
@@ -531,6 +665,8 @@ try {
         check(opened === 'ok', 'The old chat shows an error: ' + opened);
         await say(page, type, name, 2);
         console.log('The app starts and answers.');
+        PROOF = join(await page('folder'), 'asked-first.txt');
+        fs.rmSync(PROOF, { force: true });
         check(await page('focus') === true, 'No message box');
         await type('Please WRITE-THE-FILE now, CODE-' + name + '-3.');
         await delay(15_000);
@@ -546,8 +682,7 @@ try {
       });
     }
   } else if (mode === 'chrome') {
-    const [extension, pages] = process.argv.slice(5);
-    await app((page, picture, type) => controlChrome({ page, picture, type, extension, pages }));
+    await controlChrome(process.argv[5]);
   } else if (mode === 'updates') {
     await app(async (page, picture, type, main) => {
       const real = await bounded(90_000, 'update check', page('check-for-updates'));
@@ -559,6 +694,21 @@ try {
       check(next.ready === NEXT, 'A newer version is not fetched: ' + JSON.stringify(next));
       console.log('The app finds, fetches and offers a newer version.');
     });
+  } else if (mode === 'next') {
+    // A person presses the button of the update message. The app then quits,
+    // replaces itself and opens again without this script.
+    await app(async (page, picture, type, main) => {
+      check(await main(localFeed, 'http://127.0.0.1:' + PORT + '/feed') > 0, 'The app does not listen for updates');
+      const next = await bounded(600_000, 'update download', page('check-for-updates'));
+      check(next.ready, 'The newer version is not offered: ' + JSON.stringify(next));
+      console.log('Offered: ' + next.ready);
+      await delay(3000);
+      await picture(stateFile + '.offer.png');
+      const pressed = await page('press', '^restart');
+      check(pressed, 'No button to update. The window says: ' + (await page('text')).replace(/\s+/g, ' ').slice(-400));
+      console.log('Pressed: ' + pressed);
+    }, true);
+    console.log('The app closed itself to update.');
   } else if (mode === 'simple') {
     // The page must run on what the app brings along, not on a node of this computer.
     const found = spawnSync(process.env.SHELL ?? '/bin/sh', ['-lc', 'command -v node'], { encoding: 'utf8' });
