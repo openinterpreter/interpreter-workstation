@@ -137,6 +137,7 @@ function answerOf(item) {
 
 // Requests can repeat, so each command is kept under its place in the turn.
 const runs = new Map();
+let pressAsked;
 async function chromeCall(request) {
   const items = request.messages ?? [];
   const start = items.findLastIndex(item => item.role === 'user' && /CONTROL-CHROME-[A-Z]+-\d+/.test(JSON.stringify(item)));
@@ -149,6 +150,7 @@ async function chromeCall(request) {
     const last = results.length ? answerOf(results.at(-1)) : undefined;
     if (results.length) console.log('Returned: ' + JSON.stringify(last ?? results.at(-1).content).slice(0, 300));
     given.push((await plan.next(last)).value ?? null);
+    if (given.at(-1)?.includes('"click"')) pressAsked = { at: Date.now(), command: given.at(-1) };
     if (given.at(-1)) console.log('Asked: ' + given.at(-1).split('builtin-interpreter ')[1]);
   }
   return given[results.length] ?? null;
@@ -430,8 +432,9 @@ async function inWindow(step, arg) {
   if (step === 'system') return window.electron.getOsRelease?.() ?? null;
   if (step === 'stop') {
     const button = [...document.querySelectorAll('button[data-help-title="Stop"]')].find(visible);
+    const at = Date.now();
     button?.click();
-    return Boolean(button);
+    return button ? at : null;
   }
   if (step === 'open') {
     const row = await wait('chat ' + arg.title, () => [...document.querySelectorAll('body *')]
@@ -462,13 +465,15 @@ async function inWindow(step, arg) {
 }
 
 let oldMacos;
+let launched;
 async function app(work, closesItself = false) {
   // With OLD_MACOS the app believes it runs on that version. It stops before its
   // first line, so nothing of it can have looked at the real version yet.
   const pretend = process.env.OLD_MACOS ?? oldMacos;
   const child = spawn(bin, [(pretend ? '--inspect-brk' : '--inspect') + '=127.0.0.1:0', ...(process.env.EXTRA_ARGS?.split(' ') ?? [])],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
-  const exit = new Promise(ok => child.once('exit', ok));
+  launched = Date.now();
+  const exit = new Promise(ok => child.once('exit', (code, signal) => ok(signal ?? code)));
   let client;
   try {
     client = await bounded(90_000, 'start', inspector(child));
@@ -484,7 +489,7 @@ async function app(work, closesItself = false) {
       if (!id) await delay(500);
     }
     check(id, 'No window');
-    console.log('Window open');
+    console.log('Window open after ' + (Date.now() - launched) + ' ms');
     const page = (step, arg) => client.evaluate("require('electron').BrowserWindow.fromId(" + id +
       ').webContents.executeJavaScript(' + JSON.stringify('(' + inWindow + ')(...' + JSON.stringify([step, arg ?? null]) + ')') + ')', true);
     const picture = async file => {
@@ -505,13 +510,15 @@ async function app(work, closesItself = false) {
         await delay(3000);
       }
     }
-    console.log('App answers');
+    console.log('App answers after ' + (Date.now() - launched) + ' ms');
     await work(page, picture, type, main, () => client.evaluate('(' + simplePage + ")(require('electron')," + id + ')', true));
     // Answer first, then quit. The process waits for the inspector to leave.
-    if (!closesItself) await client.evaluate("setTimeout(() => require('electron').app.quit(), 500), 1");
+    if (!closesItself) await client.evaluate("(app => setTimeout(() => app.quit(), 500))(require('electron').app), 1");
     else await delay(2000);
     client.close();
-    await bounded(90_000, 'quit', exit);
+    const ended = await bounded(90_000, 'quit', exit);
+    // Anything else is a crash while quitting, and the next start asks about it.
+    check(ended === 0, 'The app ended with ' + ended);
   } finally {
     client?.close();
     if (child.exitCode === null) {
@@ -524,12 +531,14 @@ async function app(work, closesItself = false) {
 // them without reading the page. Every change is noted with its time.
 function pages(hours, notes) {
   const page = (name, body) => `<!doctype html><meta charset=utf-8><title>${name}</title><body style="font:18px sans-serif;margin:40px">
-<h1>${name}</h1>${body}<script>const n=document.getElementById('n');const s=t=>navigator.sendBeacon('/log','${name}: '+t)</script>`;
+<h1>${name}</h1>${body}<script>const n=document.getElementById('n');const s=t=>navigator.sendBeacon('/log',Date.now()+' ${name}: '+t)</script>`;
   const site = createServer(async (req, res) => {
     if (req.url === '/log') {
       let body = '';
       for await (const chunk of req) body += chunk;
-      notes.push({ at: Date.now(), text: body.slice(0, 200) });
+      // The time is the page's own, from the moment it changed. Same clock as everything here.
+      const [, at, text] = /^(\d+) ([^]*)$/.exec(body.slice(0, 200)) ?? [];
+      if (at) notes.push({ at: Number(at), text });
       return res.end();
     }
     res.setHeader('content-type', 'text/html');
@@ -601,8 +610,9 @@ async function controlChrome(extension) {
     check(!more, 'Asked ' + more + ' more times');
   };
   try {
+    // The welcome screen goes away with the next start.
+    await app(page => page('setup', [CHATS.ALPHA]));
     await step('first', async one => {
-      await one.page('setup', [CHATS.ALPHA]);
       // The app itself has to register its helper with Chrome.
       const file = join('NativeMessagingHosts', 'com.interpreter.chrome_control.json');
       const registered = join(homedir(), 'Library/Application Support/Google/Chrome', file);
@@ -633,18 +643,33 @@ async function controlChrome(extension) {
       await task(one, 'again');
       console.log('PASS the same after quitting and opening the app');
 
-      const start = seenOn('Last step', 'press');
-      await one.ask('PRESS');
-      await until('three presses', async () => {
-        if (await one.question()) await one.allow();
-        return seenOn('Last step', 'press') >= start + 3;
-      }, 120);
-      check(await one.page('stop'), 'No stop button');
-      const stopped = Date.now();
-      await delay(20_000);
-      const late = notes.map(note => note.at - stopped).filter(ms => ms > 0);
-      console.log('Presses after Stop, in milliseconds: ' + JSON.stringify(late));
-      check(!late.length, 'Pressed after Stop');
+      // Stop while a press is on its way, at different moments. A Stop with
+      // nothing pending proves nothing, so each round says what was pending.
+      const rounds = [];
+      for (const wait of [0, 40, 80, 120, 200, 300, 450, 700]) {
+        const start = seenOn('Last step', 'press');
+        await one.ask('PRESS');
+        await until('two presses', async () => {
+          if (await one.question()) await one.allow();
+          return seenOn('Last step', 'press') >= start + 2;
+        }, 120);
+        const before = pressAsked;
+        await until('the next press command', () => pressAsked !== before, 60);
+        const asked = pressAsked;
+        await delay(wait);
+        const stopped = await one.page('stop');
+        check(stopped, 'No stop button');
+        await delay(12_000);
+        const presses = notes.filter(note => note.text.startsWith('Last step: press'));
+        // This press had landed before Stop if the page changed between the command and Stop.
+        const landed = presses.some(note => note.at >= asked.at && note.at <= stopped);
+        rounds.push({ wait, commandToStop: stopped - asked.at, pending: !landed, late: presses.filter(note => note.at > stopped).map(note => note.at - stopped) });
+        console.log('Stop round: ' + JSON.stringify(rounds.at(-1)));
+      }
+      const late = rounds.filter(round => round.late.length);
+      console.log('Stops with a press pending: ' + rounds.filter(round => round.pending).length + ' of ' + rounds.length);
+      check(rounds.some(round => round.pending), 'No Stop met a pending press');
+      check(!late.length, 'Pressed after Stop: ' + JSON.stringify(late));
       console.log('PASS nothing after Stop');
     });
     check(!seenOn('Listing form', 'password'), 'The password field changed');
@@ -661,8 +686,10 @@ async function controlChrome(extension) {
 async function say(page, type, name, count) {
   await delay(3000); // the box takes text again a moment after an answer
   check(await page('focus') === true, 'No message box');
+  const sent = Date.now();
   await type((count === 1 ? 'Remember' : 'And') + ' CODE-' + name + '-' + count + '.');
   const answered = await bounded(90_000, 'answer', page('answered', seen(name, count)));
+  console.log('Message sent ' + (sent - launched) + ' ms after the start, answer on screen ' + (Date.now() - sent) + ' ms later');
   check(answered === 'ok', answered);
 }
 
@@ -726,8 +753,8 @@ try {
     for (const version of Object.keys(OLD)) {
       oldMacos = version;
       try {
-        await app(async (page, picture, type, main) => {
-          await page('setup', [CHATS.ALPHA]);
+        await app(async page => {
+          if (version === Object.keys(OLD)[0]) await page('setup', [CHATS.ALPHA]);
           check(await page('system') === OLD[version], 'The window does not believe the version: ' + await page('system'));
         });
         await app(async (page, picture, type, main) => {
@@ -782,7 +809,7 @@ try {
       console.log('Offered: ' + next.ready);
       await delay(3000);
       await picture(stateFile + '.offer.png');
-      const pressed = await page('press', '^restart');
+      const pressed = await page('press', '^restart').catch(error => /context was destroyed|disconnected/i.test(error.message) ? 'Restart, and the window closed at once' : null);
       check(pressed, 'No button to update. The window says: ' + (await page('text')).replace(/\s+/g, ' ').slice(-400));
       console.log('Pressed: ' + pressed);
     }, true);

@@ -246,7 +246,12 @@ async function desktop(step, model, size, workspace) {
     const profiles = await ipc('profiles/list');
     if (chosen(profiles.profiles).length || profiles.defaultProfileId || profiles.fastProfileId || profiles.retiredSelections) throw Error();
     if ((await ipc('providers/getOAuthStatus', 'openai')).isConnected !== false) throw Error();
-    const catalog = await ipc('nativeLocal/list');
+    // The window is there before the engine behind this list is.
+    let catalog;
+    for (const end = Date.now() + 90_000; !catalog;) {
+      catalog = await ipc('nativeLocal/list').catch(error => { if (Date.now() > end) throw error; });
+      if (!catalog) await new Promise(next => setTimeout(next, 1000));
+    }
     const matches = catalog.models.filter(m => m.id === model && m.sizeBytes === size && m.downloaded === true);
     if (catalog.engineAvailable !== true || matches.length !== 1) throw Error();
     return true;
