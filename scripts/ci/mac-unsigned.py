@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.284"
+VERSION = "0.2.285"
 RUNTIME = "0.0.74"
 ENGINE = ("171527522610996f5f0acf12334e185156ca8f44", "edfc268afdd23857cea6dca0bc97dae637b7f811")
 # The oldest macOS that llama.cpp itself is released for.
