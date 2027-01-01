@@ -1,5 +1,8 @@
 # Skills and the Open Interpreter home
 
+How the model learns about a skill, and who owns that text, is in
+[Capabilities](capabilities.md).
+
 Workstation is a client around OIX. It does not maintain a second agent home.
 The desktop-launched app server and the standalone `interpreter` CLI resolve the
 same canonical home:

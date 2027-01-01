@@ -38,6 +38,9 @@ become a second application or owner of canonical client release logic.
   provider catalogs or harness logic in the Electron app.
 - Model-facing Workstation tools use the `interpreter-app` CLI surface. Do not
   introduce a parallel direct-MCP tool surface for the model.
+- A capability is a skill, and its folder is the only place that describes it to
+  a model. Read `docs/capabilities.md` before changing a prompt, a skill or a
+  tool group. Never add a sentence about a capability to a prompt.
 - File permissions are per agent. Every tool path must enforce the effective
   agent scope, not merely a global workspace setting.
 - The community distribution is fully usable without hosted accounts,
