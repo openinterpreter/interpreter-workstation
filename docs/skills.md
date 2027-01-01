@@ -47,7 +47,7 @@ inside `.system/`; OIX likewise refreshes only `.system/` and leaves
 Workstation-managed and user-managed sibling folders alone.
 
 There is one way to do a thing. In Workstation, desktop apps and Chrome belong to
-Workstation. The engine's skills for the terminal are switched off here. See
+Workstation. The engine's hint for the terminal is switched off here. See
 [Capabilities](capabilities.md).
 
 ## Document workflows
