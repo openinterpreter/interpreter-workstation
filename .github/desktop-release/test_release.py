@@ -71,6 +71,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_create_only_then_download_every_file(self):
         stored = {}
+        fetched = set()
 
         def store(method, path, body, size, media):
             params = parse_qs(urlsplit(path).query)
@@ -83,6 +84,7 @@ class PublicationTests(unittest.TestCase):
 
         def fetch(name):
             self.assertEqual(len(stored), 13)
+            fetched.add(name)
             return Download(stored[name])
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(release, "storage", store), \
@@ -103,6 +105,18 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(checksums, stored[f"Interpreter-{self.v}-checksums.json"])
             self.assertEqual(json.loads(stored[f"Interpreter-{self.v}-checksums.json"]), self.final)
             self.assertEqual(len(lists), 3)
+
+            # Both Linux packages remain public, but DebUpdater requires one DEB.
+            appimage = f"Interpreter-linux-x86_64-{self.v}.AppImage"
+            deb = f"Interpreter-linux-amd64-{self.v}.deb"
+            for name in (appimage, deb):
+                self.assertIn(name, fetched)
+                self.assertIn(name, self.final)
+            linux = json.loads(lists["latest-linux.yml"])
+            self.assertEqual(linux["files"], [{"url": deb, **self.final[deb]}])
+            self.assertEqual(linux["path"], deb)
+            self.assertEqual(linux["sha512"], self.final[deb]["sha512"])
+
             sidecar.unlink()
             with self.assertRaisesRegex(ValueError, "Missing release file"):
                 release.files(self.v, root)
@@ -149,7 +163,7 @@ class PublicationTests(unittest.TestCase):
             release.list_writes(self.v, lists, current)
 
     def test_no_list_if_one_public_download_differs(self):
-        for suffix in (".deb", ".zip.blockmap"):
+        for suffix in (".deb", ".AppImage", ".zip.blockmap"):
             def fetch(name):
                 return Download(b"truncated" if name.endswith(suffix) else fixture(name))
             with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "Public bytes"):

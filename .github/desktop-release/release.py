@@ -78,7 +78,7 @@ def feed_names(v):
     files = packages(v)
     return {"latest.yml": files["windows-x64"],
             "latest-mac.yml": files["macos-arm64"] + files["macos-x64"],
-            "latest-linux.yml": files["linux-x64"]}
+            "latest-linux.yml": [name for name in files["linux-x64"] if name.endswith(".deb")]}
 
 
 class NoRedirect(HTTPRedirectHandler):

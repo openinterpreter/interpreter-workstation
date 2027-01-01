@@ -357,7 +357,7 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/contents/.github/desktop-release/release.py?ref=$GITHUB_SHA" \
             -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/release.py"
-          echo "77b46d120f9ee8be256a768a98625610f05d78d5366fbe965ed5808887b44dc9  $RUNNER_TEMP/release.py" | sha256sum --check --status
+          echo "87ccc0a62424b9d5befe02663d2237107f22567c4a49b842de19d413af099be2  $RUNNER_TEMP/release.py" | sha256sum --check --status
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {name: final-windows, path: packages/windows, digest-mismatch: error}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
