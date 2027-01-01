@@ -1589,6 +1589,7 @@ export interface ThreadMessagesProps {
   isEditorPane?: boolean;
   openSettings?: (workspace?: undefined, tab?: string) => void;
   onStartNewChatWithHistory?: () => void;
+  firstReplyNotice?: React.ReactNode;
   onRetry?: () => void;
   showProfileSwitchWarning?: boolean;
   providerLabel?: string;
@@ -1615,6 +1616,7 @@ export const ThreadMessages: FC<ThreadMessagesProps> = ({
   isEditorPane,
   openSettings,
   onStartNewChatWithHistory,
+  firstReplyNotice,
   onRetry,
   showProfileSwitchWarning = false,
   providerLabel,
@@ -2155,6 +2157,12 @@ export const ThreadMessages: FC<ThreadMessagesProps> = ({
               />
             </div>
           ) : null}
+
+          {firstReplyNotice && (
+            <div className="w-full max-w-[var(--thread-max-width)] mx-auto" style={{ padding: `0 ${THREAD_HORIZONTAL_INSET}` }}>
+              {firstReplyNotice}
+            </div>
+          )}
 
           {/* Retrying indicator */}
           {retrying && (

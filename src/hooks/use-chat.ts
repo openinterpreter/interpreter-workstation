@@ -1,5 +1,6 @@
 "use client";
 
+import { watchFirstReply, type FirstReplyIssue } from "./first-reply";
 import { createParser, type EventSourceMessage } from "eventsource-parser";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
@@ -480,6 +481,7 @@ export type ChatMessage = {
 };
 
 export type SendMessageOverrides = {
+  beforeSubmit?: () => Promise<string | null>;
   workspacePath?: string | null;
   attachments?: StreamImageAttachment[];
   messageSource?: MessageSendSource | null;
@@ -784,6 +786,9 @@ export function mergeCommittedAssistantMessages(
 }
 
 export type UseChatReturn = {
+  firstReplyIssue: FirstReplyIssue | null;
+  retryUnsent?: () => void;
+  stopWaiting: () => void;
   messages: ChatMessage[];
   streamingMessage: ChatMessage | null;
   planChecklist: PlanChecklistState | null;
@@ -815,6 +820,8 @@ export type UseChatReturn = {
 };
 
 export type UseChatOptions = {
+  localModel?: boolean;
+  waitingForApproval?: boolean;
   /** Optional browser-local implementation of the existing app-server SSE contract. */
   browserSession?: BrowserProjectSession;
   agentId: string;
@@ -1210,6 +1217,27 @@ export function useChat(
   const [runtimeContinuationNonce, setRuntimeContinuationNonce] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
+  const [firstReplyIssue, setFirstReplyIssue] = useState<FirstReplyIssue | null>(null);
+  const firstReplyRef = useRef<{
+    setApproval: (pending: boolean) => void;
+    stop: () => void;
+    detach: () => void;
+  } | null>(null);
+  const [unsent, setUnsent] = useState<{
+    message: string;
+    overrides?: SendMessageOverrides;
+    row: ChatMessage;
+    threadId: string | null;
+    profileId: string;
+  } | null>(null);
+  // Only the currently rendered unsent attempt can authorize a retry. A
+  // retained click handler must stay spent even after a later send finishes.
+  const retryable = useRef<typeof unsent>(null);
+  const approvalRef = useRef(false);
+  useEffect(() => {
+    approvalRef.current = !!options.waitingForApproval;
+    firstReplyRef.current?.setApproval(approvalRef.current);
+  }, [options.waitingForApproval]);
   // React state does not update synchronously. A rapid double activation can
   // therefore call sendMessage twice through the same render before
   // isStreaming becomes true, creating two optimistic user bubbles and two
@@ -1303,9 +1331,42 @@ export function useChat(
     return () => {
       window.removeEventListener("beforeunload", handleRendererReload);
       window.removeEventListener("pagehide", handleRendererReload);
+      abortRef.current?.abort();
       clearMarketingDemoTimers();
     };
   }, [clearMarketingDemoTimers]);
+
+  // A new thread acquiring its first ID is not a chat switch.
+  const previousChat = useRef({ agentId: options.agentId, threadId: options.initialThreadId });
+  useEffect(() => {
+    const previous = previousChat.current;
+    previousChat.current = { agentId: options.agentId, threadId: options.initialThreadId };
+    if (previous.agentId === options.agentId && (
+      previous.threadId === options.initialThreadId ||
+      (options.initialThreadId && options.initialThreadId === stateRef.current.threadId)
+    )) return;
+    abortRef.current?.abort();
+    pendingRuntimeContinuationRef.current = false;
+    stoppedForRuntimeRestartRef.current = false;
+    olderHistoryCursorRef.current = null;
+    loadedTurnIdsRef.current.clear();
+    setHasOlderHistory(false);
+    setUnsent(null);
+    setFirstReplyIssue(null);
+    historyEpochRef.current += 1;
+    setError(null);
+    setErrorDetails(null);
+    setErrorEndpointBaseUrl(null);
+    setPlanChecklist(null);
+    setRetrying(null);
+    setStreamingMessage(null);
+    setIsStreaming(false);
+    setObservedActiveTurnId(null);
+    setThreadId(options.initialThreadId ?? null);
+    setMessages([]);
+    draftRef.current = null;
+    stateRef.current = createInitialChatState();
+  }, [options.agentId, options.initialThreadId]);
 
   useEffect(() => {
     if (options.browserSession) {
@@ -1558,7 +1619,9 @@ export function useChat(
     // slow read skips later ticks rather than stacking requests behind it.
     let inFlight: AbortController | null = null;
     const refresh = async () => {
-      if (inFlight) return;
+      // An idle snapshot before turn/start must not unlock the composer,
+      // drain queued input or replace the optimistic row of a live send.
+      if (inFlight || sendInFlightRef.current) return;
       const controller = new AbortController();
       inFlight = controller;
       const readPage = async (query: string) => {
@@ -1597,7 +1660,7 @@ export function useChat(
           if (older.historyPage.nextCursor === cursor) return;
           cursor = older.historyPage.nextCursor;
         }
-        if (cancelled || historyEpochRef.current !== epoch) return;
+        if (cancelled || sendInFlightRef.current || historyEpochRef.current !== epoch) return;
 
         // Ascending from the oldest turn already shown. mergeChatHistory
         // updates shown turns in place by id and appends the rest in this
@@ -1804,7 +1867,7 @@ export function useChat(
   );
 
   const sendMessage = useCallback(
-    (messageOverride?: string, overrides?: SendMessageOverrides) => {
+    (messageOverride?: string, overrides?: SendMessageOverrides, retryRow?: ChatMessage) => {
       const message = (messageOverride ?? input).trim();
       const parsedSkills = extractSkillMentionsFromText(message);
       const cleanedMessage = parsedSkills.text;
@@ -1817,6 +1880,10 @@ export function useChat(
         || sendInFlightRef.current
       ) return;
       sendInFlightRef.current = true;
+      retryable.current = null;
+      setUnsent(null);
+      setFirstReplyIssue(null);
+      historyEpochRef.current += 1;
 
       window.dispatchEvent(new Event("assistant-tts:stop"));
 
@@ -1832,7 +1899,7 @@ export function useChat(
       setPlanChecklist(null);
 
       const shouldShowUserMessage = overrides?.hideUserMessage !== true;
-      const userMsg: ChatMessage = {
+      const userMsg: ChatMessage = retryRow ?? {
         id: crypto.randomUUID(),
         role: "user",
         parts: [{ kind: "text", content: buildUserMessagePreview(message) }],
@@ -1841,7 +1908,7 @@ export function useChat(
           ? { attachments: pendingAttachments }
           : {}),
       };
-      const initialMessages = shouldShowUserMessage
+      const initialMessages = shouldShowUserMessage && !retryRow
         ? [...messagesRef.current, userMsg]
         : messagesRef.current;
       stateRef.current = {
@@ -1849,7 +1916,7 @@ export function useChat(
         messages: initialMessages,
         threadId,
       };
-      if (shouldShowUserMessage) {
+      if (shouldShowUserMessage && !retryRow) {
         setMessages((prev) => [...prev, userMsg]);
       }
 
@@ -2132,19 +2199,27 @@ export function useChat(
 
       const streamStartTime = Date.now();
       const currentThreadId = threadId;
-      const requestBody = buildStreamRequestBody({
-        profileId,
-        threadId: currentThreadId,
-        clientUserMessageId: userMsg.id,
-        message: cleanedMessage,
-        attachments: pendingAttachments,
-        skills: parsedSkills.skills,
-        options: {
-          ...options,
-          workspacePath:
-            overrides?.workspacePath ?? options?.workspacePath ?? null,
-        },
-      });
+      let requestBody: StreamRequestBody;
+      try {
+        requestBody = buildStreamRequestBody({
+          profileId,
+          threadId: currentThreadId,
+          clientUserMessageId: userMsg.id,
+          message: cleanedMessage,
+          attachments: pendingAttachments,
+          skills: parsedSkills.skills,
+          options: {
+            ...options,
+            workspacePath: overrides?.workspacePath ?? options?.workspacePath ?? null,
+          },
+        });
+      } catch (validationError) {
+        abortRef.current = null;
+        sendInFlightRef.current = false;
+        setIsStreaming(false);
+        showError(describeStreamFailure(validationError, false));
+        return;
+      }
       const requestEndpointBaseUrl = requestBody.customEndpoint ?? null;
       requestCustomEndpointRef.current = requestEndpointBaseUrl;
       existingThreadStreamRef.current = !!requestBody.threadId;
@@ -2166,7 +2241,16 @@ export function useChat(
       // the success and error paths can flush before snapshotting draft.
       const pendingEvents: SseStreamEvent[] = [];
       let scheduledFrame: number | null = null;
+      let streamThreadId = requestBody.threadId;
       let boundTurnId: string | null = null;
+      const isCurrent = () => abortRef.current === abortController && !abortController.signal.aborted;
+      const firstDesktopSend = !options.browserSession && shouldShowUserMessage &&
+        !messagesRef.current.some((row) => row.role === "assistant");
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let stopTimer: ReturnType<typeof setTimeout> | undefined;
+      let terminalTimer: ReturnType<typeof setTimeout> | undefined;
+      let stopRequested = false;
+      let submitted = false;
       let sawBoundTurnEnd = false;
       let sawUnconfirmedAdmission = false;
       const admissionUnconfirmed = () => sawUnconfirmedAdmission && !boundTurnId;
@@ -2195,24 +2279,31 @@ export function useChat(
 
       const drainBuffer = () => {
         scheduledFrame = null;
+        if (!isCurrent()) return;
         const batch = pendingEvents.splice(0, pendingEvents.length);
         for (const event of batch) {
           try {
-            if (event.event === "turn" && event.payload.threadId === requestBody.threadId && event.payload.turnId) {
-              if (boundTurnId !== event.payload.turnId) {
-                boundTurnId = event.payload.turnId;
-                sawBoundTurnEnd = false;
-              }
+            if (event.event === "thread") {
+              if (!event.payload.threadId?.trim() || (streamThreadId && streamThreadId !== event.payload.threadId)) continue;
+              streamThreadId = event.payload.threadId;
+            } else if (event.event === "turn") {
+              if (
+                sawBoundTurnEnd || !streamThreadId || event.payload.threadId !== streamThreadId ||
+                !event.payload.turnId?.trim() || (boundTurnId && boundTurnId !== event.payload.turnId)
+              ) continue;
+              boundTurnId = event.payload.turnId;
               if (isTerminalTurnStatus(event.payload.status)) sawBoundTurnEnd = true;
-              streamStopTargetRef.current = event.payload.status === "inProgress"
-                ? { threadId: event.payload.threadId, turnId: event.payload.turnId }
-                : null;
+              if (event.payload.status === "inProgress") {
+                streamStopTargetRef.current ??= { threadId: event.payload.threadId, turnId: event.payload.turnId };
+              } else {
+                streamStopTargetRef.current = null;
+              }
             } else if (event.event === "completed") {
               // Completion carries a turn ID, not proof that this POST was
               // admitted. Only the stream's thread-bound turn event can bind it.
               const matches = !!boundTurnId && boundTurnId === event.payload.turnId &&
                 isTerminalTurnStatus(event.payload.status);
-              if (nativeAdmissionMayBePending && requestBody.clientUserMessageId && !matches) {
+              if (nativeAdmissionMayBePending && (requestBody.clientUserMessageId || boundTurnId) && !matches) {
                 continue; // Do not settle the current draft or its tools on unrelated completion.
               }
               if (matches) {
@@ -2229,6 +2320,21 @@ export function useChat(
               ) sawUnconfirmedAdmission = true;
             }
             handleParsedEvent(event);
+            watch?.observe(event);
+            if (watch && sawBoundTurnEnd && terminalTimer === undefined) {
+              // A terminal start receipt can precede buffered item events.
+              // Allow those to drain, but don't depend on HTTP closing or on
+              // every started tool sending its own completion after a stop.
+              clearTimeout(stopTimer);
+              terminalTimer = setTimeout(() => {
+                if (!isCurrent()) return;
+                flushSseBuffer();
+                void reader?.cancel().catch(() => {});
+              }, 1_000);
+            }
+            if (watch && event.event === "turn" && streamStopTargetRef.current) {
+              setFirstReplyIssue(issue => issue === "pending" ? "slow" : issue);
+            }
           } catch (handlerError) {
             console.warn("[useChat] SSE handler threw, continuing batch", handlerError);
           }
@@ -2248,8 +2354,101 @@ export function useChat(
         if (pendingEvents.length > 0) drainBuffer();
       };
 
+      const releaseStream = () => {
+        watch?.clear();
+        clearTimeout(stopTimer);
+        clearTimeout(terminalTimer);
+        if (scheduledFrame !== null) cancelAnimationFrame(scheduledFrame);
+        pendingEvents.length = 0;
+        if (abortRef.current !== abortController) return;
+        firstReplyRef.current = null;
+        abortRef.current = null;
+        sendInFlightRef.current = false;
+        existingThreadStreamRef.current = false;
+        streamStopTargetRef.current = null;
+        // Includes tools committed mid-stream, even on abort or teardown.
+        clearLiveToolCallsForIds(publishedLiveIdsRef.current);
+        publishedLiveIdsRef.current.clear();
+        setIsStreaming(false);
+      };
+      const finishUnsent = () => {
+        setUnsent({ message, overrides, row: userMsg, threadId, profileId });
+        setFirstReplyIssue("unsent");
+        abortController.abort();
+      };
+      const watch = firstDesktopSend ? watchFirstReply(!!options.localModel, flushSseBuffer, () => {
+        if (!isCurrent()) return;
+        if (sawBoundTurnEnd || stopRequested) return;
+        if (!submitted) finishUnsent();
+        else setFirstReplyIssue(streamStopTargetRef.current ? "slow" : "pending");
+      }, () => setFirstReplyIssue(issue => issue === "slow" || issue === "pending" ? null : issue)) : null;
+      abortController.signal.addEventListener("abort", releaseStream, { once: true });
+
+      if (watch) {
+        firstReplyRef.current = {
+          setApproval(pending) {
+            if (submitted) watch.setApproval(pending);
+          },
+          detach() {
+            if (!isCurrent()) return;
+            flushSseBuffer();
+            if (!submitted || sawBoundTurnEnd || (watch.answered && streamStopTargetRef.current && !stopRequested)) return;
+            const draft = draftRef.current;
+            setMessages(prev => appendVisibleDraftMessage(prev, draft));
+            setStreamingMessage(null);
+            draftRef.current = null;
+            stateRef.current = { ...stateRef.current, draft: null, draftAgentMessageId: null };
+            setRetrying(null);
+            setFirstReplyIssue("unknown");
+            abortController.abort();
+          },
+          stop() {
+            flushSseBuffer();
+            if (!isCurrent() || stopRequested) return;
+            if (!submitted) return finishUnsent();
+            const target = streamStopTargetRef.current;
+            if (!target) {
+              if (sawBoundTurnEnd) return;
+              setFirstReplyIssue(watch.answered ? "stopFailed" : "pending");
+              return;
+            }
+            // A stop HTTP acknowledgement isn't a terminal turn. Keep the
+            // observer attached until the exact completion, even on failure.
+            stopRequested = true;
+            window.dispatchEvent(new Event("assistant-tts:stop"));
+            trackResponseStopped();
+            setFirstReplyIssue("stopping");
+            let expired = false;
+            const unconfirmed = () => {
+              expired = true;
+              if (!isCurrent()) return;
+              if (!sawBoundTurnEnd) setFirstReplyIssue("stopFailed");
+            };
+            stopTimer = setTimeout(unconfirmed, 15_000);
+            void getApiUrl("/api/agent/chat/stop").then(async url => {
+              if (expired || !isCurrent() || streamStopTargetRef.current !== target) return;
+              const response = await fetch(url, {
+                method: "POST", credentials: "include",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(target),
+                signal: abortController.signal,
+              });
+              if (!response.ok) unconfirmed();
+            }).catch(unconfirmed);
+          },
+        };
+      }
+
       (async () => {
         try {
+          if (overrides?.beforeSubmit) {
+            const refusal = await overrides.beforeSubmit();
+            if (!isCurrent()) return;
+            if (refusal) {
+              showError(refusal);
+              return;
+            }
+          }
           // NOTE(victor): SSE over localhost HTTP is intentional over Electron IPC.
           // Localhost TCP is kernel-optimized (~0.1ms roundtrip), eventsource-parser
           // handles reconnection/partial chunks/event boundaries for free (battle-tested
@@ -2260,7 +2459,10 @@ export function useChat(
             response = options.browserSession.stream(requestBody, abortController.signal);
           } else {
             const url = await getApiUrl("/api/agent/chat/stream");
+            if (!isCurrent()) return;
             const body = JSON.stringify(requestBody);
+            submitted = true;
+            watch?.setApproval(approvalRef.current);
             nativeAdmissionMayBePending = true;
             response = await fetch(url, {
               method: "POST",
@@ -2269,6 +2471,7 @@ export function useChat(
               signal: abortController.signal,
               body,
             });
+            if (!isCurrent()) return;
             if (!response.ok) {
               nativeAdmissionMayBePending = false;
               const expectedCode = response.status === 409 ? "submission_already_recorded"
@@ -2279,7 +2482,9 @@ export function useChat(
               if (requestBody.threadId && requestBody.clientUserMessageId && expectedCode &&
                   Number.isSafeInteger(receiptBytes) && receiptBytes > 0 && receiptBytes <= 128) {
                 const receipt = await response.json().catch(() => null);
+                if (!isCurrent()) return;
                 if (receipt?.code === expectedCode && Object.keys(receipt).length === 1) {
+                  if (watch) setFirstReplyIssue("unknown");
                   showError(
                     expectedCode === "submission_already_recorded"
                       ? "This input was previously recorded, but its native admission could not be confirmed."
@@ -2298,7 +2503,7 @@ export function useChat(
             );
           }
 
-          const reader = response.body.getReader();
+          reader = response.body.getReader();
           const decoder = new TextDecoder();
           let firstTokenTime: number | undefined;
 
@@ -2328,6 +2533,7 @@ export function useChat(
 
           while (true) {
             const { done, value } = await reader.read();
+            if (!isCurrent()) return;
             if (done) {
               parser.feed(decoder.decode());
               break;
@@ -2351,16 +2557,20 @@ export function useChat(
             draftAgentMessageId: null,
           };
           setStreamingMessage(null);
-          // Clear every live snapshot we published this turn — the
-          // committed messages array is now authoritative. The ref's set
-          // includes ids from both the final draft AND mid-stream-committed
-          // assistant messages, which is what reasoning items typically
-          // end up in.
-          if (publishedLiveIdsRef.current.size > 0) {
-            clearLiveToolCallsForIds(publishedLiveIdsRef.current);
-            publishedLiveIdsRef.current.clear();
-          }
           setMessages((prev) => appendVisibleDraftMessage(prev, finalDraft));
+          if (watch) {
+            setFirstReplyIssue(null);
+            if (!watch.answered && !stateRef.current.error) {
+              setFirstReplyIssue(sawBoundTurnEnd ? "empty" : "unknown");
+              setRetrying(null);
+              // Retain turn metrics for tools, without counting an empty
+              // stream as a first successful interaction.
+              if (!finalDraft?.parts.some(part => part.kind === "tool-call")) return;
+            } else if (!sawBoundTurnEnd && (admissionUnconfirmed() || stopRequested || boundTurnId)) {
+              setFirstReplyIssue("unknown");
+              return;
+            }
+          }
           // Closing this stream is not evidence that the input ran or failed.
           if (reportUnconfirmedOutcomeAtStreamEnd()) return;
           playSound("agentFinished");
@@ -2413,18 +2623,17 @@ export function useChat(
               ? (stateRef.current.error ?? undefined)
               : undefined,
           });
-          if (isFirstMessage && !hadError) {
+          if (isFirstMessage && !hadError && (!watch || watch.answered)) {
             trackFirstSuccessfulInteraction();
           }
         } catch (streamError) {
+          if (!isCurrent()) return;
+          if (watch && !submitted) return finishUnsent();
+          if (watch) setFirstReplyIssue(null);
           // Apply any buffered events so draftRef reflects whatever the
           // stream did deliver before failing.
           flushSseBuffer();
           const finalDraft = draftRef.current;
-          if (publishedLiveIdsRef.current.size > 0) {
-            clearLiveToolCallsForIds(publishedLiveIdsRef.current);
-            publishedLiveIdsRef.current.clear();
-          }
           draftRef.current = null;
           stateRef.current = {
             ...stateRef.current,
@@ -2434,6 +2643,13 @@ export function useChat(
           setStreamingMessage(null);
           setMessages((prev) => appendVisibleDraftMessage(prev, finalDraft));
 
+          if (watch && !sawBoundTurnEnd) {
+            // Even a partial answer or a transport error after the deadline
+            // leaves the native outcome unknown. Keep recovery actions inert.
+            setFirstReplyIssue("unknown");
+            setRetrying(null);
+            if (nativeAdmissionMayBePending) return;
+          }
           // A disconnect before a receipt does not establish a turn outcome.
           if (reportUnconfirmedOutcomeAtStreamEnd()) return;
           if (abortController.signal.aborted) {
@@ -2492,11 +2708,7 @@ export function useChat(
             });
           }
         } finally {
-          abortRef.current = null;
-          sendInFlightRef.current = false;
-          existingThreadStreamRef.current = false;
-          streamStopTargetRef.current = null;
-          setIsStreaming(false);
+          releaseStream();
         }
       })();
     },
@@ -2508,6 +2720,10 @@ export function useChat(
       options?.model,
       options?.codexProfileId,
       options?.browserSession,
+      options.localModel,
+      options.agentId,
+      options.callerToken,
+      options.system,
       options?.customEndpoint,
       options?.customApiKey,
       options?.reasoningEffort,
@@ -2517,8 +2733,27 @@ export function useChat(
     ],
   );
 
+  const retryAttempt = !isStreaming && unsent && unsent.profileId === profileId &&
+    unsent.threadId === threadId && unsent.row.id === messages[messages.length - 1]?.id
+    ? unsent : null;
+  useEffect(() => {
+    retryable.current = retryAttempt;
+    return () => { retryable.current = null; };
+  }, [retryAttempt]);
+  const retryUnsent = retryAttempt ? () => {
+    if (retryable.current !== retryAttempt) return;
+    sendMessage(retryAttempt.message, retryAttempt.overrides, retryAttempt.row);
+  } : undefined;
+
+  const stopWaiting = useCallback(() => firstReplyRef.current?.detach(), []);
+
   const stopGeneration = useCallback((threadIdOverride?: string | null) => {
-    const streamStopTarget = existingThreadStreamRef.current ? streamStopTargetRef.current : null;
+    if (firstReplyRef.current) {
+      firstReplyRef.current.stop();
+      return;
+    }
+    if (!abortRef.current && !observedActiveTurnId && !marketingDemoMode) return;
+    const streamStopTarget = streamStopTargetRef.current;
     if (existingThreadStreamRef.current && !streamStopTarget) {
       // Leave the observer attached: a pending submission may still produce
       // its exact receipt, but it cannot authorize stopping a different turn.
@@ -2589,7 +2824,7 @@ export function useChat(
     setStreamingMessage(null);
     setMessages(nextMessages);
     setIsStreaming(false);
-  }, [clearMarketingDemoTimers, marketingDemoMode, options.browserSession, threadId]);
+  }, [clearMarketingDemoTimers, marketingDemoMode, observedActiveTurnId, options.browserSession, threadId]);
 
   useEffect(() => {
     const unsubscribeRestarting = runtime.onRestarting(() => {
@@ -2600,7 +2835,7 @@ export function useChat(
       // Runtime restart owns interruption. Neither an open stream nor an
       // acknowledged active turn proves that the original turn is terminal.
       // Do not turn the broadcast into a thread-wide stop and replacement.
-      if (existingThreadStreamRef.current) return;
+      if (existingThreadStreamRef.current || firstReplyRef.current || firstReplyIssue) return;
 
       stoppedForRuntimeRestartRef.current = true;
       pendingRuntimeContinuationRef.current = true;
@@ -2635,10 +2870,10 @@ export function useChat(
       unsubscribeRestarting();
       unsubscribeRestarted();
     };
-  }, [isStreaming, stopGeneration, threadId]);
+  }, [firstReplyIssue, isStreaming, stopGeneration, threadId]);
 
   useEffect(() => {
-    if (isStreaming || !historyLoaded) {
+    if (firstReplyIssue || isStreaming || !historyLoaded) {
       return;
     }
 
@@ -2669,6 +2904,7 @@ export function useChat(
     });
     sendMessage(RUNTIME_RESTART_CONTINUE_MESSAGE, { hideUserMessage: true });
   }, [
+    firstReplyIssue,
     historyLoaded,
     isStreaming,
     options.initialThreadId,
@@ -2716,6 +2952,9 @@ export function useChat(
   );
 
   return {
+    firstReplyIssue,
+    retryUnsent,
+    stopWaiting,
     messages,
     streamingMessage,
     planChecklist,

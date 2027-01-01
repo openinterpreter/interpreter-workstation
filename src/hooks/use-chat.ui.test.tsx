@@ -1,8 +1,12 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { isLocalChatModel } from './first-reply';
+import { FirstReplyNotice } from '../../agent/components/FirstReplyNotice';
 import { hasRuntimeRestartContinuation, textContent, useChat } from './use-chat';
 import type { BrowserProjectSession } from '../browser-project/host';
+import { mapNotificationToUiEvents } from '@/lib/codex/event-mapper';
+import { SERVER_METHOD, type AppServerNotification } from '@/lib/codex/protocol';
 import { playSound } from '@/utils/sounds';
 
 const telemetryMocks = vi.hoisted(() => ({
@@ -867,5 +871,476 @@ describe('useChat refresh gap reconciliation', () => {
 
     unmount();
     expect(gapSignals[0]!.aborted).toBe(true);
+  });
+});
+
+describe('first desktop reply', () => {
+  const native = (notification: AppServerNotification) =>
+    mapNotificationToUiEvents(notification).map(({ event, payload }) => sse(event, payload)).join('');
+  const options = { agentId: 'synthetic-agent', callerToken: 'synthetic' };
+  const receipt = sse('thread', { threadId: 't' }) +
+    sse('turn', { threadId: 't', turnId: 'a', status: 'inProgress' });
+  let stream: ReadableStreamDefaultController<Uint8Array>;
+  const tick = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const emit = async (events: string) => {
+    stream.enqueue(new TextEncoder().encode(events));
+    await tick(20);
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    ipcMocks.getApiUrl.mockImplementation(async path => path);
+    ipcMocks.runtime.onRestarting.mockImplementation(() => () => {});
+    ipcMocks.runtime.onRestarted.mockImplementation(() => () => {});
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { stream = controller; },
+    }))));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  test('thread metadata, user echoes, retries and whitespace cannot postpone the deadline', async () => {
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('original'));
+    await tick(50_000);
+    await emit(receipt + sse('userMessage', { text: 'original', itemId: 'u' }) +
+      sse('retrying', { errorInfo: { kind: 'raw', text: 'reconnecting' } }) +
+      sse('delta', { text: '  ' }));
+    await tick(10_000);
+    expect(result.current.firstReplyIssue).toBe('slow');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await emit(native({ method: SERVER_METHOD.agentMessageDelta,
+      params: { threadId: 't', turnId: 'a', itemId: 'm', delta: 'answer' } }));
+    expect(result.current.firstReplyIssue).toBeNull();
+    expect(textContent(result.current.streamingMessage!).trim()).toBe('answer');
+    await tick(120_000);
+    expect(result.current.firstReplyIssue).toBeNull();
+  });
+
+  test('an empty stream is never a successful first interaction', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(streamResponse([]));
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('original'));
+    await tick(1);
+    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.firstReplyIssue).toBe('unknown');
+    expect(telemetryMocks.trackFirstSuccessfulInteraction).not.toHaveBeenCalled();
+    expect(messageTexts(result.current.messages)).toEqual(['original']);
+  });
+  test('timeout before POST permits one explicit retry, repeats preflight and ignores late success', async () => {
+    let resolve!: (result: null) => void;
+    const beforeSubmit = vi.fn<() => Promise<string | null>>()
+      .mockImplementationOnce(() => new Promise(done => { resolve = done; }))
+      .mockResolvedValue(null);
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => {
+      result.current.sendMessage('original', { beforeSubmit, workspacePath: '/synthetic' });
+      result.current.sendMessage('duplicate', { beforeSubmit });
+    });
+    await tick(60_000);
+    expect(result.current.firstReplyIssue).toBe('unsent');
+    expect(result.current.isStreaming).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+    act(() => {
+      result.current.retryUnsent?.();
+      result.current.retryUnsent?.();
+    });
+    await tick(1);
+    resolve(null);
+    await tick(1);
+    expect(beforeSubmit).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toMatchObject({
+      message: 'original', workspacePath: '/synthetic',
+    });
+    expect(messageTexts(result.current.messages)).toEqual(['original']);
+    expect(result.current.isStreaming).toBe(true);
+  });
+
+  test('a denied preflight cannot dispatch, including on retry', async () => {
+    ipcMocks.getApiUrl.mockRejectedValueOnce(new Error('unavailable'));
+    const beforeSubmit = vi.fn().mockResolvedValueOnce(null).mockResolvedValue('refused');
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('original', { beforeSubmit }));
+    await tick(1);
+    act(() => result.current.retryUnsent?.());
+    await tick(1);
+    expect(result.current.error).toBe('refused');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('a lost POST response is ambiguous, detaching never sends a stop or a retry', async () => {
+    let headers!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise(resolve => { headers = resolve; }));
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('one'));
+    await tick(60_000);
+    expect(result.current.firstReplyIssue).toBe('pending');
+    act(() => {
+      result.current.stopWaiting();
+      result.current.retryUnsent?.();
+    });
+    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.firstReplyIssue).toBe('unknown');
+    headers(streamResponse([receipt, sse('delta', { text: 'late' })]));
+    await tick(100_000);
+    expect(result.current.threadId).toBeNull();
+    expect(messageTexts(result.current.messages)).toEqual(['one']);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('stop uses only the acknowledged turn and remains attached until exact completion', async () => {
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('one'));
+    await tick(1);
+    await emit(receipt + sse('turn', { threadId: 'other', turnId: 'b', status: 'inProgress' }));
+    await tick(60_000);
+    expect(result.current.firstReplyIssue).toBe('slow');
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true }));
+    act(() => {
+      result.current.stopGeneration();
+      result.current.stopGeneration();
+    });
+    await tick(1);
+    expect(result.current.firstReplyIssue).toBe('stopping');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(fetch).mock.calls[1][0]).toBe('/api/agent/chat/stop');
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[1][1]?.body))).toEqual({ threadId: 't', turnId: 'a' });
+    await emit(sse('completed', { turnId: 'b', status: 'interrupted', error: null }));
+    await tick(15_000);
+    expect(result.current.firstReplyIssue).toBe('stopFailed');
+    expect(result.current.isStreaming).toBe(true);
+    await emit(native({ method: SERVER_METHOD.turnCompleted, params: {
+      threadId: 't', turn: { id: 'a', status: 'interrupted', error: null,
+        items: [], itemsView: 'full', startedAt: 1, completedAt: 2, durationMs: 1000 },
+    } }));
+    // The HTTP connection never closes on its own.
+    await tick(1_000);
+    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.firstReplyIssue).toBe('empty');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(telemetryMocks.trackFirstSuccessfulInteraction).not.toHaveBeenCalled();
+  });
+
+  test('local cold start, overlapping native tools and approval time are not stalls', async () => {
+    const { result, rerender } = renderHook((pending: boolean) =>
+      useChat('test', { ...options, localModel: true, waitingForApproval: pending }), { initialProps: false });
+    act(() => result.current.sendMessage('one'));
+    await tick(90_000);
+    expect(result.current.firstReplyIssue).toBeNull();
+    const item = (id: string) => ({ type: 'mcpToolCall' as const, id, server: 'synthetic',
+      tool: 'example', arguments: {}, status: 'inProgress' as const, result: null, error: null,
+      durationMs: null, mcpAppUi: null, pluginId: null, readOnlyHint: null, appContext: null });
+    const start = (id: string) => native({ method: SERVER_METHOD.itemStarted, params: {
+      threadId: 't', turnId: 'a', item: item(id), startedAtMs: 1,
+    } });
+    const finish = (id: string) => native({ method: SERVER_METHOD.itemCompleted, params: {
+      threadId: 't', turnId: 'a', item: { ...item(id), status: 'completed' }, completedAtMs: 2,
+    } });
+    await emit(receipt + start('1') + start('2') + finish('1'));
+    await tick(240_000);
+    expect(result.current.firstReplyIssue).toBeNull();
+    rerender(true);
+    await emit(finish('2'));
+    await tick(240_000);
+    expect(result.current.firstReplyIssue).toBeNull();
+    rerender(false);
+    await tick(119_999);
+    expect(result.current.firstReplyIssue).toBeNull();
+    await tick(1);
+    expect(result.current.firstReplyIssue).toBe('slow');
+    await emit(native({ method: SERVER_METHOD.itemCompleted, params: {
+      threadId: 't', turnId: 'a', completedAtMs: 3,
+      item: { type: 'agentMessage', id: 'r', phase: 'final_answer', text: 'done',
+        memoryCitation: null, delivery: null, questions: null },
+    } }));
+    expect(result.current.firstReplyIssue).toBeNull();
+    expect(textContent(result.current.streamingMessage!)).toBe('done');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('switching threads discards the pending frame and late EOF without overwriting history', async () => {
+    const { result, rerender, unmount } = renderHook((initialThreadId: string | undefined) =>
+      useChat('test', { ...options, initialThreadId }), { initialProps: undefined as string | undefined });
+    act(() => result.current.sendMessage('old'));
+    await tick(1);
+    const signal = vi.mocked(fetch).mock.calls[0][1]?.signal;
+    stream.enqueue(new TextEncoder().encode(receipt + sse('delta', { text: 'old answer' })));
+    vi.mocked(fetch).mockImplementation(async () => threadHistoryResponse('new'));
+    rerender('new');
+    stream.close();
+    await tick(100);
+    expect(signal?.aborted).toBe(true);
+    expect(result.current.threadId).toBe('new');
+    expect(messageTexts(result.current.messages)).toEqual(['Historical question', 'Historical answer']);
+    expect(result.current.firstReplyIssue).toBeNull();
+    unmount();
+    await tick(120_000);
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/chat/'))).toHaveLength(1);
+  });
+
+  function Chat() {
+    const chat = useChat('test', options);
+    return <>
+      <button onClick={() => chat.sendMessage('original')}>Send</button>
+      {chat.messages.map(message => <p key={message.id}>{textContent(message)}</p>)}
+      {chat.streamingMessage && <p>{textContent(chat.streamingMessage)}</p>}
+      {chat.firstReplyIssue && <FirstReplyNotice issue={chat.firstReplyIssue}
+        onRetry={chat.retryUnsent} onStop={chat.stopGeneration} onDetach={chat.stopWaiting} />}
+    </>;
+  }
+
+  test('renders the original message and only the actions safe at each boundary', async () => {
+    ipcMocks.getApiUrl.mockImplementationOnce(() => new Promise(() => {}));
+    const ui = render(<Chat />);
+    fireEvent.click(ui.getByText('Send'));
+    await tick(59_999);
+    expect(ui.getByText('original')).toBeVisible();
+    expect(ui.queryByRole('status')).toBeNull();
+    await tick(1);
+    expect(ui.getByRole('status')).toHaveTextContent('wasn’t sent');
+    fireEvent.click(ui.getByRole('button', { name: 'Retry' }));
+    await tick(60_000);
+    expect(ui.getAllByText('original')).toHaveLength(1);
+    expect(ui.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(ui.getByRole('button', { name: 'Stop waiting' })).toBeVisible();
+    await emit(receipt);
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 500 }));
+    fireEvent.click(ui.getByRole('button', { name: 'Stop agent' }));
+    await tick(1);
+    expect(ui.getByRole('status')).toHaveTextContent('Couldn’t confirm');
+    fireEvent.click(ui.getByRole('button', { name: 'Stop waiting' }));
+    expect(ui.getByRole('status')).toHaveTextContent('Check the chat');
+    expect(ui.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('idle history cannot unlock a live first send or replace its optimistic text', async () => {
+    const history = () => Response.json({ thread: {
+      id: 't', preview: '', createdAt: 1, updatedAt: 2, status: { type: 'idle' }, turns: [],
+    } });
+    const pending = new Promise<Response>(() => {});
+    vi.mocked(fetch).mockImplementation(async url => String(url).includes('/threads/') ? history() : pending);
+    const { result, unmount } = renderHook(() => useChat('test', { ...options, initialThreadId: 't' }));
+    await tick(1);
+    act(() => result.current.sendMessage('one'));
+    await tick(60_000);
+    expect(result.current.isStreaming).toBe(true);
+    expect(result.current.firstReplyIssue).toBe('pending');
+    expect(messageTexts(result.current.messages)).toEqual(['one']);
+    const post = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/stream'));
+    unmount();
+    expect(post?.[1]?.signal?.aborted).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/chat/'))).toHaveLength(1);
+  });
+
+  test('a stop during preflight invalidates a late API URL without sending', async () => {
+    let resolve!: (url: string) => void;
+    ipcMocks.getApiUrl.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('cancel me'));
+    act(() => {
+      result.current.stopGeneration();
+      result.current.stopGeneration();
+    });
+    resolve('/api/agent/chat/stream');
+    await tick(100_000);
+    expect(result.current.firstReplyIssue).toBe('unsent');
+    expect(result.current.isStreaming).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('an assigned thread ID and runtime restart do not replace the pending first turn', async () => {
+    const { result, rerender } = renderHook((initialThreadId: string | undefined) =>
+      useChat('test', { ...options, initialThreadId }), { initialProps: undefined as string | undefined });
+    act(() => result.current.sendMessage('one'));
+    await tick(1);
+    await emit(receipt);
+    rerender('t');
+    act(() => {
+      ipcMocks.runtime.onRestarting.mock.calls.slice(-1)[0]?.[0]();
+      ipcMocks.runtime.onRestarted.mock.calls.slice(-1)[0]?.[0]();
+    });
+    await tick(60_000);
+    expect(result.current.firstReplyIssue).toBe('slow');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls[0][1]?.signal?.aborted).toBe(false);
+    expect(hasRuntimeRestartContinuation('t')).toBe(false);
+  });
+
+  test('a buffered answer wins over the timeout even when animation frames are suspended', async () => {
+    vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('one'));
+    await tick(59_999);
+    await emit(receipt + sse('delta', { text: 'just in time' }));
+    expect(result.current.firstReplyIssue).toBeNull();
+    expect(textContent(result.current.streamingMessage!)).toBe('just in time');
+    act(() => result.current.stopGeneration());
+    await tick(15_000);
+    act(() => result.current.stopWaiting());
+    expect(messageTexts(result.current.messages)).toEqual(['one', 'just in time']);
+  });
+
+  test('a genuinely unsent message can be retried once through to visible completion', async () => {
+    ipcMocks.getApiUrl.mockImplementationOnce(() => new Promise(() => {}));
+    const ui = render(<Chat />);
+    fireEvent.click(ui.getByText('Send'));
+    await tick(60_000);
+    expect(fetch).not.toHaveBeenCalled();
+    fireEvent.click(ui.getByRole('button', { name: 'Retry' }));
+    await tick(1);
+    expect(ui.queryByRole('status')).toBeNull();
+    await emit(receipt + native({ method: SERVER_METHOD.agentMessageDelta,
+      params: { threadId: 't', turnId: 'a', itemId: 'm', delta: 'synthetic reply' } }));
+    await emit(sse('completed', { turnId: 'a', status: 'completed', error: null }));
+    stream.close();
+    await tick(1);
+    expect(ui.queryByRole('status')).toBeNull();
+    expect(ui.getByText('synthetic reply')).toBeVisible();
+    expect(ui.getAllByText('original')).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(['headers', 'disconnect', 'eof'] as const)('a spent retry stays spent after lost %s', async kind => {
+    ipcMocks.getApiUrl.mockRejectedValueOnce(new Error('unavailable'));
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('original'));
+    await tick(1);
+    const retry = result.current.retryUnsent!;
+    if (kind === 'headers') vi.mocked(fetch).mockRejectedValueOnce(new Error('transport failure'));
+    act(retry);
+    await tick(1);
+    if (kind !== 'headers') {
+      await emit(sse('thread', { threadId: 't' }));
+      if (kind === 'disconnect') stream.error(new Error('lost acknowledgement'));
+      else stream.close();
+      await tick(1);
+    }
+    expect(result.current.firstReplyIssue).toBe('unknown');
+    expect(result.current.retryUnsent).toBeUndefined();
+    act(retry);
+    await tick(120_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('an unsent retry cannot follow a switch to another chat', async () => {
+    ipcMocks.getApiUrl.mockRejectedValueOnce(new Error('unavailable'));
+    const { result, rerender } = renderHook((initialThreadId: string | undefined) =>
+      useChat('test', { ...options, initialThreadId }), { initialProps: undefined as string | undefined });
+    act(() => result.current.sendMessage('original'));
+    await tick(1);
+    const retry = result.current.retryUnsent!;
+    vi.mocked(fetch).mockImplementation(async () => threadHistoryResponse('other'));
+    rerender('other');
+    await tick(1);
+    act(retry);
+    await tick(1);
+    expect(result.current.firstReplyIssue).toBeNull();
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/chat/'))).toBe(false);
+    expect(messageTexts(result.current.messages)).toEqual(['Historical question', 'Historical answer']);
+  });
+
+  test('a missing turn ID never authorizes a stop, even with partial output', async () => {
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('one'));
+    await tick(1);
+    await emit(sse('thread', { threadId: 't' }) + sse('turn', { threadId: 't', turnId: ' ', status: 'inProgress' }));
+    await tick(60_000);
+    expect(result.current.firstReplyIssue).toBe('pending');
+    await emit(sse('delta', { text: 'partial' }));
+    act(() => result.current.stopGeneration());
+    expect(result.current.firstReplyIssue).toBe('stopFailed');
+    act(() => result.current.stopWaiting());
+    expect(messageTexts(result.current.messages)).toEqual(['one', 'partial']);
+    expect(result.current.firstReplyIssue).toBe('unknown');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('idle after work is bounded despite duplicate plans, tool events and progress', async () => {
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('one'));
+    await tick(1);
+    const item = { type: 'mcpToolCall', id: 'tool-1', server: 'synthetic', tool: 'example', arguments: {} };
+    const update = sse('tool', { phase: 'completed', type: item.type, item: { ...item, status: 'completed' } }) +
+      sse('planUpdated', { threadId: 't', turnId: 'a', plan: [{ step: 'wait', status: 'inProgress' }] }) +
+      sse('toolDelta', { itemId: 'tool-1', text: 'same status' });
+    await emit(receipt + update);
+    await tick(50_000);
+    await emit(update + sse('tool', { phase: 'started', type: item.type, item: { ...item, status: 'inProgress' } }));
+    await tick(10_000);
+    expect(result.current.firstReplyIssue).toBe('slow');
+    stream.close();
+    await tick(1);
+    expect(result.current.firstReplyIssue).toBe('unknown');
+    expect(result.current.retryUnsent).toBeUndefined();
+    expect(telemetryMocks.trackFirstSuccessfulInteraction).not.toHaveBeenCalled();
+  });
+
+  test('an exact terminal receipt drains late output and ends even with an unfinished tool', async () => {
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('one'));
+    await tick(60_000);
+    await emit(sse('thread', { threadId: 't' }) + sse('turn', { threadId: 't', turnId: 'a', status: 'completed' }) +
+      sse('tool', { phase: 'started', type: 'mcpToolCall',
+        item: { id: 'job', type: 'mcpToolCall', server: 'synthetic', tool: 'job', arguments: {}, status: 'inProgress' } }));
+    await emit(sse('final', { text: 'late answer', itemId: 'm' }));
+    await tick(1_000);
+    expect(result.current.firstReplyIssue).toBeNull();
+    expect(result.current.isStreaming).toBe(false);
+    expect(messageTexts(result.current.messages)).toContain('late answer');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('recognizes local runtimes and loopback endpoints without matching cloud names', () => {
+    const api = { provider: 'api', modelId: 'synthetic' } as const;
+    expect(isLocalChatModel({ ...api, provider: 'local' })).toBe(true);
+    expect(isLocalChatModel({ ...api, codexProfileId: 'lmstudio' })).toBe(true);
+    expect(isLocalChatModel({ ...api, codexProfileId: 'ollama-abcd' })).toBe(true);
+    expect(isLocalChatModel({ ...api, baseURL: 'http://[::1]:11434/v1' })).toBe(true);
+    expect(isLocalChatModel({ ...api, baseURL: 'http://127.0.0.1:9999' })).toBe(true);
+    expect(isLocalChatModel({ ...api, codexProfileId: 'ollama-cloud', baseURL: 'https://localhost.invalid' })).toBe(false);
+  });
+
+  test('a disconnect after a late partial answer keeps text and cannot retry', async () => {
+    const { result } = renderHook(() => useChat('test', options));
+    act(() => result.current.sendMessage('one'));
+    await tick(60_000);
+    await emit(receipt + sse('delta', { text: 'partial' }));
+    stream.error(new Error('transport disconnected'));
+    await tick(1);
+    expect(result.current.firstReplyIssue).toBe('unknown');
+    expect(result.current.retryUnsent).toBeUndefined();
+    expect(messageTexts(result.current.messages)).toEqual(['one', 'partial']);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('a new agent without a thread ID invalidates the old preflight', async () => {
+    let resolve!: (url: string) => void;
+    ipcMocks.getApiUrl.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    const { result, rerender } = renderHook((agentId: string) => useChat('test', { ...options, agentId }),
+      { initialProps: 'first' });
+    act(() => result.current.sendMessage('old'));
+    rerender('second');
+    resolve('/api/agent/chat/stream');
+    await tick(60_000);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.firstReplyIssue).toBeNull();
+    expect(result.current.isStreaming).toBe(false);
+  });
+
+  test('invalid request identity keeps the validation error and releases the lock', async () => {
+    const { result } = renderHook(() => useChat('test', { ...options, callerToken: '' }));
+    act(() => result.current.sendMessage('one'));
+    await tick(60_000);
+    expect(result.current.error).toContain('require both');
+    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.retryUnsent).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
