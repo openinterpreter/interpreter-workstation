@@ -1,14 +1,16 @@
 # Official releases
 
-[Desktop release preparation](../.github/desktop-release/README.md) is a separate release path. It is disabled until the release owner enables it.
+The [automated desktop release](../.github/desktop-release/README.md) is disabled by default. It verifies the published packages and checksums before updating the three lists, then creates a GitHub release with notes and checksums. The manual workflow’s separate attestations and parts list are outside this first automated release.
+
+## Manual release workflow
 
 Interpreter Workstation has one public source tree and one public production
 release implementation. The official product is a configured and signed build
 of this repository, not a private fork.
 
-## What counts as an official build
+### What counts as an official manual build
 
-An official Interpreter Workstation release must satisfy every condition below:
+The manual workflow requires all of the following.
 
 - source is the exact protected `main` commit named by the GitHub release;
 - the checked-in `distribution/product.official.json` profile is used;

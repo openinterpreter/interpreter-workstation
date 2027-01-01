@@ -80,7 +80,8 @@ class PublicationTests(unittest.TestCase):
                 folder.mkdir(exist_ok=True)
                 for name in names:
                     (folder / name).write_bytes(name.encode())
-            lists = release.files(self.v, root)
+            lists, checksums = release.files(self.v, root)
+            self.assertEqual(checksums, stored[f"Interpreter-{self.v}-checksums.json"])
             self.assertEqual(json.loads(stored[f"Interpreter-{self.v}-checksums.json"]), self.final)
             self.assertEqual(len(lists), 3)
             (folder / name).unlink()
@@ -95,21 +96,6 @@ class PublicationTests(unittest.TestCase):
             release.upload("latest.yml", io.BytesIO(b"{}"), 2, 123)
             self.assertIn("ifGenerationMatch=123", store.call_args.args[1])
             self.assertIn("releases%2Flatest.yml", store.call_args.args[1])
-
-    def test_website_keeps_unrelated_text_and_stops_on_drift(self):
-        old = 'export const LINUX_DEB_VERSION = "0.2.285";\nInterpreter-linux-amd64-${LINUX_DEB_VERSION}.deb\n'
-        groups = release.packages(self.v)
-        for key, target, index in [("windows", "windows-x64", 0), ("appleSilicon", "macos-arm64", 1),
-                                   ("intel", "macos-x64", 1), ("linux", "linux-x64", 0)]:
-            file = groups[target][index].replace(self.v, "0.2.285")
-            old += f'  {key}: "{release.BASE}{file}",\n'
-        old += "other 0.2.285"
-        new = release.website_text(old, self.v)
-        self.assertEqual(new.count(self.v), 5)
-        self.assertTrue(new.endswith("other 0.2.285"))
-        for bad in [new, old.replace("appleSilicon", "unknown")]:
-            with self.assertRaises(ValueError):
-                release.website_text(bad, self.v)
 
     def test_lists_use_public_final_bytes_and_bare_names(self):
         fetch = Mock(side_effect=lambda name: Download(name.encode()))

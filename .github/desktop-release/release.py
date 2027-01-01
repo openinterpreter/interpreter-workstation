@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -109,8 +108,6 @@ def list_writes(version, verified_lists, current):
 
 
 BUCKET = "interpreter-public-releases"
-WEBSITE = "repos/openinterpreter/website"
-DOWNLOADS = "contents/src/lib/downloads.ts"
 
 
 def storage(method, path, stream=None, length=0, media="application/octet-stream"):
@@ -176,62 +173,17 @@ def files(version, root):
     with public_file(manifest) as response:
         require(response.status == 200 and response.read(len(data) + 1) == data,
                 "Public checksum manifest mismatch")
-    return checked_lists(version, final, datetime.now(timezone.utc).isoformat())
-
-
-def github(route, method="GET", **body):
-    command = ["gh", "api", "--method", method, f"{WEBSITE}/{route}"]
-    if body:
-        command += ["--input", "-"]
-    return json.loads(subprocess.check_output(command, input=json.dumps(body).encode() if body else None))
-
-
-def website_text(text, version):
-    require('Interpreter-linux-amd64-${LINUX_DEB_VERSION}.deb' in text,
-            "Unexpected DEB filename format")
-    target = packages(version)
-    expressions = [r'(?m)^export const LINUX_DEB_VERSION = "(0\.2\.\d+)";$']
-    for key, name in (("windows", target["windows-x64"][0]), ("appleSilicon", target["macos-arm64"][1]),
-                      ("intel", target["macos-x64"][1]), ("linux", target["linux-x64"][0])):
-        url = re.escape(BASE + name).replace(re.escape(version), r"(0\.2\.\d+)")
-        expressions.append(rf'(?m)^[ \t]*{key}: "{url}",$')
-    for pattern in expressions:
-        matches = list(re.finditer(pattern, text))
-        require(len(matches) == 1, "Unexpected downloads format")
-        match = matches[0]
-        require(int(match[1].split(".")[-1]) < int(version.split(".")[-1]),
-                "Website already at or beyond this release")
-        text = text[:match.start(1)] + version + text[match.end(1):]
-    return text
-
-
-def website(version):
-    branch, title = "desktop-v" + version, "Update desktop downloads to " + version
-    base = github("commits/main")["sha"]
-    source = github(DOWNLOADS + "?ref=" + base)
-    updated = website_text(base64.b64decode(source["content"]).decode(), version)
-    github("git/refs", "POST", ref="refs/heads/" + branch, sha=base)
-    result = github(DOWNLOADS, "PUT", branch=branch, sha=source["sha"], message=title,
-                    content=base64.b64encode(updated.encode()).decode())
-    commit = result["commit"]
-    require([p["sha"] for p in commit["parents"]] == [base], "Unexpected website branch change")
-    pr = github("pulls", "POST", title=title, head=branch, base="main")
-    print(pr["html_url"])
-    require(pr["head"]["sha"] == commit["sha"] and github("commits/main")["sha"] == base,
-            "Website moved during release")
-    result = github(f"pulls/{int(pr['number'])}/merge", "PUT", merge_method="squash", sha=commit["sha"])
-    require(result.get("merged") is True, "Website PR did not merge")
+    return checked_lists(version, final, datetime.now(timezone.utc).isoformat()), data
 
 
 def main():
     version = os.environ["VERSION"]
     packages(version)
     if sys.argv[1] == "files":
-        feeds = files(version, Path("packages"))
+        feeds, checksums = files(version, Path("packages"))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print("feeds=" + json.dumps(feeds), file=out)
-    elif sys.argv[1] == "website":
-        website(version)
+            print("checksums=" + json.dumps(checksums.decode("utf-8")), file=out)
     elif sys.argv[1] == "lists":
         current = {name: current_list(name) for name in feed_names(version)}
         for change in list_writes(version, json.loads(os.environ["FEEDS"]), current):

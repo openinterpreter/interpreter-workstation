@@ -8,8 +8,10 @@
 2. Build on Windows x64, both Mac architectures and Linux x64. Only the unprivileged jobs check out the application or run its packaging hooks.
 3. The two Windows signing passes share one Azure profile. Sign the app and two helpers, package NSIS without signing access, then sign the installer. The Mac job runs one hash-pinned script without checkout for both architectures. Linux has no signing job.
 4. `files` creates seven versioned packages and a SHA-256/SHA-512 inventory. Every insert requires generation zero. Fetch every file at its public URL and compare its bytes before preparing any update list.
-5. `website` opens and merges only the version and link changes on a new branch. If the site or PR moves or branch policy blocks merging, stop. No bypass.
-6. `lists` runs last. Read all three live generations before replacing anything. Each write requires the observed generation and a higher version. The lists contain bare filenames. On a partial failure reconcile live state first. Never overwrite an installer or rerun a release.
+5. `lists` reads all three live generations before replacing anything. Each write requires the observed generation and a higher version. The lists contain bare filenames and also supply the website’s download links.
+6. `github-release` creates a new version tag at the authorized commit and publishes its release notes and the exact checksum file verified in step 4. This final job alone has repository contents write access through its temporary GitHub token. It has no cloud identity or checkout.
+
+On a partial failure reconcile live state first. A failure creating the GitHub release leaves the new update lists live. Never overwrite an installer or rerun a release.
 
 ## Activation requirements
 
@@ -20,11 +22,10 @@ Protect workflow changes and the release branch. Limit each environment to the c
 | sign-windows | AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_ENDPOINT, AZURE_CERTIFICATE_PROFILE | Artifact Signing on the one certificate profile |
 | sign-macos | MAC_IDENTITY, MAC_SCRIPT_SHA256 | Only the signing and notarization identity for the pinned signer |
 | files | GCP_WIF_PROVIDER, FILES_IDENTITY | Create versioned release objects only |
-| website | WEBSITE_APP_CLIENT_ID | Organization-owned release GitHub App with OIDC, website contents and pull requests write only |
 | lists | GCP_WIF_PROVIDER, LISTS_IDENTITY | Get, create and delete only the three current list objects |
 
 The Mac owner supplies `.github/desktop-release/sign-macos.sh` and its digest. Arguments are version, input directory and output directory. Read the two architecture ZIPs. Return signed and notarized ZIPs and DMGs after stapling and verification. No certificate or password belongs in this repository.
 
-Keep `DESKTOP_RELEASE_ENABLED` unset until the release owner approves all inputs, the production policy in [Official releases](../../docs/releases.md) is satisfied and the identities are configured. Only `true` enables this path. A missing signer or identity stops before any artifacts are handed off. The existing manual workflow is unchanged.
+Keep `DESKTOP_RELEASE_ENABLED` unset until the release owner approves all inputs and the identities are configured. Only `true` enables this path. A missing signer or identity stops before any artifacts are handed off. The existing manual workflow is unchanged.
 
 Run the offline release tests with `python3 -B -m unittest discover -s .github/desktop-release -p 'test_*.py'`. A change to `release.py` also requires updating its SHA-256 in the workflow.

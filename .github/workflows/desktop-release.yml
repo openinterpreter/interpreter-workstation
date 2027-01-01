@@ -48,7 +48,7 @@ jobs:
             vars.AZURE_SIGNING_ACCOUNT != '' && vars.AZURE_CERTIFICATE_PROFILE != '' &&
             vars.AZURE_SIGNING_ENDPOINT != '' && vars.MAC_IDENTITY != '' &&
             vars.GCP_WIF_PROVIDER != '' && vars.FILES_IDENTITY != '' && vars.LISTS_IDENTITY != '' &&
-            vars.FILES_IDENTITY != vars.LISTS_IDENTITY && vars.WEBSITE_APP_CLIENT_ID != '' }}
+            vars.FILES_IDENTITY != vars.LISTS_IDENTITY }}
           MAC_PIN: ${{ vars.MAC_SCRIPT_SHA256 }}
         run: |
           [[ "$CONFIGURED" == true && "$MAC_PIN" =~ ^[0-9a-f]{64}$ ]]
@@ -299,6 +299,7 @@ jobs:
     permissions: *oidc
     outputs:
       feeds: ${{ steps.publish.outputs.feeds }}
+      checksums: ${{ steps.publish.outputs.checksums }}
     env:
       VERSION: ${{ needs.authorize.outputs.version }}
       ACCOUNT: ${{ vars.FILES_IDENTITY }}
@@ -311,7 +312,7 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/contents/.github/desktop-release/release.py?ref=$GITHUB_SHA" \
             -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/release.py"
-          echo "48d7379bf4587b7fdb49c91c6d4f62c1b6f117a4b53023de22dce648ceb57d0e  $RUNNER_TEMP/release.py" | sha256sum --check --status
+          echo "ee3d463040d8f4254368d9d78c3e44486672ddb1662d186a0cd4ab3d4cea3a59  $RUNNER_TEMP/release.py" | sha256sum --check --status
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {name: final-windows, path: packages/windows, digest-mismatch: error}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -333,32 +334,8 @@ jobs:
           STORAGE_TOKEN: ${{ steps.cloud.outputs.access_token }}
         run: python3 -I "$RUNNER_TEMP/release.py" files
 
-  website:
-    needs: [authorize, files]
-    if: *first-run
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment: website
-    permissions: *oidc
-    env:
-      VERSION: ${{ needs.authorize.outputs.version }}
-    steps:
-      - *publisher
-      - id: app
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
-        with:
-          client-id: ${{ vars.WEBSITE_APP_CLIENT_ID }}
-          owner: openinterpreter
-          repositories: website
-          permission-contents: write
-          permission-pull-requests: write
-      - name: Open and merge only the verified downloads change
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: python3 -I "$RUNNER_TEMP/release.py" website
-
   lists:
-    needs: [authorize, files, website]
+    needs: [authorize, files]
     if: *first-run
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -375,3 +352,29 @@ jobs:
           FEEDS: ${{ needs.files.outputs.feeds }}
           STORAGE_TOKEN: ${{ steps.cloud.outputs.access_token }}
         run: python3 -I "$RUNNER_TEMP/release.py" lists
+
+  github-release:
+    needs: [authorize, files, lists]
+    if: *first-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: write}
+    steps:
+      - name: Publish the approved notes and the verified checksum file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.authorize.outputs.version }}
+          CHECKSUMS: ${{ needs.files.outputs.checksums }}
+        run: |
+          set -euo pipefail
+          manifest="Interpreter-$VERSION-checksums.json"
+          jq -ej 'select(type == "string" and length > 0)' <<< "$CHECKSUMS" > "$manifest"
+          gh api "repos/$GITHUB_REPOSITORY/contents/RELEASE_NOTES.md?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' > notes.md
+          test "$(head -n 1 notes.md)" = "<!-- release-notes-for: $VERSION -->"
+          sed -i '1d' notes.md
+          # Create the tag at this push only. Never move or reuse an existing tag.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA" --silent
+          gh release create "v$VERSION" "$manifest" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Interpreter $VERSION" --notes-file notes.md
