@@ -46,12 +46,9 @@ The Workstation manifest never records, backs up, retires, or replaces anything
 inside `.system/`; OIX likewise refreshes only `.system/` and leaves
 Workstation-managed and user-managed sibling folders alone.
 
-The current computer-use guidance intentionally exists in both ownership
-domains with different contracts. OIX's `.system/qa-testing` skill can install
-the upstream TryCua `cua-driver` on demand. Workstation's `computer-use` skill
-targets the app's bundled driver, approvals, browser bridge, and overlay rules.
-Any future consolidation should explicitly choose one owner instead of allowing
-either updater to claim the other's namespace.
+There is one way to do a thing. In Workstation, desktop apps and Chrome belong to
+Workstation. The engine's skills for the terminal are switched off here. See
+[Capabilities](capabilities.md).
 
 ## Document workflows
 
