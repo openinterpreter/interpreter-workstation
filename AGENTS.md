@@ -1,94 +1,52 @@
-# Contributor and agent guidance
+# Interpreter Workstation
 
-These rules are architecture constraints for this repository.
+Workstation is the desktop client for the pinned Open Interpreter (OIX)
+app server. The engine owns model discovery, harness selection and execution.
+See [the app-server contract](docs/oix-app-server-contract.md).
 
-## Canonical checkout guard
+## Where things live
 
-This repository is the canonical OSS Workstation application. Before editing
-or testing application code, run `git rev-parse --show-toplevel` and verify that
-the result is this repository's root. Read every applicable ancestor
-`AGENTS.md`; if one marks the checkout as legacy or migration-only, stop. Work
-performed or tested in a copied legacy tree is not current Workstation work and
-must never be reported as verification of this repository.
+- `src/` is the shared desktop and browser renderer. Use `src/ipc.ts` for
+  both hosts. [IPC](docs/agent-ipc.md) covers the preload and server bridges.
+- `electron/` owns native windows and IPC. `server/` runs tools and checks
+  permissions. Resolve paths in the workspace and enforce the calling
+  agent's access on every tool path. See [paths](docs/agent-paths.md) and
+  [tools](docs/agent-tools.md).
+- `apps/interpreter-extension` and `submodules/interpreter-cua` are pinned
+  submodules. The website ships separately.
 
-The product website is a separate repository. Do not add website source,
-website build output, or website release configuration here. This repository
-owns the official client configuration, packaging profiles, and client release
-workflows as well as all application behavior and tests. A private operations
-repository may trigger these workflows or hold deployment credentials,
-organization-specific policy, and internal binary artifacts, but it must never
-become a second application or owner of canonical client release logic.
+## Computer API
 
-## Before changing code
+Expose capabilities through `computer`. With no arguments it lists them.
+`computer <capability>` prints the guide. Actions take plain flags.
+Each skill in `resources/codex-skills/` owns its guide in `SKILL.md` and
+its permission and platform details in `capability.json`. Keep host tools
+out of the engine's prompts. See [capabilities](docs/capabilities.md).
 
-- Use `pnpm` for repository commands.
-- Read `README.md` and the relevant document under `docs/` before editing that
-  subsystem.
-- Verify the canonical checkout guard above before making the first edit or
-  running acceptance tests.
-- Read `docs/agent-testing.md` before writing or running tests.
-- Preserve user work and unrelated changes. Never publish, push, or create a
-  public artifact without explicit authorization.
+## Build and test
 
-## Product boundaries
+Use Node from `.nvmrc`, pnpm 9, Bun and stable Rust. Initialize the pinned
+submodules, then run `pnpm install`. The [source build](README.md#build-from-source)
+lists the platform downloads. Use `pnpm dev` for development. For a local
+build, run `pnpm run build` then `pnpm start`.
 
-- Open Interpreter is the runtime core. Provider/model discovery, harness
-  selection, agent execution, and app-server behavior belong there.
-- Workstation is a client of the OIX app-server contract. Do not recreate OIX
-  provider catalogs or harness logic in the Electron app.
-- Model-facing Workstation tools use the `interpreter-app` CLI surface. Do not
-  introduce a parallel direct-MCP tool surface for the model.
-- A capability is a skill, and its folder is the only place that describes it to
-  a model. Read `docs/capabilities.md` before changing a prompt, a skill, a tool
-  group or the `computer` command. Never add a sentence about a capability to a prompt.
-- File permissions are per agent. Every tool path must enforce the effective
-  agent scope, not merely a global workspace setting.
-- The community distribution is fully usable without hosted accounts,
-  telemetry, or proprietary services.
-- Official, internal, community, and enterprise profiles use the same open
-  client capabilities. A subscription may authorize operated services; it must
-  not unlock a private client feature.
-- Distribution-specific endpoints and branding are injected through
-  `product.json` overlays. Do not fork application behavior for a distribution.
-- Rich document engines are optional external integrations. The default
-  document workflow is code execution plus skills.
+Run the test for the changed behavior once. Examples from the root:
 
-## Dependencies and provenance
+- Server logic: `bun test ./server/approvalManager.test.ts`.
+- Renderer: `pnpm run test:vitest src/ipc.unavailable.vitest.test.ts`.
+- Electron startup: `pnpm run test:e2e:smoke`. This builds the app.
+- Shared types or IPC contracts: `pnpm typecheck`.
 
-- `apps/interpreter-extension` is the Open Interpreter browser-extension
-  submodule and retains its independent release history and Playwriter ancestry.
-- `submodules/interpreter-cua` is the Open Interpreter computer-use fork and
-  retains its upstream attribution. Workstation consumes its pinned driver
-  contract; a local checkout name does not imply cloud-provider compatibility.
-- Never commit credentials, token backups, signing material, paid SDKs, or
-  proprietary binary licenses.
+[Testing](docs/agent-testing.md) covers the other suites, including voice.
+`pnpm test` runs the unit, Vitest and Electron CI suites together.
 
-## Code rules
+## Shipping
 
-- Prefer the simplest complete structural fix. Do not add compatibility
-  fallbacks for obsolete local formats.
-- Use Interpreter branding in user-facing copy.
-- Route frontend path handling through the helpers in `src/ipc.ts`; read
-  `docs/agent-paths.md` before changing path behavior.
-- Read `docs/agent-ipc.md` before changing preload, IPC, or subscriptions.
-- Read `docs/agent-tools.md` before changing tools, permissions, MCP bridging,
-  or native modules.
-- Read `docs/agent-frontend.md` before changing UI or interaction behavior.
+The default `product.json` works without a hosted account.
+[Distribution overlays](docs/distributions.md) set branding and endpoints
+for the same app. They must not gate local features.
 
-## Verification
-
-Run checks proportional to the change. The normal pre-commit floor is:
-
-```bash
-pnpm typecheck
-pnpm run test:unit
-pnpm run test:vitest
-```
-
-For app-server or bundled-runtime work, also download/build the pinned OIX
-runtime and run `pnpm run test:interpreter:smoke`. For Electron behavior, run the
-relevant Playwright project. For browser-extension or computer-use changes, test
-the real pinned submodule path in addition to unit coverage.
-
-Never claim an end-to-end path works from typechecking alone. Prove the actual
-boundary and report any platform or credential-dependent step that was not run.
+[Desktop release preparation](.github/desktop-release/README.md) builds
+unsigned candidates only. [Official releases](docs/releases.md) use the
+reviewed main commit, pinned runtime and submodules, and separate signing
+and publication steps.
