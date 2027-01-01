@@ -1,31 +1,30 @@
-# Desktop release preparation
+# Desktop release
 
-[Desktop release](../workflows/desktop-release.yml) builds unsigned candidates and produces a plan. A green run means the plan is ready. It cannot sign, deploy, change a feed or open a website PR. There is no activation switch, cloud login, signing credential or write permission. Only JSON inventories and the plan are retained as run artifacts.
+[Desktop release](../workflows/desktop-release.yml) is **off by default**. It has no dispatch, tag or pull request trigger. Only the first protected main push for a dedicated release PR qualifies. Do not rehearse with a public push. Run artifacts are visible to repository readers, including the intermediate packages kept for one day. Use only source and assets cleared for publication.
 
-## Requesting a build
+## Release order
 
-1. Land the intended app, product profile, pinned runtime and submodule updates on protected `main` first.
-2. The designated release account opens a same-repository PR changing only `package.json`'s `publicVersion` and `RELEASE_NOTES.md`. Use a new 0.2 patch above 285 and the existing notes marker and “What's new” heading.
-3. The same account squash-merges the PR. Only the first push run on the current main tip is eligible. A package edit without a version change requests no build.
+1. Land the intended product profile, pinned runtime, submodules and app on protected main. The designated release account opens a same-repository PR changing only `package.json`'s `publicVersion` and `RELEASE_NOTES.md`. Use a new 0.2 patch above 285 and the existing notes marker and heading. The same account squash-merges the PR.
+2. Build on Windows x64, both Mac architectures and Linux x64. Only the unprivileged jobs check out the application or run its packaging hooks.
+3. The two Windows signing passes share one Azure profile. Sign the app and two helpers, package NSIS without signing access, then sign the installer. The Mac job runs one hash-pinned script without checkout for both architectures. Linux has no signing job.
+4. `files` creates seven versioned packages and a SHA-256/SHA-512 inventory. Every insert requires generation zero. Fetch every file at its public URL and compare its bytes before preparing any update list.
+5. `website` opens and merges only the version and link changes on a new branch. If the site or PR moves or branch policy blocks merging, stop. No bypass.
+6. `lists` runs last. Read all three live generations before replacing anything. Each write requires the observed generation and a higher version. The lists contain bare filenames. On a partial failure reconcile live state first. Never overwrite an installer or rerun a release.
 
-The gate checks the repository and owner IDs, originating branch, sender, PR author and merger, source diff and version. The matrix uses the pushed commit on Windows x64, both Mac architectures and Linux x64. A missing file, empty installer or mixed run prevents a complete plan.
+## Activation requirements
 
-## Connecting production later
+Protect workflow changes and the release branch. Limit each environment to the canonical protected main push, trusted workflow and release actor. Only the job for that environment may assume its short-lived identity. Set these **non-secret repository variables** only after provisioning. Leave them unset for review.
 
-The plan describes dependencies, object names, public URLs and a website change request. Before activation, protect the workflow and its dependencies from unauthorized changes. Restrict each deployment identity to its own protected job and trusted workflow revision. Keep application code, install hooks and PR code out of jobs with signing or publishing access. Provide immutable, private transfer of inputs bound to the commit and run. The unsigned inventories alone cannot authorize signing.
+| Environment | Variables | Scope |
+| --- | --- | --- |
+| sign-windows | AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_ENDPOINT, AZURE_CERTIFICATE_PROFILE | Artifact Signing on the one certificate profile |
+| sign-macos | MAC_IDENTITY, MAC_SCRIPT_SHA256 | Only the signing and notarization identity for the pinned signer |
+| files | GCP_WIF_PROVIDER, FILES_IDENTITY | Create versioned release objects only |
+| website | WEBSITE_APP_CLIENT_ID | Organization-owned release GitHub App with OIDC, website contents and pull requests write only |
+| lists | GCP_WIF_PROVIDER, LISTS_IDENTITY | Get, create and delete only the three current list objects |
 
-| Job | Required result |
-| --- | --- |
-| sign-windows | Sign the app and helpers before creating NSIS, then sign and timestamp the installer. Verify Authenticode. |
-| sign-macos | Sign the app inside out, notarize and staple, then package and verify both architectures including the updater ZIPs. |
-| sign-linux | Check AppImage and DEB and sign the final checksums under the approved distribution policy. |
-| files | Use final verified outputs and **new** digests. Create versioned objects only, with a create-only precondition. Stop on any collision. |
-| public-readback | Fetch all seven files at their public URLs with no credentials or redirects. Compare size, SHA-256 and SHA-512 with the final inventory before generating any list. |
-| website-pr | Open a separate website PR for the verified downloads. Keep deployment under the website's own policy. |
-| lists | Last, replace only the three current lists with bare filenames. Require a newer release and the exact observed generation of each object. Stop on a conflict. |
+The Mac owner supplies `.github/desktop-release/sign-macos.sh` and its digest. Arguments are version, input directory and output directory. Read the two architecture ZIPs. Return signed and notarized ZIPs and DMGs after stapling and verification. No certificate or password belongs in this repository.
 
-The readback and generation checks in `release.py` are transport-independent policy for those future jobs. No modified installer, alias or legacy list is written. Each list replacement is conditional on its own generation. All three together are not an atomic operation. On partial failure, preserve the versioned files and reconcile live list state before further promotion.
+Keep `DESKTOP_RELEASE_ENABLED` unset until the release owner approves all inputs, the production policy in [Official releases](../../docs/releases.md) is satisfied and the identities are configured. Only `true` enables this path. A missing signer or identity stops before any artifacts are handed off. The existing manual workflow is unchanged.
 
-Keep the [official release requirements](../../docs/releases.md) for manifests, provenance, SBOM and publication in force when adding the deployment jobs. The existing release workflow is unchanged.
-
-Run the policy tests with `python3 -B -m unittest discover -s .github/desktop-release -p 'test_*.py'`. They need no network or signing access.
+Run the offline release tests with `python3 -B -m unittest discover -s .github/desktop-release -p 'test_*.py'`. A change to `release.py` also requires updating its SHA-256 in the workflow.

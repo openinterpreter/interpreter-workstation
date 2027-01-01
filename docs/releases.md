@@ -1,6 +1,6 @@
 # Official releases
 
-[Desktop release preparation](../.github/desktop-release/README.md) is a separate build-only workflow. It cannot publish a release.
+[Desktop release preparation](../.github/desktop-release/README.md) is a separate release path. It is disabled until the release owner enables it.
 
 Interpreter Workstation has one public source tree and one public production
 release implementation. The official product is a configured and signed build

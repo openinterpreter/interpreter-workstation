@@ -3,7 +3,8 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import gate
 import release
@@ -52,31 +53,63 @@ class Download(io.BytesIO):
 class PublicationTests(unittest.TestCase):
     def setUp(self):
         self.v = "0.2.286"
-        self.source = {"version": self.v, "commit": "a" * 40, "run": "123", "attempt": "1"}
-        self.records = []
-        self.final = {}
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for target, names in release.packages(self.v).items():
-                for name in names:
-                    (root / name).write_bytes(b"before signing")
-                    self.final[name] = release.inventory(io.BytesIO(name.encode()))
-                self.records.append(release.receipt(self.source, target, root))
+        self.final = {name: release.inventory(io.BytesIO(name.encode()))
+                      for names in release.packages(self.v).values() for name in names}
 
-    def test_all_targets_same_run_and_versioned_creates_only(self):
-        plan = release.plan(self.source, self.records)
-        self.assertEqual(plan["mode"], "plan-only")
-        self.assertEqual(plan["jobs"]["lists"], ["public-readback", "website-pr"])
-        self.assertEqual(len(plan["website"]["urls"]), 5)
-        self.assertEqual(len(plan["createOnly"]), 7)
-        for item in plan["createOnly"]:
-            self.assertEqual(item["ifGenerationMatch"], 0)
-            self.assertIn(self.v, item["object"])
-            self.assertNotIn("latest", item["object"])
-        for records in [self.records[:-1], self.records + self.records[:1],
-                        [{**self.records[0], "source": {**self.source, "run": "456"}}] + self.records[1:]]:
+    def test_create_only_then_download_every_file(self):
+        stored = {}
+
+        def store(method, path, body, size, media):
+            params = parse_qs(urlsplit(path).query)
+            self.assertEqual(method, "POST")
+            self.assertEqual(params["ifGenerationMatch"], ["0"])
+            name = params["name"][0].removeprefix("releases/")
+            self.assertIn(self.v, name)
+            stored[name] = body.read()
+            self.assertEqual(size, len(stored[name]))
+
+        def fetch(name):
+            self.assertEqual(len(stored), 8)
+            return Download(stored[name])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(release, "storage", store), \
+                patch.object(release, "public_file", fetch):
+            root = Path(tmp)
+            for target, names in release.packages(self.v).items():
+                folder = root / target.split("-")[0]
+                folder.mkdir(exist_ok=True)
+                for name in names:
+                    (folder / name).write_bytes(name.encode())
+            lists = release.files(self.v, root)
+            self.assertEqual(json.loads(stored[f"Interpreter-{self.v}-checksums.json"]), self.final)
+            self.assertEqual(len(lists), 3)
+            (folder / name).unlink()
+            with self.assertRaisesRegex(ValueError, "Missing release file"):
+                release.files(self.v, root)
+
+    def test_existing_yaml_and_new_json_lists(self):
+        for body in [b"version: 0.2.285\nfiles: []", b'{"version":"0.2.285"}']:
+            with patch.object(release, "storage", return_value=(body, "123")):
+                self.assertEqual(release.current_list("latest.yml"), ("0.2.285", 123))
+        with patch.object(release, "storage") as store:
+            release.upload("latest.yml", io.BytesIO(b"{}"), 2, 123)
+            self.assertIn("ifGenerationMatch=123", store.call_args.args[1])
+            self.assertIn("releases%2Flatest.yml", store.call_args.args[1])
+
+    def test_website_keeps_unrelated_text_and_stops_on_drift(self):
+        old = 'export const LINUX_DEB_VERSION = "0.2.285";\nInterpreter-linux-amd64-${LINUX_DEB_VERSION}.deb\n'
+        groups = release.packages(self.v)
+        for key, target, index in [("windows", "windows-x64", 0), ("appleSilicon", "macos-arm64", 1),
+                                   ("intel", "macos-x64", 1), ("linux", "linux-x64", 0)]:
+            file = groups[target][index].replace(self.v, "0.2.285")
+            old += f'  {key}: "{release.BASE}{file}",\n'
+        old += "other 0.2.285"
+        new = release.website_text(old, self.v)
+        self.assertEqual(new.count(self.v), 5)
+        self.assertTrue(new.endswith("other 0.2.285"))
+        for bad in [new, old.replace("appleSilicon", "unknown")]:
             with self.assertRaises(ValueError):
-                release.plan(self.source, records)
+                release.website_text(bad, self.v)
 
     def test_lists_use_public_final_bytes_and_bare_names(self):
         fetch = Mock(side_effect=lambda name: Download(name.encode()))
@@ -88,6 +121,7 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(parsed["path"], parsed["files"][0]["url"])
             for row in parsed["files"]:
                 self.assertNotIn("/", row["url"])
+                self.assertEqual(row["sha256"], self.final[row["url"]]["sha256"])
                 self.assertEqual(row["sha512"], self.final[row["url"]]["sha512"])
 
     def test_live_lists_require_forward_version_and_known_generations(self):

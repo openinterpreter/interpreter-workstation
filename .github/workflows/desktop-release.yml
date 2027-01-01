@@ -1,4 +1,4 @@
-name: Desktop release (build and plan only)
+name: Desktop release
 
 on:
   push:
@@ -6,15 +6,19 @@ on:
     paths: [package.json]
 
 permissions: {}
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
 
 jobs:
   authorize:
     if: >-
+      vars.DESKTOP_RELEASE_ENABLED == 'true' &&
       github.repository == 'openinterpreter/interpreter-workstation' &&
       github.event.repository.id == 1319411827 && github.event.repository.owner.id == 163192481 &&
       github.event.repository.fork == false && github.event_name == 'push' &&
       github.ref == 'refs/heads/main' && github.ref_protected &&
-      github.event.after == github.sha &&
+      github.event.after == github.sha && github.workflow_sha == github.sha &&
       github.actor_id == '226179499' && github.run_attempt == '1' &&
       github.event.created == false && github.event.deleted == false && github.event.forced == false
     runs-on: ubuntu-24.04
@@ -35,6 +39,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I .github/desktop-release/gate.py
+
+      - name: Require deployment configuration before making any handoff
+        if: steps.gate.outputs.version != ''
+        env:
+          CONFIGURED: >-
+            ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != '' &&
+            vars.AZURE_SIGNING_ACCOUNT != '' && vars.AZURE_CERTIFICATE_PROFILE != '' &&
+            vars.AZURE_SIGNING_ENDPOINT != '' && vars.MAC_IDENTITY != '' &&
+            vars.GCP_WIF_PROVIDER != '' && vars.FILES_IDENTITY != '' && vars.LISTS_IDENTITY != '' &&
+            vars.FILES_IDENTITY != vars.LISTS_IDENTITY && vars.WEBSITE_APP_CLIENT_ID != '' }}
+          MAC_PIN: ${{ vars.MAC_SCRIPT_SHA256 }}
+        run: |
+          [[ "$CONFIGURED" == true && "$MAC_PIN" =~ ^[0-9a-f]{64}$ ]]
+          echo "$MAC_PIN  .github/desktop-release/sign-macos.sh" | sha256sum --check --status
 
   build:
     needs: authorize
@@ -58,16 +76,19 @@ jobs:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       NODE_OPTIONS: --max-old-space-size=8192
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           submodules: recursive
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - name: Install packaging tools
+      - &tools
+        name: Install packaging tools
         working-directory: ${{ runner.temp }}
         shell: bash
         run: |
@@ -79,12 +100,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev libopenblas-dev
-      - if: runner.os == 'Windows'
+      - &gyp
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           npm install --global node-gyp@12.3.0
           "npm_config_node_gyp=$(npm root --global)\node-gyp\bin\node-gyp.js" >> $env:GITHUB_ENV
-      - if: runner.os == 'Windows'
+      - &win-deps
+        if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/ci/install-windows-deps.ps1
       - if: runner.os != 'Windows'
@@ -95,54 +118,260 @@ jobs:
           set -euo pipefail
           bun scripts/ci/set-version.ts --version "$VERSION"
           case "$TARGET" in
-            macos-*) args=(--mac dmg zip "--$ARCH") ;;
-            windows-x64) args=(--win nsis --x64) ;;
+            macos-*) args=(--mac zip "--$ARCH") ;;
+            windows-x64) args=(--win dir --x64) ;;
             linux-x64) args=(--linux AppImage deb --x64) ;;
             *) exit 1 ;;
           esac
           node scripts/with-distribution-config.mjs distribution/product.official.json -- \
-            pnpm run build:dist --config distribution/electron-builder.official-candidate.yml \
+            pnpm run build:dist --config distribution/electron-builder.desktop-release.yml \
             "${args[@]}" --publish never
-      - name: Record candidate sizes and digests
+      - name: Select only release inputs
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then cmd=python; else cmd=python3; fi
-          "$cmd" -I .github/desktop-release/release.py record "$TARGET"
-      # This public repository must not distribute unsigned installers.
+          mkdir handoff
+          case "$TARGET" in
+            windows-x64)
+              tar -cf handoff/app.tar -C dist/win-unpacked .
+              mkdir signing
+              cp dist/win-unpacked/Interpreter.exe dist/win-unpacked/resources/{codex-command-runner,codex-windows-sandbox-setup}.exe signing/ ;;
+            macos-*) cp "dist/Interpreter-mac-$ARCH-$VERSION.zip" handoff/ ;;
+            linux-x64) cp "dist/Interpreter-linux-x86_64-$VERSION.AppImage" "dist/Interpreter-linux-amd64-$VERSION.deb" handoff/ ;;
+          esac
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: windows-app, path: signing, if-no-files-found: error, retention-days: 1}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: desktop-input-${{ matrix.target }}
-          path: ${{ runner.temp }}/${{ matrix.target }}.json
+          name: input-${{ matrix.target }}
+          path: handoff
           if-no-files-found: error
-          retention-days: 5
+          compression-level: 0
+          retention-days: 1
 
-  plan:
-    name: Prepare signing, upload, website and update plans (no deployment)
+  # Only the two signing passes get Azure access. NSIS runs between them without it.
+  sign-windows-app:
     needs: [authorize, build]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
+    if: &first-run github.run_attempt == '1' && github.workflow_sha == github.sha && github.ref_protected
+    runs-on: windows-2025
+    environment: sign-windows
+    timeout-minutes: 20
+    permissions: &oidc
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          sparse-checkout: .github/desktop-release
+      id-token: write
+    env:
+      INPUT: windows-app
+      OUTPUT: signed-app
+      EXPECT: Interpreter.exe,codex-command-runner.exe,codex-windows-sandbox-setup.exe
+    steps: &azure-sign
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: desktop-input-*
-          path: records
-          merge-multiple: true
+          name: ${{ env.INPUT }}
+          path: signing
           digest-mismatch: error
-      - name: Require all four unsigned inventories from this run
-        env:
-          VERSION: ${{ needs.authorize.outputs.version }}
-        run: python3 -I .github/desktop-release/release.py plan
+      - name: Accept only the expected binaries
+        shell: pwsh
+        run: |
+          $names = @(Get-ChildItem -Force signing | ForEach-Object { $_.Name })
+          if (Compare-Object ($env:EXPECT.Split(',')) $names -CaseSensitive) { throw 'Unexpected signing input' }
+      - uses: Azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files-folder: ${{ github.workspace }}\signing
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - shell: pwsh
+        run: |
+          foreach ($name in $env:EXPECT.Split(',')) {
+            $sig = Get-AuthenticodeSignature -LiteralPath "signing/$name"
+            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate) { throw "Invalid signature on $name" }
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: desktop-release-plan
-          path: desktop-plan.json
+          name: ${{ env.OUTPUT }}
+          path: signing
           if-no-files-found: error
-          retention-days: 5
-      - run: echo "Plan only. No signing, upload to downloads, website PR or update-list change." >> "$GITHUB_STEP_SUMMARY"
+          compression-level: 0
+          retention-days: 1
+
+  package-windows:
+    needs: [authorize, sign-windows-app]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions: {contents: read}
+    env:
+      VERSION: ${{ needs.authorize.outputs.version }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - *checkout
+      - *node
+      - *tools
+      - *gyp
+      - *win-deps
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: input-windows-x64, path: input, digest-mismatch: error}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: signed-app, path: signed, digest-mismatch: error}
+      - shell: bash
+        run: |
+          mkdir app
+          tar -xf input/app.tar -C app
+          cp signed/Interpreter.exe app/
+          cp signed/codex-*.exe app/resources/
+          bun scripts/ci/set-version.ts --version "$VERSION"
+          pnpm exec electron-builder --config distribution/electron-builder.desktop-release.yml \
+            --prepackaged app --win nsis --x64 --publish never
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-nsis
+          path: dist/Interpreter-win-x64-${{ env.VERSION }}.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-windows:
+    needs: [authorize, package-windows]
+    if: *first-run
+    runs-on: windows-2025
+    environment: sign-windows
+    timeout-minutes: 20
+    permissions: *oidc
+    env:
+      INPUT: windows-nsis
+      OUTPUT: final-windows
+      EXPECT: Interpreter-win-x64-${{ needs.authorize.outputs.version }}.exe
+    steps: *azure-sign
+
+  sign-macos:
+    needs: [authorize, build]
+    if: *first-run
+    runs-on: macos-26
+    environment: sign-macos
+    timeout-minutes: 90
+    permissions: *oidc
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {pattern: input-macos-*, path: input, merge-multiple: true, digest-mismatch: error}
+      - name: Fetch and verify the single signer without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIN: ${{ vars.MAC_SCRIPT_SHA256 }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/desktop-release/sign-macos.sh?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/sign-macos.sh"
+          [[ "$PIN" =~ ^[0-9a-f]{64}$ ]]
+          echo "$PIN  $RUNNER_TEMP/sign-macos.sh" | shasum -a 256 -c -
+      - name: Sign, notarize, staple and verify both architectures
+        env:
+          MAC_IDENTITY: ${{ vars.MAC_IDENTITY }}
+          VERSION: ${{ needs.authorize.outputs.version }}
+        run: |
+          mkdir signed
+          bash "$RUNNER_TEMP/sign-macos.sh" "$VERSION" "$PWD/input" "$PWD/signed"
+          for arch in arm64 x64; do
+            test -s "signed/Interpreter-$arch-$VERSION.dmg"
+            test -s "signed/Interpreter-mac-$arch-$VERSION.zip"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: final-macos
+          path: |
+            signed/Interpreter-*.dmg
+            signed/Interpreter-mac-*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  files:
+    needs: [authorize, sign-windows, sign-macos]
+    if: *first-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: files
+    permissions: *oidc
+    outputs:
+      feeds: ${{ steps.publish.outputs.feeds }}
+    env:
+      VERSION: ${{ needs.authorize.outputs.version }}
+      ACCOUNT: ${{ vars.FILES_IDENTITY }}
+    steps:
+      - &publisher
+        name: Fetch only the pinned release tool at the authorized main tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/desktop-release/release.py?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/release.py"
+          echo "48d7379bf4587b7fdb49c91c6d4f62c1b6f117a4b53023de22dce648ceb57d0e  $RUNNER_TEMP/release.py" | sha256sum --check --status
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: final-windows, path: packages/windows, digest-mismatch: error}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: final-macos, path: packages/macos, digest-mismatch: error}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: input-linux-x64, path: packages/linux, digest-mismatch: error}
+      - &cloud
+        id: cloud
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ env.ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - id: publish
+        name: Create versioned files and check every public download
+        env:
+          STORAGE_TOKEN: ${{ steps.cloud.outputs.access_token }}
+        run: python3 -I "$RUNNER_TEMP/release.py" files
+
+  website:
+    needs: [authorize, files]
+    if: *first-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: website
+    permissions: *oidc
+    env:
+      VERSION: ${{ needs.authorize.outputs.version }}
+    steps:
+      - *publisher
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
+        with:
+          client-id: ${{ vars.WEBSITE_APP_CLIENT_ID }}
+          owner: openinterpreter
+          repositories: website
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open and merge only the verified downloads change
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -I "$RUNNER_TEMP/release.py" website
+
+  lists:
+    needs: [authorize, files, website]
+    if: *first-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: lists
+    permissions: *oidc
+    env:
+      VERSION: ${{ needs.authorize.outputs.version }}
+      ACCOUNT: ${{ vars.LISTS_IDENTITY }}
+    steps:
+      - *publisher
+      - *cloud
+      - name: Replace only the three current lists at the generations just read
+        env:
+          FEEDS: ${{ needs.files.outputs.feeds }}
+          STORAGE_TOKEN: ${{ steps.cloud.outputs.access_token }}
+        run: python3 -I "$RUNNER_TEMP/release.py" lists
