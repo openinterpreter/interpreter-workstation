@@ -46,6 +46,7 @@ import {
 } from './utils/mainWindowLoad';
 import { getGpuStartupPolicy, getMacWindowAppearance } from './utils/macWindowAppearance';
 import { PLAYWRIGHT_ELECTRON_DESKTOP_CAPTURABLE_ENV } from './utils/testElectronLaunchPolicy';
+import { openStartupProfile } from './utils/profileStartup';
 import { initializeCreatedWindow } from './utils/windowInitialization';
 import {
   classifyExternalOpenPath,
@@ -888,6 +889,7 @@ import {
   type InterpreterCliFileBridgeHandle,
 } from '../server/utils/interpreterCliFileBridge';
 import {
+  loadConfig,
   getTheme,
   getLanguage,
   getBooleanUISetting,
@@ -2672,6 +2674,11 @@ app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 // App lifecycle
 app.whenReady().then(async () => {
   try {
+    if (!await openStartupProfile(loadConfig, options => dialog.showMessageBox(options))) {
+      app.quit();
+      return;
+    }
+
     // Set up custom protocol handlers
     setupThumbnailProtocol();
 

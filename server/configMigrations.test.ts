@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'bun:test';
+import { createDefaultOnboardingState } from '../shared/types/onboardingState';
 import { OPENROUTER_MODEL_OPTIONS } from '../shared/generated/modelCatalog';
 import { migrateConfig, CURRENT_CONFIG_VERSION, OPENROUTER_MODEL_REGEX, isValidHostedModelId } from './configMigrations';
 import type { AppConfig } from './configStore';
@@ -1097,5 +1098,44 @@ describe('isValidHostedModelId', () => {
     expect(isValidHostedModelId('claude-opus-4-6')).toBe(false);
     expect(isValidHostedModelId('gpt-4o')).toBe(false);
     expect(isValidHostedModelId('some-removed-model')).toBe(false);
+  });
+});
+
+describe('v12 onboarding migration', () => {
+  const established = { configVersion: 11, userName: 'Example', lastWorkspace: '/example' };
+  for (const telemetryEnabled of [false, true]) {
+    test(`preserves explicit telemetryEnabled=${telemetryEnabled} and skips repeated setup`, () => {
+      const config = makeV0Config({ ...established, telemetryEnabled });
+      expect(migrateConfig(config)).toBe(true);
+      expect(config.onboardingState?.completed).toBe(true);
+      expect(config.telemetryEnabled).toBe(telemetryEnabled);
+      expect(migrateConfig(config)).toBe(false);
+    });
+  }
+
+  test('defaults, partial setup and non-boolean telemetry do not signal completion', () => {
+    for (const input of [
+      {}, established, { ...established, telemetryEnabled: 'false' },
+      { ...established, userName: '  ', telemetryEnabled: true },
+      { userName: 'Example', telemetryEnabled: false, appLaunchCount: 2 },
+      { defaultProfileId: 'example', appLaunchCount: 1 },
+    ]) {
+      const config = makeV0Config(input as Partial<AppConfig>);
+      migrateConfig(config);
+      expect(config.onboardingState).toBeUndefined();
+      expect(config.telemetryEnabled).toBe((input as Partial<AppConfig>).telemetryEnabled);
+    }
+  });
+
+  test('preserves explicit completion, intentional reset and interrupted setup', () => {
+    for (const state of [
+      createDefaultOnboardingState(),
+      { ...createDefaultOnboardingState(), completedStepIds: ['name'] },
+      { ...createDefaultOnboardingState(), completed: true },
+    ]) {
+      const config = makeV0Config({ ...established, telemetryEnabled: false, onboardingState: state });
+      migrateConfig(config);
+      expect(config.onboardingState).toBe(state);
+    }
   });
 });

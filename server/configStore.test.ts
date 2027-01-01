@@ -1,15 +1,15 @@
 import { describe, test, expect, beforeEach, afterAll, mock } from 'bun:test';
-import { constants } from 'node:fs';
-import { readFile, writeFile, mkdir, unlink, access } from 'node:fs/promises';
+import { chmod, readFile, stat, writeFile, mkdir, unlink, access } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   loadConfig,
+  reloadConfig,
   clearConfigCache,
   setConfigOverride,
   configStoreFs,
   getConfigPath,
   getWatchedConfigFilePathForTests,
-  getAuthTokens,
+  saveConfig,
   setAuthTokens,
   clearAuthTokens,
   getPermissions,
@@ -31,6 +31,8 @@ import {
   getOnboardingState,
   resetOnboardingState,
   setOnboardingState,
+  getTelemetryEnabled,
+  setTelemetryEnabled,
   getUserName,
   setUserName,
   getAppLaunchCount,
@@ -144,9 +146,7 @@ describe('config file watcher lifecycle', () => {
   });
 });
 
-// NOTE(victor): config.json containing non-object JSON (e.g. `null`) bypasses SyntaxError catch,
-// reaches validateBuiltins which assumes non-null object, crashes app on startup with uncaught TypeError.
-describe('loadConfig recovers from corrupt config files', () => {
+describe('loadConfig preserves unreadable profiles', () => {
   const NON_OBJECT_JSON = [
     { name: 'null', content: 'null' },
     { name: 'true', content: 'true' },
@@ -158,10 +158,11 @@ describe('loadConfig recovers from corrupt config files', () => {
   ];
 
   for (const { name, content } of NON_OBJECT_JSON) {
-    test(`recovers when config file is valid JSON but non-object: ${name}`, async () => {
+    test(`rejects when config file is valid JSON but non-object: ${name}`, async () => {
       await writeCorruptConfig(content);
-      const config = await loadConfig();
-      assertValidConfig(config);
+      await expect(getOnboardingState()).rejects.toThrow();
+      await expect(setTelemetryEnabled(true)).rejects.toThrow();
+      expect(await readFile(CONFIG_FILE, 'utf8')).toBe(content);
     });
   }
 
@@ -176,10 +177,11 @@ describe('loadConfig recovers from corrupt config files', () => {
   ];
 
   for (const { name, content } of MALFORMED_CONTENT) {
-    test(`recovers when config file is malformed: ${name}`, async () => {
+    test(`rejects when config file is malformed: ${name}`, async () => {
       await writeCorruptConfig(content);
-      const config = await loadConfig();
-      assertValidConfig(config);
+      await expect(getOnboardingState()).rejects.toThrow();
+      await expect(setTelemetryEnabled(true)).rejects.toThrow();
+      expect(await readFile(CONFIG_FILE, 'utf8')).toBe(content);
     });
   }
 
@@ -206,117 +208,77 @@ describe('loadConfig recovers from corrupt config files', () => {
   }
 });
 
-describe('auth and workspace writes recover from malformed config', () => {
-  test('setAuthTokens repairs truncated config and persists tokens', async () => {
-    await writeCorruptConfig('{"agents":');
+describe('startup profile recovery', () => {
+  const prior = JSON.stringify({
+    configVersion: 11, agents: {}, userName: 'Example', lastWorkspace: '/example',
+    telemetryEnabled: false,
+  });
 
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
-
-    const storedTokens = await getAuthTokens();
-    expect(storedTokens).toEqual({
-      access_token: 'access-token',
-      refresh_token: 'refresh-token',
+  for (const code of ['EACCES', 'EBUSY', 'ENOENT']) {
+    test(`a failed read (${code}) blocks setup and writes until a successful retry`, async () => {
+      await writeCorruptConfig(prior);
+      const original = configStoreFs.readFile;
+      configStoreFs.readFile = async () => { throw Object.assign(new Error('unavailable'), { code }); };
+      try {
+        await expect(getOnboardingState()).rejects.toMatchObject({ code });
+        await expect(setTelemetryEnabled(true)).rejects.toMatchObject({ code });
+        await expect(setLastWorkspace('/other')).rejects.toMatchObject({ code });
+        expect(await readFile(CONFIG_FILE, 'utf8')).toBe(prior);
+      } finally {
+        configStoreFs.readFile = original;
+      }
+      expect((await getOnboardingState()).completed).toBe(true);
+      expect(await getTelemetryEnabled()).toBe(false);
     });
+  }
 
-    const persistedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(persistedConfig.authToken).toBe('access-token');
-    expect(persistedConfig.refreshToken).toBe('refresh-token');
+  test('two absent files start setup without a privacy choice', async () => {
+    await unlink(CONFIG_FILE).catch(() => {});
+    await unlink(LEGACY_CONFIG_FILE).catch(() => {});
+    expect(await getOnboardingState()).toEqual(createDefaultOnboardingState());
+    expect(await getTelemetryEnabled()).toBeNull();
   });
 
-  test('setAuthTokens repairs non-object JSON and persists tokens', async () => {
-    await writeCorruptConfig('null');
-
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
+  test('a profile lost after migration cannot become an empty profile through the store cache', async () => {
+    await writeCorruptConfig(prior);
+    await loadConfig();
+    await unlink(CONFIG_FILE);
+    await expect(getOnboardingState()).rejects.toThrow();
+    await expect(setTelemetryEnabled(true)).rejects.toThrow();
+    await expect(reloadConfig()).rejects.toThrow();
+    await expect(access(CONFIG_FILE)).rejects.toThrow();
+    await writeFile(CONFIG_FILE, prior);
+    expect((await getOnboardingState()).completed).toBe(true);
+    expect(await getTelemetryEnabled()).toBe(false);
   });
 
-  test('clearAuthTokens repairs malformed config and clears stored tokens', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await clearAuthTokens();
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBeUndefined();
-    expect(config.refreshToken).toBeUndefined();
-
-    const storedTokens = await getAuthTokens();
-    expect(storedTokens).toEqual({
-      access_token: null,
-      refresh_token: null,
-    });
+  test('a cached store cannot overwrite a newer profile with a stale snapshot', async () => {
+    await writeCorruptConfig(prior);
+    const snapshot = await loadConfig();
+    const future = JSON.stringify({ ...snapshot, configVersion: CURRENT_CONFIG_VERSION + 1 });
+    await writeFile(CONFIG_FILE, future);
+    await expect(getOnboardingState()).rejects.toThrow('Unsupported settings version');
+    await expect(saveConfig(snapshot)).rejects.toThrow('Unsupported settings version');
+    await expect(setTelemetryEnabled(true)).rejects.toThrow('Unsupported settings version');
+    expect(await readFile(CONFIG_FILE, 'utf8')).toBe(future);
   });
 
-  test('workspace save and auth token write both persist after malformed config recovery', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await setLastWorkspace('/tmp/issue-1102-workspace');
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.lastWorkspace).toBe('/tmp/issue-1102-workspace');
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
-
-    const persistedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(persistedConfig.lastWorkspace).toBe('/tmp/issue-1102-workspace');
-    expect(persistedConfig.authToken).toBe('access-token');
-    expect(persistedConfig.refreshToken).toBe('refresh-token');
-  });
-
-  test('concurrent workspace and auth writes recover from malformed config without losing either update', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await Promise.all([
-      setLastWorkspace('/tmp/issue-1102-concurrent-workspace'),
-      setAuthTokens('concurrent-access-token', 'concurrent-refresh-token'),
+  test('an unreadable profile blocks concurrent writes, including auth and workspace changes', async () => {
+    const broken = '{"agents":';
+    await writeCorruptConfig(broken);
+    const results = await Promise.allSettled([
+      setAuthTokens('synthetic', 'synthetic'), clearAuthTokens(), setLastWorkspace('/example'),
+      setOnboardingState(createDefaultOnboardingState()), setTelemetryEnabled(true),
+      saveConfig({ agents: {} }),
     ]);
-
+    expect(results.every(result => result.status === 'rejected')).toBe(true);
+    expect(await readFile(CONFIG_FILE, 'utf8')).toBe(broken);
+    await writeFile(CONFIG_FILE, prior);
+    await Promise.all([setLastWorkspace('/other'), setAuthTokens('synthetic', 'synthetic')]);
     const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.lastWorkspace).toBe('/tmp/issue-1102-concurrent-workspace');
-    expect(config.authToken).toBe('concurrent-access-token');
-    expect(config.refreshToken).toBe('concurrent-refresh-token');
-  });
-});
-
-describe('loadConfig recovers from unexpected errors', () => {
-  // NOTE(victor): chmod 0o000 is a Unix concept -- on Windows it silently succeeds
-  // without restricting read access, so conf reads the corrupt content and its
-  // debounced onChange handler throws an async SyntaxError outside the test's try/catch.
-  test.skipIf(process.platform === 'win32')('should return in-memory defaults when config file is unreadable (EACCES)', async () => {
-    const { chmod } = await import('node:fs/promises');
-    await writeCorruptConfig('{"this will not parse');
-    try {
-      await chmod(CONFIG_FILE, 0o000);
-    } catch {
-      return;
-    }
-
-    try {
-      await access(CONFIG_FILE, constants.R_OK);
-      await chmod(CONFIG_FILE, 0o644).catch(() => {});
-      return;
-    } catch {
-      // Continue only when the file truly became unreadable.
-    }
-
-    try {
-      const config = await loadConfig();
-      assertValidConfig(config);
-    } finally {
-      await chmod(CONFIG_FILE, 0o644).catch(() => {});
-    }
+    expect(config.lastWorkspace).toBe('/other');
+    expect(config.authToken).toBe('synthetic');
+    expect(config.telemetryEnabled).toBe(false);
   });
 });
 
@@ -404,96 +366,48 @@ describe('loadConfig migrates config.json to the user data directory', () => {
     }
   });
 
-  test('imports the restored legacy config even when userData config.json already exists', async () => {
-    const existingConfig = {
-      agents: {},
-      userName: 'Branch User',
-      authToken: 'branch-access-token',
-      refreshToken: 'branch-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
+  test('an established active profile wins over a leftover legacy file, including on retry', async () => {
+    const active = {
+      agents: {}, configVersion: 11, userName: 'Active', telemetryEnabled: false,
+      onboardingState: { ...createDefaultOnboardingState(), completed: true },
     };
-    const legacyConfig = {
-      agents: {},
-      userName: 'Legacy User',
-      authToken: 'legacy-access-token',
-      refreshToken: 'legacy-refresh-token',
-      profiles: [
-        {
-          id: 'custom:test',
-          name: 'Legacy Profile',
-          modelId: 'gpt-5.4',
-          provider: 'api',
-          isBuiltin: false,
-        },
-      ],
-      providers: {},
-      defaultProfileId: 'custom:test',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-
-    await writeCorruptConfig(JSON.stringify(existingConfig));
+    const leftover = JSON.stringify({ agents: {}, userName: 'Old', telemetryEnabled: true });
+    await writeCorruptConfig(JSON.stringify(active));
     await mkdir(LEGACY_CONFIG_DIR, { recursive: true });
-    await writeFile(LEGACY_CONFIG_FILE, JSON.stringify(legacyConfig), 'utf-8');
-    clearConfigCache();
-
-    const config = await loadConfig();
-    expect(config.userName).toBe('Legacy User');
-    expect(config.authToken).toBe('legacy-access-token');
-    expect(config.refreshToken).toBe('legacy-refresh-token');
-    expect(config.defaultProfileId).toBe('custom:test');
-    expect(config.profiles).toHaveLength(1);
-    expect(config.profiles?.[0]?.name).toBe('Legacy Profile');
-
-    const migratedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(migratedConfig.userName).toBe('Legacy User');
-    expect(migratedConfig.authToken).toBe('legacy-access-token');
-    expect(migratedConfig.refreshToken).toBe('legacy-refresh-token');
-
-    await expect(access(LEGACY_CONFIG_FILE)).rejects.toThrow();
+    await writeFile(LEGACY_CONFIG_FILE, leftover);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        clearConfigCache();
+        const [state, config] = await Promise.all([getOnboardingState(), loadConfig()]);
+        expect(state.completed).toBe(true);
+        expect(config.userName).toBe('Active');
+        expect(config.telemetryEnabled).toBe(false);
+        expect(await readFile(LEGACY_CONFIG_FILE, 'utf8')).toBe(leftover);
+      }
+    } finally {
+      await unlink(LEGACY_CONFIG_FILE).catch(() => {});
+    }
   });
 
-  test('does not fail when the legacy config disappears before import copy runs', async () => {
-    const existingConfig = {
-      agents: {},
-      userName: 'Branch User',
-      authToken: 'branch-access-token',
-      refreshToken: 'branch-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-    const legacyConfig = {
-      agents: {},
-      userName: 'Legacy User',
-      authToken: 'legacy-access-token',
-      refreshToken: 'legacy-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-
-    await writeCorruptConfig(JSON.stringify(existingConfig));
-    await mkdir(LEGACY_CONFIG_DIR, { recursive: true });
-    await writeFile(LEGACY_CONFIG_FILE, JSON.stringify(legacyConfig), 'utf-8');
-    clearConfigCache();
-
-    const originalCopyFile = configStoreFs.copyFile;
-    configStoreFs.copyFile = async (...args: Parameters<typeof originalCopyFile>) => {
-      const [source, destination] = args;
-      if (source === LEGACY_CONFIG_FILE && destination === CONFIG_FILE) {
-        await unlink(LEGACY_CONFIG_FILE).catch(() => {});
-        throw Object.assign(new Error('legacy config disappeared during import'), { code: 'ENOENT' });
-      }
-      return originalCopyFile(...args);
-    };
-
+  test('concurrent readers share the legacy import and preserve the chat file', async () => {
+    await writeLegacyConfig(JSON.stringify({
+      configVersion: 11, agents: {}, userName: 'Returning', lastWorkspace: '/example',
+      telemetryEnabled: false,
+    }));
+    const chatDir = join(LEGACY_CONFIG_DIR, 'conversations');
+    await mkdir(chatDir, { recursive: true });
+    const chat = join(chatDir, 'synthetic-upgrade.chat');
+    await writeFile(chat, '{"messages":[]}', { flag: 'wx' });
     try {
-      const config = await loadConfig();
-      expect(config.userName).toBe('Branch User');
-      expect(config.authToken).toBe('branch-access-token');
-      expect(config.refreshToken).toBe('branch-refresh-token');
-      await expect(access(LEGACY_CONFIG_FILE)).rejects.toThrow();
-    } finally {
-      configStoreFs.copyFile = originalCopyFile;
-      await unlink(LEGACY_CONFIG_FILE).catch(() => {});
-      await unlink(CONFIG_FILE).catch(() => {});
+      const [config, state] = await Promise.all([loadConfig(), getOnboardingState()]);
+      expect(config.userName).toBe('Returning');
+      expect(state.completed).toBe(true);
+      expect(await readFile(chat, 'utf8')).toBe('{"messages":[]}');
       clearConfigCache();
+      expect((await getOnboardingState()).completed).toBe(true);
+      expect(await getTelemetryEnabled()).toBe(false);
+    } finally {
+      await unlink(chat);
     }
   });
 
@@ -505,13 +419,13 @@ describe('loadConfig migrates config.json to the user data directory', () => {
       refreshToken: 'legacy-refresh-token',
     }));
 
-    const originalRename = configStoreFs.rename;
-    configStoreFs.rename = async (...args: Parameters<typeof originalRename>) => {
-      const [source, destination] = args;
-      if (source === LEGACY_CONFIG_FILE && destination === CONFIG_FILE) {
+    const originalLink = configStoreFs.link;
+    configStoreFs.link = async (...args: Parameters<typeof originalLink>) => {
+      const [, destination] = args;
+      if (destination === CONFIG_FILE) {
         throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
       }
-      return originalRename(...args);
+      return originalLink(...args);
     };
 
     try {
@@ -519,7 +433,7 @@ describe('loadConfig migrates config.json to the user data directory', () => {
       await expect(getZoomFactor()).resolves.toBe(1);
       await expect(getBooleanUISetting('launchAtLogin')).resolves.toBe(false);
     } finally {
-      configStoreFs.rename = originalRename;
+      configStoreFs.link = originalLink;
       await unlink(LEGACY_CONFIG_FILE).catch(() => {});
       await unlink(CONFIG_FILE).catch(() => {});
       clearConfigCache();
@@ -541,13 +455,13 @@ describe('loadConfig migrates config.json to the user data directory', () => {
     };
     await writeLegacyConfig(JSON.stringify(legacyConfig));
 
-    const originalRename = configStoreFs.rename;
-    configStoreFs.rename = async (...args: Parameters<typeof originalRename>) => {
-      const [source, destination] = args;
-      if (source === LEGACY_CONFIG_FILE && destination === CONFIG_FILE) {
+    const originalLink = configStoreFs.link;
+    configStoreFs.link = async (...args: Parameters<typeof originalLink>) => {
+      const [, destination] = args;
+      if (destination === CONFIG_FILE) {
         throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
       }
-      return originalRename(...args);
+      return originalLink(...args);
     };
 
     try {
@@ -557,7 +471,7 @@ describe('loadConfig migrates config.json to the user data directory', () => {
       expect(persistedLegacyConfig).toEqual(legacyConfig);
       await expect(access(CONFIG_FILE)).rejects.toThrow();
     } finally {
-      configStoreFs.rename = originalRename;
+      configStoreFs.link = originalLink;
       await unlink(LEGACY_CONFIG_FILE).catch(() => {});
       await unlink(CONFIG_FILE).catch(() => {});
       clearConfigCache();
@@ -931,16 +845,8 @@ describe('loadConfig migrates stale configs', () => {
     expect(config.configVersion).toBe(CURRENT_CONFIG_VERSION);
     expect(config.profiles![0].modelId).toBe('gpt-5.1-codex-mini');
 
-    // Verify backup was created
-    let backupExists = false;
-    try {
-      await access(backupPath);
-      backupExists = true;
-    } catch {}
-    expect(backupExists).toBe(true);
-
-    // Cleanup backup
-    try { await unlink(backupPath); } catch {}
+    expect(config.lastMigrationBackupPath).toStartWith(backupPath);
+    await access(config.lastMigrationBackupPath!);
   });
 
   test('should not create backup when config is already current version', async () => {
@@ -958,17 +864,7 @@ describe('loadConfig migrates stale configs', () => {
 
     await writeCorruptConfig(JSON.stringify(currentConfig));
 
-    // Remove any leftover backup
-    try { await unlink(backupPath); } catch {}
-
-    await loadConfig();
-
-    let backupExists = false;
-    try {
-      await access(backupPath);
-      backupExists = true;
-    } catch {}
-    expect(backupExists).toBe(false);
+    expect((await loadConfig()).lastMigrationBackupPath).toBeUndefined();
   });
 
   test('removes stale removed provider types even on current config versions', async () => {
@@ -1017,6 +913,110 @@ describe('loadConfig migrates stale configs', () => {
 
     // Regression guard: settings snapshot save path must no longer fail validation.
     await expect(setZoomFactor(1.2)).resolves.toBeUndefined();
+  });
+});
+
+describe('upgrade safety', () => {
+  test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'a read-only settings directory rejects a privacy change and allows a later retry',
+    async () => {
+      await writeCorruptConfig(JSON.stringify({
+        configVersion: 11, agents: {}, telemetryEnabled: false,
+        onboardingState: { ...createDefaultOnboardingState(), completedStepIds: ['name'] },
+      }));
+      await loadConfig();
+      const before = await readFile(CONFIG_FILE, 'utf8');
+      const originalMode = (await stat(CONFIG_DIR)).mode & 0o777;
+      try {
+        await chmod(CONFIG_DIR, 0o500);
+        await expect(setTelemetryEnabled(true)).rejects.toThrow();
+        expect(await readFile(CONFIG_FILE, 'utf8')).toBe(before);
+        expect(await getTelemetryEnabled()).toBe(false);
+      } finally {
+        await chmod(CONFIG_DIR, originalMode);
+      }
+      await setTelemetryEnabled(true);
+      clearConfigCache();
+      expect(await getTelemetryEnabled()).toBe(true);
+      expect((await getOnboardingState()).completed).toBe(false);
+    }, 15000,
+  );
+
+  test('failed privacy save preserves prior consent and setup, then retries on disk', async () => {
+    const prior = JSON.stringify({
+      configVersion: 11, agents: {}, userName: 'Example', lastWorkspace: '/example',
+      telemetryEnabled: false,
+    });
+    await writeCorruptConfig(prior);
+    const originalRename = configStoreFs.rename;
+    configStoreFs.rename = async () => { throw Object.assign(new Error('locked'), { code: 'EBUSY' }); };
+    try {
+      await expect(setTelemetryEnabled(true)).rejects.toMatchObject({ code: 'EBUSY' });
+      await expect(getOnboardingState()).rejects.toMatchObject({ code: 'EBUSY' });
+      expect(await readFile(CONFIG_FILE, 'utf8')).toBe(prior);
+    } finally {
+      configStoreFs.rename = originalRename;
+    }
+    await setTelemetryEnabled(true);
+    clearConfigCache();
+    expect(await getTelemetryEnabled()).toBe(true);
+    expect((await getOnboardingState()).completed).toBe(true);
+  });
+
+  test('new setup stays pending across unrelated settings and concurrent writes', async () => {
+    await writeCorruptConfig('{}');
+    await setZoomFactor(1.1);
+    expect(await getTelemetryEnabled()).toBeNull();
+    await Promise.all([
+      setUserName('Example'), setLastWorkspace('/example'), setTelemetryEnabled(false),
+      setOnboardingState({ ...createDefaultOnboardingState(), completedStepIds: ['name'] }),
+    ]);
+    clearConfigCache();
+    expect(await getTelemetryEnabled()).toBe(false);
+    expect(await getUserName()).toBe('Example');
+    expect((await loadConfig()).lastWorkspace).toBe('/example');
+    expect((await getOnboardingState()).completed).toBe(false);
+    expect((await getOnboardingState()).completedStepIds).toEqual(['name']);
+  });
+
+  test('privacy writes tolerate unrelated legacy settings and preserve them', async () => {
+    await writeCorruptConfig(JSON.stringify({
+      configVersion: 11, agents: {}, zoomFactor: 4, theme: 'dark',
+      onboardingState: { ...createDefaultOnboardingState(), completedStepIds: ['name'] },
+    }));
+    await setTelemetryEnabled(false);
+    clearConfigCache();
+    expect(await getTelemetryEnabled()).toBe(false);
+    expect((await loadConfig()).zoomFactor).toBe(4);
+    expect((await getOnboardingState()).completed).toBe(false);
+    await setTelemetryEnabled(true);
+    clearConfigCache();
+    expect(await getTelemetryEnabled()).toBe(true);
+    await expect(setTelemetryEnabled('false' as unknown as boolean)).rejects.toThrow();
+    expect(await getTelemetryEnabled()).toBe(true);
+  });
+
+  test('a late progress save cannot undo completion, but an explicit reset can', async () => {
+    const pending = { ...createDefaultOnboardingState(), completedStepIds: ['name'] };
+    await writeCorruptConfig(JSON.stringify({
+      configVersion: 11, agents: {}, onboardingState: pending,
+    }));
+    await setOnboardingState({ ...pending, completed: true, completedStepIds: ['name', 'privacy'] });
+    const saved = await setOnboardingState(pending);
+    expect(saved.completed).toBe(true);
+    clearConfigCache();
+    expect((await getOnboardingState()).completed).toBe(true);
+    expect((await getOnboardingState()).completedStepIds).toEqual(['name', 'privacy']);
+    await resetOnboardingState();
+    clearConfigCache();
+    expect(await getOnboardingState()).toEqual(createDefaultOnboardingState());
+  });
+
+  test('future schema versions are never rewritten by older settings code', async () => {
+    const future = JSON.stringify({ configVersion: CURRENT_CONFIG_VERSION + 1, agents: {} });
+    await writeCorruptConfig(future);
+    await expect(setTelemetryEnabled(false)).rejects.toThrow();
+    expect(await readFile(CONFIG_FILE, 'utf8')).toBe(future);
   });
 });
 

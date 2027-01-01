@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
-import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
 
@@ -21,7 +22,9 @@ const LEGACY_CONFIG_FILE = resolveLegacyInterpreterConfigFile();
 const MODEL_CONFIG_FILE = join(resolveInterpreterHome(), 'config.toml');
 const CORRUPTED_RECOVERY_CONFIG_FIXTURE = new URL('./test-fixtures/corrupted-recovery-config.toml', import.meta.url);
 const USER_RESERVED_LOCAL_PROVIDER_CONFIG_FIXTURE = new URL('./test-fixtures/user-reserved-local-provider-config.toml', import.meta.url);
-const MOCK_MODEL_CONFIG_FILE = '/tmp/test-codex-home/config.toml';
+const mockHome = await mkdtemp(join(tmpdir(), 'model-upgrade-'));
+afterAll(() => rm(mockHome, { recursive: true, force: true }));
+const MOCK_MODEL_CONFIG_FILE = join(mockHome, 'config.toml');
 
 const EXACT_REPEATED_RECOVERY_CONFIG_TOML = `# Interpreter user configuration
 # Hosted model IDs must be "interpreter-smart", "interpreter-fast", or <provider>/<model_id>.
@@ -247,7 +250,7 @@ const mockConfigRead = mock(async () => ({
   origins: {},
   layers: [
     {
-      name: { type: 'user', file: '/tmp/test-codex-home/config.toml' },
+      name: { type: 'user', file: MOCK_MODEL_CONFIG_FILE },
       version: '1',
       config: userLayerConfig,
       disabledReason: null,
@@ -288,7 +291,7 @@ const mockConfigBatchWrite = mock(async ({ edits }: { edits?: Array<{ keyPath: s
   return {
     status: 'ok',
     version: '1',
-    filePath: '/tmp/test-codex-home/config.toml',
+    filePath: MOCK_MODEL_CONFIG_FILE,
     overriddenMetadata: null,
   } as any;
 });
@@ -496,6 +499,34 @@ describe('configStore model config TOML migration', () => {
     expect(persistedJson.providers).toBeUndefined();
     expect(persistedJson.defaultProfileId).toBeUndefined();
     expect(persistedJson.fastProfileId).toBeUndefined();
+  });
+
+  test('keeps JSON profiles when the TOML write fails and retries without reverting privacy', async () => {
+    const profile = {
+      id: 'custom:example', name: 'Example', modelId: 'interpreter-smart',
+      provider: 'hosted', providerId: 'builtin:hosted', isBuiltin: false,
+    };
+    await writeConfig({
+      configVersion: 11, agents: {}, userName: 'Example', telemetryEnabled: false,
+      profiles: [profile], defaultProfileId: profile.id, providers: buildProviders(),
+    });
+    configWriteFailure = new Error('synthetic write failure');
+    await expect(configStore.loadConfigWithModelState()).rejects.toThrow('synthetic write failure');
+    expect(JSON.parse(await readFile(CONFIG_FILE, 'utf8')).profiles).toEqual([profile]);
+
+    const write = mockConfigBatchWrite.getMockImplementation()!;
+    mockConfigBatchWrite.mockImplementationOnce(async args => {
+      await configStore.setTelemetryEnabled(true);
+      return write(args);
+    });
+    const retried = await configStore.loadConfigWithModelState();
+    expect(retried.telemetryEnabled).toBe(true);
+    configStore.clearConfigCache();
+    const saved = await configStore.loadConfig();
+    expect(saved.profiles).toBeUndefined();
+    expect(saved.telemetryEnabled).toBe(true);
+    expect(saved.onboardingState?.completed).toBe(true);
+    expect((userLayerConfig.interpreter_app as any).profiles).toEqual([profile]);
   });
 
   test('reads and updates TOML-backed profiles without writing them back into config.json', async () => {

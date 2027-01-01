@@ -1,3 +1,4 @@
+import { createDefaultOnboardingState } from '../shared/types/onboardingState';
 import type { AppConfig } from './configStore';
 import { isValidHostedModelId as isKnownHostedModelId } from '../shared/utils/modelIdValidation';
 import { inferProfileIdFromEndpoint } from '../src/lib/codex/profile-options';
@@ -92,12 +93,25 @@ function applyAnthropicApiSubmodelRepair(modelId: string): string {
   return NON_HOSTED_ANTHROPIC_SUBMODEL_REPAIR_MAP[modelId] || modelId;
 }
 
-export const CURRENT_CONFIG_VERSION = 11;
+export const CURRENT_CONFIG_VERSION = 12;
+
+// Require a saved name, an explicit privacy choice and evidence of prior use.
+// A launch count, built-in profiles or detected tools alone also occur on first run.
+function legacyOnboardingState(config: AppConfig) {
+  if ((config.configVersion ?? 0) >= 12 || config.onboardingState !== undefined
+    || typeof config.telemetryEnabled !== 'boolean'
+    || typeof config.userName !== 'string' || !config.userName.trim()) return undefined;
+  const priorUse = [config.lastWorkspace, config.defaultProfileId, config.simpleProjectPath]
+    .some(value => typeof value === 'string' && value.trim());
+  if (!priorUse) return undefined;
+  return { ...createDefaultOnboardingState(), completed: true, completedStepIds: ['name', 'privacy'] };
+}
 
 export function migrateConfig(config: AppConfig): boolean {
   const fromVersion = config.configVersion ?? 0;
   if (fromVersion >= CURRENT_CONFIG_VERSION) return false;
 
+  const progress = legacyOnboardingState(config);
   const unsupportedHostedProfiles: NonNullable<AppConfig['lastMigrationUnsupportedProfiles']> = [];
 
   // v0 -> v1: Fix stale OpenAI model IDs from initial onboarding defaults
@@ -311,8 +325,10 @@ export function migrateConfig(config: AppConfig): boolean {
     }
   }
 
+  if (progress) config.onboardingState = progress;
+
   config.lastMigrationVersion = CURRENT_CONFIG_VERSION;
-  config.lastMigrationUnsupportedProfiles = unsupportedHostedProfiles;
+  if (fromVersion < 11) config.lastMigrationUnsupportedProfiles = unsupportedHostedProfiles;
 
   config.configVersion = CURRENT_CONFIG_VERSION;
   return true;

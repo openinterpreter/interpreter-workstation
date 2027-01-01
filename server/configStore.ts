@@ -1,6 +1,6 @@
 import { unwatchFile, watchFile } from "node:fs";
 import { observePrimarySelection } from './utils/primaryPreviewLease';
-import { access, copyFile, mkdir, readFile, rename, unlink } from "node:fs/promises";
+import { access, copyFile, readFile, rename, unlink } from "node:fs/promises";
 import { basename, dirname, extname, join as pathJoin, resolve } from "node:path";
 import Conf from 'conf';
 import { primaryProject, setPrimaryProject } from './primaryProjects';
@@ -45,6 +45,7 @@ import {
   sanitizeInterpreterOverlaySettings,
   type InterpreterOverlaySettings,
 } from "../apps/interpreter-overlay/shared/settings";
+import { parseConfig, upgradeSettings } from './configUpgrade';
 import { migrateConfig, CURRENT_CONFIG_VERSION } from "./configMigrations";
 import type { SettingsSnapshot as SettingsSnapshotShape } from "./configSchema";
 import {
@@ -96,6 +97,8 @@ import {
 import { getCodexClient } from './utils/codexServiceBridge';
 import { migrateLegacyMcpOAuthToCodex } from './utils/legacyMcpOAuthMigration';
 import { resolveInterpreterHome } from '../shared/interpreterHome';
+
+export { configStoreFs } from './configUpgrade';
 
 // Re-export MCP types for convenience
 export type { McpServerConfig, McpServerConnectionFailure };
@@ -276,21 +279,13 @@ export type SettingsSnapshot = SettingsSnapshotShape;
 const INTERPRETER_USER_DATA_DIR_ENV = "INTERPRETER_USER_DATA_DIR";
 const INTERPRETER_HOME_ENV = "INTERPRETER_HOME";
 const CODEX_HOME_ENV = "CODEX_HOME";
-const LEGACY_CONFIG_FILE = resolveLegacyInterpreterConfigFile();
-
-export const configStoreFs = {
-  access,
-  copyFile,
-  mkdir,
-  rename,
-  unlink,
-};
 
 let store: Conf<AppConfig> | null = null;
 let watchedConfigFilePath: string | null = null;
 
 let overrideConfig: AppConfig | null = null; // For testing
 let migrationDone = false;
+let profileSource: { path?: string } = {};
 let modelConfigMigrationDone = false;
 
 function stripLegacyRootFilePermissionFields(config: AppConfig): AppConfig {
@@ -343,7 +338,8 @@ function createConfigStore(): Conf<AppConfig> {
     configName: 'config',
     serialize: (value: AppConfig) => JSON.stringify(value, null, 2),
     accessPropertiesByDotNotation: false,
-    clearInvalidConfig: true,
+    deserialize: parseConfig,
+    configFileMode: 0o600,
   });
 
   startConfigFileWatcher();
@@ -362,6 +358,7 @@ function resetConfigStore(): void {
   observePrimarySelection(null);
   stopConfigFileWatcher();
   store = null;
+  profileSource = {};
   migrationDone = false;
   migrationPromise = null;
   modelConfigMigrationDone = false;
@@ -384,177 +381,32 @@ function readStoreConfigSync(): AppConfig {
   }
 }
 
-async function pathExists(filePath: string): Promise<boolean> {
-  try {
-    await configStoreFs.access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function deleteLegacyConfigFile(): Promise<void> {
-  try {
-    await configStoreFs.unlink(LEGACY_CONFIG_FILE);
-    console.log(`[ConfigStore] Deleted legacy config file at ${LEGACY_CONFIG_FILE}`);
-  } catch (err: any) {
-    if (err?.code !== 'ENOENT') {
-      console.warn(`[ConfigStore] Could not delete legacy config file: ${err.message}`);
-    }
-  }
-}
-
-function isFileNotFoundError(err: unknown): boolean {
-  return Boolean(err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT');
-}
-
-function trackLegacyConfigFileMigration(): void {
+function trackLegacyConfigFileMigration(optedIn: boolean): void {
   import('./telemetry').then(({ clearTelemetryCache, trackFeatureUsed }) => {
     clearTelemetryCache();
-    trackFeatureUsed('legacy_config_json_file_migrated_to_user_data').catch(() => {});
+    if (optedIn) trackFeatureUsed('legacy_config_json_file_migrated_to_user_data').catch(() => {});
   }).catch(() => {});
 }
 
-async function migrateLegacyConfigFile(): Promise<void> {
-  const configDir = getInterpreterAppDataDir();
-  const configFile = getConfigFilePath();
-
-  if (configFile === LEGACY_CONFIG_FILE) {
-    return;
-  }
-
-  if (!await pathExists(LEGACY_CONFIG_FILE)) {
-    return;
-  }
-
-  await configStoreFs.mkdir(configDir, { recursive: true });
-
-  if (!await pathExists(configFile)) {
-    try {
-      await configStoreFs.rename(LEGACY_CONFIG_FILE, configFile);
-    } catch (err: any) {
-      if (isFileNotFoundError(err)) {
-        return;
-      }
-
-      if (err?.code !== 'EXDEV') {
-        throw err;
-      }
-
-      // NOTE(victor): rename() cannot cross filesystems. Copy + delete keeps first
-      // NOTE(victor): launch working when userData is on a different mount than ~/.interpreter.
-      try {
-        await configStoreFs.copyFile(LEGACY_CONFIG_FILE, configFile);
-      } catch (copyErr) {
-        if (isFileNotFoundError(copyErr)) {
-          return;
-        }
-        throw copyErr;
-      }
-      await deleteLegacyConfigFile();
-    }
-    console.log(`[ConfigStore] Migrated config file to ${configFile}`);
-    trackLegacyConfigFileMigration();
-    return;
-  }
-
-  try {
-    await configStoreFs.copyFile(LEGACY_CONFIG_FILE, configFile);
-  } catch (err) {
-    if (isFileNotFoundError(err)) {
-      return;
-    }
-    throw err;
-  }
-  console.log(`[ConfigStore] Imported legacy config file into ${configFile}`);
-  trackLegacyConfigFileMigration();
-  await deleteLegacyConfigFile();
-}
-
 async function ensureMigrated(): Promise<void> {
+  if (migrationPromise) return migrationPromise;
   if (migrationDone) return;
-  if (migrationPromise) {
-    await migrationPromise;
-    return;
-  }
-
-  migrationDone = true;
 
   migrationPromise = (async () => {
     try {
-      await migrateLegacyConfigFile();
-
-      let config: AppConfig;
-      let currentStore: Conf<AppConfig> | null = null;
-      let storePath = getConfigFilePath();
-      try {
-        currentStore = getStore();
-        storePath = currentStore.path;
-        config = currentStore.store;
-        if (!config || typeof config !== 'object' || Array.isArray(config)) {
-          throw new SyntaxError('Config file does not contain a valid JSON object');
-        }
-      } catch (err: any) {
-        if (err?.code !== 'ENOENT') {
-          const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-          const backupPath = `${storePath}.invalid-${timestamp}`;
-          try {
-            await configStoreFs.copyFile(storePath, backupPath);
-            console.warn(`[ConfigStore] Config invalid JSON: ${err.message}. Backup saved to: ${backupPath}`);
-          } catch {
-            console.warn(`[ConfigStore] Config invalid JSON: ${err.message}. Could not create backup.`);
-          }
-        }
-        try {
-          if (currentStore) {
-            currentStore.store = createDefaultConfig();
-          }
-        } catch (writeErr: any) {
-          console.warn(`[ConfigStore] Could not write new config file: ${writeErr.message}. Using in-memory defaults.`);
-        }
-        return;
-      }
-
-      const needsMigration = (config.configVersion ?? 0) < CURRENT_CONFIG_VERSION;
-      let migrationBackupPath: string | undefined;
-      if (needsMigration) {
-        migrationBackupPath = `${storePath}.pre-migration-v${CURRENT_CONFIG_VERSION}`;
-        try {
-          await configStoreFs.copyFile(storePath, migrationBackupPath);
-          console.log(`[ConfigStore] Pre-migration backup: ${migrationBackupPath}`);
-        } catch { /* best-effort */ }
-      }
-
-      const wasMigrated = migrateConfig(config);
-      const mcpOAuthMigration = await migrateLegacyMcpOAuthToCodex(config as AppConfig & { mcpOAuth?: unknown });
-      if (wasMigrated && migrationBackupPath) {
-        config.lastMigrationBackupPath = migrationBackupPath;
-      }
-      const wasRepaired = repairBuiltins(config);
-      if (wasMigrated || wasRepaired || mcpOAuthMigration.changed) {
-        currentStore.store = config;
-        if (mcpOAuthMigration.changed && mcpOAuthMigration.migratedLegacyUrls.length > 0) {
-          console.log(
-            `[ConfigStore] Migrated ${mcpOAuthMigration.migratedLegacyUrls.length} legacy MCP OAuth entr${mcpOAuthMigration.migratedLegacyUrls.length === 1 ? 'y' : 'ies'} into Codex fallback credentials.`,
-          );
-        }
-        let saveReason = 'updated';
-        if (wasMigrated) {
-          saveReason = 'migrated';
-        } else if (wasRepaired) {
-          saveReason = 'repaired';
-        }
-        console.log(`[ConfigStore] Config ${saveReason} and saved.`);
-      }
-    } catch (err) {
-      migrationDone = false;
-      throw err;
+      const imported = await upgradeSettings(getConfigFilePath(), resolveLegacyInterpreterConfigFile(), async (config) => {
+        const migrated = migrateConfig(config);
+        const oauth = await migrateLegacyMcpOAuthToCodex(config as AppConfig & { mcpOAuth?: unknown });
+        const repaired = repairBuiltins(config);
+        return migrated || oauth.changed || repaired;
+      }, profileSource);
+      migrationDone = true;
+      if (imported) trackLegacyConfigFileMigration(readStoreValue('telemetryEnabled') === true);
     } finally {
       migrationPromise = null;
     }
   })();
-
-  await migrationPromise;
+  return migrationPromise;
 }
 
 /**
@@ -739,23 +591,41 @@ export async function saveSettingsSnapshot(snapshot: SettingsSnapshot): Promise<
 async function updateSettingsSnapshot(
   updater: (snapshot: SettingsSnapshot) => SettingsSnapshot,
 ): Promise<void> {
-  const currentSnapshot = await getSettingsSnapshot();
-  await saveSettingsSnapshot(updater(currentSnapshot));
+  await updateBaseConfig(config => {
+    const snapshot = assertValidSettingsSnapshot(updater(buildSettingsSnapshot(config)));
+    const next = applySettingsSnapshot(config, snapshot);
+    // An unrelated preference must not turn the UI default into a saved choice.
+    if (config.telemetryEnabled === undefined) delete next.telemetryEnabled;
+    Object.assign(config, assertValidAppConfig(next));
+  });
+}
+
+// Conf turns ENOENT into an empty object. Once migration has succeeded a
+// settings file must exist, including on first launch.
+function readMigratedConfig(): AppConfig {
+  const config = getStore().store;
+  if (Object.keys(config).length === 0) throw new Error('Settings file unavailable');
+  return config;
 }
 
 export async function loadConfig(): Promise<AppConfig> {
   if (overrideConfig) return overrideConfig;
   await ensureMigrated();
-  try {
-    const config = getStore().store;
-    const cleanedConfig = stripLegacyRootFilePermissionFields(config);
-    if (cleanedConfig !== config) {
-      getStore().store = cleanedConfig;
-    }
-    return cleanedConfig;
-  } catch {
-    return createDefaultConfig();
-  }
+  const config = readMigratedConfig();
+  const cleanedConfig = stripLegacyRootFilePermissionFields(config);
+  if (cleanedConfig !== config) getStore().store = cleanedConfig;
+  return cleanedConfig;
+}
+
+// Read and write in the same synchronous turn after migration. Concurrent
+// startup setters must not save stale snapshots over each other's fields.
+async function updateBaseConfig<T>(update: (config: AppConfig) => T): Promise<T> {
+  if (overrideConfig) return update(overrideConfig);
+  await ensureMigrated();
+  const config = stripLegacyRootFilePermissionFields(readMigratedConfig());
+  const result = update(config);
+  getStore().store = config;
+  return result;
 }
 
 async function loadConfigForRead(fallbackReason: string): Promise<AppConfig> {
@@ -778,7 +648,8 @@ async function ensureModelConfigMigrated(baseConfig?: AppConfig): Promise<void> 
   }
 
   await saveModelConfigState(extractModelConfigState(config));
-  getStore().store = stripLegacyModelConfigFields(config);
+  // Privacy or onboarding may have been saved while the runtime was writing TOML.
+  getStore().store = stripLegacyModelConfigFields(readMigratedConfig());
   modelConfigMigrationDone = true;
 }
 
@@ -1018,7 +889,7 @@ async function buildConfigWithModelState(baseConfig: AppConfig): Promise<AppConf
   const { state: modelState, recoveryEvent, authCredentialsMissing } = await loadModelConfigResultWithRecovery();
 
   const mergedConfig = mergeModelConfigState(
-    baseConfig as unknown as Record<string, unknown>,
+    readMigratedConfig() as unknown as Record<string, unknown>,
     modelState,
   ) as unknown as AppConfig;
 
@@ -1051,7 +922,7 @@ export async function loadConfigWithModelState(): Promise<AppConfig> {
       }
       const { state: modelState, recoveryEvent } = await buildRecoveredModelConfigLoadResult(error);
       const mergedConfig = mergeModelConfigState(
-        baseConfig as unknown as Record<string, unknown>,
+        readMigratedConfig() as unknown as Record<string, unknown>,
         modelState,
       ) as unknown as AppConfig;
 
@@ -1078,6 +949,10 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     return;
   }
 
+  // A caller may hold a snapshot from before an asynchronous operation.
+  // Conf's setter alone silently ignores errors reading the destination.
+  await ensureMigrated();
+  readMigratedConfig();
   const hasModelFields = hasLegacyModelConfigFields(cleanedConfig);
   if (!hasModelFields || !modelConfigMigrationDone) {
     getStore().store = cleanedConfig;
@@ -1496,6 +1371,8 @@ export async function setCuaAccessPolicy(policy: CuaAccessPolicy): Promise<CuaAc
 
 // Reset config to default
 export async function resetConfig(): Promise<void> {
+  await ensureMigrated();
+  readMigratedConfig();
   getStore().store = { agents: {} };
   await saveModelConfigState(createDefaultModelConfigState());
   modelConfigMigrationDone = true;
@@ -2157,9 +2034,7 @@ export async function getLastWorkspace(): Promise<string | null> {
  * Set the last opened workspace path
  */
 export async function setLastWorkspace(workspacePath: string | null): Promise<void> {
-  const config = await loadConfig();
-  config.lastWorkspace = workspacePath;
-  await saveConfig(config);
+  await updateBaseConfig(config => { config.lastWorkspace = workspacePath; });
 }
 
 // Recent Folders Configuration Functions
@@ -2257,10 +2132,10 @@ export function getAuthTokensSync(): { access_token: string | null; refresh_toke
  * Save auth tokens to config file (write-through for sharing)
  */
 export async function setAuthTokens(access_token: string | null, refresh_token: string | null): Promise<void> {
-  const config = await loadConfig();
-  config.authToken = access_token ?? undefined;
-  config.refreshToken = refresh_token ?? undefined;
-  await saveConfig(config);
+  await updateBaseConfig(config => {
+    config.authToken = access_token ?? undefined;
+    config.refreshToken = refresh_token ?? undefined;
+  });
 }
 
 /**
@@ -2553,11 +2428,10 @@ export async function getAppLaunchCount(): Promise<number> {
 }
 
 export async function incrementAppLaunchCount(): Promise<number> {
-  const config = await loadConfig();
-  const nextCount = (config.appLaunchCount ?? 0) + 1;
-  config.appLaunchCount = nextCount;
-  await saveConfig(config);
-  return nextCount;
+  return updateBaseConfig(config => {
+    config.appLaunchCount = (config.appLaunchCount ?? 0) + 1;
+    return config.appLaunchCount;
+  });
 }
 // =============================================================================
 // User Info Functions
@@ -2576,9 +2450,7 @@ export async function getUserName(): Promise<string | null> {
  * Set the user's display name
  */
 export async function setUserName(name: string): Promise<void> {
-  const config = await loadConfig();
-  config.userName = name;
-  await saveConfig(config);
+  await updateBaseConfig(config => { config.userName = name; });
 }
 
 /**
@@ -2596,17 +2468,15 @@ export async function clearUserName(): Promise<void> {
  */
 export async function getTelemetryEnabled(): Promise<boolean | null> {
   const config = await loadConfig();
-  return config.telemetryEnabled ?? null;
+  return typeof config.telemetryEnabled === 'boolean' ? config.telemetryEnabled : null;
 }
 
 /**
  * Set the telemetry enabled setting
  */
 export async function setTelemetryEnabled(enabled: boolean): Promise<void> {
-  await updateSettingsSnapshot((snapshot) => ({
-    ...snapshot,
-    telemetryEnabled: enabled,
-  }));
+  if (typeof enabled !== 'boolean') throw new TypeError('Expected an explicit privacy choice');
+  await updateBaseConfig(config => { config.telemetryEnabled = enabled; });
 
   // Clear the telemetry cache so the new setting takes effect immediately
   try {
@@ -2792,17 +2662,26 @@ export async function getOnboardingState(): Promise<OnboardingState> {
 /**
  * Persist the explicit durable onboarding state.
  */
-export async function setOnboardingState(onboardingState: OnboardingState): Promise<void> {
-  const config = await loadConfig();
-  config.onboardingState = onboardingState;
-  await saveConfig(config);
+export async function setOnboardingState(onboardingState: OnboardingState): Promise<OnboardingState> {
+  return updateBaseConfig(config => {
+    const previous = config.onboardingState;
+    config.onboardingState = {
+      ...onboardingState,
+      completed: previous?.completed === true || onboardingState.completed,
+      completedStepIds: [...new Set([
+        ...(previous?.completedStepIds ?? []),
+        ...onboardingState.completedStepIds,
+      ])],
+    };
+    return config.onboardingState;
+  });
 }
 
 /**
  * Reset onboarding progress to the current default state.
  */
 export async function resetOnboardingState(): Promise<void> {
-  await setOnboardingState(createDefaultOnboardingState());
+  await updateBaseConfig(config => { config.onboardingState = createDefaultOnboardingState(); });
 }
 
 // =============================================================================
