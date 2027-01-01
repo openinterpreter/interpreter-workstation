@@ -1,0 +1,148 @@
+name: Desktop release (build and plan only)
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+
+permissions: {}
+
+jobs:
+  authorize:
+    if: >-
+      github.repository == 'openinterpreter/interpreter-workstation' &&
+      github.event.repository.id == 1319411827 && github.event.repository.owner.id == 163192481 &&
+      github.event.repository.fork == false && github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.event.after == github.sha &&
+      github.actor_id == '226179499' && github.run_attempt == '1' &&
+      github.event.created == false && github.event.deleted == false && github.event.forced == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: .github/desktop-release
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/desktop-release/gate.py
+
+  build:
+    needs: authorize
+    if: needs.authorize.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: windows-x64, runner: windows-2025, arch: x64 }
+          - { target: macos-arm64, runner: macos-26, arch: arm64 }
+          - { target: macos-x64, runner: macos-15-intel, arch: x64 }
+          - { target: linux-x64, runner: ubuntu-24.04, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.authorize.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Install packaging tools
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          npm install --prefix ./ci-tools --no-save --no-package-lock --no-audit --no-fund pnpm@9.15.9 bun@1.2.20
+          node -p "require('node:path').resolve('ci-tools/node_modules/.bin')" >> "$GITHUB_PATH"
+          node -p "require('node:path').resolve('ci-tools/node_modules/bun/bin')" >> "$GITHUB_PATH"
+          rustup default stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev libopenblas-dev
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm install --global node-gyp@12.3.0
+          "npm_config_node_gyp=$(npm root --global)\node-gyp\bin\node-gyp.js" >> $env:GITHUB_ENV
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci/install-windows-deps.ps1
+      - if: runner.os != 'Windows'
+        run: pnpm install --frozen-lockfile
+      - name: Build unsigned candidates without publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun scripts/ci/set-version.ts --version "$VERSION"
+          case "$TARGET" in
+            macos-*) args=(--mac dmg zip "--$ARCH") ;;
+            windows-x64) args=(--win nsis --x64) ;;
+            linux-x64) args=(--linux AppImage deb --x64) ;;
+            *) exit 1 ;;
+          esac
+          node scripts/with-distribution-config.mjs distribution/product.official.json -- \
+            pnpm run build:dist --config distribution/electron-builder.official-candidate.yml \
+            "${args[@]}" --publish never
+      - name: Record candidate sizes and digests
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cmd=python; else cmd=python3; fi
+          "$cmd" -I .github/desktop-release/release.py record "$TARGET"
+      # This public repository must not distribute unsigned installers.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-input-${{ matrix.target }}
+          path: ${{ runner.temp }}/${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 5
+
+  plan:
+    name: Prepare signing, upload, website and update plans (no deployment)
+    needs: [authorize, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/desktop-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: desktop-input-*
+          path: records
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Require all four unsigned inventories from this run
+        env:
+          VERSION: ${{ needs.authorize.outputs.version }}
+        run: python3 -I .github/desktop-release/release.py plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-release-plan
+          path: desktop-plan.json
+          if-no-files-found: error
+          retention-days: 5
+      - run: echo "Plan only. No signing, upload to downloads, website PR or update-list change." >> "$GITHUB_STEP_SUMMARY"
