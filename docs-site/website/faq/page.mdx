@@ -1,26 +1,26 @@
 # FAQ
 
-Short, honest answers to the questions people actually ask before installing Interpreter.
+## Is it free?
+
+Yes. The app is free and open source, and local models have no usage fee. If you connect a provider like OpenAI or OpenRouter, they may charge you.
+
+Interpreter-hosted models are paused. [Run a local model](/docs/desktop/models#local-models) or [connect your own provider](/docs/desktop/models#openrouter-and-openai).
 
 ## Where does my data go?
 
-Your **workspace** files stay local on your machine. Instructions and the context the agent needs to act on them go to whichever model your active **profile** is set to. Nothing else leaves your computer unless you've configured an integration that explicitly sends data somewhere (email, Telegram, an MCP server, and so on).
+The model you select receives your instructions and task context, which can include file contents. A local model processes that context on your computer. Websites, integrations and tools can still send data elsewhere. See [Privacy](/docs/desktop/privacy).
 
 ## Can I use local models only?
 
-Yes. Set up a profile that points at Ollama or LM Studio and use that as your active profile. Voice transcription is already local — the speech model runs on your machine and never leaves it.
+Yes. Choose your downloaded Ollama or LM Studio model in the menu beside the message box. Check the selected model before sending a message.
 
 ## Does it work offline?
 
-With a local profile, yes, for tasks that don't need the internet. The agent can still read your files, operate local apps, and run shell commands. Voice transcription works offline too. Anything that requires a website, an API, or a hosted model will fail until you're online again.
-
-## Is my code or my files sent anywhere?
-
-Only to the model provider in your active profile, and only the parts of a file the agent actually needs to follow your instruction. If you want zero data leaving your machine, switch to a local profile.
+Once the model is downloaded and the local server is running, you can use it for tasks that don't need a network connection. Websites and remote APIs still need internet access.
 
 ## What platforms are supported?
 
-macOS (Intel and Apple Silicon), Windows, and Linux.
+[Download Interpreter Desktop](/docs/desktop/install) for macOS (Apple silicon or Intel), Windows x64 or Linux x64 (experimental).
 
 ## How is this different from a chat app?
 
