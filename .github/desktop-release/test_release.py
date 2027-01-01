@@ -104,7 +104,7 @@ class PublicationTests(unittest.TestCase):
             lists, checksums = release.files(self.v, root)
             self.assertEqual(checksums, stored[f"Interpreter-{self.v}-checksums.json"])
             self.assertEqual(json.loads(stored[f"Interpreter-{self.v}-checksums.json"]), self.final)
-            self.assertEqual(len(lists), 3)
+            self.assertEqual(len(lists), 4)
 
             # Both Linux packages remain public, but DebUpdater requires one DEB.
             appimage = f"Interpreter-linux-x86_64-{self.v}.AppImage"
@@ -134,7 +134,7 @@ class PublicationTests(unittest.TestCase):
         fetch = Mock(side_effect=lambda name: Download(fixture(name)))
         lists = release.checked_lists(self.v, self.final, "2027-01-01T00:00:00Z", fetch)
         self.assertEqual(fetch.call_count, len(self.final))
-        self.assertEqual(set(lists), {"latest.yml", "latest-mac.yml", "latest-linux.yml"})
+        self.assertEqual(set(lists), {"latest.yml", "latest-mac.yml", "latest-linux.yml", "appimage-linux.yml"})
         self.assertEqual({n for n in self.final if n.endswith(".blockmap")}, {
             f"Interpreter-win-x64-{self.v}.exe.blockmap",
             *(f"Interpreter-mac-{arch}-{self.v}.zip.blockmap" for arch in ("arm64", "x64")),
@@ -149,12 +149,31 @@ class PublicationTests(unittest.TestCase):
                 self.assertEqual(row["sha256"], self.final[row["url"]]["sha256"])
                 self.assertEqual(row["sha512"], self.final[row["url"]]["sha512"])
 
+    def test_linux_lists_select_one_format_each_and_require_both_generations(self):
+        lists = release.checked_lists(self.v, self.final, "2027-01-01T00:00:00Z",
+                                      lambda name: Download(fixture(name)))
+        current = {name: ("0.2.285", i) for i, name in enumerate(lists, 1)}
+        writes = {w["object"]: w for w in release.list_writes(self.v, lists, current)}
+        for name, package in [("latest-linux.yml", f"Interpreter-linux-amd64-{self.v}.deb"),
+                              ("appimage-linux.yml", f"Interpreter-linux-x86_64-{self.v}.AppImage")]:
+            write = writes["releases/" + name]
+            self.assertEqual(write["ifGenerationMatch"], current[name][1])
+            feed = json.loads(write["body"])
+            self.assertEqual(feed["files"], [{"url": package, **self.final[package]}])
+            self.assertEqual(feed["path"], package)
+            self.assertEqual(feed["sha512"], self.final[package]["sha512"])
+        with self.assertRaisesRegex(ValueError, "Unexpected update list"):
+            release.list_writes(self.v, {**lists, "appimage-linux.yml": lists["latest-linux.yml"]}, current)
+        del current["appimage-linux.yml"]
+        with self.assertRaisesRegex(ValueError, "Incomplete list state"):
+            release.list_writes(self.v, lists, current)
+
     def test_live_lists_require_forward_version_and_known_generations(self):
         lists = release.checked_lists(self.v, self.final, "2027-01-01T00:00:00Z",
                                       lambda name: Download(fixture(name)))
         current = {name: ("0.2.285", i) for i, name in enumerate(lists, 1)}
         writes = release.list_writes(self.v, lists, current)
-        self.assertEqual([w["ifGenerationMatch"] for w in writes], [1, 2, 3])
+        self.assertEqual([w["ifGenerationMatch"] for w in writes], [1, 2, 3, 4])
         for invalid in [("0.2.285", 0), ("0.2.286", 1), ("0.2.287", 2)]:
             with self.assertRaises(ValueError):
                 release.list_writes(self.v, lists, {**current, "latest.yml": invalid})

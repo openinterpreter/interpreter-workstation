@@ -1,6 +1,6 @@
 # Official releases
 
-The [automated desktop release](../.github/desktop-release/README.md) is disabled by default. It verifies the published packages and checksums before updating the three lists, then creates a GitHub release with notes and checksums. The manual workflow’s separate attestations and parts list are outside this first automated release.
+The [automated desktop release](../.github/desktop-release/README.md) is disabled by default. It verifies the published packages and checksums before updating the four lists, then creates a GitHub release with notes and checksums. The manual workflow’s separate attestations and parts list are outside this first automated release.
 
 ## Manual release workflow
 

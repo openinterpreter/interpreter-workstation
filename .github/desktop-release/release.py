@@ -78,7 +78,8 @@ def feed_names(v):
     files = packages(v)
     return {"latest.yml": files["windows-x64"],
             "latest-mac.yml": files["macos-arm64"] + files["macos-x64"],
-            "latest-linux.yml": [name for name in files["linux-x64"] if name.endswith(".deb")]}
+            "latest-linux.yml": [name for name in files["linux-x64"] if name.endswith(".deb")],
+            "appimage-linux.yml": [name for name in files["linux-x64"] if name.endswith(".AppImage")]}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -112,7 +113,7 @@ def checked_lists(version, final_files, release_date, fetch=None):
 
 
 def list_writes(version, verified_lists, current):
-    """Plan a generation-conditional replacement only for the three live lists.
+    """Plan a generation-conditional replacement only for the four live lists.
 
     The caller supplies the current (version, generation) for each live object
     from the storage API. Missing live state is never treated as a fresh bucket.
