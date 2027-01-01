@@ -45,29 +45,10 @@ export function getInterpreterHostedApiV0BaseUrl(): string {
 }
 
 export function getInterpreterOverlayBaseUrl(): string {
-  const explicitOverlayUrl = readEnv(INTERPRETER_OVERLAY_SERVER_URL_ENV_VAR)?.trim();
-  if (explicitOverlayUrl) {
-    return normalizeBaseUrl(explicitOverlayUrl);
-  }
-
-  const hostedApiOverride = getInterpreterHostedApiOverrideBaseUrl();
-  if (hostedApiOverride) {
-    return `${hostedApiOverride}/v0/workstation/interpreter-overlay`;
-  }
-
-  if (readEnv('USE_LOCAL_API') === 'true') {
-    return 'http://localhost:8080/v0/workstation/interpreter-overlay';
-  }
-
-  const hostedApiV0BaseUrl = getInterpreterHostedApiV0BaseUrl();
-  return hostedApiV0BaseUrl
-    ? `${hostedApiV0BaseUrl}/workstation/interpreter-overlay`
-    : '';
-}
-
-export function getInterpreterOpenRouterBaseUrl(): string {
-  const baseUrl = getInterpreterHostedApiV0BaseUrl();
-  return baseUrl ? `${baseUrl}/openrouter` : '';
+  // The remote overlay backend is only used by the synthetic form harness.
+  if (readEnv('FORM_TESTS_MODE') !== 'true') return '';
+  const url = readEnv(INTERPRETER_OVERLAY_SERVER_URL_ENV_VAR);
+  return url ? normalizeBaseUrl(url) : '';
 }
 
 export function getInterpreterFeedbackUrl(): string {

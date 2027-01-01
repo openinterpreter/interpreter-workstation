@@ -5,17 +5,15 @@ import { resources, supportedLanguages } from '../index';
 const enKeys = Object.keys(resources.en.translation).sort();
 const localeFileUrl = (lang: string) => new URL(`../${lang}.json`, import.meta.url);
 const criticalLocalizedKeys = [
+  'local.recommended',
+  'local.basicChat',
+  'local.communityGGUF',
   'errors.turn.insufficientTokens',
-  'settings.plan.billingLoadError',
-  'settings.plan.checkoutError',
-  'settings.plan.portalError',
-  'tokenUsage.warningRemaining',
-  'threadError.interpreterCreditsExhausted.title',
-  'threadError.interpreterCreditsExhausted.freeMessage',
-  'threadError.interpreterCreditsExhausted.paidMessage',
-  'threadError.interpreterCreditsExhausted.paidMessageWithRefresh',
-  'threadError.interpreterCreditsExhausted.unknownMessage',
-  'threadError.interpreterCreditsExhausted.suggestion',
+  'errors.turn.usageLimit.chatGptClarifier',
+  'errors.turn.authGeneric',
+  'errors.turn.lmStudioToolUnsupported',
+  'threadError.invalidModel.hostedSuggestion',
+  'help.settings.general.description',
 ] as const;
 
 function findDuplicateKeys(lang: string): string[] {
@@ -71,7 +69,7 @@ describe('locale completeness', () => {
       expect(extra).toEqual([]);
     });
 
-    test(`${lang}.json localizes token and billing messages`, () => {
+    test(`${lang}.json localizes provider setup and recovery messages`, () => {
       for (const key of criticalLocalizedKeys) {
         expect(resources[lang].translation[key]).not.toBe(resources.en.translation[key]);
       }

@@ -1,10 +1,9 @@
-import { getServerJWT } from '../lib/jwtStore';
 import {
   getInterpreterOverlaySettings,
   getProfile,
 } from '../configStore';
 import { getCodexService } from '../../src/lib/codex/service';
-import { withAuthToken, type Profile as CodexProfile } from '../../src/lib/codex/profiles';
+import { type Profile as CodexProfile } from '../../src/lib/codex/profiles';
 import { profileToModelConfig } from '../../shared/types/profile';
 import { resolveOverlayModelTaskProfileIds } from '../../apps/interpreter-overlay/shared/settings';
 import { resolveCodexProfileFromModelConfig } from './codexRuntime';
@@ -35,15 +34,8 @@ let guardModelRunnerForTests: GuardModelRunner | null = null;
 const MAX_GUARD_RESULT_CHARS = 12000;
 
 function resolveGuardProfile(profile: CodexProfile): CodexProfile {
-  let resolvedProfile = profile;
-  if (resolvedProfile.modelProvider === 'interpreter') {
-    const jwt = getServerJWT();
-    if (jwt) {
-      resolvedProfile = withAuthToken(resolvedProfile, jwt);
-    }
-  }
   return routeGroqProfileThroughProxy(
-    resolvedProfile,
+    profile,
     buildGroqProxyBaseUrl(getServerPort()),
   );
 }

@@ -37,7 +37,6 @@ export interface UserChoices {
   name: string;
   telemetryEnabled: boolean | null;
   bucket: OnboardingBucket | null;
-  email: string;
 }
 
 export type NavigationDirection = 'forward' | 'backward';
@@ -98,7 +97,6 @@ const DEFAULT_USER_CHOICES: UserChoices = {
   name: '',
   telemetryEnabled: null,
   bucket: null,
-  email: '',
 };
 
 // ============================================================================

@@ -11,7 +11,6 @@ import { IPC_CHANNELS } from '../../electron/ipc/registry';
 import { booleanSettingChannels, type BooleanUISettingId } from '../../shared/booleanSettings';
 import { emitInterpreterOverlaySettingsChanged } from '../../apps/interpreter-overlay/electron/settings-events';
 import { emitBooleanUISettingChanged } from '../lib/boolean-ui-setting-events';
-import { getCurrentServerAccessTokenUserIdSync } from '../lib/authTokens';
 import {
   getInterpreterOverlayAccessState,
   type InterpreterOverlayAccessState,
@@ -54,14 +53,6 @@ function getElectronModule(): typeof import('electron') {
 const electronNativeTheme = process.versions.electron
   ? (getElectronModule() as { nativeTheme: { themeSource: ThemeOption } }).nativeTheme
   : null;
-
-function getCurrentOverlayAccountUserId(): string | null {
-  if (!process.versions.electron) {
-    return null;
-  }
-
-  return getCurrentServerAccessTokenUserIdSync();
-}
 
 // ============================================================================
 // Language / Locale
@@ -302,7 +293,7 @@ export async function getInterpreterOverlaySettings(): Promise<{ settings: Inter
   return {
     settings: resolveOverlaySettingsForCurrentAccount(
       settings,
-      getCurrentOverlayAccountUserId(),
+      null,
     ),
   };
 }
@@ -334,7 +325,7 @@ export async function setInterpreterOverlaySettings(
 ): Promise<{ success: boolean; settings: InterpreterOverlaySettings }> {
   const scopedSettings = scopeInterpreterOverlaySettingsToCurrentAccount(
     settings,
-    getCurrentOverlayAccountUserId(),
+    null,
   );
   const nextSettings = await configStore.setInterpreterOverlaySettings(scopedSettings);
   emitInterpreterOverlaySettingsChanged(nextSettings);

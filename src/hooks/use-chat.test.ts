@@ -684,6 +684,13 @@ describe("buildUserMessagePreview", () => {
 });
 
 describe("buildStreamRequestBody", () => {
+  test('rejects a queued hosted message before a reused profile ID can resolve to another provider', () => {
+    assert.throws(() => buildStreamRequestBody({
+      profileId: 'reused', threadId: null, message: 'synthetic', attachments: [], skills: [],
+      options: { retiredModel: true, model: 'vendor/model' },
+    }), /Choose a provider/);
+  });
+
   test("includes active runtime overrides even when a profileId is present", () => {
     assert.deepEqual(
       buildStreamRequestBody({

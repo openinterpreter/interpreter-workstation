@@ -47,6 +47,7 @@ function nativeService(threadId: string, status: 'notLoaded' | 'idle', options: 
   const thread = { id: threadId, cwd: '/workspace/worker', status: { type: status }, turns: [] };
   const client = {
     subscribe: () => () => {},
+    configRead: async () => ({ config: {}, origins: {}, layers: null }),
     onDisconnect: () => () => {},
     connectedRuntimeGeneration: () => 1,
     threadRead: async () => ({ thread }),
@@ -78,6 +79,19 @@ function nativeService(threadId: string, status: 'notLoaded' | 'idle', options: 
 }
 
 describe('native wake browser-tool bridge', () => {
+  test('a scheduled wake cannot resume a retired thread or start a turn', async () => {
+    const threadId = 'saved';
+    const native = nativeService(threadId, 'notLoaded');
+    const read = native.client.threadRead.bind(native.client);
+    native.client.threadRead = async params => {
+      const result = await read(params);
+      return { thread: { ...result.thread, modelProvider: 'interpreter' } };
+    };
+    await expect(startWakeThreadTurn(threadId, 'synthetic', native.service)).rejects.toBeInstanceOf(WakeAdmissionFailure);
+    expect(native.resumeConfigs).toEqual([]);
+    expect(native.startedTurns()).toBe(0);
+  });
+
   test('pairs exact wake start dispatch and cold receipt without enabling the default adapter', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'wake-paired-start-'));
     const threadId = crypto.randomUUID();

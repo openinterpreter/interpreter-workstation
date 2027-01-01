@@ -1,5 +1,5 @@
 import {
-  loadConfig,
+  loadConfigWithModelState,
   saveConfig,
   setCodexApprovalPolicy,
   setCodexNetworkAccess,
@@ -63,7 +63,7 @@ export function createOpenAiApiProgrammaticProfile(config?: {
 async function upsertDefaultProfile(
   profileConfig: ProgrammaticTaskDefaultProfileConfig,
 ): Promise<void> {
-  const config = await loadConfig();
+  const config = await loadConfigWithModelState();
   const profileId = profileConfig.id?.trim() || 'programmatic:default';
   const profileName = profileConfig.name?.trim() || 'Programmatic Default';
 

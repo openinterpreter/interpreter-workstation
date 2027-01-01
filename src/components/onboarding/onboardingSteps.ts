@@ -16,7 +16,7 @@ export const ONBOARDING_STEPS = [
   { id: 'plugins', telemetryName: 'plugins', enabled: true, includeWhenBucketDetected: true },
   { id: 'simple-mcp', telemetryName: 'simple_mcp', enabled: false, includeWhenBucketDetected: false },
   { id: 'model-setup', telemetryName: 'model_setup', enabled: true, includeWhenBucketDetected: true },
-  { id: 'model-credits', telemetryName: 'model_credits', enabled: true, includeWhenBucketDetected: true },
+  { id: 'model-credits', telemetryName: 'model_credits', enabled: false, includeWhenBucketDetected: false },
   { id: 'stay-connected', telemetryName: 'stay_connected', enabled: true, includeWhenBucketDetected: true },
   { id: 'feedback', telemetryName: 'feedback', enabled: true, includeWhenBucketDetected: true },
   { id: 'simple-whatsapp', telemetryName: 'simple_whatsapp', enabled: false, includeWhenBucketDetected: false },
@@ -44,7 +44,7 @@ export function hostOnboardingStepIndices(steps: readonly number[], host: HostCa
     if (id === 'browser-extension') return host.onboardingSteps.browserExtension;
     if (id === 'plugins' || id === 'simple-mcp') return host.onboardingSteps.mcpDiscovery;
     if (id === 'simple-whatsapp') return host.onboardingSteps.whatsapp;
-    if (id === 'model-credits') return host.modelSetup.hostedAccount;
+    if (id === 'model-credits') return false; // Reserved index for upgrades.
     return true;
   });
 }

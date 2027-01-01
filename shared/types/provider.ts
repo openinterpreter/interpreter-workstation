@@ -16,7 +16,7 @@ import { isVersionBelow, tryNormalizeVersion } from '../utils/version';
  * 'agent' is the unified type for CLI agents (Claude Code, Codex). The modelId selects which agent.
  */
 export type ProviderType =
-  | 'hosted'        // Built-in hosted service
+  | 'hosted'        // Read only when migrating old profiles
   | 'openai-oauth'  // Sign in with ChatGPT (OAuth)
   | 'api'           // API key providers (OpenAI, Groq, OpenRouter, custom)
   | 'local'         // Local runtime (Ollama or LM Studio)
@@ -268,7 +268,7 @@ export function getDefaultResponsesApiBaseURL(): string {
 }
 
 const DEFAULT_UNSUPPORTED_RESPONSES_API_BASE_URL_MESSAGE =
-  'This base URL does not support the OpenAI Responses API (/responses). Use Interpreter-hosted models or OpenRouter instead.';
+  'This base URL does not support the OpenAI Responses API (/responses). Use a Responses-compatible endpoint instead.';
 
 const NVIDIA_UNSUPPORTED_RESPONSES_API_BASE_URL_MESSAGE =
   'NVIDIA\'s hosted integrate.api.nvidia.com endpoint does not expose the OpenAI Responses API (/responses). Use OpenRouter or another Responses-compatible endpoint instead.';
@@ -435,6 +435,8 @@ export interface Provider {
  * OAuth connection status (queried at runtime, not stored in Provider)
  */
 export interface OAuthStatus {
+  /** Present only when checking a particular interactive login. */
+  flowId?: string;
   isConnected: boolean;
   email?: string;
   accountId?: string;  // OpenAI only - extracted from JWT
@@ -478,6 +480,7 @@ export interface OpenRouterModelCatalogResult {
  * Environment API key detection result
  */
 export interface EnvApiKey {
+  environmentKey?: string;
   found: boolean;
   masked?: string; // First 4 + ... + last 4 chars
 }
@@ -582,6 +585,7 @@ export interface LmStudioStatus {
   lmStudioModels?: LmStudioModelInfo[];
   totalChatModels?: number;
   inferenceAvailable?: boolean;
+  inferenceModelIds?: string[];
   error?: string;
 }
 
@@ -592,7 +596,6 @@ export interface LmStudioStatus {
  * For example, a "Codex Terminal" profile uses the terminal provider with command='codex'.
  */
 export const BUILTIN_PROVIDER_IDS = {
-  HOSTED: 'builtin:hosted',
   LOCAL: 'builtin:local',
   AGENT: 'builtin:agent',
   OPENAI_OAUTH: 'builtin:openai-oauth',
@@ -605,13 +608,6 @@ export const BUILTIN_PROVIDER_IDS = {
  * and add their own configuration (e.g., terminal profiles set command/richInput).
  */
 export const BUILTIN_PROVIDERS: Provider[] = [
-  {
-    id: BUILTIN_PROVIDER_IDS.HOSTED,
-    name: 'Hosted',
-    type: 'hosted',
-    createdAt: 0,
-    updatedAt: 0,
-  },
   {
     id: BUILTIN_PROVIDER_IDS.LOCAL,
     name: 'Local (Ollama / LM Studio)',

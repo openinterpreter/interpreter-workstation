@@ -3,7 +3,7 @@
  *
  * Full-screen overlay at z-50 that orchestrates onboarding.
  * Renders streamlined setup steps: Name, Privacy, Overlay, Chrome Extension,
- * Plugins, Models, Credits (conditional), Stay Connected, and Feedback.
+ * Plugins, Models, Stay Connected, and Feedback.
  */
 
 import { useState, useEffect, useCallback, useMemo, useRef, type MouseEvent } from 'react';
@@ -11,6 +11,7 @@ import { useTranslation } from 'react-i18next';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 
 import { OnboardingProvider, useOnboarding } from './OnboardingContext';
+import { useOnboardingPrivacyChoice } from '../../hooks/useOnboardingPrivacyChoice';
 import { useEnvironmentDetection } from './hooks/useEnvironmentDetection';
 import { useOnboardingNavigation } from './hooks/useOnboardingNavigation';
 import { NavigationFooter } from './components/NavigationFooter';
@@ -33,33 +34,29 @@ import { OverlayPermissionsScreen } from './screens/OverlayPermissionsScreen';
 import { ChromeExtensionScreen } from './screens/ChromeExtensionScreen';
 import { PluginsOnboardingScreen } from './screens/PluginsOnboardingScreen';
 import { ModelSetupScreen } from './screens/ModelSetupScreen';
-import { InterpreterCreditsLoadedScreen } from './screens/InterpreterCreditsLoadedScreen';
 import { StayConnectedScreen } from './screens/StayConnectedScreen';
 import { FeedbackScreen } from './screens/FeedbackScreen';
 import { SimpleBrowserSetupScreen } from './screens/SimpleBrowserSetupScreen';
 import { SimpleWhatsAppSetupScreen } from './screens/SimpleWhatsAppSetupScreen';
 import { SimpleMcpSetupScreen } from './screens/SimpleMcpSetupScreen';
 import { discoverSimpleMcps, shouldShowSimpleMcpStep, type SimpleMcpSummary } from './simpleSetupDiscovery';
-import { useInterpreterTokenUsage } from '../../hooks/useInterpreterTokenUsage';
+import { matchesNativeLocal } from '../../../shared/nativeLocal';
+import type { Profile } from '../../../shared/types/profile';
 import type { ProfilesResponse } from '../../api';
-import type { UsageBreakdownSummaryResponse } from '../../../shared/types/usageBreakdown';
-import { INTERPRETER_STARTER_CREDITS } from '../../../shared/constants/interpreter-plans';
 import { buildOnboardingImportedToolSummary } from '../../../shared/types/onboardingState';
 
 // API / IPC
 import { getOnboardingState, setOnboardingState, setUserName, getUserName, getProfiles } from '../../api';
 import {
   telemetry as telemetryIpc,
-  userEmail as userEmailIpc,
-  newsletter as newsletterIpc,
+  getNewsletter,
   theme as themeIpc,
   workspace as workspaceIpc,
   showContextMenu,
   getHostCapabilities,
   type ContextMenuItem,
 } from '../../ipc';
-import { useAuth } from '../../contexts/AuthContext';
-import { distributionProductConfig, hasNewsletter } from '../../../shared/productConfig';
+import { newsletterEndpoint } from '../../../shared/productConfig';
 
 const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 
@@ -71,7 +68,6 @@ const STEP_BROWSER_EXTENSION = ONBOARDING_STEP_INDEX['browser-extension'];
 const STEP_PLUGINS = ONBOARDING_STEP_INDEX.plugins;
 const STEP_SIMPLE_MCP = ONBOARDING_STEP_INDEX['simple-mcp'];
 const STEP_MODEL_SETUP = ONBOARDING_STEP_INDEX['model-setup'];
-const STEP_MODEL_CREDITS = ONBOARDING_STEP_INDEX['model-credits'];
 const STEP_STAY_CONNECTED = ONBOARDING_STEP_INDEX['stay-connected'];
 const STEP_FEEDBACK = ONBOARDING_STEP_INDEX.feedback;
 const STEP_SIMPLE_WHATSAPP = ONBOARDING_STEP_INDEX['simple-whatsapp'];
@@ -84,22 +80,11 @@ const SIMPLE_ENABLED_STEPS = [
   STEP_OVERLAY_PERMISSIONS,
   STEP_BROWSER_EXTENSION,
   STEP_MODEL_SETUP,
-  STEP_MODEL_CREDITS,
+  STEP_STAY_CONNECTED,
   STEP_SIMPLE_WHATSAPP,
 ];
 const ONBOARDING_PROFILE_LOAD_TIMEOUT_MS = 1500;
 const ONBOARDING_PROFILE_LOAD_MAX_ATTEMPTS = 3;
-
-function hasNoChargedTokens(payload: UsageBreakdownSummaryResponse | null): boolean {
-  return payload?.data?.totalChargedTokens === 0;
-}
-
-function withInterpreterCreditsStep(steps: number[], includeCreditsStep: boolean): number[] {
-  if (includeCreditsStep) {
-    return steps;
-  }
-  return steps.filter((step) => step !== STEP_MODEL_CREDITS);
-}
 
 function stepIdsForIndices(stepIndices: number[]): string[] {
   const stepIds: string[] = [];
@@ -117,10 +102,11 @@ type LoadProfilesFn = () => Promise<ProfilesResponse>;
 interface OnboardingCompletionGateOptions {
   timeoutMs?: number;
   maxAttempts?: number;
+  localProfileId?: string;
 }
 
 export type OnboardingCompletionGateResult =
-  | { kind: 'allow-completion' }
+  | { kind: 'allow-completion'; localProfile?: Profile }
   | { kind: 'require-model-setup'; reason: 'missing-profile' | 'profiles-unavailable' };
 
 async function loadProfilesWithTimeout(
@@ -154,7 +140,17 @@ export async function evaluateOnboardingCompletionGate(
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      const { profiles } = await loadProfilesWithTimeout(loadProfiles, timeoutMs);
+      const { profiles, defaultProfileId } = await loadProfilesWithTimeout(loadProfiles, timeoutMs);
+      // Only a deliberate Local choice from this setup can seed a new tab.
+      // Reuse the completion read, independent of renderer refresh timing.
+      if (options.localProfileId) {
+        const selected = profiles.filter(profile => profile.id === options.localProfileId);
+        if (defaultProfileId !== options.localProfileId || selected.length !== 1
+          || !selected[0].destinationRevision || !matchesNativeLocal(selected[0], defaultProfileId)) {
+          return { kind: 'require-model-setup', reason: 'missing-profile' };
+        }
+        return { kind: 'allow-completion', localProfile: selected[0] };
+      }
       return profiles.length > 0
         ? { kind: 'allow-completion' }
         : { kind: 'require-model-setup', reason: 'missing-profile' };
@@ -184,7 +180,8 @@ const SCREEN_VARIANTS = {
 };
 
 interface OnboardingOverlayContentProps {
-  onComplete: () => void;
+  onFirstLocalSelection?: (message: string) => void;
+  onComplete: (localProfile?: Profile) => void;
   simpleMode: boolean;
 }
 
@@ -192,11 +189,12 @@ type ThemeOption = 'light' | 'dark' | 'system';
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayContentProps) {
+function OnboardingOverlayContent({ onComplete, simpleMode, onFirstLocalSelection }: OnboardingOverlayContentProps) {
   "use no memo";
 
   const { t } = useTranslation();
   const hostCapabilities = getHostCapabilities();
+  const newsletter = newsletterEndpoint() ? getNewsletter() : undefined;
   const {
     currentStep,
     direction,
@@ -209,9 +207,6 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     setActiveSteps,
     userChoices,
   } = useOnboarding();
-  const { user, session } = useAuth();
-  const { totalCredits } = useInterpreterTokenUsage();
-  const [showInterpreterCreditsStep, setShowInterpreterCreditsStep] = useState(false);
   const [simpleMcpSummary, setSimpleMcpSummary] = useState<SimpleMcpSummary | null>(null);
   const [simpleDiscoveryReady, setSimpleDiscoveryReady] = useState(
     !simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery,
@@ -229,6 +224,7 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
   }, [simpleMode, hostCapabilities.onboardingSteps.mcpDiscovery]);
 
   useEffect(() => {
+    if (currentStep === STEP_FEEDBACK || currentStep === STEP_STAY_CONNECTED) return;
     const stepName = getOnboardingStepTelemetryName(currentStep);
     telemetryIpc.track('onboarding_step_viewed', { step: stepName, stepIndex: currentStep }, undefined).catch(() => {});
   }, [currentStep]);
@@ -242,9 +238,10 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         : SIMPLE_ENABLED_STEPS
       : ENABLED_STEPS;
     const local = !isRemoteWorkstationHost() && !isWorkstationReadOnly();
-    return hostOnboardingStepIndices(withInterpreterCreditsStep(steps, showInterpreterCreditsStep), hostCapabilities)
-      .filter(index => local || index !== STEP_ORGANIZATION);
-  }, [hostCapabilities, showInterpreterCreditsStep, simpleMode, simpleMcpSummary]);
+    return hostOnboardingStepIndices(steps, hostCapabilities)
+      .filter(index => local || index !== STEP_ORGANIZATION)
+      .filter(index => !simpleMode || index !== STEP_STAY_CONNECTED || newsletter);
+  }, [hostCapabilities, simpleMode, simpleMcpSummary, newsletter]);
 
   useEffect(() => {
     setActiveSteps(activeStepIndices);
@@ -399,31 +396,23 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     [updateUserChoices, goForward],
   );
 
+  const savePrivacyChoice = useOnboardingPrivacyChoice(currentStep === STEP_PRIVACY);
   const handlePrivacySelect = useCallback(
     async (telemetryEnabled: boolean) => {
-      await telemetryIpc.set(telemetryEnabled);
+      await savePrivacyChoice(telemetryEnabled);
       updateUserChoices({ telemetryEnabled });
       telemetryIpc.trackOnboarding('privacy_completed', { telemetryEnabled }).catch(() => {});
       await delay(300);
       goForward();
     },
-    [updateUserChoices, goForward],
+    [updateUserChoices, goForward, savePrivacyChoice],
   );
 
-  const handleEmailSubmit = useCallback(
-    (email: string) => {
-      updateUserChoices({ email });
-      userEmailIpc.set(email).catch(() => {});
-    },
-    [updateUserChoices],
-  );
-
-  const handleNewsletterSubscribe = useCallback(async (email: string): Promise<void> => {
-    await newsletterIpc.subscribe(email);
-  }, []);
-
+  const localChoice = useRef<string | undefined>(undefined);
   const handleOnboardingComplete = useCallback(async (): Promise<boolean> => {
-    const completionGate = await evaluateOnboardingCompletionGate(getProfiles);
+    const completionGate = await evaluateOnboardingCompletionGate(getProfiles, {
+      localProfileId: simpleMode ? undefined : localChoice.current,
+    });
     if (completionGate.kind === 'require-model-setup') {
       goToStep(STEP_MODEL_SETUP);
       return false;
@@ -448,60 +437,18 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
       completedStepIds: stepIdsForIndices(activeStepIndices),
     });
     completeOnboarding();
-    onComplete();
+    onComplete(completionGate.localProfile);
     return true;
   }, [activeStepIndices, completeOnboarding, goToStep, hostCapabilities.workspace, onComplete, simpleMode]);
 
-  const resolveInterpreterCreditsIntroEligibility = useCallback(async (): Promise<boolean> => {
-    const billingApiBaseUrl = distributionProductConfig.billingApiBaseUrl.trim().replace(/\/+$/, '');
-    if (!billingApiBaseUrl || !user?.id || !session?.access_token) {
-      return false;
-    }
-    if (typeof totalCredits !== 'number' || !Number.isFinite(totalCredits)) {
-      return false;
-    }
-    if (Math.round(totalCredits) !== INTERPRETER_STARTER_CREDITS) {
-      return false;
-    }
-
-    try {
-      const response = await fetch(`${billingApiBaseUrl}/v0/stripe/usage_breakdown_summary`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': session.access_token,
-        },
-        body: JSON.stringify({ userId: user.id }),
-      });
-
-      const payload = await response.json().catch(() => null) as UsageBreakdownSummaryResponse | null;
-      if (!response.ok) return false;
-      return hasNoChargedTokens(payload);
-    } catch {
-      return false;
-    }
-  }, [session, totalCredits, user]);
-
-  const handleModelSetupComplete = useCallback(async (selectedPackIds: string[]) => {
-    if (selectedPackIds.includes('hosted')) {
-      const canShowInterpreterCreditsIntro = await resolveInterpreterCreditsIntroEligibility();
-      if (canShowInterpreterCreditsIntro) {
-        setShowInterpreterCreditsStep(true);
-        goToStep(STEP_MODEL_CREDITS);
-        return;
-      }
-    }
-    setShowInterpreterCreditsStep(false);
+  const handleModelSetupComplete = useCallback(async (_packs: string[], localProfileId?: string) => {
+    localChoice.current = localProfileId;
     if (activeStepIndices[activeStepIndices.length - 1] === STEP_MODEL_SETUP) {
       await handleOnboardingComplete();
       return;
     }
     goForward();
-  }, [activeStepIndices, goForward, goToStep, handleOnboardingComplete, resolveInterpreterCreditsIntroEligibility]);
-
-  const handleInterpreterCreditsContinue = useCallback(() => {
-    goForward();
-  }, [goForward]);
+  }, [activeStepIndices, goForward, handleOnboardingComplete]);
 
   const handleGlobalEnterAdvance = useCallback(() => {
     switch (currentStep) {
@@ -549,16 +496,13 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
           ? <SimpleMcpSetupScreen summary={simpleMcpSummary} onNext={goForward} />
           : null;
       case STEP_MODEL_SETUP:
-        return <ModelSetupScreen onComplete={handleModelSetupComplete} />;
-      case STEP_MODEL_CREDITS:
-        return <InterpreterCreditsLoadedScreen onNext={handleInterpreterCreditsContinue} />;
+        return <ModelSetupScreen onFirstLocalSelection={onFirstLocalSelection} onComplete={handleModelSetupComplete} />;
       case STEP_STAY_CONNECTED:
         return (
           <StayConnectedScreen
-            authenticatedEmail={user?.email ?? undefined}
-            onEmailSubmit={handleEmailSubmit}
-            onNewsletterSubscribe={hasNewsletter() ? handleNewsletterSubscribe : undefined}
-            onNext={goForward}
+            onNewsletterSubscribe={newsletter?.subscribe}
+            onNext={activeStepIndices[activeStepIndices.length - 1] === STEP_STAY_CONNECTED
+              ? handleOnboardingComplete : goForward}
           />
         );
       case STEP_FEEDBACK:
@@ -621,15 +565,16 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
 }
 
 interface OnboardingOverlayProps {
+  onFirstLocalSelection?: (message: string) => void;
   /** Called when onboarding is complete and the overlay should begin its exit */
-  onComplete: () => void;
+  onComplete: (localProfile?: Profile) => void;
   simpleMode?: boolean;
 }
 
-export function OnboardingOverlay({ onComplete, simpleMode = false }: OnboardingOverlayProps) {
+export function OnboardingOverlay({ onComplete, simpleMode = false, onFirstLocalSelection }: OnboardingOverlayProps) {
   return (
     <OnboardingProvider totalSteps={TOTAL_STEPS}>
-      <OnboardingOverlayContent onComplete={onComplete} simpleMode={simpleMode} />
+      <OnboardingOverlayContent onFirstLocalSelection={onFirstLocalSelection} onComplete={onComplete} simpleMode={simpleMode} />
     </OnboardingProvider>
   );
 }

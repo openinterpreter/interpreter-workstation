@@ -14,7 +14,7 @@ const EXPECTED_LMSTUDIO_TOOL_SUPPORT_GUIDANCE = [
   LMSTUDIO_SINGLE_TOOL_CALL_TEMPLATE_ERROR,
   "",
   "The selected model from LM Studio doesn't support Interpreter tools.",
-  "Choose a tool-capable model in LM Studio, or switch to an Interpreter hosted model, then retry.",
+  "Choose a tool-capable model in LM Studio, then retry.",
 ].join("\n");
 const IMAGE_INPUT_ROUTE_UNAVAILABLE_MESSAGE =
   "This model is not available through an image-capable route, so it cannot inspect screenshots or images.";
@@ -528,7 +528,7 @@ describe("mapNotificationToUiEvents", () => {
     if (events[0]?.event === "error") {
       assert.equal(
         eventPayloadMessage(events[0]),
-        "Authentication failed. Check your API key, or sign in again if using hosted models.",
+        "Authentication failed. Check your API key or reconnect your provider.",
       );
     }
   });
@@ -692,7 +692,7 @@ describe("mapNotificationToUiEvents", () => {
     if (events[0]?.event === "error") {
       assert.equal(
         eventPayloadMessage(events[0]),
-        "Authentication failed. Check your API key, or sign in again if using hosted models.",
+        "Authentication failed. Check your API key or reconnect your provider.",
       );
     }
   });
@@ -915,7 +915,7 @@ describe("mapNotificationToUiEvents", () => {
     if (events[0]?.event === "error") {
       assert.equal(
         eventPayloadMessage(events[0]),
-        "You've hit your ChatGPT usage limit. Try again at: Mar 28th, 2026 1:52 PM. This limit is set by your ChatGPT account and is separate from Interpreter plan usage shown in Settings.",
+        "You've hit your ChatGPT usage limit. Try again at: Mar 28th, 2026 1:52 PM. This limit is set by your ChatGPT account.",
       );
     }
   });
@@ -1044,4 +1044,25 @@ describe("mapNotificationToUiEvents", () => {
       );
     }
   });
+});
+
+test('Local stream failures carry only fixed guidance, including retry notices and completed turns', () => {
+  for (const timeout of [false, true]) {
+    const error = { message: 'synthetic timeout', additionalDetails: 'synthetic detail', misalignment: null,
+      codexErrorInfo: timeout ? { responseStreamDisconnected: { httpStatusCode: 504 } } : null };
+    const expected = timeout ? 'local.timeout' : 'local.unknown';
+    const context = { modelProvider: 'local' };
+    for (const willRetry of [false, true]) {
+      const [event] = mapNotificationToUiEvents({ method: SERVER_METHOD.streamError,
+        params: { threadId: 't', turnId: 'a', error, willRetry } } as NotificationOfMethod<typeof SERVER_METHOD.streamError>, context);
+      assert.deepEqual(event, { event: willRetry ? 'retrying' : 'error', payload: { errorInfo: { kind: 'key', key: expected } } });
+    }
+    const [event] = mapNotificationToUiEvents({ method: SERVER_METHOD.turnCompleted,
+      params: { threadId: 't', turn: { id: 'a', status: 'failed', items: [], error } } } as NotificationOfMethod<typeof SERVER_METHOD.turnCompleted>, context);
+    assert.equal(event.event, 'completed');
+    if (event.event === 'completed') {
+      assert.equal(event.payload.localFailure, expected);
+      assert.equal(event.payload.error, null);
+    }
+  }
 });

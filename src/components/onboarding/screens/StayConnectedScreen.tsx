@@ -1,38 +1,20 @@
-/**
- * StayConnectedScreen (Screen 10)
- *
- * Collects user email for the mailing list and shows social links
- * (X, YouTube). Pre-fills email if the user is already
- * authenticated via Interpreter auth.
- */
-
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check } from 'lucide-react';
+import type { ElectronAPI } from '../../../../electron/preload';
+import type { NewsletterSubscribeResponse } from '../../../../electron/ipc/registry';
+import { validNewsletterEmail } from '../../../../shared/newsletter';
+import { distributionProductConfig } from '../../../../shared/productConfig';
 import { openExternal } from '../../../ipc';
 import { Button } from '../../ui/button';
+import { Checkbox } from '../../ui/checkbox';
 import { OnboardingInput } from '../components/OnboardingInput';
 import { OnboardingHeading, OnboardingScreenShell } from '../components/OnboardingScreenShell';
 import { useOnboarding } from '../OnboardingContext';
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
 interface StayConnectedScreenProps {
-  /** Pre-filled email from auth (if any). */
-  authenticatedEmail?: string;
-  /** Callback to persist the email. Calls userEmail.set(email) via IPC. */
-  onEmailSubmit?: (email: string) => void;
-  /** Callback to subscribe to the newsletter. Calls newsletter.subscribe(email) via IPC. */
-  onNewsletterSubscribe?: (email: string) => Promise<void> | void;
-  /** Advance to the next screen. */
+  onNewsletterSubscribe?: ElectronAPI['newsletter']['subscribe'];
   onNext: () => void;
 }
-
-type SubscribeState = 'idle' | 'submitting' | 'success' | 'error';
-
-const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------------------------------------------------------------------------
 // Social link helpers
@@ -71,190 +53,111 @@ function YouTubeIcon({ className }: { className?: string }) {
 // Component
 // ---------------------------------------------------------------------------
 
-export function StayConnectedScreen({
-  authenticatedEmail,
-  onEmailSubmit,
-  onNewsletterSubscribe,
-  onNext,
-}: StayConnectedScreenProps) {
-  "use no memo";
-
-  const { t } = useTranslation();
+export function StayConnectedScreen({ onNewsletterSubscribe, onNext }: StayConnectedScreenProps) {
+  const { t, i18n } = useTranslation();
   const { currentStep, setFooterConfig } = useOnboarding();
-  const stepRef = useRef(currentStep);
-  const [email, setEmail] = useState(authenticatedEmail ?? '');
-  const [subscribeState, setSubscribeState] = useState<SubscribeState>('idle');
-  const [statusMessageKey, setStatusMessageKey] = useState<string | null>(null);
-  const trimmedEmail = email.trim();
-  const isValidEmail = emailPattern.test(trimmedEmail);
-  const newsletterEnabled = Boolean(onNewsletterSubscribe);
-  const isEnterContinueEnabled = !newsletterEnabled || subscribeState === 'success' || trimmedEmail.length === 0;
-  const isSubscribeDisabled = !isValidEmail || subscribeState === 'submitting' || subscribeState === 'success';
-
-  // If the authenticated email arrives after mount, set it.
-  useEffect(() => {
-    if (authenticatedEmail && !email) {
-      setEmail(authenticatedEmail);
-    }
-  }, [authenticatedEmail]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const handleEmailChange = useCallback((value: string) => {
-    setEmail(value);
-    setStatusMessageKey(null);
-    if (subscribeState !== 'idle') {
-      setSubscribeState('idle');
-    }
-  }, [subscribeState]);
-
-  const handleContinue = useCallback(() => {
-    if (isValidEmail) {
-      onEmailSubmit?.(trimmedEmail);
-    }
-    onNext();
-  }, [isValidEmail, onEmailSubmit, onNext, trimmedEmail]);
-
-  const handleSubscribe = useCallback(async () => {
-    if (!onNewsletterSubscribe) {
-      return;
-    }
-    if (!isValidEmail) {
-      setSubscribeState('error');
-      setStatusMessageKey('onboarding.stayConnected.invalidEmail');
-      return;
-    }
-
-    setSubscribeState('submitting');
-    setStatusMessageKey(null);
-
-    try {
-      await onNewsletterSubscribe(trimmedEmail);
-      setSubscribeState('success');
-      setStatusMessageKey('onboarding.stayConnected.subscribeSuccess');
-      onEmailSubmit?.(trimmedEmail);
-    } catch {
-      setSubscribeState('error');
-      setStatusMessageKey('onboarding.stayConnected.subscribeFailed');
-    }
-  }, [isValidEmail, onEmailSubmit, onNewsletterSubscribe, trimmedEmail]);
-
-  const handleInputKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    if (subscribeState === 'submitting') return;
-    if (isEnterContinueEnabled) {
-      handleContinue();
-      return;
-    }
-    void handleSubscribe();
-  }, [handleContinue, handleSubscribe, isEnterContinueEnabled, subscribeState]);
-
-  const handleSubscribeButtonKeyDown = useCallback((e: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    if (subscribeState === 'submitting') return;
-    if (subscribeState === 'success' || trimmedEmail.length === 0) {
-      handleContinue();
-      return;
-    }
-    void handleSubscribe();
-  }, [handleContinue, handleSubscribe, subscribeState, trimmedEmail.length]);
+  const step = useRef(currentStep);
+  const sending = useRef(false);
+  const [email, setEmail] = useState('');
+  const [consent, setConsent] = useState(false);
+  const [status, setStatus] = useState<'idle' | 'pending' | NewsletterSubscribeResponse>('idle');
+  const valid = validNewsletterEmail(email.trim());
+  const locked = status === 'pending' || status === 'accepted' || status === 'unavailable';
+  const skip = !!onNewsletterSubscribe && !locked;
 
   useEffect(() => {
-    if (isEnterContinueEnabled || subscribeState === 'submitting') return;
-
-    const handleWindowKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Enter' || event.repeat) return;
-
-      const target = event.target as HTMLElement | null;
-      const tagName = target?.tagName ?? '';
-      const isInteractiveTarget =
-        !!target &&
-        (
-          target.isContentEditable ||
-          tagName === 'INPUT' ||
-          tagName === 'TEXTAREA' ||
-          tagName === 'SELECT' ||
-          tagName === 'BUTTON' ||
-          tagName === 'A'
-        );
-
-      if (isInteractiveTarget) return;
-
-      event.preventDefault();
-      void handleSubscribe();
-    };
-
-    window.addEventListener('keydown', handleWindowKeyDown);
-    return () => window.removeEventListener('keydown', handleWindowKeyDown);
-  }, [handleSubscribe, isEnterContinueEnabled, subscribeState]);
-
-  // Set footer config for the Continue button label
-  useEffect(() => {
+    // The outgoing screen can stay mounted during its exit animation.
+    if (currentStep !== step.current) {
+      setEmail('');
+      setConsent(false);
+      return;
+    }
     setFooterConfig({
-      step: stepRef.current,
-      continueLabel: !newsletterEnabled || subscribeState === 'success'
-        ? t('onboarding.nav.continue', 'Continue')
-        : t('onboarding.stayConnected.continueWithoutSubscribing', 'Continue without subscribing'),
-      continueAction: handleContinue,
-      continueHotkeyEnabled: isEnterContinueEnabled,
+      step: step.current,
+      continueLabel: skip ? t('common.skip') : t('onboarding.nav.continue'),
+      continueAction: onNext,
+      continueHotkeyEnabled: true,
     });
-  }, [handleContinue, isEnterContinueEnabled, newsletterEnabled, setFooterConfig, subscribeState, t]);
+  }, [currentStep, onNext, setFooterConfig, skip, t]);
+
+  async function subscribe() {
+    if (!onNewsletterSubscribe || sending.current || locked || !valid || !consent || currentStep !== step.current) return;
+    sending.current = true;
+    setStatus('pending');
+    try {
+      const result = await onNewsletterSubscribe({
+        email: email.trim(), consent: true, locale: i18n.resolvedLanguage || i18n.language,
+      });
+      setStatus(result);
+      if (result === 'accepted' || result === 'unavailable') setEmail('');
+    } catch {
+      setStatus('failed');
+    } finally {
+      setConsent(false);
+      sending.current = false;
+    }
+  }
 
   return (
     <OnboardingScreenShell size="form" contentClassName="max-w-[520px]">
       <div className="space-y-5">
         <OnboardingHeading
           title={t('onboarding.stayConnected.title')}
-          description={t('onboarding.stayConnected.description')}
+          description={onNewsletterSubscribe ? t('onboarding.stayConnected.description') : undefined}
           className="space-y-2"
           descriptionClassName="max-w-[28rem]"
         />
 
-        {newsletterEnabled ? <div className="flex items-center gap-2.5">
-          <div className="min-w-0 flex-1">
-            <OnboardingInput
-              type="email"
-              value={email}
-              onChange={(e) => handleEmailChange(e.target.value)}
-              onKeyDown={handleInputKeyDown}
-              placeholder={t('onboarding.stayConnected.emailPlaceholder')}
-              autoComplete="off"
-            />
-          </div>
-          <Button
-            type="button"
-            onClick={() => void handleSubscribe()}
-            onKeyDown={handleSubscribeButtonKeyDown}
-            disabled={isSubscribeDisabled}
-            variant="outline"
-            size="default"
-            className="shrink-0 rounded-full px-4 text-muted-foreground shadow-none"
-          >
-            {subscribeState === 'submitting' ? t('onboarding.stayConnected.subscribing') : (
-              subscribeState === 'success' ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <Check className="size-4" aria-hidden="true" />
-                  {t('onboarding.stayConnected.subscribed')}
-                </span>
-              ) : (
-                t('onboarding.stayConnected.subscribe')
-              )
+        {onNewsletterSubscribe && (
+          <div className="space-y-3">
+            {status !== 'accepted' && status !== 'unavailable' && (
+              <>
+                <OnboardingInput
+                  type="email"
+                  aria-label={t('onboarding.stayConnected.emailPlaceholder')}
+                  placeholder={t('onboarding.stayConnected.emailPlaceholder')}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={locked}
+                  value={email}
+                  onChange={event => {
+                    if (locked || sending.current) return;
+                    setEmail(event.target.value);
+                    setConsent(false);
+                    setStatus('idle');
+                  }}
+                />
+                <p className="text-ui-sm text-muted-foreground">
+                  {distributionProductConfig.id === 'official'
+                    ? t('onboarding.stayConnected.storage')
+                    : t('onboarding.stayConnected.community', { host: new URL(distributionProductConfig.newsletterUrl).host })}
+                </p>
+                <div className="flex items-center justify-between gap-3">
+                  <label className="flex items-center gap-2 text-ui-sm">
+                    <Checkbox checked={consent} disabled={locked} onCheckedChange={value => setConsent(value === true)} />
+                    {t('onboarding.stayConnected.consent')}
+                  </label>
+                  <Button
+                    type="button"
+                    onClick={subscribe}
+                    disabled={locked || !valid || !consent}
+                    variant="outline"
+                    className="shrink-0 rounded-full"
+                  >
+                    {status === 'pending' ? t('onboarding.stayConnected.subscribing') : t('onboarding.stayConnected.subscribe')}
+                  </Button>
+                </div>
+              </>
             )}
-          </Button>
-        </div> : null}
-
-        {newsletterEnabled ? <p
-          className={`min-h-[20px] text-ui-sm ${
-            subscribeState === 'error'
-              ? 'text-destructive'
-              : subscribeState === 'success'
-                ? 'text-[var(--oa-text-strong)]'
-                : 'text-[var(--oa-text-muted)]'
-          }`}
-          aria-live="polite"
-        >
-          {statusMessageKey ? t(statusMessageKey) : '\u00A0'}
-        </p> : null}
+            <p className="min-h-5 text-ui-sm" role="status">
+              {status === 'accepted' && t('onboarding.stayConnected.subscribeSuccess')}
+              {status === 'failed' && t('onboarding.stayConnected.subscribeFailed')}
+              {status === 'limited' && t('onboarding.stayConnected.limited')}
+              {status === 'unavailable' && t('onboarding.stayConnected.unavailable')}
+              {status === 'idle' && email.trim() && !valid && t('onboarding.stayConnected.invalidEmail')}
+            </p>
+          </div>
+        )}
 
         <div>
           <div className="grid grid-cols-2 gap-2.5">
@@ -279,7 +182,6 @@ export function StayConnectedScreen({
             </Button>
           </div>
         </div>
-
       </div>
     </OnboardingScreenShell>
   );

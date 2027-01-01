@@ -92,6 +92,15 @@ function writeOpenRouterReasoningModelCache(): void {
         fetchedAt: Date.now(),
         models: [
           {
+            id: 'openai/gpt-5.4-mini',
+            name: 'GPT-5.4-mini',
+            provider: 'openai',
+            description: 'Small reasoning model',
+            contextLength: 400000,
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+            defaultReasoningEffort: 'medium',
+          },
+          {
             id: 'openai/gpt-5.4',
             name: 'GPT-5.4',
             provider: 'openai',
@@ -109,7 +118,7 @@ function writeOpenRouterReasoningModelCache(): void {
   );
 }
 
-async function createHostedProfile(page: import('@playwright/test').Page, profile: {
+async function createOpenRouterProfile(page: import('@playwright/test').Page, profile: {
   id: string;
   name: string;
   modelId: string;
@@ -120,8 +129,11 @@ async function createHostedProfile(page: import('@playwright/test').Page, profil
     name: profile.name,
     modelId: profile.modelId,
     isBuiltin: false,
-    provider: 'hosted',
-    providerId: 'builtin:hosted',
+    provider: 'api',
+    apiFormat: 'openai',
+    baseURL: 'https://openrouter.ai/api/v1',
+    codexProfileId: 'openrouter',
+    environmentKey: 'SYNTHETIC_OPENROUTER_KEY',
     ...(profile.reasoningEffort ? { reasoningEffort: profile.reasoningEffort } : {}),
   });
   expect(response.ok).toBe(true);
@@ -148,14 +160,14 @@ async function resetToAdvancedMode(page: import('@playwright/test').Page): Promi
 }
 
 test.describe('Reasoning and profile switching', () => {
-  test('settings does not expose hosted profile reasoning defaults', async ({ page }) => {
+  test('settings does not expose OpenRouter profile reasoning defaults', async ({ page }) => {
     test.setTimeout(60000);
 
     const profileId = `reasoning-default-${Date.now()}`;
     try {
       writeOpenRouterReasoningModelCache();
       await resetToAdvancedMode(page);
-      await createHostedProfile(page, {
+      await createOpenRouterProfile(page, {
         id: profileId,
         name: 'Reasoning Default Test',
         modelId: 'openai/gpt-5.4',
@@ -171,7 +183,8 @@ test.describe('Reasoning and profile switching', () => {
       await expect(settingsView).toBeVisible({ timeout: 10000 });
       await page.locator(sel.settingsTab('models')).click();
       await settingsView.locator(sel.profileCard(profileId)).click();
-      await expect(page.locator(sel.profileProviderTab('hosted'))).toBeVisible();
+      await expect(page.locator(sel.profileProviderTab('hosted'))).toHaveCount(0);
+      await expect(page.locator(sel.profileProviderTab('api'))).toBeVisible();
 
       await expect(page.getByText('Reasoning', { exact: true })).toHaveCount(0);
       await expect(visibleSliderThumb(page)).toHaveCount(0);
@@ -187,7 +200,7 @@ test.describe('Reasoning and profile switching', () => {
     const profileA = {
       id: `reasoning-switch-a-${Date.now()}`,
       name: `Reasoning Switch A ${Date.now()}`,
-      modelId: 'interpreter-smart',
+      modelId: 'openai/gpt-5.4-mini',
     };
     const profileB = {
       id: `reasoning-switch-b-${Date.now()}`,
@@ -197,8 +210,8 @@ test.describe('Reasoning and profile switching', () => {
     try {
       writeOpenRouterReasoningModelCache();
       await resetToAdvancedMode(page);
-      await createHostedProfile(page, profileA);
-      await createHostedProfile(page, profileB);
+      await createOpenRouterProfile(page, profileA);
+      await createOpenRouterProfile(page, profileB);
 
       const streamRequests: StreamRequestBody[] = [];
       await page.route('**/api/agent/chat/stream**', async (route) => {
@@ -278,16 +291,16 @@ test.describe('Reasoning and profile switching', () => {
 
       expect(streamRequests).toHaveLength(2);
       expect(streamRequests[0]?.profileId).toBe(profileA.id);
-      expect(streamRequests[0]?.model).toBe('interpreter-smart');
-      expect(streamRequests[0]).not.toHaveProperty('codexProfileId');
-      expect(streamRequests[0]).not.toHaveProperty('customEndpoint');
+      expect(streamRequests[0]?.model).toBe('openai/gpt-5.4-mini');
+      expect(streamRequests[0]).toHaveProperty('codexProfileId', 'openrouter');
+      expect(streamRequests[0]).toHaveProperty('customEndpoint', 'https://openrouter.ai/api/v1');
       expect(streamRequests[0]).not.toHaveProperty('customApiKey');
       expect(streamRequests[1]?.profileId).toBe(profileB.id);
       expect(streamRequests[1]?.threadId).toBe(threadId);
       expect(streamRequests[1]?.model).toBe('openai/gpt-5.4');
       expect(streamRequests[1]?.reasoningEffort).toBe('high');
-      expect(streamRequests[1]).not.toHaveProperty('codexProfileId');
-      expect(streamRequests[1]).not.toHaveProperty('customEndpoint');
+      expect(streamRequests[1]).toHaveProperty('codexProfileId', 'openrouter');
+      expect(streamRequests[1]).toHaveProperty('customEndpoint', 'https://openrouter.ai/api/v1');
       expect(streamRequests[1]).not.toHaveProperty('customApiKey');
     } finally {
       await deleteProfiles(page, [profileA.id, profileB.id]);
@@ -390,7 +403,7 @@ test.describe('Reasoning and profile switching', () => {
     const profileA = {
       id: `reasoning-error-a-${Date.now()}`,
       name: `Reasoning Error A ${Date.now()}`,
-      modelId: 'interpreter-smart',
+      modelId: 'openai/gpt-5.4-mini',
     };
     const profileB = {
       id: `reasoning-error-b-${Date.now()}`,
@@ -401,8 +414,8 @@ test.describe('Reasoning and profile switching', () => {
     try {
       writeOpenRouterReasoningModelCache();
       await resetToAdvancedMode(page);
-      await createHostedProfile(page, profileA);
-      await createHostedProfile(page, profileB);
+      await createOpenRouterProfile(page, profileA);
+      await createOpenRouterProfile(page, profileB);
 
       const streamRequests: StreamRequestBody[] = [];
       await page.route('**/api/agent/chat/stream**', async (route) => {
@@ -541,10 +554,10 @@ test.describe('Reasoning and profile switching', () => {
         const name = `Overflow Profile ${runId}-${index + 1}`;
         createdProfileIds.push(profileId);
         createdProfiles.push(name);
-        await createHostedProfile(page, {
+        await createOpenRouterProfile(page, {
           id: profileId,
           name,
-          modelId: index % 2 === 0 ? 'interpreter-smart' : 'interpreter-fast',
+          modelId: index % 2 === 0 ? 'openai/gpt-5.4-mini' : 'openai/gpt-5.4',
         });
       }
 
@@ -654,7 +667,7 @@ test.describe('Reasoning and profile switching', () => {
 
     try {
       writeOpenRouterReasoningModelCache();
-      await createHostedProfile(page, profile);
+      await createOpenRouterProfile(page, profile);
 
       const workspace = getTestWorkspace();
       await setWorkspace(page, workspace);

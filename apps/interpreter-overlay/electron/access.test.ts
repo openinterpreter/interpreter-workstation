@@ -23,7 +23,7 @@ const settings = {
 describe('overlay access helpers', () => {
   test('resolveEffectiveOverlaySettings disables overlay controls when access is denied', () => {
     expect(
-      resolveEffectiveOverlaySettings(settings, { allowed: false, reason: 'unpaid' }, false),
+      resolveEffectiveOverlaySettings(settings, { allowed: false, reason: 'error' }, false),
     ).toEqual({
       accountUserId: 'user_123',
       enabled: false,
@@ -49,10 +49,10 @@ describe('overlay access helpers', () => {
     ).toEqual(settings);
   });
 
-  test('getOverlayUnavailableDialog explains unpaid access clearly', () => {
-    expect(getOverlayUnavailableDialog({ allowed: false, reason: 'unpaid' })).toEqual({
-      message: 'Interpreter Overlay is available on paid plans.',
-      detail: 'Upgrade your plan to use the overlay.',
+  test('getOverlayUnavailableDialog explains unavailable access without a subscription prompt', () => {
+    expect(getOverlayUnavailableDialog({ allowed: false, reason: 'error' })).toEqual({
+      message: 'Interpreter Overlay is unavailable right now.',
+      detail: 'Unable to start the overlay.',
     });
   });
 

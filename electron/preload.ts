@@ -1,7 +1,6 @@
+import { LOCAL_PROGRESS, type LocalProgress } from '../shared/nativeLocal';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import path from 'path';
-import os from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { isSandboxedLinuxPreload } from './preloadDocument';
 import { IPC_CHANNELS } from './ipc/registry';
 import {
   parseWindowBootstrapLayoutArg,
@@ -219,13 +218,10 @@ import type {
   DesktopSourceListRequest,
   DesktopSourceListResponse,
   CachedFileTree,
-  FeedbackSubmitRequest,
-  FeedbackSubmitResponse,
   GlobalToolsListResponse,
   GlobalToolsGetResponse,
   GlobalToolsSetResponse,
   GlobalToolsChangedEvent,
-  AuthDeepLinkEvent,
   TerminalCreateResponse,
   TerminalWriteResponse,
   TerminalResizeResponse,
@@ -272,7 +268,19 @@ import type {
   BrowserControlStatus,
 } from '../shared/types/browserControl';
 
-const isPackagedApp = __dirname.includes('app.asar');
+const linuxSandbox = isSandboxedLinuxPreload();
+
+// Leave native path and URL handling on platforms with Node-enabled preloads.
+function linuxPreloadPaths() {
+  const prefix = '--interpreter-cwd=';
+  const cwd = process.argv.find(arg => arg.startsWith(prefix))?.slice(prefix.length);
+  if (!cwd) throw new Error('Missing desktop working directory');
+  const { preloadPaths } = require('./preloadPaths') as typeof import('./preloadPaths');
+  return preloadPaths(decodeURIComponent(cwd));
+}
+const linuxPaths = linuxSandbox ? linuxPreloadPaths() : undefined;
+const path = linuxPaths ?? require('path') as typeof import('path');
+const isPackagedApp = linuxSandbox ? process.argv.includes('--interpreter-packaged') : __dirname.includes('app.asar');
 const preloadGlobal = globalThis as unknown as {
   addEventListener?: (type: string, listener: (event: Record<string, unknown>) => void) => void;
 };
@@ -315,6 +323,14 @@ const windowBootstrapLayout = parseWindowBootstrapLayoutArg(process.argv);
 
 // Define the API interface
 export interface ElectronAPI {
+  publicFeedback: {
+    runtime: () => Promise<import('../shared/publicFeedback').FeedbackRuntime>;
+    send: (reviewed: string, confirmed: true) => Promise<import('../shared/publicFeedback').FeedbackResult>;
+  };
+  newsletter: {
+    subscribe: (request: import('./ipc/registry').NewsletterSubscribeRequest) =>
+      Promise<import('./ipc/registry').NewsletterSubscribeResponse>;
+  };
   getServerPort: () => Promise<number>;
   getWindowId: () => Promise<number>;
   getWindowSessionKey: () => string;
@@ -323,6 +339,7 @@ export interface ElectronAPI {
   getPlatform: () => NodeJS.Platform;
   getOsRelease: () => string;
   isNativeMacTransparencyEnabled: () => boolean;
+  onNativeLocalProgress: (listener: (update: LocalProgress) => void) => () => void;
   apiRequest: (request: ApiRequestParams) => Promise<ApiRequestResponse>;
   shutdown: () => Promise<ShutdownResponse>;
   getInitialFileTree: () => Promise<CachedFileTree | null>;
@@ -401,7 +418,7 @@ export interface ElectronAPI {
   simplePrimaryThread: {
     get: () => Promise<{ threadId: string | null }>;
     bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }>;
-    clear: (request: { expectedThreadId: string }) => Promise<{ threadId: null }>;
+    clear: (request: import('../shared/types/primaryPhone').ClearPrimaryRequest) => Promise<{ threadId: null }>;
     onOverlaySubmit: (callback: (event: { text: string; interfacePath?: string }) => void) => () => void;
   };
   simpleComposerState: {
@@ -781,21 +798,12 @@ export interface ElectronAPI {
     onEvent: (callback: (event: SimpleInterfaceAgentEvent) => void) => () => void;
   };
 
-  // Feedback IPC methods
-  feedback: {
-    submit: (request: FeedbackSubmitRequest) => Promise<FeedbackSubmitResponse>;
-  };
-
   // Global Tools IPC methods
   globalTools: {
     list: () => Promise<GlobalToolsListResponse>;
     get: (serverId: string) => Promise<GlobalToolsGetResponse>;
     set: (serverId: string, enabled: boolean) => Promise<GlobalToolsSetResponse>;
     onChanged: (callback: (event: GlobalToolsChangedEvent) => void) => () => void;
-  };
-
-  auth: {
-    onDeepLink: (callback: (event: AuthDeepLinkEvent) => void) => () => void;
   };
 
   // Terminal IPC methods
@@ -869,22 +877,46 @@ async function replayPendingAgentTabCreateRequest(requestId?: string): Promise<v
   }
 }
 
+// A newly opened window can finish loading before React installs its listener.
+// Coalesce early menu requests, carrying no message or other user data.
+let pendingFeedbackOpen = false;
+let feedbackListener: (() => void) | undefined;
+ipcRenderer.on(IPC_CHANNELS.OPEN_FEEDBACK, () => {
+  if (feedbackListener) feedbackListener();
+  else pendingFeedbackOpen = true;
+});
+
 // Expose protected methods that allow the renderer process to use
 // the ipcRenderer without exposing the entire object
 contextBridge.exposeInMainWorld('electron', {
+  publicFeedback: {
+    runtime: () => ipcRenderer.invoke(IPC_CHANNELS.PUBLIC_FEEDBACK_RUNTIME),
+    send: (reviewed: string, confirmed: true) => ipcRenderer.invoke(IPC_CHANNELS.PUBLIC_FEEDBACK_SEND, reviewed, confirmed),
+  },
+  newsletter: {
+    subscribe: (request: import('./ipc/registry').NewsletterSubscribeRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.NEWSLETTER_SUBSCRIBE, request),
+  },
   getServerPort: () => ipcRenderer.invoke(IPC_CHANNELS.GET_SERVER_PORT),
   getWindowId: () => ipcRenderer.invoke(IPC_CHANNELS.GET_WINDOW_ID),
   getWindowSessionKey: () => windowSessionKey,
   getWindowBootstrapLayout: () => windowBootstrapLayout,
   isPackaged: () => isPackagedApp,
   getPlatform: () => process.platform,
-  getOsRelease: () => os.release(),
+  getOsRelease: () => linuxSandbox
+    ? process.argv.find(arg => arg.startsWith('--interpreter-os='))?.slice('--interpreter-os='.length) ?? ''
+    : require('node:os').release(),
   isNativeMacTransparencyEnabled: () => !shouldDisableMacTransparency({
     platform: process.platform,
-    disableMacTransparencyEnv: process.env.INTERPRETER_DISABLE_MAC_TRANSPARENCY,
-    forceMacTransparencyEnv: process.env.INTERPRETER_FORCE_MAC_TRANSPARENCY,
-    machineRunDirEnv: process.env.INTERPRETER_MACHINE_RUN_DIR,
+    disableMacTransparencyEnv: process.env?.INTERPRETER_DISABLE_MAC_TRANSPARENCY,
+    forceMacTransparencyEnv: process.env?.INTERPRETER_FORCE_MAC_TRANSPARENCY,
+    machineRunDirEnv: process.env?.INTERPRETER_MACHINE_RUN_DIR,
   }),
+  onNativeLocalProgress: (listener: (update: LocalProgress) => void) => {
+    const receive = (_event: Electron.IpcRendererEvent, update: LocalProgress) => listener(update);
+    ipcRenderer.on(LOCAL_PROGRESS, receive);
+    return () => { ipcRenderer.off(LOCAL_PROGRESS, receive); };
+  },
   apiRequest: (request: ApiRequestParams) =>
     ipcRenderer.invoke(IPC_CHANNELS.API_REQUEST, request),
   shutdown: () => ipcRenderer.invoke(IPC_CHANNELS.SHUTDOWN),
@@ -899,7 +931,8 @@ contextBridge.exposeInMainWorld('electron', {
   pathIsAbsolute: (filePath: string) => path.isAbsolute(filePath),
   pathNormalize: (filePath: string) => path.normalize(filePath),
   pathRelative: (fromPath: string, toPath: string) => path.relative(fromPath, toPath),
-  pathToFileURL: (filePath: string) => pathToFileURL(filePath).toString(),
+  pathToFileURL: (filePath: string) => linuxPaths
+    ? linuxPaths.fileURL(filePath) : require('node:url').pathToFileURL(filePath).toString(),
   openFolderDialog: () => ipcRenderer.invoke(IPC_CHANNELS.OPEN_FOLDER_DIALOG),
   openPathDialog: (options?: any) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_PATH_DIALOG, options),
   savePathDialog: (options?: SavePathDialogOptions) => ipcRenderer.invoke(IPC_CHANNELS.SAVE_PATH_DIALOG, options),
@@ -1026,7 +1059,7 @@ contextBridge.exposeInMainWorld('electron', {
     get: () => ipcRenderer.invoke(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_GET),
     bind: (request: { threadId: string; expectedThreadId?: string | null }) =>
       ipcRenderer.invoke(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_BIND, request),
-    clear: (request: { expectedThreadId: string }) =>
+    clear: (request: import('../shared/types/primaryPhone').ClearPrimaryRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_CLEAR, request),
     onOverlaySubmit: (callback: (event: { text: string; interfacePath?: string }) => void) => {
       const listener = (_: unknown, event: { text: string }) => callback(event);
@@ -1754,9 +1787,12 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(IPC_CHANNELS.OPEN_SETTINGS, listener);
     },
     onOpenFeedback: (callback: () => void) => {
-      const listener = () => callback();
-      ipcRenderer.on(IPC_CHANNELS.OPEN_FEEDBACK, listener);
-      return () => ipcRenderer.removeListener(IPC_CHANNELS.OPEN_FEEDBACK, listener);
+      feedbackListener = callback;
+      if (pendingFeedbackOpen) {
+        pendingFeedbackOpen = false;
+        callback();
+      }
+      return () => { if (feedbackListener === callback) feedbackListener = undefined; };
     },
     onSimpleProjectAction: (
       callback: (event: import('./ipc/events').SimpleProjectMenuAction) => void,
@@ -1897,12 +1933,6 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
 
-  // Feedback IPC
-  feedback: {
-    submit: (request: FeedbackSubmitRequest) =>
-      ipcRenderer.invoke(IPC_CHANNELS.FEEDBACK_SUBMIT, request),
-  },
-
   // Global Tools IPC
   globalTools: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.GLOBAL_TOOLS_LIST),
@@ -1914,14 +1944,6 @@ contextBridge.exposeInMainWorld('electron', {
       const listener = (_: any, event: GlobalToolsChangedEvent) => callback(event);
       ipcRenderer.on(IPC_CHANNELS.GLOBAL_TOOLS_CHANGED, listener);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.GLOBAL_TOOLS_CHANGED, listener);
-    },
-  },
-
-  auth: {
-    onDeepLink: (callback: (event: AuthDeepLinkEvent) => void) => {
-      const listener = (_: any, event: AuthDeepLinkEvent) => callback(event);
-      ipcRenderer.on(IPC_CHANNELS.AUTH_DEEP_LINK, listener);
-      return () => ipcRenderer.removeListener(IPC_CHANNELS.AUTH_DEEP_LINK, listener);
     },
   },
 

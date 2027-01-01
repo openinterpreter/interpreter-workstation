@@ -63,7 +63,7 @@ import { useLayoutIpcListeners } from '../hooks/useLayoutIpcListeners';
 import { getAgentActivity, subscribeAgentActivity } from '../stores/agentActivityStore';
 import { setActiveFilePathSnapshot } from '../stores/activeFileStore';
 import { setWorkspacePathSnapshot } from '../stores/workspaceStore';
-import { clearAgentPendingInputs } from '../stores/agentPendingInputStore';
+import { clearAgentPendingInputs, holdRetiredAgentInputs } from '../stores/agentPendingInputStore';
 import { syncIdleAgentTabsToWindowWorkspace } from '../utils/agentWorkspaceSync';
 import {
   trackAgentReset,
@@ -222,6 +222,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   const externalSelectionRef = useRef<Selection | null>(null);
   const latestProfilesRef = useRef<Profile[]>([]);
   const latestDefaultProfileIdRef = useRef<string | null>(null);
+  const fastSelectionRequired = useRef(true);
   const latestFastProfileIdRef = useRef<string | null>(null);
   const pendingProfileRefreshRef = useRef<Set<string>>(new Set());
 
@@ -362,7 +363,8 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       : getDefaultModelConfig();
   }, []);
 
-  const getFastAgentModelConfig = useCallback((): AgentModelConfig | null => {
+  const getFastAgentModelConfig = useCallback((): AgentModelConfig | null | 'selection-required' => {
+    if (fastSelectionRequired.current) return 'selection-required';
     const defaultReasoningEffort = getStoredDefaultReasoningEffort();
     const fastProfileId = latestFastProfileIdRef.current;
     if (!fastProfileId) {
@@ -372,7 +374,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     const fastProfile = latestProfilesRef.current.find((profile) => profile.id === fastProfileId);
     return fastProfile
       ? profileToModelConfig(fastProfile, { reasoningEffort: defaultReasoningEffort })
-      : null;
+      : 'selection-required';
   }, []);
 
   const getActivePane = useCallback((paneId?: string): string => {
@@ -485,27 +487,23 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let cancelled = false;
 
+    let generation = 0;
     const refreshProfiles = async () => {
-      let nextProfiles: Profile[] = [];
-      let nextDefaultProfileId: string | null | undefined = null;
-      let nextFastProfileId: string | null | undefined = null;
-      let loadError: unknown = null;
+      const request = ++generation;
+      // No cached choice may seed a tab while the replacement is unknown.
+      fastSelectionRequired.current = true;
+      latestDefaultProfileIdRef.current = null;
+      latestFastProfileIdRef.current = null;
       try {
         const data = await getProfiles();
-        nextProfiles = data.profiles;
-        nextDefaultProfileId = data.defaultProfileId;
-        nextFastProfileId = data.fastProfileId;
-      } catch (err) {
-        loadError = err;
+        if (cancelled || request !== generation) return;
+        fastSelectionRequired.current = data.retiredSelections?.fast === true;
+        latestDefaultProfileIdRef.current = data.defaultProfileId ?? null;
+        latestFastProfileIdRef.current = data.fastProfileId ?? null;
+        syncTabsToProfiles(data.profiles);
+      } catch {
+        // Leave automatic routing disabled until a fresh read succeeds.
       }
-      if (cancelled) return;
-      if (loadError) {
-        console.error('[LayoutContext] Failed to refresh profiles:', loadError);
-        return;
-      }
-      latestDefaultProfileIdRef.current = nextDefaultProfileId ?? null;
-      latestFastProfileIdRef.current = nextFastProfileId ?? null;
-      syncTabsToProfiles(nextProfiles);
     };
 
     void refreshProfiles();
@@ -1048,6 +1046,9 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
     updateState(prev => {
       const tab = prev.tabs[tabId];
       if (!tab || !isAgentTab(tab) || tab.agent.runtime.modelConfig === modelConfig) return prev;
+      if (didAgentRuntimeChange(tab.agent.runtime.modelConfig, modelConfig)) {
+        holdRetiredAgentInputs(tabId);
+      }
       const nextTab: Tab = {
         ...tab,
         agent: {

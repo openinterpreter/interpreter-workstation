@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
   addErrorBreadcrumb,
@@ -12,12 +15,27 @@ import {
 } from './errorReporter';
 import { MAIN_PROCESS_SENTRY_IGNORE_ERRORS } from './transientNetworkErrors';
 
+let home: string | undefined;
+const previous = process.env.INTERPRETER_USER_DATA_DIR;
+
+async function persistedGrant() {
+  home = mkdtempSync(join(tmpdir(), 'reporter-test-'));
+  process.env.INTERPRETER_USER_DATA_DIR = home;
+  const path = join(home, 'config.json');
+  writeFileSync(path, JSON.stringify({ agents: {}, telemetryEnabled: true }));
+}
+
 afterEach(async () => {
   await closeErrorReporter(100);
+  if (previous === undefined) delete process.env.INTERPRETER_USER_DATA_DIR;
+  else process.env.INTERPRETER_USER_DATA_DIR = previous;
+  if (home) rmSync(home, { recursive: true });
+  home = undefined;
 });
 
 describe('first-party errorReporter (feedback-errors-wire-v1)', () => {
   test('fails closed when telemetry consent is null or false', async () => {
+    await persistedGrant();
     let calls = 0;
     for (const consent of [null, false] as const) {
       initErrorReporter({
@@ -39,6 +57,7 @@ describe('first-party errorReporter (feedback-errors-wire-v1)', () => {
   });
 
   test('follows exactly one approved 307 redirect from website to feedback ingest and omits forbidden keys', async () => {
+    await persistedGrant();
     const requests: Array<{ url: string; init: RequestInit }> = [];
     const expectedId = 'b'.repeat(32);
 
@@ -205,7 +224,7 @@ describe('first-party errorReporter (feedback-errors-wire-v1)', () => {
       endpointUrl: 'https://www.openinterpreter.com/api/errors',
       environment: 'production',
       release: 'interpreter-workstation@0.2.281',
-      getTelemetryEnabled: async () => true,
+      getTelemetryEnabled: async () => false, // Separate explicit native approval.
       fetchImpl: mockFetch,
     });
 

@@ -16,6 +16,8 @@ import { agentNotifications, getHostCapabilities } from '../../../src/ipc';
 import { createDefaultOnboardingState } from '../../../shared/types/onboardingState';
 import { DESKTOP_HOST_CAPABILITIES } from '../../../shared/types/hostCapabilities';
 import type { BrowserProjectBackend } from '../../../src/browser-project/host';
+import { BrowserLocalProjectBackend } from './browserBackend';
+import { MemoryPiTranscriptStore } from './piTranscript';
 import { BrowserLocalModelCatalog } from './modelCatalog';
 import { BrowserModelCatalogAppServer } from './appServer';
 
@@ -138,7 +140,7 @@ test.each([
   const originalSet = Storage.prototype.setItem;
   const storageSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (name, value) {
     if (name.endsWith(key) && (key !== ':onboardingState' || JSON.parse(value).completed))
-      throw new Error(error);
+      throw new Error('private storage detail');
     return originalSet.call(this, name, value);
   });
   try {
@@ -152,9 +154,86 @@ test.each([
     await user.click(screen.getByTestId(ONBOARDING_CONTINUE_BUTTON_ID));
     await waitFor(() => expect(downloadModel).toHaveBeenCalledOnce());
     await screen.findByText(error);
+    expect(screen.getByRole('alert')).toHaveTextContent('Allow browser storage for this site and retry.');
+    expect(screen.queryByText(/private storage detail/)).toBeNull();
     expect(openSession).not.toHaveBeenCalled();
     expect(screen.queryByTestId('main-composer-input')).toBeNull();
   } finally { storageSpy.mockRestore(); }
+});
+
+test.each(['completed', 'interrupted'])('switching browser models keeps the %s chat separate', async status => {
+  const projectId = 'choice';
+  const threadId = 'simple_main';
+  const storage = new MemoryPiTranscriptStore();
+  const profiles = ['first', 'second'].map(id => ({
+    id, modelId: id, name: id, provider: 'local', isBuiltin: false,
+  }));
+  const key = 'workstation:browser-project:browser-choice:';
+  localStorage.setItem(key + 'profiles', JSON.stringify(profiles));
+  localStorage.setItem(key + 'defaultProfileId', JSON.stringify('second'));
+  localStorage.setItem('workstation:browser-project:origin:onboardingState',
+    JSON.stringify({ ...createDefaultOnboardingState(), completed: true }));
+  const catalog = new BrowserLocalModelCatalog(profiles.map(({ id, name }) => ({ id, name,
+    assets: [{ path: 'fixture', url: '/fixture', bytes: 1, sha256: '0'.repeat(64) }] })), 'https://browser.test');
+  vi.spyOn(catalog, 'asset').mockResolvedValue(new Uint8Array([1]));
+  const calls: string[] = [];
+  const backend = new BrowserLocalProjectBackend(projectId, 'local', catalog, {
+    threadId, storage, tools: [], systemPrompt: '', load: async ({ id, name }) => ({
+      model: { id, name, provider: 'local', api: 'browser-local', input: ['text'], baseUrl: '',
+        reasoning: false, contextWindow: 4096, maxTokens: 256,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      streamFn: (model, context) => {
+        calls.push(JSON.stringify([model.id, context.messages]));
+        const stream = createAssistantMessageEventStream();
+        const message = { role: 'assistant' as const, model: model.id, provider: model.provider, api: model.api,
+          content: [{ type: 'text' as const, text: 'reply-' + model.id }], timestamp: Date.now(),
+          stopReason: 'stop' as const, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0,
+            totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+        queueMicrotask(() => { stream.push({ type: 'start', partial: message });
+          stream.push({ type: 'done', reason: 'stop', message }); });
+        return stream;
+      },
+    }),
+  });
+  const files = projectFilesWorkspaceCapability(projectId, new MemoryProjectFiles());
+  const user = userEvent.setup();
+  vi.stubGlobal('crypto', webcrypto);
+  try {
+    if (status === 'interrupted') {
+      await storage.compareAndSwap({ version: 1, projectId, threadId, revision: 1,
+        messages: [{ role: 'user', content: 'old prompt', timestamp: 1 }], interruptedTurnIds: ['pi-turn-0'] }, 0);
+      localStorage.setItem(key + 'defaultProfileId', JSON.stringify('first'));
+    }
+    render(<LowerLeftNoticeProvider><ToastProvider>
+      <SimpleBrowserProject backend={backend} projectFiles={files} canvas={null}
+        onOpenSettings={() => {}} onCloseSettings={() => {}} onLeaveFeedback={() => {}} />
+    </ToastProvider></LowerLeftNoticeProvider>);
+    const editor = await screen.findByTestId('main-composer-input');
+    if (status === 'completed') {
+      await user.type(editor, 'old prompt{Enter}');
+      await screen.findByText('reply-second');
+      await user.type(editor, 'unfinished');
+      await user.click(screen.getByLabelText('Open Settings'));
+      expect(await screen.findByRole('radio', { name: /first/ })).toBeDisabled();
+      await user.click(screen.getByLabelText('Back to conversation'));
+      expect(editor.textContent).toContain('unfinished');
+      await user.click(editor);
+      await user.keyboard('{Control>}a{/Control}{Backspace}');
+      await user.click(screen.getByLabelText('Open Settings'));
+      const first = await screen.findByRole('radio', { name: /first/ });
+      first.focus();
+      await user.keyboard(' ');
+      await waitFor(() => expect(editor).not.toBeInTheDocument());
+    }
+    const prior = await storage.read(projectId, threadId);
+    expect(calls).toHaveLength(status === 'completed' ? 1 : 0);
+    await user.type(await screen.findByTestId('main-composer-input'), 'new prompt{Enter}');
+    await screen.findByText('reply-first');
+    expect(calls).toHaveLength(status === 'completed' ? 2 : 1);
+    expect(calls.at(-1)).toContain('new prompt');
+    expect(calls.at(-1)).not.toMatch(/old prompt|reply-second|unfinished/);
+    expect(await storage.read(projectId, threadId)).toEqual(prior);
+  } finally { vi.unstubAllGlobals(); }
 });
 
 function readyBackend(session: BrowserPiAppServerSession): BrowserProjectBackend {

@@ -37,17 +37,23 @@ describe('overlay profile selection', () => {
     })).toBe('new-default');
   });
 
-  test('falls back to the first agent profile when settings/default are unavailable', () => {
+  test('does not select an arbitrary agent when no configured profile is available', () => {
     const { resolvePreferredProfileId } = __test__;
 
+    const profiles = [
+      { id: 'terminal-profile', kind: 'terminal' },
+      { id: 'first-agent', kind: 'agent' },
+    ];
     expect(resolvePreferredProfileId({
-      profiles: [
-        { id: 'terminal-profile', kind: 'terminal' },
-        { id: 'first-agent', kind: 'agent' },
-      ],
+      profiles,
       preferredProfileId: null,
       defaultProfileId: null,
-    })).toBe('first-agent');
+    })).toBe('');
+    expect(resolvePreferredProfileId({
+      profiles,
+      preferredProfileId: 'removed-override',
+      defaultProfileId: 'removed-default',
+    })).toBe('');
   });
 
   test('refreshes bootstrap at typed submit time before resolving profile', () => {

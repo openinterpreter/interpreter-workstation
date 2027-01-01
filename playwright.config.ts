@@ -17,6 +17,7 @@ const smokeSpecs = [
   "**/pane-system.spec.ts",
 ];
 const deterministicSpecs = [
+  "**/account-free-desktop.spec.ts",
   "**/workspace-switching.spec.ts",
   "**/agent-file-drop.spec.ts",
   "**/agent-file-permissions.spec.ts",
@@ -27,7 +28,6 @@ const deterministicSpecs = [
 ];
 const externalSpecs = [
   "**/agent-shell-permissions.spec.ts",
-  "**/interpreter-managed-gpt54-mini.spec.ts",
   "**/media-ai-gpt-image-2.spec.ts",
 ];
 const voiceDeterministicSpecs = [

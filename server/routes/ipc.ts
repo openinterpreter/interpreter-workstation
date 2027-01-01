@@ -133,7 +133,7 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { bindSimplePrimaryThread } = await import('../handlers/simplePrimaryThread');
       return bindSimplePrimaryThread(request);
     },
-    clear: async ([request]: [{ expectedThreadId: string }]) => {
+    clear: async ([request]: [import('../../shared/types/primaryPhone').ClearPrimaryRequest]) => {
       const { clearSimplePrimaryThread } = await import('../handlers/simplePrimaryThread');
       return clearSimplePrimaryThread(request);
     },
@@ -298,8 +298,8 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       return { state };
     },
     set: async ([state]: [import('../../shared/types/onboardingState').OnboardingState]) => {
-      await configStore.setOnboardingState(state);
-      return { success: true, state };
+      const saved = await configStore.setOnboardingState(state);
+      return { success: true, state: saved };
     },
     reset: async () => {
       await configStore.resetOnboardingState();
@@ -328,26 +328,6 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const signals = await detectEnvironment();
       const persona = derivePersona(signals);
       return { signals, persona };
-    },
-  },
-
-  // ========== Newsletter ==========
-  newsletter: {
-    subscribe: async ([email]: [string]) => {
-      const { distributionProductConfig } = await import('../../shared/productConfig');
-      const apiUrl = distributionProductConfig.newsletterUrl;
-      if (!apiUrl) {
-        throw new Error('Newsletter subscription is not configured for this distribution.');
-      }
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
-      });
-      if (!response.ok) {
-        throw new Error(`Newsletter subscription failed (${response.status})`);
-      }
-      return { success: true };
     },
   },
 
@@ -433,13 +413,10 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
 
   // ========== Telemetry ==========
   telemetry: {
-    get: async () => {
-      const enabled = await configStore.getTelemetryEnabled();
-      return { enabled };
-    },
-    set: async ([enabled]: [boolean]) => {
-      await configStore.setTelemetryEnabled(enabled);
-      return { success: true, enabled };
+    get: () => configStore.getTelemetryPreference(),
+    set: async ([enabled, revision]: [boolean, string?]) => {
+      const receipt = await configStore.setTelemetryEnabled(enabled, revision);
+      return { success: true, enabled, revision: receipt };
     },
     track: async ([event, data, tag]: [string, Record<string, unknown>, string?]) => {
       // Track telemetry event from frontend (respects telemetryEnabled setting)
@@ -463,6 +440,19 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
 
   // ========== Providers ==========
   providers: {
+    saveSetupSelection: async ([selection]: [import('../../shared/types/setupConnection').SetupSelection]) => {
+      const { saveSetupSelection } = await import('../handlers/profiles');
+      return saveSetupSelection(selection);
+    },
+    checkSetupConnection: async ([id, input]: [string, import('../../shared/types/setupConnection').SetupConnection]) => {
+      const { checkSetupConnection } = await import('../handlers/setupConnection');
+      return checkSetupConnection(id, input);
+    },
+    cancelSetupConnection: async ([id]: [string]) => {
+      const { cancelSetupConnection } = await import('../handlers/setupConnection');
+      cancelSetupConnection(id);
+      return { success: true };
+    },
     list: async () => {
       const { listProviders } = await import('../handlers/providers');
       return listProviders();
@@ -487,6 +477,11 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { resetProvider } = await import('../handlers/providers');
       return resetProvider(providerId);
     },
+    cancelOAuth: async ([flowId]: [string]) => {
+      const { cancelOAuth } = await import('../handlers/providers');
+      cancelOAuth(flowId);
+      return { success: true };
+    },
     initiateOAuth: async ([providerType]: ['openai' | 'claude']) => {
       const { initiateOAuth } = await import('../handlers/providers');
       return initiateOAuth(providerType);
@@ -495,9 +490,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { completeOAuth } = await import('../handlers/providers');
       return completeOAuth(providerType, code, flowId);
     },
-    getOAuthStatus: async ([providerType]: ['openai' | 'claude']) => {
+    getOAuthStatus: async ([providerType, flowId]: ['openai' | 'claude', string?]) => {
       const { getOAuthStatus } = await import('../handlers/providers');
-      return getOAuthStatus(providerType);
+      return getOAuthStatus(providerType, flowId);
     },
     listOpenAIOAuthModels: async () => {
       const { listOpenAIOAuthModels } = await import('../handlers/providers');
@@ -523,9 +518,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { listInterpreterModels } = await import('../handlers/providers');
       return listInterpreterModels(providerId, includeHidden);
     },
-    listLatestOnboardingModels: async ([providerId, limit]: [string, number?]) => {
+    listLatestOnboardingModels: async ([providerId, limit, offline]: [string, number?, boolean?]) => {
       const { listLatestOnboardingModels } = await import('../handlers/providers');
-      return listLatestOnboardingModels(providerId, limit);
+      return listLatestOnboardingModels(providerId, limit, offline);
     },
     setInterpreterModel: async ([model, reasoningEffort, profile]: [
       string,
@@ -599,9 +594,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { rescanBinaryPaths } = await import('../handlers/providers');
       return rescanBinaryPaths();
     },
-    getAllProfileStatuses: async ([isAuthenticated]: [boolean?]) => {
+    getAllProfileStatuses: async () => {
       const { getAllProfileStatuses } = await import('../handlers/providers');
-      return getAllProfileStatuses(isAuthenticated);
+      return getAllProfileStatuses();
     },
   },
 
@@ -1252,59 +1247,12 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
     },
     setupWindowsSandbox: async ([mode]: ['elevated' | 'unelevated']) => {
       const { getCodexClient } = await import('../../src/lib/codex/service');
-      const { SERVER_METHOD } = await import('../../src/lib/codex/protocol');
-
-      const client = getCodexClient();
-      await client.ensureConnected();
-
-      let resolveCompletion: ((value: { success: boolean; error: string | null; mode: 'elevated' | 'unelevated' }) => void) | null = null;
-      let rejectCompletion: ((reason?: unknown) => void) | null = null;
-
-      const completion = new Promise<{ success: boolean; error: string | null; mode: 'elevated' | 'unelevated' }>((resolve, reject) => {
-        resolveCompletion = resolve;
-        rejectCompletion = reject;
-      });
-
-      const unsubscribe = client.subscribe((notification) => {
-        if (notification.method !== SERVER_METHOD.windowsSandboxSetupCompleted) {
-          return;
-        }
-        if (notification.params.mode !== mode) {
-          return;
-        }
-        unsubscribe();
-        resolveCompletion?.({
-          success: notification.params.success,
-          error: notification.params.error,
-          mode: notification.params.mode,
-        });
-      });
-
-      const timeout = setTimeout(() => {
-        unsubscribe();
-        rejectCompletion?.(new Error('Timed out waiting for Windows sandbox setup to finish'));
-      }, 5 * 60 * 1000);
-
-      try {
-        const result = await client.windowsSandboxSetupStart({ mode });
-        if (!result.started) {
-          clearTimeout(timeout);
-          unsubscribe();
-          return {
-            success: false,
-            error: 'Windows sandbox setup did not start',
-            mode,
-          };
-        }
-
-        const completed = await completion;
-        clearTimeout(timeout);
-        return completed;
-      } catch (error) {
-        clearTimeout(timeout);
-        unsubscribe();
-        throw error;
-      }
+      const { setupWindowsSandbox } = await import('../handlers/windowsSandboxSetup');
+      return setupWindowsSandbox(getCodexClient(), mode);
+    },
+    getWindowsSandboxSetupStatus: async ([attempt, wait]: [string, boolean]) => {
+      const { getWindowsSandboxSetupStatus } = await import('../handlers/windowsSandboxSetup');
+      return getWindowsSandboxSetupStatus(attempt, wait);
     },
   },
 
@@ -1472,7 +1420,12 @@ router.post('/:namespace/:method', async (req: Request, res: Response) => {
     const result = await handler(args, { deviceId: trustedClientDeviceId(req) });
     res.json(result);
   } catch (error: any) {
-    const message = error?.message || 'Internal server error';
+    const privacySetting = namespace === 'telemetry' && (method === 'get' || method === 'set');
+    const message = privacySetting
+      ? error?.status === 409
+        ? 'Usage sharing changed. Reload settings and choose again.'
+        : 'Could not access the privacy setting. Check folder access and try again.'
+      : error?.message || 'Internal server error';
     const shouldSuppressExpectedError =
       namespace === 'providers'
       && method === 'listOpenAIOAuthModels'
@@ -1485,7 +1438,7 @@ router.post('/:namespace/:method', async (req: Request, res: Response) => {
       ipcErrorRepeatCounts.set(signature, repeatCount);
 
       if (repeatCount === 1) {
-        console.error(`[IPC Router] Error in ${namespace}.${method}:`, error);
+        console.error(`[IPC Router] Error in ${namespace}.${method}:`, privacySetting ? message : error);
       } else if (repeatCount % 25 === 0) {
         console.warn(
           `[IPC Router] Repeated error namespace=${namespace} method=${method} count=${repeatCount} message=${JSON.stringify(message)}`,

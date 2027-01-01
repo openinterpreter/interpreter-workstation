@@ -1,3 +1,4 @@
+import type { LocalAcquire, LocalCancel, LocalCancellation, LocalCatalog, LocalReceipt } from '../../../shared/nativeLocal';
 import type {
   ClientNotification,
   ClientRequest,
@@ -14,6 +15,10 @@ import type { ThreadGoalDocumentCreateParams, ThreadGoalDocumentCreateResponse,
 
 type ClientMethod =
   | ClientRequest["method"]
+  | "interpreter/local/list"
+  | "interpreter/local/acquire"
+  | "interpreter/local/cancel"
+  | "interpreter/local/prepare"
   | "thread/queue/list"
   | "thread/backgroundTerminals/clean"
   | "thread/backgroundTerminals/status"
@@ -26,7 +31,19 @@ type ClientMethod =
   | "mcpServer/tool/call"
   | "mcpServer/resource/read"
   | "thread/settings/update";
-type ServerMethod = ServerNotification["method"];
+// Optional live advisory. Older generated bindings and servers omit it.
+export type WindowsSandboxRoute = { threadId: string; turnId: string };
+export type AppServerNotification = ServerNotification | {
+  method: "windowsSandbox/backendInactive";
+  params: WindowsSandboxRoute;
+};
+type ServerMethod = AppServerNotification["method"];
+
+export function isWindowsSandboxRoute(value: unknown): value is WindowsSandboxRoute {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 2) return false;
+  return "threadId" in value && typeof value.threadId === "string" && !!value.threadId.trim()
+    && "turnId" in value && typeof value.turnId === "string" && !!value.turnId.trim();
+}
 type ServerRequestMethod = ServerRequest["method"];
 
 export const CLIENT_METHOD = {
@@ -78,6 +95,10 @@ export const CLIENT_METHOD = {
   threadLoadedList: "thread/loaded/list",
   threadUnsubscribe: "thread/unsubscribe",
   modelList: "model/list",
+  interpreterLocalList: "interpreter/local/list",
+  interpreterLocalAcquire: "interpreter/local/acquire",
+  interpreterLocalCancel: "interpreter/local/cancel",
+  interpreterLocalPrepare: "interpreter/local/prepare",
   interpreterProviderList: "interpreter/provider/list",
   interpreterProviderSet: "interpreter/provider/set",
   interpreterModelList: "interpreter/model/list",
@@ -152,6 +173,7 @@ export const SERVER_METHOD = {
   threadNameUpdated: "thread/name/updated",
   accountLoginCompleted: "account/login/completed",
   accountUpdated: "account/updated",
+  windowsSandboxBackendInactive: "windowsSandbox/backendInactive",
   windowsSandboxSetupCompleted: "windowsSandbox/setupCompleted",
 } as const satisfies Record<string, ServerMethod>;
 
@@ -193,6 +215,8 @@ export type McpResourceReadResponse = {
 export type McpServerStatusListParams = v2.ListMcpServerStatusParams & {
   detail?: "full" | "toolsAndAuthOnly" | null;
 };
+
+export type LocalPreparePrefix = 'simple-v1' | 'advanced-v1';
 
 export type RequestMap = {
   [CLIENT_METHOD.initialize]: {
@@ -395,6 +419,13 @@ export type RequestMap = {
     params: v2.ModelListParams;
     result: v2.ModelListResponse;
   };
+  [CLIENT_METHOD.interpreterLocalList]: { params: { model?: string }; result: LocalCatalog };
+  [CLIENT_METHOD.interpreterLocalAcquire]: { params: LocalAcquire; result: LocalReceipt };
+  [CLIENT_METHOD.interpreterLocalCancel]: { params: LocalCancel; result: LocalCancellation };
+  [CLIENT_METHOD.interpreterLocalPrepare]: {
+    params: { model: string; prefix?: LocalPreparePrefix } | { model: null };
+    result: { ready: boolean };
+  };
   [CLIENT_METHOD.interpreterProviderList]: {
     params: v2.InterpreterProviderListParams;
     result: v2.InterpreterProviderListResponse;
@@ -455,11 +486,9 @@ export const SERVER_REQUEST_METHOD = {
 export type { ServerRequest };
 
 export type NotificationOfMethod<M extends ServerMethod> = Extract<
-  ServerNotification,
+  AppServerNotification,
   { method: M }
 >;
-
-export type AppServerNotification = ServerNotification;
 
 // --- MCP server config types ---
 

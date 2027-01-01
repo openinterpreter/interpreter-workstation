@@ -1,29 +1,31 @@
 {
   "distribution": {
     "id": "official",
-    "hostedApiBaseUrl": "https://oi-new-api.fly.dev",
+    "hostedApiBaseUrl": "",
     "auth": {
-      "provider": "supabase",
-      "url": "https://neyguovvcjxfzhqpkicj.supabase.co/",
-      "anonKey": "sb_publishable_3zeX1uSC1M3C3pLuv7_F-Q_wNVRQfJU",
+      "provider": "none",
+      "url": "",
+      "anonKey": "",
       "storageKey": "sb-workstation-auth-token"
     },
     "telemetry": {
       "errorReportingUrl": "https://www.openinterpreter.com/api/errors",
-      "eventsUrl": "https://neyguovvcjxfzhqpkicj.supabase.co",
+      "eventsUrl": "",
       "eventsAnonKey": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJIUzI1NiIsInJlZiI6Im5leWd1b3Z2Y2p4ZnpocXBraWNqIiwicm9sZSI6ImFub24iLCJpYXQiOjE2OTcyNjM2MTIsImV4cCI6MjAxMjgzOTYxMn0.yIvfhbJ1FQ-q9VFIds8YvKJkMs-5vFiDgZPLcPGxeIw"
     },
-    "newsletterUrl": "https://neyguovvcjxfzhqpkicj.functions.supabase.co/addEmailToWaitlist",
+    "publicFeedbackUrl": "https://www.openinterpreter.com/v0/feedback/public",
+    "newsletterUrl": "https://www.openinterpreter.com/v1/subscriptions",
     "interviewBookingUrl": "https://cal.com/killianlucas/30min",
-    "billingApiBaseUrl": "https://oi-new-server.fly.dev",
+    "billingApiBaseUrl": "",
     "updates": {
-      "provider": "s3",
+      "provider": "none",
       "bucket": "workstationupdater",
       "endpoint": "https://neyguovvcjxfzhqpkicj.supabase.co/storage/v1/object/public",
-      "path": "releases",
+      "path": "",
       "internalPath": "releasesinternal",
       "region": "us-west-1",
-      "acl": "public-read"
+      "acl": "public-read",
+      "url": "https://downloads.openinterpreter.com/releases/"
     },
     "documentEngine": {
       "releaseRepository": "openinterpreter/oo-editors",

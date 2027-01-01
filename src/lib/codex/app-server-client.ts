@@ -1,3 +1,4 @@
+import { validLocalModelId, type LocalAcquire, type LocalCancel, type LocalCatalog, type LocalProgress } from '../../../shared/nativeLocal';
 import { execFile, type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { copyFile, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
@@ -22,6 +23,7 @@ import {
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
 import { boundedSupervisorThread } from "../../../server/utils/boundedSupervisorThread";
 import { workerInstructions } from "../../../server/utils/workerProfile";
+import { legacyWireAllows, offeredHarness, readHarnessCatalog, type HarnessSource } from "../../../shared/interpreterHarness";
 import { GoalRevisionReads } from "./goal-revision-reads";
 import { GoalRevisionDeferredError } from "./goal-revision";
 import type { JsonValue } from "../../../server/handlers/codex-generated-types/serde_json/JsonValue";
@@ -41,6 +43,7 @@ import {
   type McpServerToolCallParams,
   type McpServerToolCallResponse,
   type NotificationOfMethod,
+  type LocalPreparePrefix,
   type RequestMap,
   SERVER_METHOD,
   type ServerRequest,
@@ -61,6 +64,7 @@ import {
 import {
   resolveBundledResourceCandidates,
 } from "../../../server/utils/bundledRuntimePaths";
+import { resolvePackagedOixAppServer } from "../../../server/utils/packagedOixAppServer";
 import {
   linkOixRuntimeCommandDir,
   resolveOrInstallOixRuntime,
@@ -72,6 +76,15 @@ import type {
 } from "../../../server/tools/toolTypes";
 import { resolveInterpreterHome } from "../../../shared/interpreterHome";
 import { withoutHostOnlyEnvironment } from "../../../server/utils/hostOnlyEnvironment";
+
+// Only these built-in Qwen artifacts accept the fixed preparation prefixes.
+// Other verified Local models still receive the original model-only hint.
+const localPrefixModels = new Set([
+  "unsloth/Qwen3-1.7B-GGUF:Q4_K_M",
+  "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M",
+  "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:Q4_K_M",
+  "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M",
+]);
 
 async function getConfigApprovalPolicy(): Promise<string> {
   try {
@@ -135,6 +148,8 @@ async function getConfigMacosScreenshotAccess(): Promise<boolean> {
     return true;
   }
 }
+
+export type SimpleLocalPrefix = { generation: number; baseInstructions: string };
 
 export type CodexRuntimeAccessSnapshot = {
   sandboxMode: CodexSandboxMode;
@@ -223,7 +238,6 @@ const CODEX_CLI_TIMEOUT_MS = 30_000;
 const DISABLE_INTERPRETER_AUTO_UPDATE_CONFIG = "check_for_update_on_startup=false";
 const CODEX_CONFIG_HEADER_PREFIX = [
   "# Interpreter user configuration",
-  "# Hosted model IDs must be \"interpreter-smart\", \"interpreter-fast\", or <provider>/<model_id>.",
   "# Interpreter may repair or remove invalid [interpreter_app] profiles when it reloads this file.",
   "# API model IDs are supplied by OIX and preserved even when they are newer than Workstation's fallback catalog.",
   "# For API profiles, set base_url to the API root.",
@@ -645,6 +659,7 @@ export interface JsonRpcTransport {
   onClose(handler: (error?: Error) => void): void;
   stop(): void | Promise<void>;
   getStderrSnapshot?(): string;
+  protectLocalDiagnostics?(): void;
   getSelectedRuntimeVersion?(): Promise<string | null>;
 }
 
@@ -690,6 +705,7 @@ type TransportEvents = {
 };
 
 type ClientEvents = {
+  "local-progress": (update: LocalProgress) => void;
   notification: (notification: AppServerNotification) => void;
   "server-request": (
     request: ServerRequest,
@@ -1556,6 +1572,17 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     return !this.landingPipeLost;
   }
   private readonly events = new EventEmitter<TransportEvents>();
+  // stderr is unframed and late events can outlive a turn. Once a Local
+  // session starts, keep raw diagnostics out of this shared transport's
+  // logs and crash previews. RPC delivery and private OIX history continue.
+  private privateSession = false;
+  protectLocalDiagnostics() {
+    this.privateSession = true;
+    this.stderrBuffer = "";
+    this.recentStdoutDiagnostics = [];
+    this.lastStderrAt = null;
+  }
+
   private stderrBuffer = "";
   // Wall-clock time (ms) of the most recent stderr write. Used at process-exit
   // time to tell a fresh crash line from stale buffered noise. See
@@ -1566,9 +1593,11 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
   private startPromise: Promise<void> | null = null;
   private oixRuntimeResolutionPromise: Promise<OixRuntimeResolution> | null = null;
 
+  private standaloneVersion?: string;
+
   async getSelectedRuntimeVersion(): Promise<string | null> {
     // Never resolve/install a new runtime just to inspect a native process.
-    return (await this.oixRuntimeResolutionPromise)?.version ?? null;
+    return this.standaloneVersion ?? (await this.oixRuntimeResolutionPromise)?.version ?? null;
   }
 
   constructor(
@@ -1580,6 +1609,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     private readonly codexHome?: string,
     private readonly runtimeAccessSnapshotLoader: () => Promise<CodexRuntimeAccessSnapshot> = loadCodexRuntimeAccessSnapshot,
     private readonly oixRuntimeResolver: () => Promise<OixRuntimeResolution> = resolveOrInstallOixRuntime,
+    private readonly resolveAppServer = resolvePackagedOixAppServer,
   ) {}
 
   async start(landing?: AbortSignal) {
@@ -1613,26 +1643,27 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       await this.installBundledSkills(codexHomeSkillsDir);
     });
 
-    const appServerBinary = await this.resolveInterpreterCliBinary();
+    const interpreterBinary = await this.resolveInterpreterCliBinary();
+    const standalone = await this.resolveAppServer(await this.oixRuntimeResolutionPromise);
+    const appServerBinary = standalone?.binaryPath ?? interpreterBinary;
     const disabledSystemSkillsConfig = formatDisabledSystemSkillsConfig(codeHome);
-    console.log(`[interpreter-server] resolved app-server binary path: ${appServerBinary}`);
+    console.log("[interpreter-server] resolved app-server binary path:", standalone ? "bundled component" : "unified CLI");
     // Agent shells resolve `interpreter` through this stable directory (see
     // buildInterpreterCliShellEnvironmentPolicy). Refresh it before the
     // runtime starts so it always names the runtime that is running.
     try {
-      linkOixRuntimeCommandDir(codeHome, appServerBinary);
+      linkOixRuntimeCommandDir(codeHome, interpreterBinary);
     } catch (error) {
       console.warn(
         `[interpreter-server] could not link runtime command directory: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
 
-    // Start Workstation's pinned OIX `interpreter app-server` runtime with an empty MCP table so no
+    // Start the selected OIX app-server with an empty MCP table so no
     // ~/.codex MCP config leaks into the runtime and no unscoped Interpreter
     // tool surface is exposed globally. Per-thread config can inject a scoped
     // Interpreter MCP URL when a turn starts.
     //
-    // NOTE(oix-runtime): The spawned binary is OIX's unified `interpreter` CLI.
     // Existing close/error strings intentionally keep "codex app-server" so
     // support-log classifiers and transport recovery tests keep matching during
     // the runtime migration.
@@ -1643,7 +1674,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     // has no "disable timeout" option -- Duration is always Some on ManagedClient
     // (mcp_connection_manager.rs:1311). Set to 1 hour as a practical ceiling.
     // Ref: https://github.com/openinterpreter/codex/blob/main/codex-rs/core/src/mcp_connection_manager.rs
-    const args: string[] = ["app-server"];
+    const args: string[] = standalone ? [] : ["app-server"];
 
     const configuredApprovalPolicy = await getConfigApprovalPolicy();
     const runtimeAccess = await this.runtimeAccessSnapshotLoader();
@@ -1685,7 +1716,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     const spawnEnv = buildCodexSpawnEnv({
       baseEnv: process.env,
       codeHome,
-      codexBinary: appServerBinary,
+      codexBinary: interpreterBinary,
     });
 
     if (landing) {
@@ -1694,6 +1725,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     }
     const child = this.spawnProcess(appServerBinary, args, spawnEnv);
 
+    this.standaloneVersion = standalone?.version;
     this.process = child;
     this.landingPipeLost = false;
     this.landingSignal = landing;
@@ -1712,6 +1744,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
+      if (this.privateSession) return;
       const text = chunk.toString();
       this.stderrBuffer += text;
       this.lastStderrAt = Date.now();
@@ -1908,6 +1941,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
   }
 
   private captureStdoutDiagnostic(line: string) {
+    if (this.privateSession || /"modelProvider"\s*:\s*"local"|"interpreter\/local\/progress"/.test(line)) return;
     this.recentStdoutDiagnostics.push(sanitizeStdoutDiagnosticLine(line));
     if (this.recentStdoutDiagnostics.length > STDOUT_DIAGNOSTIC_MAX_LINES) {
       this.droppedStdoutDiagnosticLineCount +=
@@ -2159,6 +2193,7 @@ export class CodexAppServerClient {
   // by parsing that text. Instead, track whether a request overlapped an actual
   // transport disconnect/write failure in this process.
   private disconnectSequence = 0;
+  private localPreparation?: { generation: number; model: string | null; unsupported?: boolean };
   private readonly goalRevisionReads = new GoalRevisionReads();
   private readonly rpc = new JSONRPCClient<(() => void) | undefined>((jsonRequest, onUnsent) => {
     const outgoingRequests = Array.isArray(jsonRequest) ? jsonRequest : [jsonRequest];
@@ -2260,6 +2295,7 @@ export class CodexAppServerClient {
   }
 
   shutdown(): void {
+    this.localPreparation = undefined;
     this.initialized = false;
     this.connectPromise = null;
     this.disconnectSequence += 1;
@@ -2286,6 +2322,58 @@ export class CodexAppServerClient {
     );
   }
 
+  // Validate against the exact session route at dispatch, including after a model
+  // change. A saved string from a different runtime is not proof of support.
+  private async validateThreadHarness(
+    config: Record<string, JsonValue>,
+    modelProvider?: string | null,
+    model?: string | null,
+    requiredGeneration?: number,
+  ): Promise<number | undefined> {
+    const choice = config.harness;
+    if (choice === undefined) return;
+    if (!modelProvider || (choice !== null && typeof choice !== "string")) {
+      throw new Error("Cannot verify this profile's harness for the selected provider.");
+    }
+    if (requiredGeneration === undefined) await this.ensureConnected();
+    const generation = this.connectedRuntimeGeneration();
+    if (generation === undefined || (requiredGeneration !== undefined && requiredGeneration !== generation)) {
+      throw new Error("Harness selection requires the original runtime connection.");
+    }
+    const { catalog } = await this.discoverHarnesses({ providerId: modelProvider, model }, generation);
+    if (modelProvider === 'local' && catalog.legacy) {
+      throw new Error("Built-in Local is unavailable on this runtime.");
+    }
+    const selected = offeredHarness(catalog, choice);
+    if (!selected) {
+      throw new Error("The saved harness is unavailable for this model. Review the profile's harness setting.");
+    }
+    const native = selected.configName === "";
+    // The pinned catalog assumes Chat for unknown IDs and lists Native even
+    // for Messages. Check the effective transport before dispatch.
+    if (catalog.legacy && (native || choice === "minimal")) {
+      const routes = config.model_providers;
+      const route = isJsonObject(routes) ? routes[modelProvider] : undefined;
+      const wire = (isJsonObject(route) ? route.wire_api : undefined)
+        ?? (await this.rpcRequest(CLIENT_METHOD.interpreterProviderList, {}, { skipEnsureConnected: true }))
+          .data.find(row => row.id === modelProvider)?.wireApi;
+      if (!legacyWireAllows(selected.configName, wire)) {
+        throw new Error("The saved harness is incompatible with this provider's transport.");
+      }
+    }
+    if (this.connectedRuntimeGeneration() !== generation) {
+      throw new Error("The runtime changed while checking the harness.");
+    }
+    config.harness = selected.configName;
+    return generation;
+  }
+
+  private checkHarnessOwner(generation: number | undefined) {
+    if (generation !== undefined && generation !== this.connectedRuntimeGeneration()) {
+      throw new Error("The runtime changed before harness dispatch.");
+    }
+  }
+
   async startThreadWithConfig(
     model: string,
     modelProvider?: string | null,
@@ -2295,6 +2383,7 @@ export class CodexAppServerClient {
     developerInstructions?: string | null,
     dynamicTools?: v2.DynamicToolSpec[] | null,
     additionalWritableRoots?: string[],
+    simpleLocal?: SimpleLocalPrefix,
   ) {
     const threadApprovalPolicy = await getConfigApprovalPolicy();
     const runtimeAccess = await this.getRuntimeAccessSnapshot();
@@ -2308,6 +2397,27 @@ export class CodexAppServerClient {
       additionalWritableRoots: [...getInterpreterCliSandboxWritableRoots(), ...(additionalWritableRoots ?? [])],
     });
     const nextConfig = withWorkspacePermissionConfig(config, workspacePermission);
+    const harnessGeneration = nextConfig.harness === undefined ? undefined
+      : await this.validateThreadHarness(nextConfig, modelProvider, model);
+
+    // Explicit choices already went through the picker's route and owner
+    // checks above. Only inherited settings need a separate advisory lookup.
+    if (simpleLocal && modelProvider === 'local' && !dynamicTools?.length
+      && simpleLocal.generation === this.connectedRuntimeGeneration()) {
+      if (nextConfig.harness === 'minimal' && harnessGeneration === simpleLocal.generation) {
+        baseInstructions = simpleLocal.baseInstructions;
+      } else if (nextConfig.harness === undefined) {
+        try {
+          const { catalog } = await this.discoverHarnesses({ providerId: modelProvider, model }, simpleLocal.generation);
+          if (!catalog.legacy && catalog.choices.length === 3 && offeredHarness(catalog, 'minimal')?.isRecommended
+            && this.connectedRuntimeGeneration() === simpleLocal.generation) {
+            baseInstructions = simpleLocal.baseInstructions;
+          }
+        } catch {
+          // Discovery is optional for inherited settings. Keep the original prefix.
+        }
+      }
+    }
 
     console.log(
       `[interpreter-thread] start model=${model} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode} approvalPolicy=${threadApprovalPolicy}`,
@@ -2329,7 +2439,15 @@ export class CodexAppServerClient {
           }
         : { sandbox: runtimeAccess.sandboxMode as v2.SandboxMode }),
     };
-    const result = await this.rpcRequest(CLIENT_METHOD.threadStart, request);
+    if (modelProvider === 'local') this.transport.protectLocalDiagnostics?.();
+    this.checkHarnessOwner(harnessGeneration);
+    const result = await this.rpcRequest(CLIENT_METHOD.threadStart, request,
+      nextConfig.harness === undefined ? undefined : { skipEnsureConnected: true });
+    if (modelProvider === 'local' && (!result.thread?.id || result.modelProvider !== 'local'
+      || result.model !== model || result.thread.modelProvider !== 'local'
+      || (result.thread.model != null && result.thread.model !== model))) {
+      throw new Error('The runtime did not confirm the Local model.');
+    }
     if (workspacePermission) {
       this.workspaceScopedThreads.add(result.thread.id);
     } else {
@@ -2416,6 +2534,8 @@ export class CodexAppServerClient {
       additionalWritableRoots: [...getInterpreterCliSandboxWritableRoots(), ...(additionalWritableRoots ?? [])],
     });
     const nextConfig = withWorkspacePermissionConfig(config, workspacePermission);
+    const harnessGeneration = nextConfig.harness === undefined ? undefined
+      : await this.validateThreadHarness(nextConfig, modelProvider, model, coldDispatch?.generation);
 
     console.log(
       `[interpreter-thread] resume threadId=${threadId} model=${model ?? ""} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode}`,
@@ -2446,14 +2566,20 @@ export class CodexAppServerClient {
       }
       coldDispatch.beforeDispatch();
     }
+    if (modelProvider === 'local') this.transport.protectLocalDiagnostics?.();
+    this.checkHarnessOwner(harnessGeneration);
     const result = await this.rpcRequest(CLIENT_METHOD.threadResume, request,
-      coldDispatch ? this.nativeCustodyReceiptOptions() : undefined);
+      coldDispatch ? this.nativeCustodyReceiptOptions()
+        : nextConfig.harness === undefined ? undefined : { skipEnsureConnected: true });
     if (coldDispatch && this.connectedRuntimeGeneration() !== coldDispatch.generation) {
       throw new Error('Cold caller resume crossed a native disconnect');
     }
     // A malformed or mismatched reply cannot confirm this resume. Do not
     // apply its workspace permissions to the requested or returned thread.
     if (result?.thread?.id !== threadId) throw new Error("Existing thread identity changed");
+    if (modelProvider === 'local' && (result.modelProvider !== 'local' || result.thread.modelProvider !== 'local'
+      || (model != null && result.model !== model)
+      || (result.thread.model != null && result.thread.model !== result.model))) throw new Error('The Local route changed.');
     if (workspacePermission) {
       this.workspaceScopedThreads.add(threadId);
     } else {
@@ -2482,6 +2608,8 @@ export class CodexAppServerClient {
       additionalWritableRoots: getInterpreterCliSandboxWritableRoots(),
     });
     const nextConfig = withWorkspacePermissionConfig(config, workspacePermission);
+    const harnessGeneration = nextConfig.harness === undefined ? undefined
+      : await this.validateThreadHarness(nextConfig, modelProvider, model);
 
     console.log(
       `[interpreter-thread] fork threadId=${threadId} lastTurnId=${lastTurnId} model=${model ?? ""} modelProvider=${modelProvider ?? "default"} cwd=${cwd ?? ""} access=${workspacePermission?.permissionProfileId ?? runtimeAccess.sandboxMode}`,
@@ -2502,7 +2630,9 @@ export class CodexAppServerClient {
           }
         : { sandbox: runtimeAccess.sandboxMode as v2.SandboxMode }),
     };
-    const result = await this.rpcRequest(CLIENT_METHOD.threadFork, request);
+    this.checkHarnessOwner(harnessGeneration);
+    const result = await this.rpcRequest(CLIENT_METHOD.threadFork, request,
+      nextConfig.harness === undefined ? undefined : { skipEnsureConnected: true });
     if (workspacePermission) {
       this.workspaceScopedThreads.add(result.thread.id);
     } else {
@@ -2554,7 +2684,7 @@ export class CodexAppServerClient {
     return result;
   }
 
-  private async custodyRequest<M extends typeof CLIENT_METHOD.threadRead | typeof CLIENT_METHOD.threadTurnsList |
+  private async custodyRequest<M extends typeof CLIENT_METHOD.configRead | typeof CLIENT_METHOD.threadRead | typeof CLIENT_METHOD.threadTurnsList |
       typeof CLIENT_METHOD.threadQueueList | typeof CLIENT_METHOD.threadLoadedList>(
     method: M, params: RequestMap[M]['params'], generation: number | undefined,
   ): Promise<RequestMap[M]['result']> {
@@ -2774,6 +2904,76 @@ export class CodexAppServerClient {
   }
   // --- end thread model settings ---
 
+  // Never launch or reconnect a runtime for capability discovery or replay a download.
+  async interpreterLocalList({ model }: { model?: string } = {}) {
+    if (!this.initialized) throw new Error('Runtime unavailable');
+    if (model !== undefined && !validLocalModelId(model)) throw new Error('Invalid Local model');
+    return this.rpcRequest(CLIENT_METHOD.interpreterLocalList, model === undefined ? {} : { model },
+      { skipEnsureConnected: true, receiptTimeoutMs: 15000 });
+  }
+
+  /** Desktop hint only. The host supplies the current selection and its already
+   * validated Local list from this client. Never connect, acquire or gate Send. */
+  interpreterLocalPrepare(generation: number, selection: {
+    model: string;
+    catalog: LocalCatalog;
+    prefix?: LocalPreparePrefix;
+    current?(): boolean;
+  } | null): void {
+    const connected = this.connectedRuntimeGeneration();
+    if (connected === undefined || generation !== connected ||
+        this.apiKey || this.options.syncMcpServersFromConfigStore) return;
+
+    const previous = this.localPreparation;
+    const current = previous?.generation === generation ? previous : undefined;
+    if (current?.unsupported) return;
+    let model: string | null = null;
+    if (selection?.catalog?.engineAvailable === true && Array.isArray(selection.catalog.models) &&
+        validLocalModelId(selection.model)) {
+      const matches = selection.catalog.models.filter(item => item?.id === selection.model);
+      if (matches.length === 1 && matches[0].downloaded === true) model = selection.model;
+    }
+    if ((current?.model ?? null) === model) return;
+
+    // Record intent before writing. Retirement must get through even when
+    // preparation is still pending. Readiness never changes the chosen route.
+    if (model) this.transport.protectLocalDiagnostics?.();
+    const attempt = { generation, model };
+    this.localPreparation = attempt;
+    const send = (prefix?: LocalPreparePrefix) => {
+      const params = model === null ? { model: null } : { model, prefix };
+      void this.rpcRequest(CLIENT_METHOD.interpreterLocalPrepare, params, {
+        skipEnsureConnected: true, receiptTimeoutMs: 15_000,
+      }).catch((error: unknown) => {
+        if (this.localPreparation !== attempt || this.connectedRuntimeGeneration() !== generation) return;
+        const code = (error as { code?: number } | null)?.code;
+        if (code === -32601) this.localPreparation = { generation, model: null, unsupported: true };
+        if (prefix && code === -32602) {
+          try {
+            if (!selection?.current || selection.current()) send();
+          } catch { /* desktop owner is gone */ }
+        }
+      });
+    };
+    const hint = selection?.prefix;
+    send(model && localPrefixModels.has(model) && (hint === 'simple-v1' || hint === 'advanced-v1') ? hint : undefined);
+  }
+
+  async interpreterLocalAcquire(input: LocalAcquire) {
+    if (!this.initialized) throw new Error('Runtime unavailable');
+    return this.rpcRequest(CLIENT_METHOD.interpreterLocalAcquire, input, { skipEnsureConnected: true });
+  }
+
+  async interpreterLocalCancel(input: LocalCancel) {
+    if (!this.initialized) throw new Error('Runtime unavailable');
+    return this.rpcRequest(CLIENT_METHOD.interpreterLocalCancel, input, { skipEnsureConnected: true, receiptTimeoutMs: 10000 });
+  }
+
+  onLocalProgress(handler: (update: LocalProgress) => void) {
+    this.events.on("local-progress", handler);
+    return () => { this.events.off("local-progress", handler); };
+  }
+
   async interpreterProviderList(
     params: v2.InterpreterProviderListParams = {},
   ): Promise<v2.InterpreterProviderListResponse> {
@@ -2798,10 +2998,32 @@ export class CodexAppServerClient {
     return this.rpcRequest(CLIENT_METHOD.interpreterModelSet, params);
   }
 
+  // Local metadata binds a picker to this client and its exact connection.
+  // Do not accept proof of a legacy spelling from the RPC payload.
+  private readonly harnessOwner = randomUUID();
+
+  private async discoverHarnesses(params: v2.InterpreterHarnessListParams, generation: number) {
+    const { data } = await this.rpcRequest(CLIENT_METHOD.interpreterHarnessList, params,
+      { skipEnsureConnected: true });
+    const version = await this.transport.getSelectedRuntimeVersion?.();
+    if (this.connectedRuntimeGeneration() !== generation) {
+      throw new Error("The runtime changed while checking the harness.");
+    }
+    const source = {
+      owner: this.harnessOwner + "/" + generation,
+      legacy: version === "0.0.70" || version === "0.0.71",
+    };
+    return { data, source, catalog: readHarnessCatalog(data, source) };
+  }
+
   async interpreterHarnessList(
     params: v2.InterpreterHarnessListParams,
-  ): Promise<v2.InterpreterHarnessListResponse> {
-    return this.rpcRequest(CLIENT_METHOD.interpreterHarnessList, params);
+  ): Promise<v2.InterpreterHarnessListResponse & { source: HarnessSource }> {
+    await this.ensureConnected();
+    const generation = this.connectedRuntimeGeneration();
+    if (generation === undefined) throw new Error("Harness discovery requires a connected runtime.");
+    const { data, source } = await this.discoverHarnesses(params, generation);
+    return { data, source };
   }
 
   async interpreterHarnessSet(
@@ -3006,7 +3228,9 @@ export class CodexAppServerClient {
 
   async configRead(
     params: v2.ConfigReadParams,
+    generation?: number,
   ): Promise<v2.ConfigReadResponse> {
+    if (generation !== undefined) return this.custodyRequest(CLIENT_METHOD.configRead, params, generation);
     const response = await this.rpcRequest(CLIENT_METHOD.configRead, params);
     await this.ensureConfigHeaderFromRead(response);
     return response;
@@ -3015,6 +3239,11 @@ export class CodexAppServerClient {
   async configBatchWrite(
     params: v2.ConfigBatchWriteParams,
   ): Promise<v2.ConfigWriteResponse> {
+    // Model commits are complete at the versioned RPC boundary. A cosmetic
+    // read/modify/write here can fail after commit or overwrite a newer edit.
+    if (params.edits.some(edit => edit.keyPath === "interpreter_app")) {
+      return this.rpcRequest(CLIENT_METHOD.configBatchWrite, params);
+    }
     return this.writeConfigAndEnsureHeader(CLIENT_METHOD.configBatchWrite, params);
   }
 
@@ -3038,6 +3267,12 @@ export class CodexAppServerClient {
       await mkdir(path.dirname(filePath), { recursive: true });
     }
 
+    // Upgrade the old generated header in place without duplicating it or changing user settings.
+    const upgraded = content.replace(/^(# Interpreter user configuration\n)# Hosted model IDs must be [^\n]+\n/, "$1");
+    if (upgraded !== content && upgraded.startsWith(CODEX_CONFIG_HEADER_PREFIX)) {
+      await writeFile(filePath, upgraded, "utf-8");
+      return;
+    }
     if (content.startsWith(CODEX_CONFIG_HEADER_PREFIX)) {
       return;
     }
@@ -3053,6 +3288,11 @@ export class CodexAppServerClient {
     if (!userLayer || userLayer.name.type !== "user") {
       return;
     }
+
+    // The model store must be able to preserve the exact original if it finds
+    // damage. Defer cosmetic header changes until a successful config write.
+    const root = userLayer.config;
+    if (root && typeof root === "object" && "interpreter_app" in root) return;
 
     await this.ensureConfigHeaderCommentBlock(userLayer.name.file);
   }
@@ -3479,10 +3719,15 @@ export class CodexAppServerClient {
         return;
       }
 
+      if (msg.method === 'interpreter/local/progress') {
+        this.events.emit("local-progress", msg.params as LocalProgress);
+        return;
+      }
       this.events.emit("notification", message as AppServerNotification);
     });
 
     this.transport.onClose((error) => {
+      this.localPreparation = undefined;
       this.initialized = false;
       this.connectPromise = null;
       this.disconnectSequence += 1;

@@ -397,6 +397,7 @@ import type { Profile } from '../shared/types/profile';
 import { profiles } from './ipc';
 
 export interface ProfilesResponse {
+  retiredSelections?: import('../shared/retiredModels').RetiredSelections;
   profiles: Profile[];
   defaultProfileId: string | null;
   fastProfileId: string | null;

@@ -488,8 +488,8 @@ function ExplorerContent({
       return;
     }
 
-    openSeededAgentTab(buildExplorerAgentSearchPrompt(trimmedQuery), { preferFastProfile: true });
-    setSearchQuery('');
+    const tabId = openSeededAgentTab(buildExplorerAgentSearchPrompt(trimmedQuery), { preferFastProfile: true });
+    if (tabId) setSearchQuery('');
   }, [openSeededAgentTab]);
 
   const seedAgentComposer = useCallback((tabId: string, prompt: string, autoSend: boolean) => {

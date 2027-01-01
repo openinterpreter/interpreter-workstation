@@ -1,9 +1,14 @@
+import { tr } from '@/i18n';
+import { savedLocalPresentation } from '../../utils/nativeLocalPresentation';
 import {
   useCallback,
+  useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
@@ -35,8 +40,13 @@ import {
   simpleComposerState,
   windowIpc,
 } from "@/ipc";
+import { readAgentRuntimeState } from "../../../shared/agentEvents";
+import { isNativeLocal, LOCAL_PROFILE_PREFIX } from "../../../shared/nativeLocal";
+import { setLastSentContext } from "../../../agent/components/composer/ContextPreview";
+import { getAgentPendingInputs, holdRetiredAgentInputs, subscribeAgentPendingInputs } from "../../stores/agentPendingInputStore";
 import { useSimpleStoredProfile } from "./useSimpleStoredProfile";
 import { useBrowserProjectHost } from "../../browser-project/host";
+import { WindowsSetupContext } from "../../contexts/WindowsSetupContext";
 import { BrowserProjectSettings } from "./BrowserProjectSettings";
 import { VoiceModePicker } from "../settings/VoiceModePicker";
 import { SimpleThemeSettings } from "./SimpleThemeSettings";
@@ -75,18 +85,9 @@ export function sendSimpleMessage(
       "The primary conversation needs recovery before another message can be sent.",
     );
   }
-  let accepted = false;
-  window.dispatchEvent(
-    new CustomEvent("agent-runtime:get-state", {
-      detail: {
-        tabId: SIMPLE_PRIMARY_AGENT_ID,
-        callback: () => {
-          accepted = true;
-        },
-      },
-    }),
-  );
-  if (!accepted)
+  const state = readAgentRuntimeState(SIMPLE_PRIMARY_AGENT_ID);
+  if (state?.blockedReason) throw new Error(state.blockedReason);
+  if (!state)
     throw new Error(
       "The primary conversation is not ready. Try again shortly.",
     );
@@ -111,6 +112,7 @@ interface SimpleShellProps {
   firstRunSession?: boolean;
   workspacePath: string;
   initialThreadId: string | null;
+  onPrimaryChanged?: (threadId: string | null) => void;
   onBindThread: (threadId: string) => void | Promise<void>;
   onOpenSettings: () => void;
   settingsOpen: boolean;
@@ -128,6 +130,7 @@ export function SimpleShell({
   workspacePath,
   initialThreadId,
   onBindThread,
+  onPrimaryChanged,
   onOpenSettings,
   settingsOpen,
   onCloseSettings,
@@ -142,6 +145,7 @@ export function SimpleShell({
   const [lastExpandedSurfaceMode, setLastExpandedSurfaceMode] = useState<
     Exclude<SimpleSurfaceMode, "compact">
   >(settingsOpen ? "settings" : "conversation");
+  const setup = useContext(WindowsSetupContext);
   const [settingsView, setSettingsView] = useState<SimpleSettingsView>("main");
   const [threadId, setThreadId] = useState<string | null>(initialThreadId);
   const [approvalCount, setApprovalCount] = useState(0);
@@ -164,9 +168,11 @@ export function SimpleShell({
     void refreshApprovals().catch(() => {});
     return unsubscribe;
   }, [threadId]);
-  const storedProfile = useSimpleStoredProfile();
+  const [hasDraft, setHasDraft] = useState(false);
+  const storedProfile = useSimpleStoredProfile(threadId !== null || hasDraft);
   const modelConfig = storedProfile.modelConfig;
   const modelStatus = storedProfile.status;
+  const nativeLocal = !!modelConfig && isNativeLocal(modelConfig);
   const profiles = storedProfile.availableProfiles;
   const selectedProfileId = storedProfile.profileId;
   const modelError = storedProfile.selectionError;
@@ -194,9 +200,47 @@ export function SimpleShell({
   const dragControls = useDragControls();
   const dragX = useMotionValue(0);
   const dragY = useMotionValue(0);
-  const callerToken = useMemo(() => createAgentCallerToken(), []);
+  const [blocked, setBlocked] = useState<{ id: string; caller: string } | null>(null);
+  const reportBlocked = useCallback((id: string | null, caller: string) => {
+    setBlocked(id ? { id, caller } : null);
+  }, []);
+  const pendingInputs = useSyncExternalStore(subscribeAgentPendingInputs,
+    () => getAgentPendingInputs(SIMPLE_PRIMARY_AGENT_ID));
+  const previousDrafts = pendingInputs.filter(input => input.heldForRetiredModel &&
+    (input.origin?.workspace ?? input.workspacePath) === workspacePath);
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const [conversation, setConversation] = useState(0);
+  const busy = useRef(false);
+  const callerToken = useMemo(() => createAgentCallerToken(), [conversation, workspacePath, selectedProfileId, modelConfig?.destinationRevision,
+    modelConfig?.modelId, modelConfig?.provider, modelConfig?.providerId, modelConfig?.baseURL, modelConfig?.codexProfileId]);
+  const canDetach = !!threadId && blocked?.id === threadId && blocked.caller === callerToken;
+  const owner = useMemo(() => ({}), [callerToken, threadId, initialThreadId, modelPending, canDetach]);
+  const currentOwner = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    currentOwner.current = owner;
+    return () => { currentOwner.current = null; };
+  }, [owner]);
+  const lastRoute = useRef<typeof modelConfig>(null);
+  useLayoutEffect(() => {
+    if (!modelConfig) {
+      // A missing selection can mean the old profile disappeared before
+      // migration could identify it. Hold its work before the next mount.
+      if (modelStatus === "missing") holdRetiredAgentInputs(SIMPLE_PRIMARY_AGENT_ID);
+      return;
+    }
+    const prior = lastRoute.current;
+    if ((!prior && nativeLocal) || (prior && (prior.destinationRevision !== modelConfig.destinationRevision || prior.profileId !== modelConfig.profileId || prior.modelId !== modelConfig.modelId
+        || prior.provider !== modelConfig.provider || prior.providerId !== modelConfig.providerId
+        || prior.baseURL !== modelConfig.baseURL || prior.codexProfileId !== modelConfig.codexProfileId))) {
+      setLastSentContext(SIMPLE_PRIMARY_AGENT_ID, null);
+      holdRetiredAgentInputs(SIMPLE_PRIMARY_AGENT_ID);
+    }
+    lastRoute.current = modelConfig;
+  }, [modelConfig, modelStatus, nativeLocal]);
   const readOnly = isWorkstationReadOnly();
   const browserHost = useBrowserProjectHost();
+  const browserDraft = !!browserHost && hasDraft;
 
   useEffect(() => {
     setThreadId(initialThreadId);
@@ -210,11 +254,20 @@ export function SimpleShell({
   }, []);
 
   useEffect(() => {
+    // The shared overlay draft has no profile identity. Never replay it in Local.
+    if (modelStatus !== "ready") return;
+    if (nativeLocal) {
+      setInitialDraft("");
+      setHasDraft(false);
+      return;
+    }
     let alive = true;
+    let changed = false;
     void simpleComposerState
       .get()
       .then(({ draft }) => {
-        if (!alive) return;
+        if (!alive || changed) return;
+        setHasDraft(!!draft);
         setInitialDraft(draft);
         composerRef.current?.setContent(draft);
       })
@@ -224,6 +277,9 @@ export function SimpleShell({
     let unsubscribe = () => {};
     try {
       unsubscribe = simpleComposerState.onChanged(({ draft }) => {
+        if (!alive) return;
+        changed = true;
+        setHasDraft(!!draft);
         setInitialDraft(draft);
         if (composerRef.current?.getContent() !== draft)
           composerRef.current?.setContent(draft);
@@ -235,13 +291,15 @@ export function SimpleShell({
       alive = false;
       unsubscribe();
     };
-  }, []);
+  }, [conversation, nativeLocal, modelStatus]);
 
   const persistComposerDraft = useCallback((draft: string) => {
+    setHasDraft(!!draft);
+    if (nativeLocal) return;
     void simpleComposerState.set({ draft }).catch(() => {
       /* Draft syncing is a handoff enhancement; sending locally must remain available. */
     });
-  }, []);
+  }, [nativeLocal]);
 
   useEffect(() => {
     if (settingsOpen) setSurfaceMode("settings");
@@ -274,6 +332,12 @@ export function SimpleShell({
       }),
     [workspacePath],
   );
+
+  const verifyProject = useCallback(async () => {
+    if (!project || projectPending || modelPending || starting || busy.current || persistenceError) return false;
+    const { active } = await simpleInterfaceClient.projects();
+    return active.path === project.path && active.metadata.id === project.metadata.id;
+  }, [project, projectPending, modelPending, starting, persistenceError]);
 
   const loadProjects = useCallback(async () => {
     const result = await simpleInterfaceClient.projects();
@@ -403,26 +467,91 @@ export function SimpleShell({
 
   const handleThreadAssigned = useCallback(
     (_agentId: string, assignedThreadId: string) => {
-      void Promise.resolve()
-        .then(() => onBindThread(assignedThreadId))
-        .then(() => {
+      if (threadId || modelPending || currentOwner.current !== owner || busy.current) return;
+      busy.current = true;
+      void (async () => {
+        try {
+          await onBindThread(assignedThreadId);
+          if (currentOwner.current !== owner) throw new Error("Conversation changed");
           setThreadId(assignedThreadId);
+          onPrimaryChanged?.(assignedThreadId);
           setPersistenceError(false);
-        })
-        .catch((error) => {
-          console.error(
-            "[SimpleShell] Could not persist primary conversation",
-            error,
-          );
+        } catch {
+          if (!currentOwner.current) return;
           setPersistenceError(true);
           setSurfaceMode("conversation");
-        });
+        } finally {
+          busy.current = false;
+        }
+      })();
     },
-    [onBindThread],
+    [threadId, modelPending, owner, onBindThread, onPrimaryChanged],
   );
+
+  const nextProfile = storedProfile.status === "ready" ? storedProfile.nextProfile : undefined;
+  const replacement = nextProfile && nextProfile.id !== selectedProfileId ? nextProfile : undefined;
+  const canStartFresh = canDetach || (!!threadId && (nativeLocal || replacement?.id.startsWith(LOCAL_PROFILE_PREFIX)));
+  const startFresh = async () => {
+    if (!threadId || !canStartFresh || !modelConfig || modelPending || busy.current
+        || currentOwner.current !== owner || isStreaming || readOnly || browserHost) return;
+    busy.current = true;
+    setStarting(true);
+    setStartError(null);
+    try {
+      // The overlay draft is shared across windows. Never erase or migrate it.
+      const { draft } = await simpleComposerState.get();
+      if (currentOwner.current !== owner) return;
+      const submission = composerRef.current?.getSubmission();
+      if (draft || submission?.text || submission?.attachments?.length) {
+        setStartError("Save or remove the current draft before starting a new chat.");
+        return;
+      }
+      const profileId = replacement ? replacement.id : modelConfig.profileId;
+      const destinationRevision = replacement ? replacement.destinationRevision : modelConfig.destinationRevision;
+      if (!profileId || !destinationRevision) {
+        setStartError("Choose a verified model in Settings before starting a new chat.");
+        return;
+      }
+      const cleared = await simplePrimaryThread.clear({
+        expectedThreadId: threadId, expectedWorkspace: workspacePath,
+        profileId, destinationRevision,
+      });
+      if (currentOwner.current !== owner || cleared.threadId !== null) {
+        if (currentOwner.current) setPersistenceError(true);
+        return;
+      }
+      // Simple's server ID is fixed. Detach its old queue and context before
+      // mounting the new caller. Keep draft text for review only.
+      holdRetiredAgentInputs(SIMPLE_PRIMARY_AGENT_ID);
+      setLastSentContext(SIMPLE_PRIMARY_AGENT_ID, null);
+      setInitialDraft("");
+      setConversation(value => value + 1);
+      setThreadId(null);
+      setBlocked(null);
+      if (replacement) storedProfile.startFresh(profileId, destinationRevision);
+      onPrimaryChanged?.(null);
+      setMessageCount(0);
+      setActivitySummary("Ready");
+      setPresentation(null);
+      setPresentationImageUrl(null);
+      onCloseSettings();
+      setSurfaceMode("conversation");
+    } catch {
+      if (currentOwner.current === owner) setStartError("Could not start a new chat. Reload or choose a different model in Settings if its provider conflicts.");
+    } finally {
+      busy.current = false;
+      setStarting(false);
+    }
+  };
 
   const openSettings = useCallback(() => {
     setSettingsView("main");
+    setSurfaceMode("settings");
+    onOpenSettings();
+  }, [onOpenSettings]);
+
+  const openModels = useCallback(() => {
+    setSettingsView("models");
     setSurfaceMode("settings");
     onOpenSettings();
   }, [onOpenSettings]);
@@ -563,6 +692,7 @@ export function SimpleShell({
   const composer = (expanded: boolean) =>
     !readOnly && !persistenceError && modelConfig ? (
       <ComposerArea
+        key={nativeLocal ? `${conversation}:${selectedProfileId}` : conversation}
         voiceAdapter={voiceAdapter}
         ref={composerRef}
         isTerminal={false}
@@ -576,11 +706,14 @@ export function SimpleShell({
         noBorderPadding={true}
         compactLayout={true}
         composerPlaceholder="Ask Interpreter"
-        initialDraft={initialDraft}
+        initialDraft={nativeLocal ? '' : initialDraft}
         onDraftChange={persistComposerDraft}
         conciseStreamingActions={true}
         settingsContent={<></>}
         onAgentSend={(text, options) => {
+          if (owner !== currentOwner.current || starting || modelPending || busy.current) {
+            throw new Error("The primary conversation changed. Check the current chat.");
+          }
           window.dispatchEvent(
             new CustomEvent("agent-runtime:send", {
               detail: {
@@ -625,7 +758,7 @@ export function SimpleShell({
       className="relative flex h-screen w-full flex-col overflow-hidden bg-background text-foreground"
       data-simple-shell="true"
       data-simple-thread-id={threadId ?? undefined}
-      data-primary-thread-error={persistenceError ? "true" : undefined}
+      data-primary-thread-error={persistenceError || starting || modelPending ? "true" : undefined}
     >
       <div
         data-simple-titlebar-drag-region="true"
@@ -926,7 +1059,9 @@ export function SimpleShell({
                         }
                       >
                         <AgentThread
-                          key={selectedProfileId ?? "none"}
+                          key={callerToken}
+                          verifyProject={verifyProject}
+                          onBlockedThread={reportBlocked}
                           agentId={SIMPLE_PRIMARY_AGENT_ID}
                           codexThreadId={threadId ?? undefined}
                           callerToken={callerToken}
@@ -935,6 +1070,7 @@ export function SimpleShell({
                           isVisible={isConversationOpen}
                           isEditorPane={false}
                           readOnly={readOnly}
+                          onOpenModels={browserHost ? undefined : openModels}
                           allowConversationRestart={false}
                           onModelConfigUpdate={() => { /* Settings owns persisted Simple model selection. */ }}
                           onCodexThreadIdAssigned={handleThreadAssigned}
@@ -1068,7 +1204,9 @@ export function SimpleShell({
                             Model
                           </h2>
                           <p className="mt-1 text-ui-sm text-muted-foreground">
-                            Choose the model used by your Simple conversation.
+                            {browserHost && profiles.length > 1
+                              ? browserDraft ? tr('onboarding.browserProject.draft') : tr('onboarding.browserProject.separate')
+                              : "Choose the model used by your Simple conversation."}
                           </p>
                         </div>
                         <div
@@ -1078,14 +1216,15 @@ export function SimpleShell({
                         >
                           {profiles.map((profile) => {
                             const selected = profile.id === selectedProfileId;
+                            const local = profile.id.startsWith(LOCAL_PROFILE_PREFIX) ? savedLocalPresentation(profile) : null;
                             return (
                               <button
                                 key={profile.id}
                                 type="button"
                                 role="radio"
                                 aria-checked={selected}
-                                disabled={modelPending}
-                                onClick={() => void storedProfile.selectProfile(profile.id)}
+                                disabled={modelPending || starting || isStreaming || browserDraft}
+                                onClick={() => { if (!busy.current) void storedProfile.selectProfile(profile.id); }}
                                 className={`flex min-w-0 items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-[background-color,border-color,scale] duration-150 active:scale-[0.99] ${selected ? "bg-foreground/[0.07]" : "hover:bg-foreground/[0.04]"}`}
                                 style={{
                                   border:
@@ -1094,10 +1233,10 @@ export function SimpleShell({
                               >
                                 <span className="min-w-0 flex-1">
                                   <span className="block truncate text-ui-sm font-medium text-foreground">
-                                    {profile.name}
+                                    {local?.name ?? profile.name}
                                   </span>
                                   <span className="block truncate text-xs text-muted-foreground">
-                                    {profile.modelId}
+                                    {local ? (local.publisher ? tr('local.publisher', { publisher: local.publisher }) : 'Local') : profile.modelId}
                                   </span>
                                 </span>
                                 {selected && (
@@ -1107,6 +1246,22 @@ export function SimpleShell({
                             );
                           })}
                         </div>
+                        {!readOnly && !browserHost && canStartFresh && modelConfig && (
+                          <div className="mt-3 space-y-2 text-ui-sm">
+                            <p>The previous conversation stays in history. Start a separate chat with {replacement?.name ?? "the selected model"}.</p>
+                            <button type="button" className="rounded-lg border px-3 py-2"
+                              disabled={starting || modelPending || isStreaming} onClick={() => void startFresh()}>
+                              Start new chat
+                            </button>
+                            {startError && <p role="alert" className="text-destructive">{startError}</p>}
+                          </div>
+                        )}
+                        {previousDrafts.length > 0 && (
+                          <details className="mt-3 text-ui-sm">
+                            <summary>Unsent drafts from the previous chat</summary>
+                            {previousDrafts.map(draft => <p key={draft.id} className="whitespace-pre-wrap">{draft.draftText}</p>)}
+                          </details>
+                        )}
                         {profiles.length === 0 && (
                           <p className="text-ui-sm text-muted-foreground">
                             No configured models are available.
@@ -1122,6 +1277,7 @@ export function SimpleShell({
                         )}
                         <button
                           type="button"
+                          disabled={browserDraft}
                           onClick={() => setSettingsView("models")}
                           className="mt-3 rounded-full px-3 py-1.5 text-ui-sm font-medium text-foreground transition-[background-color,scale] duration-150 hover:bg-foreground/[0.06] active:scale-[0.98]"
                           style={{
@@ -1133,6 +1289,11 @@ export function SimpleShell({
                         </button>
                       </section>
                       {!readOnly && !isRemoteWorkstationHost() && <OrganizationConnection />}
+                      {!browserHost && !readOnly && setup?.reopen && (
+                        <button type="button" className="mb-5 text-ui-sm font-medium underline" onClick={setup.reopen}>
+                          {tr('threadError.action.windowsSetup')}
+                        </button>
+                      )}
                       <SimpleThemeSettings />
                       <ExperienceSectionContent compact />
                       <SimpleFeedbackSettings

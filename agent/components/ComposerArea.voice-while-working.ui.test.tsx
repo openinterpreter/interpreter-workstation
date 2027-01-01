@@ -1,3 +1,4 @@
+import { LayoutContext } from '../../src/contexts/LayoutContext';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -108,6 +109,46 @@ describe('desktop composer voice', () => {
     Reflect.deleteProperty(Range.prototype, 'getClientRects');
     Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
   });
+  test('Local composer ignores an unowned automatic prompt and background file selection', async () => {
+    const getWorkstationContext = vi.fn();
+    const setComposerPrompt = vi.fn();
+    const send = vi.fn();
+    const layout = { state: { tabs: {} }, pendingPrompt: 'held', pendingAutoSend: true,
+      setComposerPrompt, getWorkstationContext, clearSelection: vi.fn() };
+    render(<LayoutContext.Provider value={layout as never}>
+      <ComposerArea isTerminal={false} agentId="fresh" messageCount={0} workspacePath="/workspace"
+        modelConfig={{ provider: 'local', modelId: 'exact', profileId: 'onboarding:native-local:exact',
+          codexProfileId: 'local', wireApi: 'chat', useResponsesApi: false }}
+        initialDraft="synthetic" onAgentSend={send} showSuggestionChips={false} showQueuedMessages={false} />
+    </LayoutContext.Provider>);
+    const submit = await screen.findByTestId(MAIN_COMPOSER_SEND_BUTTON_ID);
+    await waitFor(() => expect(submit).toBeEnabled());
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(submit);
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0][0] === 'synthetic').toBe(true);
+    expect(getWorkstationContext).not.toHaveBeenCalled();
+    expect(setComposerPrompt).not.toHaveBeenCalled();
+  });
+
+  test('keeps a draft when retired history blocks submission', async () => {
+    const { container, send } = renderComposer(false, false, 'keep this draft');
+    const editor = container.querySelector('.ProseMirror');
+    await waitFor(() => expect(editor).toHaveTextContent('keep this draft'));
+    const state = vi.fn((e: Event) => (e as CustomEvent).detail.callback({ blockedReason: 'Model retired' }));
+    window.addEventListener('agent-runtime:get-state', state);
+    try {
+      const submit = screen.getByTestId(MAIN_COMPOSER_SEND_BUTTON_ID);
+      await waitFor(() => expect(submit).toBeEnabled());
+      fireEvent.click(submit);
+      await waitFor(() => expect(state).toHaveBeenCalled());
+      expect(send).not.toHaveBeenCalled();
+      expect(editor).toHaveTextContent('keep this draft');
+    } finally {
+      window.removeEventListener('agent-runtime:get-state', state);
+    }
+  });
+
   test('merges cumulative and incremental Moonshine updates', () => {
     expect(combineMoonshineDraftText('hello', 'hello world')).toBe('hello world');
     expect(combineMoonshineDraftText('hello world', 'hello')).toBe('hello world');

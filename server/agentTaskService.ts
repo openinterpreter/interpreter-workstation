@@ -1,5 +1,6 @@
 import { nanoid } from 'nanoid';
-import { getDefaultProfile } from './configStore';
+import { loadConfigWithModelState } from './configStore';
+import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../shared/retiredModels';
 import { agentTabManager } from './agentTabManager';
 import { broadcastEvent } from './handlers/broadcast';
 import { runCodexSubagent } from './tools/builtin-tools/agents/codexSubagentRunnerBridge';
@@ -138,12 +139,17 @@ export async function resolveAgentModelConfig(
   if (explicitModelConfig) {
     resolved = explicitModelConfig;
   } else {
-    const selectedProfile = await getDefaultProfile();
+    const config = await loadConfigWithModelState();
+    const selectedProfile = config.profiles?.find(profile => profile.id === config.defaultProfileId);
+    if (!selectedProfile && config.retiredSelections?.default) throw new Error(RETIRED_MODEL_MESSAGE);
     resolved = selectedProfile ? profileToModelConfig(selectedProfile, {
       reasoningEffort: selectedProfile.reasoningEffort,
     }) : getDefaultModelConfig();
   }
 
+  if (isRetiredModel(resolved) || isRetiredModel({ modelId: overrides?.modelId })) {
+    throw new Error(RETIRED_MODEL_MESSAGE);
+  }
   return {
     ...resolved,
     ...(overrides?.modelId ? { modelId: overrides.modelId } : {}),
@@ -221,6 +227,7 @@ export async function resumeAgentTaskThread(
       providerConfig: profile.providerConfig,
       cwd: workspace,
       config: {
+        ...(profile.harness !== undefined ? { harness: profile.harness } : {}),
         ...(modelConfig.reasoningEffort
           ? { model_reasoning_effort: modelConfig.reasoningEffort }
           : {}),
@@ -664,6 +671,7 @@ export async function forkAgentTaskThread(
     providerConfig: profile.providerConfig,
     cwd: workspace,
     config: {
+      ...(profile.harness !== undefined ? { harness: profile.harness } : {}),
       ...(modelConfig.reasoningEffort
         ? { model_reasoning_effort: modelConfig.reasoningEffort }
         : {}),

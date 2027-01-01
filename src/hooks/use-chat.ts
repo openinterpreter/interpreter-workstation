@@ -1,7 +1,8 @@
 "use client";
 
+import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
 import { createParser, type EventSourceMessage } from "eventsource-parser";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   StreamImageAttachment,
   StreamSkillReference,
@@ -37,11 +38,14 @@ import {
   trackToolFailed,
   type AgentTurnEndReason,
 } from "@/utils/telemetry";
+import { localFailureKey, localTurnFailure } from "@/lib/codex/localFailure";
+import { LOCAL_PROFILE_PREFIX } from "../../shared/nativeLocal";
 import { setActiveProfile } from "@/utils/telemetryContext";
 import { tr } from "@/i18n";
 import { classifyToolOutcome } from "@/lib/codex/errors";
 import { parseToolName } from "../../shared/utils/mcpToolName";
-import type { SseStreamEvent } from "@/lib/codex/event-mapper";
+import { isWindowsSandboxRoute } from "@/lib/codex/protocol";
+import type { LiveChatEvent, SseStreamEvent } from "@/lib/codex/event-mapper";
 import type { BrowserProjectSession } from "@/browser-project/host";
 import { CLIENT_METHOD } from "@/lib/codex/protocol";
 import { isThreadReadResponse } from "@/lib/codex/thread-history-guards";
@@ -83,6 +87,7 @@ export type ChatMessagePart =
   | { kind: "text"; content: string }
   | { kind: "tool-call"; toolCall: ToolCallInfo };
 
+const UNCONFIRMED_LOCAL_STOP = "Could not confirm Stop. This input may still run.";
 const RUNTIME_RESTART_CONTINUE_MESSAGE =
   "Continue the previous task now that Interpreter restarted. Continue from where you left off and verify the MCP/tool changes are available.";
 const RUNTIME_RESTART_CONTINUATION_STORAGE_PREFIX =
@@ -474,12 +479,16 @@ export type ChatMessage = {
   role: "user" | "assistant";
   parts: ChatMessagePart[];
   serverMessageId?: string;
+  /** Owning turn of a projected Local history row, including user rows. */
+  localHistoryTurn?: string;
   /** Exact outbound text while an optimistic user row awaits its server echo. */
   pendingServerEchoText?: string;
   attachments?: StreamImageAttachment[];
 };
 
 export type SendMessageOverrides = {
+  /** Local only. Keep queued text until the stream transport takes ownership. */
+  pendingDelivery?: { validate(): Promise<boolean>; finish(delivered: boolean): void };
   workspacePath?: string | null;
   attachments?: StreamImageAttachment[];
   messageSource?: MessageSendSource | null;
@@ -783,11 +792,28 @@ export function mergeCommittedAssistantMessages(
   return [...(changed ? nextTimeline : timelineMessages), ...appendedMessages];
 }
 
+export type ChatRecovery = ({ kind: "review" } | { kind: "retry" | "continue"; run: () => void }) & {
+  sandboxBlocked?: boolean;
+};
+
+// Preserve the ordinary request deadlines. Only a failure before dispatch
+// establishes that the input was not sent.
+async function prepareChatUrl(verify?: () => Promise<boolean>) {
+  const url = await getApiUrl("/api/agent/chat/stream");
+  if (!url || (verify && !await verify())) throw new Error(tr("errors.chat.streamFailedGeneric"));
+  return url;
+}
+
 export type UseChatReturn = {
+  recovery?: ChatRecovery;
+  windowsSandboxInactive?: boolean;
+  slowFirstReply: boolean;
   messages: ChatMessage[];
   streamingMessage: ChatMessage | null;
   planChecklist: PlanChecklistState | null;
   historyLoaded: boolean;
+  retiredThread?: boolean;
+  historyBlocked?: boolean;
   hasOlderHistory: boolean;
   loadingOlderHistory: boolean;
   loadOlderHistory: () => Promise<void>;
@@ -805,8 +831,8 @@ export type UseChatReturn = {
   sendMessage: (
     messageOverride?: string,
     overrides?: SendMessageOverrides,
-  ) => void;
-  stopGeneration: () => void;
+  ) => void | false;
+  stopGeneration: (threadIdOverride?: string | null, explicitStop?: boolean) => void;
   stopBackgroundProcess: (toolCallIds?: string[]) => Promise<void>;
   threadId: string | null;
   /** In-progress turn seen in the thread's saved history, including one this
@@ -815,12 +841,16 @@ export type UseChatReturn = {
 };
 
 export type UseChatOptions = {
+  verifyRecovery?: () => Promise<boolean>;
+  verifyLocalHistory?: (cwd: string) => Promise<boolean>;
   /** Optional browser-local implementation of the existing app-server SSE contract. */
   browserSession?: BrowserProjectSession;
+  retiredModel?: boolean;
   agentId: string;
   callerToken: string;
   model?: string;
   codexProfileId?: string;
+  destinationRevision?: string | null;
   customEndpoint?: string;
   customApiKey?: string;
   reasoningEffort?: import("../../shared/types/reasoning").ReasoningEffort;
@@ -959,6 +989,10 @@ export function mergeChatHistory(
       return [matchingId];
     }
 
+    // A restored row is never an optimistic echo of another turn, even
+    // when the user deliberately repeated the same request.
+    if (message.localHistoryTurn) return [message];
+
     if (
       direction === 'newer'
       && message.role === 'user'
@@ -986,8 +1020,11 @@ export function mergeChatHistory(
     }
 
     if (direction === 'newer' && index > olderHistoryEnd) {
+      const sameOwner = (candidate: ChatMessage) => !candidate.localHistoryTurn
+        || (message.role === 'assistant' && message.serverMessageId === candidate.localHistoryTurn);
       const matchingContent = incoming.find((candidate) => (
         !consumedIncomingIds.has(candidate.id)
+        && (sameOwner(candidate) || (message.role === 'user' && !message.pendingServerEchoText))
         && candidate.role === message.role
         && textContent(candidate) === textContent(message)
         && msgToolCalls(candidate).map((toolCall) => toolCall.id).join('\n')
@@ -999,7 +1036,7 @@ export function mergeChatHistory(
       }
 
       const duplicatesConsumedHistory = incoming.some((candidate) => (
-        consumedIncomingIds.has(candidate.id)
+        consumedIncomingIds.has(candidate.id) && sameOwner(candidate)
         && candidate.role === message.role
         && textContent(candidate) === textContent(message)
         && msgToolCalls(candidate).map((toolCall) => toolCall.id).join('\n')
@@ -1123,6 +1160,7 @@ export function buildStreamRequestBody(params: {
     callerToken?: string;
   };
 }): StreamRequestBody {
+  if (params.options?.retiredModel) throw new Error(RETIRED_MODEL_MESSAGE);
   if (
     (params.options?.agentId && !params.options.callerToken) ||
     (!params.options?.agentId && params.options?.callerToken)
@@ -1184,6 +1222,9 @@ export function useChat(
 ): UseChatReturn {
   "use no memo";
 
+  const nativeLocal = !options.browserSession
+    && (profileId?.startsWith(LOCAL_PROFILE_PREFIX) || options.codexProfileId === "local");
+
   const marketingDemoMode = isMarketingDemoMode() && !options.browserSession;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streamingMessage, setStreamingMessage] = useState<ChatMessage | null>(
@@ -1203,7 +1244,31 @@ export function useChat(
   const [threadId, setThreadId] = useState<string | null>(
     options?.initialThreadId ?? null,
   );
+  // A saved thread owns its route independently of today's selected profile.
+  const generation = useMemo(() => ({}), [options.agentId, options.callerToken, options.workspacePath,
+    profileId, options.model, options.codexProfileId, options.customEndpoint, options.destinationRevision]);
+  // Ephemeral presentation only. Never reconstruct from history or assistant text.
+  const [inactiveSandbox, setInactiveSandbox] = useState<{
+    generation: object; threadId: string; rowId: string;
+  } | null>(null);
+  const sandboxSession = useRef(0);
+  const [admission, setAdmission] = useState<{
+    generation: object; id: string; eligible: boolean; retired: boolean;
+  } | null>(null);
+  const settled = admission?.generation === generation && admission.id === threadId;
+  const retiredThread = !!options.retiredModel || (settled && admission.retired);
   const [historyLoaded, setHistoryLoaded] = useState(!options.initialThreadId || !!options.browserSession);
+  // A finished read (including a failure) is not permission to send.
+  const requiresHistory = !options.browserSession && !marketingDemoMode && options.initialThreadId !== undefined;
+  const historyBlocked = requiresHistory && (!settled || options.initialThreadId !== threadId || !admission.eligible);
+  const owner = useMemo(() => ({}), [options.agentId, options.callerToken, options.initialThreadId,
+    profileId, options.model, options.codexProfileId, options.customEndpoint, options.workspacePath, options.destinationRevision,
+    historyBlocked, retiredThread]);
+  const activeOwner = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    activeOwner.current = owner;
+    return () => { activeOwner.current = null; };
+  }, [owner]);
   const [hasOlderHistory, setHasOlderHistory] = useState(false);
   const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const [observedActiveTurnId, setObservedActiveTurnId] = useState<string | null>(null);
@@ -1217,6 +1282,15 @@ export function useChat(
   // rejected immediately.
   const sendInFlightRef = useRef(false);
   const existingThreadStreamRef = useRef(false);
+  const freshLocalStop = useRef<{ generation: object; requested: boolean; run: () => Promise<void> } | null>(null);
+  const [stopReview, setStopReview] = useState<{ owner: object } | null>(null);
+  const [slowFirstReply, setSlowFirstReply] = useState(false);
+  const desktopSendInFlight = useRef(false);
+  const destination = useMemo(() => ({}), [generation, options.verifyRecovery, options.system, options.reasoningEffort]);
+  const [failed, setFailed] = useState<{
+    destination: object; threadId: string | null; row: ChatMessage;
+    kind: ChatRecovery["kind"]; original?: string; sandboxBlocked: boolean;
+  } | null>(null);
   const streamStopTargetRef = useRef<{ threadId: string; turnId: string } | null>(null);
   const draftRef = useRef<ChatMessage | null>(null);
   // Tracks every tool-call id we publish to liveItemsStore during the
@@ -1241,8 +1315,10 @@ export function useChat(
   // every emitted event is enriched with activeProfileId/activeModel — not
   // just events from screens that mount NewTabComposer.
   useEffect(() => {
-    setActiveProfile({ profileId, model: options?.model ?? undefined });
-  }, [profileId, options?.model]);
+    setActiveProfile(nativeLocal
+      ? { profileId: "", model: "", provider: "" }
+      : { profileId, model: options?.model ?? undefined });
+  }, [nativeLocal, profileId, options?.model]);
   const rendererReloadingRef = useRef(false);
   const marketingDemoTimerIdsRef = useRef<number[]>([]);
   const stoppedForRuntimeRestartRef = useRef(false);
@@ -1264,7 +1340,7 @@ export function useChat(
   ) => {
     const errorDetails = errorOptions?.details ?? null;
     const endpointBaseUrl = errorOptions?.endpointBaseUrl ?? null;
-    logChatError(message, {
+    if (!nativeLocal) logChatError(message, {
       details: errorDetails,
       endpointBaseUrl,
       model: options?.model ?? null,
@@ -1282,7 +1358,7 @@ export function useChat(
       errorDetails,
       retrying: null,
     };
-  }, [options?.model, profileId]);
+  }, [nativeLocal, options?.model, profileId]);
 
   useEffect(() => {
     const handleRendererReload = () => {
@@ -1343,6 +1419,7 @@ export function useChat(
     }
     const initialThreadId = options?.initialThreadId?.trim();
     if (!initialThreadId) {
+      if (options.initialThreadId !== undefined) showError(tr('errors.chat.threadHistoryLoadFailed'));
       setHistoryLoaded(true);
       return;
     }
@@ -1382,13 +1459,20 @@ export function useChat(
 
     if (
       (messages.length > 0 || sendInFlightRef.current)
-      && (threadId === initialThreadId || stateRef.current.threadId === initialThreadId)
+      && settled && stateRef.current.threadId === initialThreadId
     ) {
       setThreadId(initialThreadId);
       setHistoryLoaded(true);
       return;
     }
 
+    setAdmission(null);
+    if (stateRef.current.threadId !== initialThreadId) {
+      historyEpochRef.current += 1;
+      stateRef.current = createInitialChatState();
+      if (messages.length) setMessages([]);
+      setHasOlderHistory(false);
+    }
     setHistoryLoaded(false);
     setThreadId(initialThreadId);
 
@@ -1405,21 +1489,6 @@ export function useChat(
           ),
           { credentials: 'include' },
         );
-        if (response.status === 404) {
-          if (!cancelled) {
-            // Stale thread ids should transparently recover to a fresh conversation.
-            draftRef.current = null;
-            stateRef.current = createInitialChatState();
-            setThreadId(null);
-            setMessages([]);
-            setPlanChecklist(null);
-            setError(null);
-            setErrorDetails(null);
-            setErrorEndpointBaseUrl(null);
-            setRetrying(null);
-          }
-          return;
-        }
         if (!response.ok) {
           throw new Error(
             tr("errors.chat.threadHistoryLoadHttp", { status: response.status }),
@@ -1427,11 +1496,21 @@ export function useChat(
         }
 
         const payload: unknown = await response.json();
-        if (!isThreadReadResponse(payload)) {
+        if (!isThreadReadResponse(payload) || payload.thread.id !== initialThreadId) {
           throw new Error("Invalid thread history response shape.");
         }
 
         if (!cancelled) {
+          const route = 'historyRoute' in payload ? payload.historyRoute : undefined;
+          const retired = route === 'retired'
+            || isRetiredModel({ provider: payload.thread.modelProvider, model: payload.thread.model ?? undefined });
+          const eligible = !retired && route === 'eligible' && !!payload.thread.modelProvider?.trim()
+            && !!payload.thread.model?.trim()
+            && (nativeLocal
+              ? payload.thread.modelProvider === 'local' && payload.thread.model === options.model
+                && (!options.verifyLocalHistory || await options.verifyLocalHistory(payload.thread.cwd).catch(() => false))
+              : payload.thread.modelProvider !== 'local');
+          if (cancelled) return;
           const historyPage = readThreadHistoryPageMetadata(payload);
           const nextMessages = mapThreadToChatMessages(payload.thread).filter(
             (message) => !isHiddenRuntimeContinuationMessage(message),
@@ -1457,22 +1536,26 @@ export function useChat(
           olderHistoryCursorRef.current = historyPage.nextCursor;
           setHasOlderHistory(historyPage.hasMore);
           setPlanChecklist(null);
-          setError(null);
+          setAdmission({ generation, id: initialThreadId, eligible, retired });
+          // Reading a valid transcript and admitting another turn are independent.
+          const localHistory = nativeLocal || payload.thread.modelProvider === 'local';
+          setError(eligible || retired ? null : tr(localHistory ? 'local.historyBlocked' : 'errors.chat.threadHistoryLoadFailed'));
           setErrorDetails(null);
           setErrorEndpointBaseUrl(null);
           setRetrying(null);
         }
       } catch (loadError) {
         if (!cancelled) {
+          setAdmission({ generation, id: initialThreadId, eligible: false, retired: false });
           draftRef.current = null;
           stateRef.current = {
             ...createInitialChatState(),
             threadId: initialThreadId,
           };
           showError(
-            loadError instanceof Error
+            !nativeLocal && loadError instanceof Error
               ? loadError.message
-              : tr("errors.chat.threadHistoryLoadFailed"),
+              : tr(nativeLocal ? 'local.historyRead' : 'errors.chat.threadHistoryLoadFailed'),
           );
         }
       } finally {
@@ -1486,7 +1569,11 @@ export function useChat(
       cancelled = true;
     };
   }, [
+    nativeLocal,
+    options.model,
+    options.verifyLocalHistory,
     marketingDemoMode,
+    generation,
     options.browserSession,
     messages.length,
     options?.initialThreadId,
@@ -1515,7 +1602,7 @@ export function useChat(
         throw new Error(tr('errors.chat.threadHistoryLoadHttp', { status: response.status }));
       }
       const payload: unknown = await response.json();
-      if (!isThreadReadResponse(payload)) {
+      if (!isThreadReadResponse(payload) || payload.thread.id !== activeThreadId) {
         throw new Error('Invalid thread history response shape.');
       }
       // The shown window was replaced while this page loaded; its cursor no
@@ -1537,14 +1624,14 @@ export function useChat(
       setHasOlderHistory(historyPage.hasMore);
     } catch (loadError) {
       showError(
-        loadError instanceof Error
+        !nativeLocal && loadError instanceof Error
           ? loadError.message
-          : tr('errors.chat.threadHistoryLoadFailed'),
+          : tr(nativeLocal ? 'local.historyRead' : 'errors.chat.threadHistoryLoadFailed'),
       );
     } finally {
       setLoadingOlderHistory(false);
     }
-  }, [loadingOlderHistory, marketingDemoMode, options.browserSession, showError, threadId]);
+  }, [nativeLocal, loadingOlderHistory, marketingDemoMode, options.browserSession, showError, threadId]);
 
   useEffect(() => {
     if (options.browserSession) return;
@@ -1570,7 +1657,12 @@ export function useChat(
         );
         if (!response.ok || cancelled) return null;
         const payload: unknown = await response.json();
-        if (!isThreadReadResponse(payload) || cancelled) return null;
+        if (!isThreadReadResponse(payload) || payload.thread.id !== activeThreadId || cancelled) return null;
+        if (nativeLocal) {
+          const { modelProvider, model, turns } = payload.thread;
+          if (modelProvider !== 'local' || !model || model !== options.model
+            || turns.some(turn => !turn.id.trim()) || new Set(turns.map(turn => turn.id)).size !== turns.length) return null;
+        }
         return { thread: payload.thread, historyPage: readThreadHistoryPageMetadata(payload) };
       };
       try {
@@ -1604,8 +1696,11 @@ export function useChat(
         // order after the current tail, so turns joined from several older
         // pages land in server order, newest last, without duplicates.
         const turns = joinReconciledPages(pages, known);
+        // The live stream owns its assistant draft until it settles. A
+        // concurrent partial snapshot must not also commit it to the timeline.
+        const liveTurn = nativeLocal ? stateRef.current.draft?.serverMessageId : undefined;
         const refreshed = mapThreadToChatMessages({ ...newest.thread, turns }).filter(
-          (message) => !isHiddenRuntimeContinuationMessage(message),
+          (message) => (!liveTurn || message.serverMessageId !== liveTurn) && !isHiddenRuntimeContinuationMessage(message),
         );
         let nextMessages: ChatMessage[];
         if (connected) {
@@ -1647,7 +1742,7 @@ export function useChat(
       window.clearInterval(intervalId);
       inFlight?.abort();
     };
-  }, [historyLoaded, marketingDemoMode, options.initialThreadId, options.browserSession]);
+  }, [historyLoaded, marketingDemoMode, options.initialThreadId, options.browserSession, nativeLocal, options.model, generation]);
 
   const handleParsedEvent = useCallback(
     (chunk: SseStreamEvent) => {
@@ -1665,7 +1760,7 @@ export function useChat(
         }
       }
 
-      if (chunk.event === "tool") {
+      if (!nativeLocal && chunk.event === "tool") {
         const { item, phase } = chunk.payload;
         const rawName =
           item.type === "mcpToolCall"
@@ -1720,7 +1815,24 @@ export function useChat(
       }
 
       const prev = stateRef.current;
+      // Also protect older and fallback transports. Keep turn settlement and
+      // admission evidence intact, but never present Local diagnostic prose.
       const result = applyChatEvent(prev, chunk);
+      if (nativeLocal) {
+        if (chunk.event === 'error') {
+          const info = chunk.payload.errorInfo;
+          result.state.error = tr(localFailureKey(info?.kind === 'key' ? info.key : null));
+          result.state.errorDetails = null;
+        } else if (chunk.event === 'retrying') {
+          result.state.retrying = tr('local.waiting');
+        } else if (chunk.event === 'completed' && (result.state.error || chunk.payload.localFailure)) {
+          const key = chunk.payload.localFailure ?? (chunk.payload.error ? localTurnFailure(chunk.payload.error) : null);
+          const interrupted = chunk.payload.status === 'interrupted' && (!key || key === 'local.unknown');
+          result.state.error = interrupted ? prev.error ?? tr('local.interrupted')
+            : key ? tr(localFailureKey(key)) : prev.error ?? tr('local.unknown');
+          result.state.errorDetails = null;
+        }
+      }
       stateRef.current = result.state;
 
       draftRef.current = result.state.draft;
@@ -1761,6 +1873,9 @@ export function useChat(
         );
       }
 
+      if (!prev.threadId && result.state.threadId) {
+        setAdmission({ generation, id: result.state.threadId, eligible: true, retired: false });
+      }
       setThreadId(result.state.threadId);
       setError(result.state.error);
       setErrorDetails(result.state.errorDetails);
@@ -1775,7 +1890,7 @@ export function useChat(
         (result.state.error !== prev.error ||
           result.state.errorDetails !== prev.errorDetails)
       ) {
-        logChatError(result.state.error, {
+        if (!nativeLocal) logChatError(result.state.error, {
           details: result.state.errorDetails,
           endpointBaseUrl: requestCustomEndpointRef.current,
           model: options?.model ?? null,
@@ -1800,23 +1915,28 @@ export function useChat(
         }
       }
     },
-    [options?.onCommittedUserMessage, profileId, options?.model, threadId],
+    [nativeLocal, options?.onCommittedUserMessage, profileId, options?.model, threadId, generation],
   );
 
   const sendMessage = useCallback(
-    (messageOverride?: string, overrides?: SendMessageOverrides) => {
+    (messageOverride?: string, overrides?: SendMessageOverrides, prepared?: { url: string; row?: ChatMessage }) => {
       const message = (messageOverride ?? input).trim();
       const parsedSkills = extractSkillMentionsFromText(message);
       const cleanedMessage = parsedSkills.text;
       const normalizedMarketingDemoMessage =
         stripWorkstationContext(cleanedMessage).trim();
-      const pendingAttachments = overrides?.attachments ?? [];
+      const pendingAttachments = overrides?.attachments?.map(image => ({ ...image })) ?? [];
       if (
         (!message && pendingAttachments.length === 0)
         || isStreaming
         || sendInFlightRef.current
-      ) return;
+        || retiredThread || historyBlocked || activeOwner.current !== owner
+        || !historyLoaded
+      ) return false as const;
       sendInFlightRef.current = true;
+      setFailed(null);
+      setInactiveSandbox(null);
+      setStopReview(null);
 
       window.dispatchEvent(new Event("assistant-tts:stop"));
 
@@ -1832,7 +1952,7 @@ export function useChat(
       setPlanChecklist(null);
 
       const shouldShowUserMessage = overrides?.hideUserMessage !== true;
-      const userMsg: ChatMessage = {
+      const userMsg: ChatMessage = prepared?.row ?? {
         id: crypto.randomUUID(),
         role: "user",
         parts: [{ kind: "text", content: buildUserMessagePreview(message) }],
@@ -1841,7 +1961,7 @@ export function useChat(
           ? { attachments: pendingAttachments }
           : {}),
       };
-      const initialMessages = shouldShowUserMessage
+      const initialMessages = shouldShowUserMessage && !prepared?.row
         ? [...messagesRef.current, userMsg]
         : messagesRef.current;
       stateRef.current = {
@@ -1849,12 +1969,13 @@ export function useChat(
         messages: initialMessages,
         threadId,
       };
-      if (shouldShowUserMessage) {
+      if (shouldShowUserMessage && !prepared?.row) {
         setMessages((prev) => [...prev, userMsg]);
       }
 
       const abortController = new AbortController();
       rendererReloadingRef.current = false;
+      freshLocalStop.current = null;
       abortRef.current = abortController;
       setIsStreaming(true);
       if (shouldShowUserMessage) {
@@ -1862,7 +1983,7 @@ export function useChat(
       }
 
       const isFirstMessage = messages.length <= 1;
-      trackMessageSent({
+      if (!nativeLocal) trackMessageSent({
         messageLength: message.length,
         hasAttachments: pendingAttachments.length > 0,
         attachmentCount: pendingAttachments.length,
@@ -2150,7 +2271,7 @@ export function useChat(
       existingThreadStreamRef.current = !!requestBody.threadId;
       streamStopTargetRef.current = null;
 
-      console.log("[useChat] Sending chat stream request", {
+      if (!nativeLocal) console.log("[useChat] Sending chat stream request", {
         profileId: requestBody.profileId ?? null,
         threadId: requestBody.threadId ?? null,
         model: requestBody.model ?? null,
@@ -2164,10 +2285,25 @@ export function useChat(
 
       // SSE coalescing buffer (Doc 05 §4) — hoisted above the try so both
       // the success and error paths can flush before snapshotting draft.
-      const pendingEvents: SseStreamEvent[] = [];
+      const pendingEvents: LiveChatEvent[] = [];
+      const session = sandboxSession.current;
+      let inactive = false;
       let scheduledFrame: number | null = null;
       let boundTurnId: string | null = null;
       let sawBoundTurnEnd = false;
+      // A Stop receipt and stream EOF can arrive in either order. Keep any
+      // provisional feedback separate from failures and scoped to this attempt.
+      let localStop: { owner: object } | "confirmed" | undefined;
+      let submitted = false;
+      let completed = false;
+      let replyTimer: ReturnType<typeof setTimeout> | undefined;
+      let interrupted = false;
+      let sandboxBlocked = false;
+      let progress = false;
+      let ambiguous = false;
+      // Queued drafts have their own ownership and review controls.
+      const desktopSend = !options.browserSession && !overrides?.pendingDelivery && shouldShowUserMessage;
+      desktopSendInFlight.current = desktopSend;
       let sawUnconfirmedAdmission = false;
       const admissionUnconfirmed = () => sawUnconfirmedAdmission && !boundTurnId;
       // Until headers arrive a submitted POST might have reached the server.
@@ -2198,8 +2334,26 @@ export function useChat(
         const batch = pendingEvents.splice(0, pendingEvents.length);
         for (const event of batch) {
           try {
-            if (event.event === "turn" && event.payload.threadId === requestBody.threadId && event.payload.turnId) {
+            const streamThreadId = requestBody.threadId ?? stateRef.current.threadId;
+            if (event.event === "windowsSandboxInactive") {
+              const route = event.payload;
+              const liveTurn = streamStopTargetRef.current;
+              if (desktopSend && !inactive && !ambiguous && !sawBoundTurnEnd && !completed &&
+                  !abortController.signal.aborted && session === sandboxSession.current &&
+                  options.workspacePath && requestBody.workspacePath === options.workspacePath &&
+                  isWindowsSandboxRoute(route) && route.threadId === streamThreadId &&
+                  route.threadId === stateRef.current.threadId && route.threadId === liveTurn?.threadId &&
+                  route.turnId === boundTurnId && route.turnId === liveTurn.turnId) {
+                inactive = true;
+                setInactiveSandbox({ generation, threadId: route.threadId, rowId: userMsg.id });
+              }
+              continue;
+            }
+            if (event.event === "turn" && streamThreadId && event.payload.threadId === streamThreadId && event.payload.turnId) {
               if (boundTurnId !== event.payload.turnId) {
+                progress = false;
+                interrupted = false;
+                sandboxBlocked = false;
                 boundTurnId = event.payload.turnId;
                 sawBoundTurnEnd = false;
               }
@@ -2207,20 +2361,28 @@ export function useChat(
               streamStopTargetRef.current = event.payload.status === "inProgress"
                 ? { threadId: event.payload.threadId, turnId: event.payload.turnId }
                 : null;
+            } else if (event.event === "turn" ||
+              (event.event === "thread" && stateRef.current.threadId && event.payload.threadId !== stateRef.current.threadId)) {
+              ambiguous = true;
             } else if (event.event === "completed") {
               // Completion carries a turn ID, not proof that this POST was
               // admitted. Only the stream's thread-bound turn event can bind it.
               const matches = !!boundTurnId && boundTurnId === event.payload.turnId &&
                 isTerminalTurnStatus(event.payload.status);
+              completed = isTerminalTurnStatus(event.payload.status);
+              if (!matches) ambiguous = true;
               if (nativeAdmissionMayBePending && requestBody.clientUserMessageId && !matches) {
                 continue; // Do not settle the current draft or its tools on unrelated completion.
               }
               if (matches) {
+                interrupted = event.payload.status === "failed" || event.payload.status === "interrupted";
+                sandboxBlocked = interrupted && event.payload.error?.codexErrorInfo === "sandboxError";
                 sawBoundTurnEnd = true;
                 streamStopTargetRef.current = null;
               }
             } else if (event.event === "error") {
               const admission = event.payload.admission;
+              if (admission) ambiguous = true;
               if (
                 requestBody.threadId && requestBody.clientUserMessageId &&
                 admission?.status === "unconfirmed" &&
@@ -2228,9 +2390,23 @@ export function useChat(
                 admission.clientUserMessageId === requestBody.clientUserMessageId
               ) sawUnconfirmedAdmission = true;
             }
+            if (inactive && (ambiguous || event.event === "turn")) {
+              inactive = false;
+              setInactiveSandbox(null);
+            }
+            if (boundTurnId && !sawBoundTurnEnd && (
+              ((event.event === "delta" || event.event === "final") && event.payload.text.trim()) ||
+              (event.event === "tool" && event.payload.phase === "completed" &&
+                event.payload.item.type !== "plan" && event.payload.item.type !== "reasoning" &&
+                "status" in event.payload.item && event.payload.item.status === "completed")
+            )) {
+              if (!progress) setSlowFirstReply(false);
+              progress = true;
+              clearTimeout(replyTimer);
+            }
             handleParsedEvent(event);
           } catch (handlerError) {
-            console.warn("[useChat] SSE handler threw, continuing batch", handlerError);
+            if (!nativeLocal) console.warn("[useChat] SSE handler threw, continuing batch", handlerError);
           }
         }
       };
@@ -2258,17 +2434,74 @@ export function useChat(
           let response: Response;
           if (options.browserSession) {
             response = options.browserSession.stream(requestBody, abortController.signal);
+            overrides?.pendingDelivery?.finish(true);
           } else {
-            const url = await getApiUrl("/api/agent/chat/stream");
+            const url = prepared?.url ?? await (desktopSend ? prepareChatUrl() : getApiUrl("/api/agent/chat/stream"));
+            const delivery = overrides?.pendingDelivery;
+            if ((delivery && !await delivery.validate()) || activeOwner.current !== owner || abortController.signal.aborted) {
+              throw new Error("Conversation changed before sending.");
+            }
             const body = JSON.stringify(requestBody);
+            if (desktopSend && !requestBody.threadId) {
+              // Stay attached. The server can still be working after a network delay.
+              replyTimer = setTimeout(() => {
+                if (desktopSendInFlight.current && abortRef.current === abortController) setSlowFirstReply(true);
+              }, 60_000);
+            }
+            submitted = true;
             nativeAdmissionMayBePending = true;
-            response = await fetch(url, {
+            const opening = fetch(url, {
               method: "POST",
               credentials: "include",
               headers: { "Content-Type": "application/json" },
               signal: abortController.signal,
               body,
             });
+            if (desktopSend && nativeLocal && !requestBody.threadId) {
+              // Keep observing until the server confirms no turn could start.
+              // Closing the observer alone must never cancel a request.
+              const pending = {
+                generation, requested: false,
+                run: async () => {
+                  if (pending.requested) return;
+                  pending.requested = true;
+                  const attempt = { owner };
+                  localStop = attempt;
+                  const current = () => freshLocalStop.current === pending && abortRef.current === abortController;
+                  try {
+                    const pendingLocalId = (await opening).headers.get("X-Local-Stop");
+                    if (!pendingLocalId) throw new Error();
+                    // Stay on this stream's original origin and window session.
+                    const stopUrl = new URL(url);
+                    if (stopUrl.pathname !== "/api/agent/chat/stream") throw new Error();
+                    stopUrl.pathname = "/api/agent/chat/stop";
+                    if (!current()) return;
+                    const result = await fetch(stopUrl.href, {
+                      method: "POST", credentials: "include", redirect: "error",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ pendingLocalId, agentId: requestBody.agentId, callerToken: requestBody.callerToken }),
+                    });
+                    if (result.status === 200 && (await result.json()).cancelled === true) {
+                      localStop = "confirmed";
+                      setStopReview(previous => previous === attempt ? null : previous);
+                      if (current()) abortController.abort();
+                      return;
+                    }
+                    if (result.status === 202) {
+                      if (current()) setError("Stop requested. The turn may still be running.");
+                      return;
+                    }
+                  } catch { /* A missing receipt does not establish cancellation. */ }
+                  if (current()) {
+                    pending.requested = false;
+                    setError(UNCONFIRMED_LOCAL_STOP);
+                  }
+                },
+              };
+              freshLocalStop.current = pending;
+            }
+            response = await opening;
+            delivery?.finish(response.ok);
             if (!response.ok) {
               nativeAdmissionMayBePending = false;
               const expectedCode = response.status === 409 ? "submission_already_recorded"
@@ -2316,7 +2549,7 @@ export function useChat(
                 pendingEvents.push({
                   event: parsedEvent.event,
                   payload: parsed,
-                } as SseStreamEvent);
+                } as LiveChatEvent);
                 scheduleFlush();
               } catch {
                 showError(tr("errors.chat.sseParseFailed"), {
@@ -2363,7 +2596,16 @@ export function useChat(
           setMessages((prev) => appendVisibleDraftMessage(prev, finalDraft));
           // Closing this stream is not evidence that the input ran or failed.
           if (reportUnconfirmedOutcomeAtStreamEnd()) return;
+          if (desktopSend && !requestBody.threadId && !completed && !sawBoundTurnEnd && !stateRef.current.error) {
+            if (localStop) {
+              if (localStop !== "confirmed") setStopReview(localStop);
+              return;
+            }
+            showError(tr(nativeLocal ? "local.unknown" : "errors.chat.connectionLost"));
+            return;
+          }
           playSound("agentFinished");
+          if (nativeLocal) return;
           const toolCallCount = finalDraft
             ? finalDraft.parts.filter((p) => p.kind === "tool-call").length
             : 0;
@@ -2420,6 +2662,7 @@ export function useChat(
           // Apply any buffered events so draftRef reflects whatever the
           // stream did deliver before failing.
           flushSseBuffer();
+          if (inactive) setInactiveSandbox(null);
           const finalDraft = draftRef.current;
           if (publishedLiveIdsRef.current.size > 0) {
             clearLiveToolCallsForIds(publishedLiveIdsRef.current);
@@ -2436,7 +2679,7 @@ export function useChat(
 
           // A disconnect before a receipt does not establish a turn outcome.
           if (reportUnconfirmedOutcomeAtStreamEnd()) return;
-          if (abortController.signal.aborted) {
+          if (!nativeLocal && abortController.signal.aborted) {
             trackAgentTurnCompleted({
               reason: "user_stopped",
               durationMs: Date.now() - streamStartTime,
@@ -2456,9 +2699,10 @@ export function useChat(
               streamError,
               interruptedByReload,
             );
-            showError(finalErrorMsg, {
+            showError(nativeLocal ? tr('local.unknown') : finalErrorMsg, {
               endpointBaseUrl: requestEndpointBaseUrl,
             });
+            if (nativeLocal) return;
             console.error("[useChat] Stream failed", {
               threadId: stateRef.current.threadId ?? currentThreadId ?? null,
               durationMs: Date.now() - streamStartTime,
@@ -2492,16 +2736,42 @@ export function useChat(
             });
           }
         } finally {
-          abortRef.current = null;
-          sendInFlightRef.current = false;
-          existingThreadStreamRef.current = false;
-          streamStopTargetRef.current = null;
-          setIsStreaming(false);
+          if (inactive && (!completed || !sawBoundTurnEnd || abortController.signal.aborted)) {
+            setInactiveSandbox(null);
+          }
+          overrides?.pendingDelivery?.finish(false);
+          if (desktopSend && stateRef.current.error && !abortController.signal.aborted) {
+            const sameWorkspace = requestBody.workspacePath === options.workspacePath && !!options.workspacePath;
+            const kind = !sameWorkspace || !profileId || !options.model || !options.destinationRevision ? "review"
+              : !submitted ? "retry"
+              : interrupted && progress && !ambiguous && stateRef.current.threadId ? "continue" : "review";
+            setFailed({ destination, threadId: stateRef.current.threadId, row: userMsg, kind,
+              sandboxBlocked: sandboxBlocked && !ambiguous && sameWorkspace,
+              original: kind === "retry" ? message : undefined });
+          }
+          clearTimeout(replyTimer);
+          setSlowFirstReply(false);
+          if (abortRef.current === abortController) {
+            freshLocalStop.current = null;
+            desktopSendInFlight.current = false;
+            abortRef.current = null;
+            sendInFlightRef.current = false;
+            existingThreadStreamRef.current = false;
+            streamStopTargetRef.current = null;
+            setIsStreaming(false);
+          }
         }
       })();
     },
     [
       input,
+      generation,
+      destination,
+      nativeLocal,
+      owner,
+      historyBlocked,
+      historyLoaded,
+      retiredThread,
       isStreaming,
       threadId,
       profileId,
@@ -2517,8 +2787,52 @@ export function useChat(
     ],
   );
 
-  const stopGeneration = useCallback((threadIdOverride?: string | null) => {
-    const streamStopTarget = existingThreadStreamRef.current ? streamStopTargetRef.current : null;
+  // Recheck after async preparation as well as on click. Never recreate a
+  // recovery action from history or a message that merely has the same text.
+  const current = failed && error && !isStreaming && historyLoaded &&
+    !historyBlocked && !retiredThread && !observedActiveTurnId &&
+    failed.destination === destination && failed.threadId === threadId &&
+    (!options.initialThreadId || threadId === options.initialThreadId) &&
+    messages.filter(row => row.role === "user").pop()?.id === failed.row.id ? failed : null;
+  const live = useRef<typeof current>(null);
+  useLayoutEffect(() => {
+    live.current = current;
+    return () => { live.current = null; };
+  }, [current]);
+  const verifying = useRef(false);
+  const recover = async () => {
+    if (!current || live.current !== current || verifying.current || sendInFlightRef.current || !options.verifyRecovery) return;
+    verifying.current = true;
+    const url = await prepareChatUrl(options.verifyRecovery).catch(() => null);
+    verifying.current = false;
+    if (live.current !== current || sendInFlightRef.current || activeOwner.current !== owner) return;
+    if (!url) {
+      setFailed({ ...current, kind: "review", original: undefined });
+      return;
+    }
+    live.current = null;
+    if (current.kind === "retry" && current.original !== undefined) {
+      sendMessage(current.original, { attachments: current.row.attachments }, { url, row: current.row });
+    } else if (current.kind === "continue") {
+      sendMessage("Continue", undefined, { url });
+    }
+  };
+  const recovery: ChatRecovery | undefined = !failed || !error || isStreaming ? undefined
+    : current && current.kind !== "review" && options.verifyRecovery
+      ? { kind: current.kind, run: recover, sandboxBlocked: current.sandboxBlocked }
+      : { kind: "review", sandboxBlocked: current?.sandboxBlocked };
+
+  const stopGeneration = useCallback((threadIdOverride?: string | null, explicitStop = false) => {
+    const pending = explicitStop && freshLocalStop.current;
+    if (pending && pending.generation !== generation) {
+      setError("The conversation changed. Stop could not be confirmed.");
+      return;
+    }
+    const streamStopTarget = existingThreadStreamRef.current || pending ? streamStopTargetRef.current : null;
+    if (pending && !streamStopTarget) {
+      void pending.run();
+      return;
+    }
     if (existingThreadStreamRef.current && !streamStopTarget) {
       // Leave the observer attached: a pending submission may still produce
       // its exact receipt, but it cannot authorize stopping a different turn.
@@ -2526,7 +2840,7 @@ export function useChat(
       return;
     }
     window.dispatchEvent(new Event("assistant-tts:stop"));
-    trackResponseStopped();
+    if (!nativeLocal) trackResponseStopped();
     sendInFlightRef.current = false;
 
     const stoppedDraft = draftRef.current
@@ -2589,10 +2903,13 @@ export function useChat(
     setStreamingMessage(null);
     setMessages(nextMessages);
     setIsStreaming(false);
-  }, [clearMarketingDemoTimers, marketingDemoMode, options.browserSession, threadId]);
+  }, [generation, nativeLocal, clearMarketingDemoTimers, marketingDemoMode, options.browserSession, threadId]);
 
   useEffect(() => {
+    if (nativeLocal) return;
     const unsubscribeRestarting = runtime.onRestarting(() => {
+      sandboxSession.current++;
+      setInactiveSandbox(null);
       if (!isStreaming || stoppedForRuntimeRestartRef.current) {
         return;
       }
@@ -2600,7 +2917,9 @@ export function useChat(
       // Runtime restart owns interruption. Neither an open stream nor an
       // acknowledged active turn proves that the original turn is terminal.
       // Do not turn the broadcast into a thread-wide stop and replacement.
-      if (existingThreadStreamRef.current) return;
+      // A partial answer still belongs to the original turn. A restart
+      // must not schedule a hidden continuation on the user's behalf.
+      if (existingThreadStreamRef.current || desktopSendInFlight.current) return;
 
       stoppedForRuntimeRestartRef.current = true;
       pendingRuntimeContinuationRef.current = true;
@@ -2635,10 +2954,10 @@ export function useChat(
       unsubscribeRestarting();
       unsubscribeRestarted();
     };
-  }, [isStreaming, stopGeneration, threadId]);
+  }, [nativeLocal, isStreaming, stopGeneration, threadId]);
 
   useEffect(() => {
-    if (isStreaming || !historyLoaded) {
+    if (nativeLocal || retiredThread || historyBlocked || isStreaming || !historyLoaded) {
       return;
     }
 
@@ -2669,7 +2988,10 @@ export function useChat(
     });
     sendMessage(RUNTIME_RESTART_CONTINUE_MESSAGE, { hideUserMessage: true });
   }, [
+    nativeLocal,
     historyLoaded,
+    historyBlocked,
+    retiredThread,
     isStreaming,
     options.initialThreadId,
     runtimeContinuationNonce,
@@ -2715,16 +3037,24 @@ export function useChat(
     [marketingDemoMode, messages, streamingMessage, threadId],
   );
 
+  const unconfirmedStop = stopReview?.owner === owner && !isStreaming;
   return {
+    recovery: recovery ?? (unconfirmedStop ? { kind: "review" } : undefined),
+    windowsSandboxInactive: inactiveSandbox?.generation === generation &&
+      inactiveSandbox.threadId === threadId && !observedActiveTurnId && !retiredThread &&
+      !historyBlocked && historyLoaded && messages.filter(row => row.role === "user").pop()?.id === inactiveSandbox.rowId,
+    slowFirstReply: slowFirstReply && isStreaming && !error,
     messages,
     streamingMessage,
     planChecklist,
-    historyLoaded,
+    historyLoaded: historyLoaded && (!requiresHistory || (settled && options.initialThreadId === threadId)),
+    historyBlocked,
+    retiredThread,
     hasOlderHistory,
     loadingOlderHistory,
     loadOlderHistory,
     isStreaming,
-    error,
+    error: retiredThread ? RETIRED_MODEL_MESSAGE : error ?? (unconfirmedStop ? UNCONFIRMED_LOCAL_STOP : null),
     errorDetails,
     errorEndpointBaseUrl,
     retrying,

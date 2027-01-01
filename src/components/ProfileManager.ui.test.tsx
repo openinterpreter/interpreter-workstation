@@ -1,8 +1,10 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, test, vi, beforeEach } from 'vitest';
 
+import { nativeLocalProfile } from '../../shared/nativeLocal';
 import { ProfileManager } from './ProfileManager';
+import type { Profile } from '../../shared/types/profile';
 import type { EnvApiKeysResult } from '../../shared/types/provider';
 import type { v2 } from '../../server/handlers/codex-generated-types/index';
 import en from '../../shared/locales/en.json';
@@ -42,16 +44,19 @@ import {
   API_BASE_URL_PICKER_TRIGGER_ID,
 } from '../../shared/element-ids';
 
+const showSelect = vi.hoisted(() => vi.fn());
 const apiMocks = vi.hoisted(() => ({
-  getProfiles: vi.fn(async () => ({ profiles: [], fastProfileId: null })),
-  createProfile: vi.fn(async (profile: unknown) => ({ profile })),
-  updateProfile: vi.fn(async (_id: unknown, profile: unknown) => ({ profile })),
+  getProfiles: vi.fn(async () => ({ profiles: [] as Profile[], fastProfileId: null })),
+  createProfile: vi.fn(async (profile: unknown) => ({ success: true, profile })),
+  updateProfile: vi.fn(async (_id: unknown, profile: unknown) => ({ success: true, profile })),
   deleteProfile: vi.fn(async () => undefined),
   setFastProfile: vi.fn(async (fastProfileId: unknown) => ({ fastProfileId })),
   resetProfile: vi.fn(async () => undefined),
 }));
 
+const localBridge = vi.hoisted(() => vi.fn<() => import('../../shared/nativeLocal').NativeLocalIpc | null>(() => null));
 const providersMocks = vi.hoisted(() => ({
+  saveSetupSelection: vi.fn(async () => 'saved'),
   getEnvApiKeys: vi.fn(async (): Promise<EnvApiKeysResult> => ({
     openai: { found: false },
     anthropic: { found: false },
@@ -71,7 +76,8 @@ const providersMocks = vi.hoisted(() => ({
     }
     return { models: [] };
   }),
-  listInterpreterHarnesses: vi.fn(async () => ({
+  listInterpreterHarnesses: vi.fn(async (_provider: string, _model?: string) => ({
+    source: { owner: "fixture/0", legacy: true },
     harnesses: [{
       label: 'Native Codex',
       description: 'Use the native Codex harness.',
@@ -101,7 +107,9 @@ vi.mock('../hooks/useProfileStatuses', () => ({
 }));
 
 vi.mock('@/ipc', () => ({
+  getNativeLocal: localBridge,
   providers: providersMocks,
+  showSelect,
   openExternal: vi.fn(),
 }));
 
@@ -116,6 +124,12 @@ describe('ProfileManager', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    apiMocks.updateProfile.mockImplementation(async (_id, profile) => {
+      const saved = { ...(profile as Profile) };
+      if (saved.harness === 'auto') delete saved.harness;
+      return { success: true, profile: saved };
+    });
+    apiMocks.getProfiles.mockResolvedValue({ profiles: [], fastProfileId: null });
     providersMocks.getEnvApiKeys.mockResolvedValue(noEnvKeys);
     providersMocks.getEnvApiKey.mockResolvedValue({ key: null as string | null });
     providersMocks.listInterpreterProviders.mockResolvedValue({ providers: DEFAULT_RUNTIME_PROVIDERS });
@@ -344,8 +358,7 @@ describe('ProfileManager', () => {
     // Custom endpoint preset (openinterpreter_add_compatible_provider).
     expect(screen.getByText('Custom API')).toBeVisible();
 
-    // Documented gap presets stay present (hosted + terminals via synthetic entries).
-    expect(screen.getByText('Interpreter Models')).toBeVisible();
+    expect(screen.queryByText('Interpreter Models')).toBeNull();
     expect(screen.getByText('Claude Code (Terminal)')).toBeVisible();
     expect(screen.getByText('Codex (Terminal)')).toBeVisible();
 
@@ -380,4 +393,310 @@ describe('ProfileManager', () => {
 
     await screen.findByText('OpenAI API');
   });
+
+  const fixture: Profile = {
+    id: 'custom:fixture', name: 'Fixture model', modelId: 'fixture-a', provider: 'api',
+    codexProfileId: 'fixture', baseURL: 'https://fixture.example.test/v1',
+    isBuiltin: false, wireApi: 'chat', environmentKey: 'FIXTURE_MODEL_KEY',
+  };
+
+  function rebuilt(recommended = 'minimal', owner = 'rebuilt/0') {
+    return {
+      source: { owner, legacy: false },
+      // Synthetic next-generation JSON passes through the pinned IPC type.
+      harnesses: ['codex', 'minimal', 'terminus'].map(configName => ({
+        id: configName === 'codex' ? null : configName, configName,
+        label: 'Display only', description: 'Synthetic', isRecommended: configName === recommended,
+      })) as unknown as v2.InterpreterHarness[],
+    };
+  }
+
+  async function edit(profile: Profile, catalog?: ReturnType<typeof rebuilt>) {
+    apiMocks.getProfiles.mockResolvedValue({ profiles: [profile], fastProfileId: null });
+    providersMocks.listInterpreterHarnesses.mockResolvedValue(catalog ?? { source: { owner: "fixture/0", legacy: true }, harnesses: [
+      { label: 'Native Codex', description: 'Native', isRecommended: true },
+      { id: 'minimal', label: 'Minimal', description: 'Shell', isRecommended: false },
+      { id: 'fixture-mode', label: 'Custom', description: 'Custom', isRecommended: false },
+    ] });
+    const user = userEvent.setup();
+    const view = render(<ProfileManager />);
+    await user.click(await screen.findByText(profile.name));
+    return { user, view };
+  }
+
+  test('round trips native and minimal and explicitly clears the old override', async () => {
+    let stored: Profile = { ...fixture, harness: 'minimal' };
+    for (const [before, action, expected] of [
+      ['Minimal', '__native_harness__', ''],
+      ['Native Codex', 'minimal', 'minimal'],
+      ['Minimal', '__automatic_harness__', 'auto'],
+    ]) {
+      const { user, view } = await edit(stored);
+      showSelect.mockResolvedValueOnce(action);
+      await user.click(await screen.findByRole('button', { name: before }));
+      await user.click(screen.getByRole('button', { name: en['settings.profiles.detail.saveChanges'] }));
+      await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalled());
+      const patch = JSON.parse(JSON.stringify(apiMocks.updateProfile.mock.calls[0][1]));
+      expect(patch.harness).toBe(expected);
+      stored = { ...stored, ...patch };
+      if (patch.harness === 'auto') delete stored.harness;
+      apiMocks.updateProfile.mockClear();
+      view.unmount();
+    }
+    await edit(stored);
+    expect(await screen.findByRole('button', { name: /Automatic/ })).toBeEnabled();
+  });
+
+  test.each([undefined, '', 'minimal', 'fixture-mode'])('retains %s when editing the model ID', async harness => {
+    const { user } = await edit({ ...fixture, harness });
+    const input = await screen.findByDisplayValue('fixture-a');
+    await user.clear(input);
+    await user.type(input, 'fixture-b');
+    await user.click(screen.getByRole('button', { name: en['settings.profiles.detail.saveChanges'] }));
+    await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalledTimes(1));
+    const saved = JSON.parse(JSON.stringify(apiMocks.updateProfile.mock.calls[0][1]));
+    expect(saved.modelId).toBe('fixture-b');
+    if (harness === undefined) expect(saved).not.toHaveProperty('harness');
+    else expect(saved.harness).toBe(harness);
+  });
+
+  test('keeps a failed edit visible for retry without a success transition', async () => {
+    const { user } = await edit({ ...fixture, harness: 'minimal' });
+    apiMocks.updateProfile.mockResolvedValueOnce({ success: false, profile: fixture });
+    const save = await screen.findByRole('button', { name: en['settings.profiles.detail.saveChanges'] });
+    await user.click(save);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/save/i);
+    expect(save).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Minimal' })).toBeVisible();
+    await user.click(save);
+    await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalledTimes(2));
+  });
+
+  test('creates native explicitly and keeps a rejected onboarding draft open', async () => {
+    const user = userEvent.setup();
+    const proceed = vi.fn();
+    apiMocks.createProfile.mockRejectedValueOnce(Error('Synthetic rejection'));
+    render(<ProfileManager startInNewProfile onboardingMode onSetDefaultAndContinue={proceed} />);
+    await user.click((await screen.findByText('DeepSeek')).closest('button') as HTMLButtonElement);
+    await user.type(screen.getByPlaceholderText(en['settings.profiles.provider.api.apiKeyPlaceholder']), 'fixture');
+    showSelect.mockResolvedValueOnce('__native_harness__');
+    await user.click(await screen.findByRole('button', { name: /Automatic/ }));
+    const save = screen.getByRole('button', { name: 'Save and continue' });
+    await user.click(save);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/save/i);
+    expect(proceed).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Native Codex' })).toBeVisible();
+    await user.click(save);
+    await waitFor(() => expect(proceed).toHaveBeenCalledWith(expect.objectContaining({ harness: '' })));
+  });
+
+  const saveLabel = en['settings.profiles.detail.saveChanges'];
+
+  test.each([['codex', 'Codex'], ['minimal', 'Simple']])('shows only offered modes and inherits the server’s %s recommendation', async (name, label) => {
+    const { user } = await edit(fixture, rebuilt(name));
+    const control = await screen.findByRole('button', { name: new RegExp(label + ' recommended', 'i') });
+    expect(screen.getByText(/Loaded chats keep their harness/)).toBeVisible();
+    expect(screen.getByText(/Simple harness works in both/)).toBeVisible();
+    showSelect.mockResolvedValueOnce(null);
+    await user.click(control);
+    expect(showSelect.mock.calls[0][0]).toEqual([
+      { value: 'codex', label: 'Codex' }, { value: 'minimal', label: 'Simple' },
+      { value: 'terminus', label: 'Terminus' },
+    ]);
+    expect(showSelect.mock.calls[0][1]).toBeUndefined();
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalledOnce());
+    expect(apiMocks.updateProfile.mock.calls[0][1]).not.toHaveProperty('harness');
+  });
+
+  test('persists explicit rebuilt modes, reopens and resets separately from the three choices', async () => {
+    let stored = { ...fixture };
+    for (const [before, action] of [
+      [/Simple recommended/, 'codex'], [/^Codex$/, 'minimal'], [/^Simple$/, 'terminus'], [/^Terminus$/, 'auto'],
+    ] as const) {
+      const { user, view } = await edit(stored, rebuilt());
+      const trigger = await screen.findByRole('button', { name: before });
+      if (action === 'auto') {
+        await user.click(screen.getByRole('button', { name: 'Use runtime settings' }));
+        expect(screen.getByRole('button', { name: /Simple recommended/ })).toBeVisible();
+      } else {
+        showSelect.mockResolvedValueOnce(action);
+        await user.click(trigger);
+      }
+      await user.click(screen.getByRole('button', { name: saveLabel }));
+      await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalledOnce());
+      const patch = apiMocks.updateProfile.mock.calls[0][1] as Profile;
+      expect(patch.harness).toBe(action);
+      stored = { ...patch };
+      if (action === 'auto') delete stored.harness;
+      apiMocks.updateProfile.mockClear();
+      view.unmount();
+    }
+    await edit(stored, rebuilt('codex'));
+    expect(await screen.findByRole('button', { name: /Codex recommended/ })).toBeEnabled();
+  });
+
+  test('an unavailable saved choice cannot be saved or reselected from a forged native menu result', async () => {
+    const catalog = rebuilt();
+    catalog.harnesses.pop();
+    const { user } = await edit({ ...fixture, harness: 'terminus' }, catalog);
+    const menu = await screen.findByRole('button', { name: 'Unavailable' });
+    expect(screen.getByRole('button', { name: saveLabel })).toBeDisabled();
+    showSelect.mockResolvedValueOnce('terminus');
+    await user.click(menu);
+    expect(showSelect.mock.calls[0][0]).toHaveLength(2);
+    expect(screen.getByRole('button', { name: saveLabel })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Use runtime settings' }));
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalledWith(fixture.id, expect.objectContaining({ harness: 'auto' })));
+  });
+
+  test('rejects changed runtime ownership and revoked modes at save without replacing the selection', async () => {
+    const { user } = await edit({ ...fixture, harness: 'terminus' }, rebuilt());
+    await screen.findByRole('button', { name: 'Terminus' });
+    providersMocks.listInterpreterHarnesses.mockResolvedValue(rebuilt('minimal', 'rebuilt/1'));
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Review/);
+    expect(apiMocks.updateProfile).not.toHaveBeenCalled();
+    const revoked = rebuilt('minimal', 'rebuilt/1');
+    revoked.harnesses.pop();
+    providersMocks.listInterpreterHarnesses.mockResolvedValue(revoked);
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    expect(await screen.findByRole('button', { name: 'Unavailable' })).toBeVisible();
+    expect(apiMocks.updateProfile).not.toHaveBeenCalled();
+  });
+
+  test('a delayed model response and an old open menu cannot replace the new model’s choices', async () => {
+    const { user } = await edit(fixture, rebuilt());
+    let choose!: (value: string) => void;
+    showSelect.mockImplementationOnce(() => new Promise<string>(resolve => { choose = resolve; }));
+    await user.click(await screen.findByRole('button', { name: /Simple recommended/ }));
+    let finish!: (value: ReturnType<typeof rebuilt>) => void;
+    const restricted = rebuilt('codex');
+    restricted.harnesses.pop();
+    providersMocks.listInterpreterHarnesses
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValue(restricted);
+    const input = await screen.findByDisplayValue('fixture-a');
+    await user.clear(input);
+    expect(await screen.findByRole('button', { name: /Checking harnesses/ })).toBeDisabled();
+    await user.type(input, 'b');
+    await screen.findByRole('button', { name: /Codex recommended/ });
+    await act(async () => { finish(rebuilt()); choose('terminus'); });
+    expect(screen.getByRole('button', { name: /Codex recommended/ })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalledOnce());
+    expect(apiMocks.updateProfile.mock.calls[0][1]).not.toHaveProperty('harness');
+  });
+
+  test('requires a matching persisted selection and keeps the draft open on stale success', async () => {
+    const { user } = await edit({ ...fixture, harness: '' }, rebuilt());
+    showSelect.mockResolvedValueOnce('terminus');
+    await user.click(await screen.findByRole('button', { name: 'Codex' }));
+    apiMocks.updateProfile.mockResolvedValueOnce({ success: true, profile: { ...fixture, harness: 'minimal' } });
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/save/i);
+    expect(screen.getByRole('button', { name: 'Terminus' })).toBeEnabled();
+  });
+
+  test('creates an explicit rebuilt Codex profile from a null discovery ID', async () => {
+    const user = userEvent.setup();
+    const proceed = vi.fn();
+    providersMocks.listInterpreterHarnesses.mockResolvedValue(rebuilt());
+    render(<ProfileManager startInNewProfile onboardingMode onSetDefaultAndContinue={proceed} />);
+    await user.click((await screen.findByText('DeepSeek')).closest('button') as HTMLButtonElement);
+    await user.type(screen.getByPlaceholderText(en['settings.profiles.provider.api.apiKeyPlaceholder']), 'fixture');
+    showSelect.mockResolvedValueOnce('codex');
+    await user.click(await screen.findByRole('button', { name: /Simple recommended/ }));
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }));
+    await waitFor(() => expect(proceed).toHaveBeenCalledWith(expect.objectContaining({ harness: 'codex' })));
+  });
+
+  test('known legacy wire incompatibility cannot appear as a selectable Native or Minimal', async () => {
+    const { user } = await edit({ ...fixture, harness: '', wireApi: 'messages' });
+    const menu = await screen.findByRole('button', { name: 'Unavailable' });
+    showSelect.mockResolvedValueOnce(null);
+    await user.click(menu);
+    expect(showSelect.mock.calls[0][0].map((row: { value: string }) => row.value))
+      .toEqual(['__automatic_harness__', 'fixture-mode']);
+    expect(screen.getByRole('button', { name: saveLabel })).toBeDisabled();
+  });
+
+  test('invalid discovery disables the saved selection and allows a deliberate reset', async () => {
+    const duplicate = rebuilt();
+    duplicate.harnesses.push(duplicate.harnesses[0]);
+    const { user } = await edit({ ...fixture, harness: 'codex' }, duplicate);
+    expect(await screen.findByText(/could not be verified/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Unavailable' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: saveLabel })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Use runtime settings' }));
+    expect(screen.getByRole('button', { name: saveLabel })).toBeEnabled();
+  });
+
+  test('built-in Local edits only its harness, then reopens and resets without changing the route', async () => {
+    const local = nativeLocalProfile({ id: 'fixture', displayName: 'Fixture', sizeBytes: 12, downloaded: true });
+    const { user, view } = await edit(local, rebuilt());
+    const control = await screen.findByRole('button', { name: /Simple recommended/ });
+    expect(providersMocks.listInterpreterHarnesses).toHaveBeenCalledWith('local', 'fixture');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    showSelect.mockResolvedValueOnce('terminus');
+    await user.click(control);
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalledWith(local.id, { harness: 'terminus' }));
+    view.unmount();
+    await edit({ ...local, harness: 'terminus' }, rebuilt());
+    expect(await screen.findByRole('button', { name: 'Terminus' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Use runtime settings' }));
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenLastCalledWith(local.id, { harness: 'auto' }));
+    expect(providersMocks.saveSetupSelection).not.toHaveBeenCalled();
+    expect(providersMocks.probeResponsesApiSupport).not.toHaveBeenCalled();
+  });
+
+  test('a legacy menu cannot offer a native Local mode', async () => {
+    const local = nativeLocalProfile({ id: 'fixture', displayName: 'Fixture', sizeBytes: 12, downloaded: true });
+    await edit(local);
+    expect(await screen.findByText(/Compatible harnesses could not be verified/)).toBeVisible();
+    expect(screen.getByRole('button', { name: saveLabel })).toBeDisabled();
+  });
+
+  test('switching models cannot silently replace a previous opt-in with the recommendation', async () => {
+    const { user } = await edit({ ...fixture, harness: 'terminus' }, rebuilt());
+    await screen.findByRole('button', { name: 'Terminus' });
+    const restricted = rebuilt('codex');
+    restricted.harnesses.pop();
+    providersMocks.listInterpreterHarnesses.mockResolvedValue(restricted);
+    const input = screen.getByDisplayValue('fixture-a');
+    await user.clear(input);
+    await user.type(input, 'fixture-b');
+    expect(await screen.findByRole('button', { name: 'Unavailable' })).toBeVisible();
+    expect(screen.getByRole('button', { name: saveLabel })).toBeDisabled();
+    expect(apiMocks.updateProfile).not.toHaveBeenCalled();
+    showSelect.mockResolvedValueOnce('minimal');
+    await user.click(screen.getByRole('button', { name: 'Unavailable' }));
+    await user.click(screen.getByRole('button', { name: saveLabel }));
+    await waitFor(() => expect(apiMocks.updateProfile).toHaveBeenCalledWith(fixture.id,
+      expect.objectContaining({ harness: 'minimal', modelId: 'fixture-b' })));
+  });
+});
+
+test('Settings offers verified built-in Local outside API presets, without account or endpoint setup', async () => {
+  const user = userEvent.setup();
+  const list = vi.fn(async () => ({ engineAvailable: true, models: [
+    { id: 'local-model', displayName: 'Small', downloaded: true, sizeBytes: 1234 },
+  ] }));
+  const acquire = vi.fn();
+  localBridge.mockReturnValue({ list, acquire, onProgress: vi.fn(), cancel: vi.fn() });
+  providersMocks.listInterpreterProviders.mockResolvedValue({ providers: [
+    makeProvider({ id: 'local', name: 'Gateway alias', baseUrl: 'https://example.invalid' }),
+  ] });
+  render(<ProfileManager />);
+  await user.click(await screen.findByText('Check availability'));
+  expect(await screen.findByText(/1,234 bytes/)).toBeVisible();
+  await user.click(screen.getByText('Use for new chats'));
+  await waitFor(() => expect(providersMocks.saveSetupSelection).toHaveBeenCalledOnce());
+  expect(await screen.findByText('Small selected for new chats on this device.')).toBeVisible();
+  expect(acquire).not.toHaveBeenCalled();
+  expect(providersMocks.probeResponsesApiSupport).not.toHaveBeenCalled();
+  expect(providersMocks.initiateOAuth).not.toHaveBeenCalled();
 });

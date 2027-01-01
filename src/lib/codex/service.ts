@@ -1,3 +1,5 @@
+import { isRetiredEndpoint, isRetiredModel, isRetiredProvider, RETIRED_MODEL_MESSAGE } from '../../../shared/retiredModels';
+import type { HarnessSource } from '../../../shared/interpreterHarness';
 import { match } from "ts-pattern";
 import { createHash, randomUUID } from 'node:crypto';
 import { nativeTerminalOwnerObserved } from '../../../server/utils/nativeTurnOwnership';
@@ -32,6 +34,7 @@ import {
   StdioJsonRpcTransport,
   loadCodexRuntimeAccessSnapshot,
   type NativeInputOptions,
+  type SimpleLocalPrefix,
 } from "./app-server-client";
 import type { Profile } from "./profiles";
 import { providerConfigToJsonValue } from "./profiles";
@@ -40,6 +43,7 @@ import { isThreadHistoryCursor } from "../../../server/utils/threadHistoryPagina
 
 import {
   type AppServerNotification,
+  isWindowsSandboxRoute,
   type McpResourceReadParams,
   type McpResourceReadResponse,
   type McpServerStatusListParams,
@@ -49,6 +53,10 @@ import {
 } from "./protocol";
 
 const DEFAULT_RUN_TURN_IDLE_TIMEOUT_MS = 3 * 60 * 1000;
+// Native Local can be silent across two sequential OIX phases: packaged
+// llama-server readiness (120s) and the first Chat SSE event (300s).
+// Bound that wait once, without mistaking input receipts for model output.
+const LOCAL_FIRST_OUTPUT_DEADLINE_MS = (120 + 300) * 1000;
 const NATIVE_CUSTODY_PHASE_DEADLINE_MS = 12_000;
 export const THREAD_LIST_OPERATOR_DEADLINE_MS = 12_000;
 // Keep the exact-thread operator HTTP read bounded independently of the native
@@ -283,6 +291,8 @@ type RunTurnOptions = {
   providerConfig?: Profile["providerConfig"];
   cwd?: string;
   baseInstructions?: string;
+  /** Alternative fixed prefix for a verified fresh Simple Local request only. */
+  simpleLocalBaseInstructions?: string;
   developerInstructions?: string;
   config?: Record<string, JsonValue> | null;
   effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
@@ -290,6 +300,7 @@ type RunTurnOptions = {
   idleTimeoutMs?: number | null;
   onEvent: (event: StreamEvent) => void;
   signal?: AbortSignal;
+  beforeFreshDispatch?: () => void;
   dynamicTools?: v2.DynamicToolSpec[] | null;
   additionalWritableRoots?: string[];
 };
@@ -406,7 +417,8 @@ function describeTurnActivity(notification: AppServerNotification): string {
     .otherwise((n) => n.method);
 }
 
-export type CodexClient = {
+export type CodexClient = Partial<Pick<CodexAppServerClient,
+  'interpreterLocalList' | 'interpreterLocalAcquire' | 'interpreterLocalCancel' | 'interpreterLocalPrepare' | 'onLocalProgress'>> & {
   ensureConnected(): Promise<void>;
   connectedRuntimeGeneration?(): number | undefined;
   subscribe(handler: (notification: AppServerNotification) => void): () => void;
@@ -427,6 +439,7 @@ export type CodexClient = {
     developerInstructions?: string | null,
     dynamicTools?: v2.DynamicToolSpec[] | null,
     additionalWritableRoots?: string[],
+    simpleLocal?: SimpleLocalPrefix,
   ): Promise<string>;
   startMcpToolThread(params: {
     model?: string | null;
@@ -478,7 +491,7 @@ export type CodexClient = {
     threadId: string,
   ): Promise<Record<string, never>>;
   configValueWrite(keyPath: string, value: JsonValue): Promise<void>;
-  configRead(params: v2.ConfigReadParams): Promise<v2.ConfigReadResponse>;
+  configRead(params: v2.ConfigReadParams, generation?: number): Promise<v2.ConfigReadResponse>;
   configBatchWrite(
     params: v2.ConfigBatchWriteParams,
   ): Promise<v2.ConfigWriteResponse>;
@@ -517,7 +530,7 @@ export type CodexClient = {
   ): Promise<v2.InterpreterModelSetResponse>;
   interpreterHarnessList(
     params: v2.InterpreterHarnessListParams,
-  ): Promise<v2.InterpreterHarnessListResponse>;
+  ): Promise<v2.InterpreterHarnessListResponse & { source: HarnessSource }>;
   interpreterHarnessSet(
     params: v2.InterpreterHarnessSetParams,
   ): Promise<v2.InterpreterHarnessSetResponse>;
@@ -846,6 +859,89 @@ function savedRolloutNameMatches(sessionPath: string, threadId: string): boolean
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/.test(rest);
 }
 
+function historyProviderRoute(provider: string, table: unknown): 'eligible' | 'retired' | 'unknown' {
+  const entry = isRecord(table) ? table[provider] : undefined;
+  if (provider === 'local') return entry === undefined ? 'eligible' : 'unknown';
+  if (entry === undefined && (provider === 'openai' || isReservedLocalProviderId(provider))) return 'eligible';
+  if (!isRecord(entry) || typeof entry.base_url !== 'string') return 'unknown';
+  if (isRetiredEndpoint(entry.base_url)) return 'retired';
+  try {
+    return /^https?:$/.test(new URL(entry.base_url).protocol) ? 'eligible' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+// Native resumes can run queued input without a subsequent turn/start.
+// Check both the original thread and the requested route before loading it.
+// Read only metadata and keep admission reads on the same runtime generation.
+export async function checkModelRoute(client: CodexClient, options: {
+  modelProvider?: string | null; model?: string | null; cwd?: string | null;
+  config?: Record<string, JsonValue> | null;
+}, thread?: v2.Thread, generation?: number): Promise<void> {
+  await readCheckedModelRoute(client, options, thread, generation);
+}
+
+async function readCheckedModelRoute(
+  client: CodexClient,
+  options: Parameters<typeof checkModelRoute>[1],
+  thread?: v2.Thread,
+  generation?: number,
+) {
+  const inline = options.config;
+  const requested = options.modelProvider
+    ?? (typeof inline?.model_provider === 'string' ? inline.model_provider : undefined);
+  if (isRetiredModel({ provider: requested, model: options.model ?? undefined })
+      || (thread && isRetiredModel({ provider: thread.modelProvider, model: thread.model ?? undefined }))) {
+    throw new Error(RETIRED_MODEL_MESSAGE);
+  }
+  const { config } = await client.configRead({ cwd: options.cwd ?? thread?.cwd }, generation);
+  const selected = requested ?? config.model_provider;
+  if (selected === 'local' || thread?.modelProvider === 'local') {
+    // A configured gateway cannot stand in for the native engine, even on
+    // resume. Never let an implicit default authorize a new Local thread.
+    if (selected !== 'local' || (!thread && requested !== 'local')
+      || (thread && (thread.modelProvider !== 'local' || !thread.model
+        || (options.model != null && thread.model !== options.model)))
+      || [inline?.model_providers, config.model_providers].some(table => isRecord(table) && 'local' in table)) {
+      throw new Error('Local route unavailable. Choose a verified model for a new chat.');
+    }
+  }
+  if (isRetiredProvider(selected) || (!requested && !options.model && isRetiredModel({ model: config.model ?? undefined }))) {
+    throw new Error(RETIRED_MODEL_MESSAGE);
+  }
+  if (thread) {
+    // A new workspace's provider table cannot vouch for the saved alias.
+    const original = thread.cwd && options.cwd && thread.cwd !== options.cwd
+      ? (await client.configRead({ cwd: thread.cwd }, generation)).config
+      : config;
+    const route = historyProviderRoute(thread.modelProvider, original.model_providers);
+    if (thread.modelProvider === 'local' && route !== 'eligible') throw new Error('Local route changed.');
+    if (route === 'retired') throw new Error(RETIRED_MODEL_MESSAGE);
+    if (route === 'unknown' && selected !== thread.modelProvider) {
+      throw new Error('Could not verify the original provider. Start a separate chat to change providers.');
+    }
+  }
+  for (const id of [selected, thread?.modelProvider]) {
+    if (!id) continue;
+    for (const table of [inline?.model_providers, config.model_providers]) {
+      const entry = isRecord(table) ? table[id] : undefined;
+      if (isRecord(entry) && isRetiredEndpoint(entry.base_url)) throw new Error(RETIRED_MODEL_MESSAGE);
+    }
+  }
+  return config;
+}
+
+// A saved Minimal choice overrides the workspace harness. Without a saved
+// choice, config/read must positively identify Auto (including null) or Minimal.
+function allowsSimpleLocalPrefix(workspace: unknown, saved: unknown): boolean {
+  if (!isRecord(workspace) || workspace.profile != null || workspace.model_instructions_file != null
+    || workspace.personality != null || workspace.instructions != null || workspace.developer_instructions != null
+    || workspace.additional_developer_instructions != null) return false;
+  return saved === 'minimal' || (saved === undefined
+    && (workspace.harness === null || workspace.harness === 'auto' || workspace.harness === 'minimal'));
+}
+
 export class CodexService {
   private readonly activeTurns = new Map<string, string | null>();
   private readonly threadAdmissions = new ThreadAdmissionFence();
@@ -872,7 +968,7 @@ export class CodexService {
         && !notification.params.willRetry
       ) {
         console.error(
-          `[codex-native-turn] terminal stream error threadId=${notification.params.threadId} turnId=${notification.params.turnId} message=${notification.params.error.message}`,
+          `[codex-native-turn] terminal stream error threadId=${notification.params.threadId} turnId=${notification.params.turnId}`,
         );
         return;
       }
@@ -881,7 +977,7 @@ export class CodexService {
         && notification.params.turn.status === "failed"
       ) {
         console.error(
-          `[codex-native-turn] failed threadId=${notification.params.threadId} turnId=${notification.params.turn.id} message=${notification.params.turn.error?.message ?? "unknown turn error"}`,
+          `[codex-native-turn] failed threadId=${notification.params.threadId} turnId=${notification.params.turn.id}`,
         );
       }
     });
@@ -929,6 +1025,7 @@ export class CodexService {
 
   private async submitAdmittedNativeInput(
     input: { checkOffer?: () => void } & ({ kind: 'start'; params: Parameters<CodexClient['startTurn']>[0];
+      beforeFreshDispatch?: () => void;
       existingThread?: { config?: Record<string, JsonValue>;
         model?: string | null; modelProvider?: string | null;
         baseInstructions?: string; developerInstructions?: string;
@@ -1008,6 +1105,12 @@ export class CodexService {
                 throw error;
               }
             });
+          } else if (!input.existingThread && input.beforeFreshDispatch) {
+            // The client calls this guard after its last policy read. Pin the
+            // connection so no reconnect can slip between the guard and write.
+            const current = this.client.connectedRuntimeGeneration?.();
+            if (current === undefined) throw new Error('Local runtime disconnected.');
+            turn = await this.client.startTurn(input.params, current, undefined, input.beforeFreshDispatch);
           } else {
             turn = input.checkOffer
               ? await this.client.startTurn(input.params, generation, undefined, input.checkOffer)
@@ -1032,6 +1135,7 @@ export class CodexService {
         throw input.existingThread ? await this.subagentInputRefusal(error, threadId, generation) : error;
       }
     }
+    await this.checkThreadRoute(input.params.threadId);
     const response = input.checkOffer
       ? await this.client.steerTurn(input.params, input.checkOffer)
       : await this.client.steerTurn(input.params);
@@ -1043,6 +1147,14 @@ export class CodexService {
     return { turnId: response.turnId };
   }
 
+  private async checkThreadRoute(threadId: string, options: Parameters<typeof checkModelRoute>[1] = {},
+    generation = this.client.connectedRuntimeGeneration?.()): Promise<v2.Thread> {
+    const { thread } = await this.client.threadRead({ threadId, includeTurns: false }, generation);
+    if (thread.id !== threadId) throw new Error('Existing thread identity changed');
+    await checkModelRoute(this.client, options, thread, generation);
+    return thread;
+  }
+
   /** Shared existing-thread preparation for UI, peer, timer and external
    * inputs. Producers choose their own auth and durable custody; none may
    * replace a loaded thread's shell scope or silently change its identity.
@@ -1050,6 +1162,9 @@ export class CodexService {
    * a thread loaded without one would inherit the whole service environment.
    */
   private async resumeExistingInputThread(options: ExistingThreadResumeOptions): Promise<string> {
+    if (!options.observedStatus && (options.coldShellPolicy || options.unloadedShellPolicy)) {
+      await this.checkThreadRoute(options.threadId, options, options.coldDispatch?.generation);
+    }
     if (options.coldShellPolicy) {
       // Cold binding needs only this thread's loaded identity. A full global
       // inventory also reads every other queue twice; unrelated useful work
@@ -1085,14 +1200,18 @@ export class CodexService {
       // A loaded thread keeps its live shell. Any other thread, or one whose
       // state cannot be read, is given the scoped policy or not resumed.
       let status: string = options.observedStatus ?? 'unknown';
-      if (!options.observedStatus) try {
-        const { thread } = await this.client.threadRead({ threadId: options.threadId, includeTurns: false });
-        if (thread.id !== options.threadId) throw new Error('Existing thread identity changed');
+      if (!options.observedStatus) {
+        let thread: v2.Thread;
+        try {
+          ({ thread } = await this.client.threadRead({ threadId: options.threadId, includeTurns: false }));
+          if (thread.id !== options.threadId) throw new Error('Existing thread identity changed');
+        } catch {
+          console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
+            carrier: 'not_given', check: 'read_failed', custodyStatus: null, next: 'not_resumed' }));
+          throw new CarrierCustodyRejection('read_failed', null);
+        }
+        await checkModelRoute(this.client, options, thread);
         status = thread.status.type;
-      } catch {
-        console.warn('[Unloaded thread carrier]', JSON.stringify({ threadId: options.threadId,
-          carrier: 'not_given', check: 'read_failed', custodyStatus: null, next: 'not_resumed' }));
-        throw new CarrierCustodyRejection('read_failed', null);
       }
       // Read as loaded or not, the resume carries the scoped policy, because a
       // thread read as loaded can still be loaded by this very resume
@@ -1242,15 +1361,17 @@ export class CodexService {
     admission: ThreadAdmissionLease,
     generation: number,
     callerBoundShellPolicy = false,
-    unloaded?: { cwd: string },
+    unloaded?: v2.Thread,
   ): Promise<string> {
     if (this.client.connectedRuntimeGeneration?.() !== generation) {
       throw new CarrierCustodyRejection('read_failed', null);
     }
-    const observed = unloaded ?? await this.observeUnloadedThread(options.threadId, generation);
-    if (!observed || this.client.connectedRuntimeGeneration?.() !== generation) {
+    const thread = unloaded ?? await this.observeUnloadedThread(options.threadId, generation);
+    if (!thread || this.client.connectedRuntimeGeneration?.() !== generation) {
       throw new CarrierCustodyRejection('read_failed', null);
     }
+    await checkModelRoute(this.client, options, thread, generation);
+    const observed = thread.status.type === 'notLoaded' ? thread : 'loaded';
     const resumeWithoutCarrier = (observedStatus: 'loaded' | 'notLoaded') =>
       admission.protectCallerMutation(async lease => {
         let dispatched = false;
@@ -1302,7 +1423,7 @@ export class CodexService {
           ...configForExistingThread(options.config), shell_environment_policy: scopedShellPolicyFor(options.threadId, observed.cwd),
         };
         const id = await this.resumeExistingInputThread({ ...options, cwd: observed.cwd, config,
-          unloadedShellPolicy: true, coldDispatch: { generation, beforeDispatch: () => {
+          observedStatus: 'notLoaded', unloadedShellPolicy: true, coldDispatch: { generation, beforeDispatch: () => {
             lease.requireReconciliation();
             dispatched = true;
           } } });
@@ -1323,11 +1444,11 @@ export class CodexService {
     });
   }
 
-  private async observeUnloadedThread(threadId: string, generation: number): Promise<{ cwd: string } | 'loaded' | null> {
+  private async observeUnloadedThread(threadId: string, generation: number): Promise<v2.Thread | null> {
     try {
       const { thread } = await this.client.threadRead({ threadId, includeTurns: false }, generation);
       if (thread.id !== threadId) return null;
-      return thread.status.type === 'notLoaded' ? { cwd: thread.cwd } : 'loaded';
+      return thread;
     } catch {
       return null;
     }
@@ -1389,6 +1510,7 @@ export class CodexService {
   async cancelLogin(loginId: string) { await this.client.cancelLogin(loginId); }
   async logout() { await this.client.logout(); }
   async listModels(params?: v2.ModelListParams) {
+    await checkModelRoute(this.client, { modelProvider: params?.modelProvider });
     return this.client.modelList(params ?? {});
   }
   // --- thread model settings (see docs/thread-model.md) ---
@@ -1424,18 +1546,24 @@ export class CodexService {
   }
   // --- end thread model settings ---
   async listInterpreterProviders(params?: v2.InterpreterProviderListParams) {
-    return this.client.interpreterProviderList(params ?? {});
+    const response = await this.client.interpreterProviderList(params ?? {});
+    return { ...response, data: response.data.filter(provider => !isRetiredProvider(provider.id) && !isRetiredEndpoint(provider.baseUrl)) };
   }
   async setInterpreterProvider(params: v2.InterpreterProviderSetParams) {
+    await checkModelRoute(this.client, { modelProvider: params.providerId });
     return this.client.interpreterProviderSet(params);
   }
   async listInterpreterModels(params?: v2.InterpreterModelListParams) {
-    return this.client.interpreterModelList(params ?? {});
+    await checkModelRoute(this.client, { modelProvider: params?.modelProvider });
+    const response = await this.client.interpreterModelList(params ?? {});
+    return { ...response, data: response.data.filter(model => !isRetiredModel(model)) };
   }
   async setInterpreterModel(params: v2.InterpreterModelSetParams) {
+    await checkModelRoute(this.client, params);
     return this.client.interpreterModelSet(params);
   }
   async listInterpreterHarnesses(params: v2.InterpreterHarnessListParams) {
+    await checkModelRoute(this.client, { modelProvider: params.providerId, model: params.model });
     return this.client.interpreterHarnessList(params);
   }
   async setInterpreterHarness(params: v2.InterpreterHarnessSetParams) {
@@ -1482,11 +1610,14 @@ export class CodexService {
   }
 
   async ensureProvider(profile: Profile, force?: boolean): Promise<void> {
+    if (isRetiredProvider(profile.modelProvider) || isRetiredEndpoint(profile.providerConfig?.base_url)) {
+      throw new Error(RETIRED_MODEL_MESSAGE);
+    }
     if (!profile.modelProvider || !profile.providerConfig) {
       return;
     }
 
-    if (isReservedLocalProviderId(profile.modelProvider)) {
+    if (profile.modelProvider === 'local' || isReservedLocalProviderId(profile.modelProvider)) {
       throw new Error(
         `Reserved built-in local provider ID "${profile.modelProvider}" must not be provisioned.`,
       );
@@ -1688,6 +1819,7 @@ export class CodexService {
     if (!isJsonObject(runConfig.shell_environment_policy)) {
       runConfig.shell_environment_policy = scopedShellPolicyFor(options.threadId, options.cwd ?? null);
     }
+    await this.checkThreadRoute(options.threadId, { ...options, config: runConfig });
     return this.client.forkThread(
       options.threadId,
       options.lastTurnId,
@@ -1702,6 +1834,12 @@ export class CodexService {
     const runConfig: Record<string, JsonValue> = {
       ...(options.config ?? {}),
     };
+    if (options.modelProvider === 'local') {
+      if (options.providerConfig || (isRecord(runConfig.model_providers) && 'local' in runConfig.model_providers)) {
+        throw new Error('Built-in Local cannot use a configured gateway.');
+      }
+      runConfig.model_provider = 'local';
+    }
     if (options.modelProvider && options.providerConfig) {
       const existingProviders = isRecord(runConfig.model_providers)
         ? runConfig.model_providers as Record<string, JsonValue>
@@ -1721,6 +1859,7 @@ export class CodexService {
       runConfig,
       options.dynamicTools,
       options.additionalWritableRoots,
+      options.simpleLocalBaseInstructions,
     );
     await this.threadAdmissions.admit(threadId, async () => {
       await this.reconcileTerminalTurn(threadId);
@@ -1741,9 +1880,12 @@ export class CodexService {
     };
     emitEvent({ kind: "thread", threadId });
     const idleTimeoutMs = normalizeRunTurnIdleTimeoutMs(options.idleTimeoutMs);
+    let awaitingLocalOutput = options.modelProvider === "local" && options.idleTimeoutMs == null;
 
     let turnId = "";
     let turnStarted = false;
+    let sandboxNoticeAllowed = false;
+    let disconnected = false;
     let turnSettled = false;
     const liveTurnBlockingItems = new Set<string>();
     let pendingTurnCompletion: { turnId: string; status: v2.TurnStatus } | null = null;
@@ -1807,7 +1949,6 @@ export class CodexService {
     };
 
     const scheduleIdleTimeout = (activity: string) => {
-      lastTurnActivity = activity;
       if (!turnStarted || !idleTimeoutMs || turnSettled || !rejectCompletion) {
         return;
       }
@@ -1815,6 +1956,9 @@ export class CodexService {
         clearIdleTimer();
         return;
       }
+      if (awaitingLocalOutput && idleTimer) return;
+      lastTurnActivity = activity;
+      const delay = awaitingLocalOutput ? LOCAL_FIRST_OUTPUT_DEADLINE_MS : idleTimeoutMs;
       const idleReject = rejectCompletion;
       clearIdleTimer();
       idleTimer = setTimeout(() => {
@@ -1825,10 +1969,10 @@ export class CodexService {
         rejectTurn(
           idleReject,
           new Error(
-            `Codex turn ${turnId} went idle for ${idleTimeoutMs}ms after ${lastTurnActivity} without reaching turn/completed.`,
+            `Codex turn ${turnId} went idle for ${delay}ms after ${lastTurnActivity} without reaching turn/completed.`,
           ),
         );
-      }, idleTimeoutMs);
+      }, delay);
       (idleTimer as { unref?: () => void }).unref?.();
     };
 
@@ -1863,8 +2007,23 @@ export class CodexService {
 
       rejectCompletion = reject;
       const observeNotification = (notification: AppServerNotification) => {
+        const advisory = notification.method === SERVER_METHOD.windowsSandboxBackendInactive;
+        if (advisory) {
+          const route = notification.params;
+          if (!isWindowsSandboxRoute(route) || route.threadId !== threadId || disconnected) return;
+          // Before acknowledgement use the existing ordered buffer. Never count
+          // an advisory as progress, extend an idle deadline or settle the turn.
+          if (turnStarted) {
+            if (sandboxNoticeAllowed && !turnSettled && !pendingTurnCompletion &&
+                !options.signal?.aborted && route.turnId === turnId) {
+              sandboxNoticeAllowed = false;
+              emitEvent({ kind: "notification", notification });
+            }
+            return;
+          }
+        }
         if (!turnStarted) {
-          const eventThreadId = extractNotificationThreadId(notification);
+          const eventThreadId = advisory ? threadId : extractNotificationThreadId(notification);
           if (eventThreadId && eventThreadId !== threadId) return;
           if (!eventThreadId && !extractNotificationTurnId(notification)) return;
           // A native completion may precede its turn/start RPC response. Do not
@@ -1883,6 +2042,20 @@ export class CodexService {
         }
         if (!this.belongsToTurn(notification, threadId, turnId)) {
           return;
+        }
+
+        if (awaitingLocalOutput && (
+          notification.method === SERVER_METHOD.agentMessageDelta
+          || notification.method === SERVER_METHOD.reasoningTextDelta
+          || notification.method === SERVER_METHOD.reasoningSummaryTextDelta
+          || notification.method === SERVER_METHOD.planDelta
+          || ((notification.method === SERVER_METHOD.itemStarted || notification.method === SERVER_METHOD.itemCompleted)
+            && (notification.params.item.type === "agentMessage"
+              || notification.params.item.type === "reasoning"
+              || notification.params.item.type === "plan"
+              || isTurnBlockingItem(notification.params.item)))
+        )) {
+          awaitingLocalOutput = false;
         }
 
         if (
@@ -1924,6 +2097,7 @@ export class CodexService {
       };
 
       unsubscribeDisconnect = this.client.onDisconnect((reason) => {
+        disconnected = true;
         // NOTE(victor): Upstream app-server is supposed to finish a failed turn
         // by emitting `error` and then `turn/completed`; see
         // codex/codex-rs/app-server/src/bespoke_event_handling.rs. If the
@@ -1956,7 +2130,7 @@ export class CodexService {
     });
 
     try {
-      const turn = await this.submitNativeInput({ kind: 'start', params: {
+      const turn = await this.submitNativeInput({ kind: 'start', beforeFreshDispatch: options.beforeFreshDispatch, params: {
         threadId,
         message: options.message,
         clientUserMessageId: options.clientUserMessageId,
@@ -1980,6 +2154,7 @@ export class CodexService {
 
       turnId = turn.turnId;
       turnStarted = true;
+      sandboxNoticeAllowed = turn.status === "inProgress";
       emitEvent({ kind: "turn", threadId, turnId, status: turn.status! });
       if (preAckOverflow) {
         rejectTurn(rejectCompletion!, new Error('Native turn progress exceeded the pre-ack bound; reconcile the exact submission before retrying.'));
@@ -2240,6 +2415,21 @@ export class CodexService {
       cursor = next;
     }
     throw new Error('Native turn history exceeds the scan bound');
+  }
+
+  // Reading a transcript is always allowed. Reusing it requires a positive
+  // classification in the original workspace, including provider aliases.
+  async historyRoute(thread: v2.Thread): Promise<'eligible' | 'retired' | 'unknown'> {
+    const provider = thread.modelProvider;
+    if (isRetiredModel({ provider, model: thread.model ?? undefined })) return 'retired';
+    if (!provider?.trim() || !thread.cwd?.trim()) return 'unknown';
+    try {
+      const { config } = await this.client.configRead({ cwd: thread.cwd });
+      const route = historyProviderRoute(provider, config.model_providers);
+      return route === 'eligible' && !thread.model?.trim() ? 'unknown' : route;
+    } catch {
+      return 'unknown';
+    }
   }
 
   /** One page of a thread's newest turns before `cursor`, oldest first, with
@@ -2882,7 +3072,7 @@ export class CodexService {
     try {
       // The same resume ordinary input to a saved, unloaded thread uses.
       await this.resumeExistingThreadForInput({ threadId, cwd: thread.cwd,
-        config: { mcp_servers: {} } }, admission, generation, false, { cwd: thread.cwd });
+        config: { mcp_servers: {} } }, admission, generation, false, thread);
     } catch (error) {
       if (error instanceof CarrierCustodyRejection) return notStarted(`carrier_custody_${error.check}`);
       if (error instanceof ColdCallerResumeUnconfirmed) return notStarted('carrier_resume_unconfirmed');
@@ -3198,11 +3388,19 @@ export class CodexService {
     config?: Record<string, JsonValue> | null,
     dynamicTools?: v2.DynamicToolSpec[] | null,
     additionalWritableRoots?: string[],
+    simpleLocalBaseInstructions?: string,
   ) {
+    const generation = simpleLocalBaseInstructions ? this.client.connectedRuntimeGeneration?.() : undefined;
+    const workspace = await readCheckedModelRoute(this.client, { model, modelProvider, cwd, config });
+    const simpleLocal = simpleLocalBaseInstructions && generation !== undefined && modelProvider === 'local'
+      && config?.model_provider === 'local' && !dynamicTools?.length
+      && this.client.connectedRuntimeGeneration?.() === generation
+      && allowsSimpleLocalPrefix(workspace, config.harness)
+      ? { generation, baseInstructions: simpleLocalBaseInstructions } : undefined;
     return this.client.startThreadWithConfig(
       model, modelProvider, baseInstructions, cwd,
       withElectronRunAsNodeConfig(config), developerInstructions,
-      dynamicTools, additionalWritableRoots,
+      dynamicTools, additionalWritableRoots, simpleLocal,
     );
   }
 }
@@ -3289,12 +3487,17 @@ export async function prepareLandingOwner(signal: AbortSignal): Promise<() => vo
   };
 }
 
+// Optional desktop hints must never construct a client or enter an isolated runtime.
+export function currentDesktopClient(): CodexClient | null {
+  return landing ? null : sharedClient;
+}
+
 export function getCodexClient(): CodexClient {
   if (landing) throw Error('Runtime isolated');
   if (!sharedClient) {
     // Keep the shared app-server runtime profile-driven:
     // - OpenAI OAuth uses persisted ChatGPT auth in CODEX_HOME
-    // - API/local/hosted profiles inject credentials through provider config
+    // - API/local profiles inject credentials through provider config
     // Do not let a global OPENAI_API_KEY hijack the shared runtime's account
     // mode, or switching/restarting can wipe ChatGPT auth for openai-oauth.
     sharedClient = new CodexAppServerClient(

@@ -186,6 +186,12 @@ test('pre-session browser storage shares origin onboarding but isolates project 
   const profile = { id: 'selected', name: 'Second model', modelId: 'model_two',
     provider: 'local', isBuiltin: false } as const;
   await profiles.create(profile);
+  restoreBrowserProjectNativeEvents('first');
+  disableBrowserProjectNativeEvents();
+  registerBrowserProjectIdentity('first');
+  expect((await profiles.list()).defaultProfileId).toBeNull();
+  localStorage.setItem('workstation:browser-project:browser-first:defaultProfileId', JSON.stringify('removed'));
+  expect((await profiles.list()).defaultProfileId).toBeNull();
   await profiles.setDefault(profile.id);
   restoreBrowserProjectNativeEvents('first');
   disableBrowserProjectNativeEvents();

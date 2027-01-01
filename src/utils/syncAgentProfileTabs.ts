@@ -1,3 +1,6 @@
+import { getAgentPendingInputs, holdRetiredAgentInputs } from '../stores/agentPendingInputStore';
+import { isRetiredModel, isRetiredProfileId } from '../../shared/retiredModels';
+import { isNativeLocal } from '../../shared/nativeLocal';
 import { isAgentTab, type Tab } from '../../shared/types/layout';
 import type { AgentModelConfig } from '../../shared/types/model';
 import type { Profile } from '../../shared/types/profile';
@@ -70,7 +73,33 @@ export function syncAgentProfileTabs({
       continue;
     }
 
-    const profileId = tab.agent.runtime.modelConfig?.profileId;
+    // A saved hosted tab may still own queued input or a native thread.
+    // A new default is not permission to move that input to another provider.
+    if (tab.agent.runtime.modelConfig && isRetiredModel(tab.agent.runtime.modelConfig)) {
+      nextPendingTabIds.delete(tabId);
+      continue;
+    }
+    const current = tab.agent.runtime.modelConfig;
+    const profileId = current?.profileId;
+    const target = (profileId && profilesById.get(profileId)) || defaultProfile;
+    const { session } = tab.agent;
+    // An alias can disappear without leaving a recognizable retired ID.
+    // Snapshot the queue before replacing even a same-ID profile.
+    const queued = getAgentPendingInputs(tabId).length > 0;
+    if ((queued || session.codexThreadId || session.conversationId || session.initialMessage || session.startupId)
+        && (!target || target.id !== profileId || target.provider !== current.provider
+          || target.modelId !== current.modelId || target.providerId !== current.providerId
+          || (current.destinationRevision !== undefined && current.destinationRevision !== target.destinationRevision)
+          || target.baseURL !== current.baseURL || target.codexProfileId !== current.codexProfileId)) {
+      if (queued) holdRetiredAgentInputs(tabId);
+      nextPendingTabIds.delete(tabId);
+      continue;
+    }
+    // A default change must not repurpose a Local tab or its draft.
+    if (isNativeLocal(current) || (target && isNativeLocal(target))) {
+      nextPendingTabIds.delete(tabId);
+      continue;
+    }
     if (!profileId) {
       if (!defaultProfile || !areAgentModelConfigsEqual(tab.agent.runtime.modelConfig, fallbackModelConfig)) {
         nextPendingTabIds.delete(tabId);
@@ -105,7 +134,7 @@ export function syncAgentProfileTabs({
 
     const profile = profilesById.get(profileId);
     if (!profile) {
-      if (!defaultProfile) {
+      if (!defaultProfile || isRetiredProfileId(profileId)) {
         nextPendingTabIds.delete(tabId);
         continue;
       }

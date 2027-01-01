@@ -1,3 +1,4 @@
+import { localTurnFailure, type LocalFailure } from './localFailure';
 import { match } from "ts-pattern";
 import type { v2 } from "../../../server/handlers/codex-generated-types/index";
 
@@ -8,7 +9,7 @@ import {
   type TurnErrorDescriptor,
   type TurnErrorFormattingContext,
 } from "./errors";
-import { type AppServerNotification, SERVER_METHOD } from "./protocol";
+import { type AppServerNotification, isWindowsSandboxRoute, SERVER_METHOD, type WindowsSandboxRoute } from "./protocol";
 import { userInputToText } from "./user-input-to-text";
 
 export type UiStreamEvent =
@@ -55,6 +56,7 @@ export type UiStreamEvent =
         turnId: string;
         status: v2.TurnStatus;
         error: v2.TurnError | null;
+        localFailure?: LocalFailure;
         turnErrorContext?: TurnErrorFormattingContext;
       };
     }
@@ -114,6 +116,23 @@ function hasTurnErrorFormattingContext(
     || context.modelProvider
     || context.providerLabel,
   );
+}
+
+export type LiveChatEvent = SseStreamEvent | { event: "windowsSandboxInactive"; payload: WindowsSandboxRoute };
+
+// Only the live chat response carries this event. Keep it out of passive
+// history, public snapshots and task consumers of the general mapper.
+export function mapLiveChatNotification(
+  notification: AppServerNotification,
+  context: TurnErrorFormattingContext,
+  platform: string,
+): LiveChatEvent[] {
+  if (notification.method !== SERVER_METHOD.windowsSandboxBackendInactive) {
+    return mapNotificationToUiEvents(notification, context);
+  }
+  if (platform !== "win32" || !isWindowsSandboxRoute(notification.params)) return [];
+  const { threadId, turnId } = notification.params;
+  return [{ event: "windowsSandboxInactive", payload: { threadId, turnId } }];
 }
 
 export function mapNotificationToUiEvents(
@@ -258,7 +277,9 @@ export function mapNotificationToUiEvents(
         payload: {
           turnId: n.params.turn.id,
           status: n.params.turn.status,
-          error: n.params.turn.error,
+          error: turnErrorContext.modelProvider === 'local' ? null : n.params.turn.error,
+          ...(turnErrorContext.modelProvider === 'local' && n.params.turn.error
+            ? { localFailure: localTurnFailure(n.params.turn.error) } : {}),
           ...(hasTurnErrorFormattingContext(turnErrorContext)
             ? { turnErrorContext }
             : {}),
@@ -266,6 +287,12 @@ export function mapNotificationToUiEvents(
       },
     ])
     .with({ method: SERVER_METHOD.streamError }, (n) => {
+      if (turnErrorContext.modelProvider === 'local') {
+        const errorInfo = { kind: 'key' as const, key: localTurnFailure(n.params.error) };
+        return n.params.willRetry
+          ? [{ event: 'retrying' as const, payload: { errorInfo } }]
+          : [{ event: 'error' as const, payload: { errorInfo } }];
+      }
       const errorInfo = describeTurnError(n.params.error, turnErrorContext);
       const formattedError = formatTurnError(n.params.error, turnErrorContext);
       if (n.params.willRetry) {

@@ -1,3 +1,4 @@
+import { isNativeLocal, matchesNativeLocal } from '../nativeLocal';
 /**
  * Profile types for agent model configuration presets
  *
@@ -19,6 +20,8 @@ import { isDeepSeekApiBaseURL } from './provider';
  * Legacy profiles may still have inline `provider`, `apiKey`, `baseURL` fields for backwards compatibility.
  */
 export interface Profile {
+  /** Derived by the server on read. Never part of the stored profile. */
+  destinationRevision?: string | null;
   id: string;
   name: string;
   modelId: string;
@@ -37,8 +40,9 @@ export interface Profile {
   apiFormat?: ApiFormat; // API format for 'api' providers
   codexProfileId?: string; // Explicit codex runtime profile ID (e.g. 'ollama', 'lmstudio')
   /**
-   * OIX agent harness override. Undefined means automatic/recommended; null
-   * explicitly selects the native Codex harness.
+   * Omitted inherits runtime settings. Legacy Native uses an empty string in
+   * TOML. Rebuilt choices store their verified configName. A profile update
+   * with 'auto' clears the override without overriding a global preference.
    */
   harness?: string | null;
   wireApi?: WireApi; // OIX wire protocol. Defaults to Responses when omitted.
@@ -63,6 +67,8 @@ export interface Profile {
   // Vision model settings
   /** Optional separate model for vision tasks (read_image tool). Uses main model if not set. */
   visionModel?: ModelConfig;
+  /** A retired vision override must not silently fall back to the main model. */
+  requiresVisionSelection?: boolean;
 
   // Fast model settings
   /** Optional faster/cheaper model for subagents. When set, subagent tools default to this model.
@@ -175,6 +181,7 @@ export function profileToModelConfig(
 
   return {
     profileId: profile.id,
+    destinationRevision: profile.destinationRevision,
     providerId: profile.providerId,
     provider: profile.provider,
     modelId: profile.modelId,
@@ -195,6 +202,7 @@ export function profileToModelConfig(
     useResponsesApi: isDeepSeekApiProfile ? false : profile.useResponsesApi ?? true,
     reasoningEffort: options?.reasoningEffort,
     visionModel: profile.visionModel,
+    ...(profile.requiresVisionSelection && { requiresVisionSelection: true }),
     fastModel: profile.fastModel,
   };
 }
@@ -205,8 +213,8 @@ export function profileToModelConfig(
  */
 export function getDefaultModelConfig(): AgentModelConfig {
   return {
-    provider: 'hosted',
-    modelId: 'interpreter-smart',
+    provider: 'local',
+    modelId: '',
   };
 }
 
@@ -240,6 +248,7 @@ export function findProfile(profiles: Profile[], profileId: string): Profile | u
 export function modelConfigMatchesProfile(
   modelConfig: {
     provider: ModelProvider;
+    codexProfileId?: string;
     modelId: string;
     apiKey?: string;
     baseURL?: string;
@@ -247,6 +256,9 @@ export function modelConfigMatchesProfile(
   },
   profile: Profile
 ): boolean {
+  if (isNativeLocal(modelConfig) || isNativeLocal(profile)) {
+    return matchesNativeLocal(profile, profile.id) && matchesNativeLocal(modelConfig, profile.id);
+  }
   // Provider and modelId must match
   if (modelConfig.provider !== profile.provider) return false;
   if (modelConfig.modelId !== profile.modelId) return false;
@@ -278,6 +290,7 @@ export function findMatchingProfile(
   modelConfig: {
     profileId?: string;
     provider: ModelProvider;
+    codexProfileId?: string;
     modelId: string;
     apiKey?: string;
     baseURL?: string;
@@ -287,6 +300,9 @@ export function findMatchingProfile(
   // Fast path: if profileId is set, look it up directly
   if (modelConfig.profileId) {
     const profileById = profiles.find(p => p.id === modelConfig.profileId);
+    if (isNativeLocal(modelConfig) || (profileById && isNativeLocal(profileById))) {
+      return profileById && modelConfigMatchesProfile(modelConfig, profileById) ? profileById : undefined;
+    }
     if (profileById) return profileById;
   }
 
@@ -295,7 +311,8 @@ export function findMatchingProfile(
   if (exactMatch) return exactMatch;
 
   // Last resort: match by provider alone (stale modelId from persisted layout or migration)
-  return profiles.find(p => p.provider === modelConfig.provider);
+  if (isNativeLocal(modelConfig)) return undefined;
+  return profiles.find(p => p.provider === modelConfig.provider && !isNativeLocal(p));
 }
 
 /**

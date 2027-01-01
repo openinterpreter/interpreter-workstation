@@ -14,8 +14,7 @@ import {
 import { useSpatialNavigation } from '../hooks/useSpatialNavigation';
 
 // Section content components
-import { AccountSectionContent } from "./settings/AccountSection";
-import { PlanSectionContent } from "./settings/PlanSection";
+import { PersonalizationSectionContent } from "./settings/PersonalizationSection";
 import { ProfilesSectionContent } from "./settings/ProfilesSection";
 import { InboxSectionContent } from "./settings/InboxSection";
 import { StyleSectionContent } from "./settings/StyleSection";
@@ -387,6 +386,7 @@ export function GlobalSettings({
                       {typeof window !== 'undefined' && !!window.electron && (
                         <AppBehaviorSectionContent />
                       )}
+                      <PersonalizationSectionContent />
                       <LanguageSectionContent />
                       <EditorSectionContent />
                     </SettingsSection>
@@ -397,18 +397,6 @@ export function GlobalSettings({
                       sectionId="shortcuts"
                     >
                       <ShortcutsSectionContent />
-                    </SettingsSection>
-
-                    <SettingsSection
-                      title={t("settings.general.accountSection")}
-                    >
-                      <AccountSectionContent />
-                    </SettingsSection>
-
-                    <SettingsSection
-                      title={t("settings.general.subscriptionSection")}
-                    >
-                      <PlanSectionContent />
                     </SettingsSection>
 
                     <SettingsSection
@@ -434,8 +422,8 @@ export function GlobalSettings({
                       sectionId="feedback"
                     >
                       <SettingsRow
-                        label={t("settings.general.sendFeedbackLabel", "Send Feedback")}
-                        description={t("settings.general.sendFeedbackDescription", "Share bug reports or feature ideas with our team anytime.")}
+                        label={t("settings.general.sendFeedbackLabel", "Write feedback")}
+                        description={t("settings.general.sendFeedbackDescription", "Describe a bug or suggest a feature.")}
                       >
                         <Button
                           type="button"
@@ -444,7 +432,7 @@ export function GlobalSettings({
                           data-testid="settings-send-feedback-button"
                           onClick={() => openFeedbackPopover()}
                         >
-                          {t("settings.general.sendFeedback", "Send Feedback")}
+                          {t("settings.general.sendFeedback", "Open feedback")}
                         </Button>
                       </SettingsRow>
                     </SettingsSection>

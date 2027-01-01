@@ -1,52 +1,45 @@
-import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink } from 'lucide-react';
 import { Switch } from '../ui/switch';
 import { SettingsCard, SettingsRow } from './SettingsSection';
 import { telemetry as telemetryIpc, openExternal } from '@/ipc';
-import { trackSettingChanged } from '../../utils/telemetry';
+import { useTelemetryPreference, type Choice } from '../../hooks/useTelemetryPreference';
+
+// Remounts share pending work. Denials always leave immediately, even if a
+// grant is in flight. A rapid re-enable can use only its own denial's receipt,
+// never a fresh read taken after the click.
+let pending: Choice | undefined;
+const getPending = () => pending;
+
+function enqueue(enabled: boolean, observed?: string): Choice {
+  const previous = pending;
+  const write = async () => {
+    let revision = observed;
+    if (enabled && previous && !previous.enabled) {
+      revision = await previous.saved;
+      if (pending !== choice) return; // A newer click cancelled this queued grant.
+    }
+    const response = await telemetryIpc.set(enabled, revision);
+    if (response?.success !== true || response.enabled !== enabled) throw new Error('Unconfirmed privacy choice');
+    return response.revision;
+  };
+  const saved = write();
+  const choice: Choice = { enabled, saved };
+  pending = choice;
+  const finish = () => {
+    if (pending === choice) pending = undefined;
+  };
+  saved.then(finish, finish);
+  return choice;
+}
 
 export function TelemetrySectionContent() {
   "use no memo";
 
   const { t } = useTranslation();
-  const [telemetryEnabled, setTelemetryEnabled] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const { telemetryEnabled, status, showChoice, observed } = useTelemetryPreference(getPending);
 
-  useEffect(() => {
-    async function loadSettings() {
-      try {
-        const response = await telemetryIpc.get();
-        // Default to false if not set
-        setTelemetryEnabled(response.enabled ?? false);
-      } catch (error) {
-        console.error('Failed to load telemetry settings:', error);
-      } finally {
-        setLoading(false);
-      }
-    }
-    loadSettings();
-  }, []);
-
-  async function handleTelemetryChange(enabled: boolean) {
-    const oldValue = telemetryEnabled;
-    setTelemetryEnabled(enabled);
-    try {
-      await telemetryIpc.set(enabled);
-      // Only emit when flipping ON — if the user is turning telemetry OFF the
-      // subsequent track() is a no-op anyway.
-      trackSettingChanged({
-        settingKey: 'telemetryEnabled', tabId: 'general', sectionId: 'telemetry',
-        valueType: 'boolean', oldValue, newValue: enabled,
-      });
-    } catch (error) {
-      console.error('Failed to save telemetry settings:', error);
-      // Revert on error
-      setTelemetryEnabled(!enabled);
-    }
-  }
-
-  if (loading) {
+  if (status === 'loading') {
     return <div className="py-3 text-ui-sm text-muted-foreground">{t('common.loading')}</div>;
   }
 
@@ -56,11 +49,31 @@ export function TelemetrySectionContent() {
         label={t('settings.telemetry.shareAnalyticsLabel')}
         description={t('settings.telemetry.shareAnalyticsDescription')}
       >
-        <Switch
-          size="sm"
-          checked={telemetryEnabled}
-          onCheckedChange={handleTelemetryChange}
-        />
+        {status === 'readError' || status === 'saveError' ? (
+          <div role="alert" className="space-y-2 text-ui-sm">
+            <p>{status === 'readError'
+              ? t('settings.telemetry.readError', { defaultValue: 'Could not check whether usage sharing is on.' })
+              : t('settings.telemetry.saveError', { defaultValue: 'Could not confirm the save. Usage sharing may still be on.' })}</p>
+            <div className="flex gap-3">
+              <button type="button" className="underline" onClick={() => void showChoice(pending)}>
+                {t('settings.telemetry.retry', { defaultValue: 'Try again' })}
+              </button>
+              <button type="button" className="underline" onClick={() => void showChoice(enqueue(false))}>
+                {t('settings.telemetry.turnOff', { defaultValue: 'Turn off sharing' })}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {status === 'saving' && <span role="status">{t('settings.telemetry.saving', { defaultValue: 'Saving…' })}</span>}
+            <Switch
+              size="sm"
+              aria-label={t('settings.telemetry.shareAnalyticsLabel')}
+              checked={telemetryEnabled}
+              onCheckedChange={enabled => void showChoice(enqueue(enabled, observed.current))}
+            />
+          </>
+        )}
       </SettingsRow>
 
       <div className="py-[18px]">

@@ -19,6 +19,7 @@ type RawCuaDescriptor = {
   serverId: string;
   toolName: string;
   args: Record<string, unknown> | null;
+  stdinLabel?: string;
   outputText?: string;
   errorMessage?: string;
   screenshotPath?: string;
@@ -281,6 +282,7 @@ function describeCuaToolCall(tc: ToolCallInfo): RawCuaDescriptor | null {
       serverId: parsed.serverId,
       toolName: parsed.toolName,
       args: parsed.args,
+      stdinLabel: parsed.stdinLabel,
       outputText: cliPayload.text,
       errorMessage: tc.state === 'error' ? (cliPayload.text ?? tc.details) : undefined,
       screenshotPath: cliPayload.screenshotPath,
@@ -646,11 +648,12 @@ export function extractCuaStep(tc: ToolCallInfo): ComputerUseStep | null {
     toolName: desc.toolName,
     appName,
     windowTitle,
-    actionLabel: formatCuaActionLabel(desc.toolName, desc.args, appName, tc.state === 'loading'),
+    // Piped arguments may contain private text. Show the action and actual item status only.
+    actionLabel: desc.stdinLabel ?? formatCuaActionLabel(desc.toolName, desc.args, appName, tc.state === 'loading'),
     status: tc.state,
     screenshotPath: desc.screenshotPath,
     screenshotDataUrl: desc.screenshotDataUrl,
-    argsSummary: formatArgsSummary(desc.args),
+    argsSummary: desc.stdinLabel ? undefined : formatArgsSummary(desc.args),
     outputText: desc.outputText,
     errorMessage: desc.errorMessage,
     durationMs: desc.durationMs,

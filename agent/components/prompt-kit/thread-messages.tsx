@@ -16,6 +16,7 @@ import { useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 import {
   draftHasVisibleContent,
   textContent,
+  type ChatRecovery,
   type ChatMessage,
   type ToolCallInfo,
 } from '../../../src/hooks/use-chat';
@@ -1589,7 +1590,7 @@ export interface ThreadMessagesProps {
   isEditorPane?: boolean;
   openSettings?: (workspace?: undefined, tab?: string) => void;
   onStartNewChatWithHistory?: () => void;
-  onRetry?: () => void;
+  recovery?: ChatRecovery;
   showProfileSwitchWarning?: boolean;
   providerLabel?: string;
   suggestionOverlayHeight?: number;
@@ -1615,7 +1616,7 @@ export const ThreadMessages: FC<ThreadMessagesProps> = ({
   isEditorPane,
   openSettings,
   onStartNewChatWithHistory,
-  onRetry,
+  recovery,
   showProfileSwitchWarning = false,
   providerLabel,
   suggestionOverlayHeight = 0,
@@ -2175,7 +2176,7 @@ export const ThreadMessages: FC<ThreadMessagesProps> = ({
               requestEndpointBaseUrl={errorEndpointBaseUrl}
               openSettings={openSettings}
               onStartNewChatWithHistory={onStartNewChatWithHistory}
-              onRetry={onRetry}
+              recovery={recovery}
               showProfileSwitchWarning={showProfileSwitchWarning}
               providerLabel={providerLabel}
             />

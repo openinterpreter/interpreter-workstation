@@ -1,59 +1,21 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { constants } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { clearConfigCache, loadConfig, saveConfig } from './configStore';
+import { isolateSettingsHome } from './__tests__/isolatedSettingsHome';
+import { clearConfigCache, loadConfig, saveConfig, getSettingsSnapshot, getTelemetryPreference, saveSettingsSnapshot, setTelemetryEnabled, setTheme } from './configStore';
 import { clearTelemetryCache, trackError } from './telemetry';
 
-const CONFIG_DIR = join(homedir(), '.interpreter');
-const CONFIG_FILE = join(CONFIG_DIR, 'config.json');
 const originalFetch = globalThis.fetch;
-
-let originalConfig: string | null = null;
-
-async function backupConfig() {
-  try {
-    originalConfig = await readFile(CONFIG_FILE, 'utf-8');
-  } catch {
-    originalConfig = null;
-  }
-}
-
-async function restoreConfig() {
-  if (originalConfig !== null) {
-    await writeFile(CONFIG_FILE, originalConfig, 'utf-8');
-  } else {
-    try {
-      await unlink(CONFIG_FILE);
-    } catch {
-      // noop
-    }
-
-    try {
-      await access(CONFIG_DIR, constants.F_OK);
-    } catch {
-      // noop
-    }
-  }
-
-  clearConfigCache();
-  clearTelemetryCache();
-}
-
-await backupConfig();
-afterAll(restoreConfig);
+const restoreHome = await isolateSettingsHome();
+afterAll(restoreHome);
 
 beforeEach(async () => {
   clearConfigCache();
   clearTelemetryCache();
 
-  await mkdir(CONFIG_DIR, { recursive: true });
   const config = await loadConfig();
-  config.telemetryEnabled = true;
   config.appLaunchCount = 1;
   config.deviceId = 'device-test-id';
   await saveConfig(config);
+  await setTelemetryEnabled(true, (await getTelemetryPreference()).revision);
 
   clearConfigCache();
   clearTelemetryCache();
@@ -67,6 +29,7 @@ afterEach(() => {
 
 describe('server telemetry', () => {
   test('does not send events without distribution telemetry endpoints', async () => {
+    expect((await loadConfig()).telemetryEnabled).toBe(true);
     const calls: Array<{ url: string; body: any }> = [];
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -83,4 +46,21 @@ describe('server telemetry', () => {
 
     expect(calls).toHaveLength(0);
   });
+});
+
+test('opt-out survives a delayed preference save and a cold read', async () => {
+  const earlier = await loadConfig();
+  const detached = { ...earlier };
+  const settings = await getSettingsSnapshot();
+  await setTelemetryEnabled(false);
+  earlier.zoomFactor = 1.25;
+  await saveConfig(earlier);
+  await expect(saveSettingsSnapshot(settings)).rejects.toThrow('privacy');
+  await expect(saveConfig(detached)).rejects.toThrow('privacy');
+  await setTheme('dark');
+  clearConfigCache();
+  expect(await loadConfig()).toMatchObject({ telemetryEnabled: false, theme: 'dark', zoomFactor: 1.25 });
+  await setTelemetryEnabled(true, (await getTelemetryPreference()).revision);
+  clearConfigCache();
+  expect((await loadConfig()).telemetryEnabled).toBe(true);
 });

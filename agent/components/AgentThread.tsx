@@ -1,12 +1,14 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { isNativeLocal, matchesNativeLocal } from '../../shared/nativeLocal';
+import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { tr } from '../../src/i18n';
+import type { Profile } from '../../shared/types/profile';
 import { AgentModelConfig } from '../../shared/types/model';
+import { WindowsSandboxAdvisory } from '../../src/components/WindowsNativeToolsSetupNotice';
+import { WindowsSetupContext } from '../../src/contexts/WindowsSetupContext';
 import { ThreadWakeIndicator } from './ThreadWakeSources';
 import { isMarketingDemoMode } from '../../src/demo/marketingDemo';
-import { BUILTIN_PROVIDER_IDS, findSupportedResponsesApiBaseUrlOption } from '../../shared/types/provider';
-import { useAuth } from '@/contexts/AuthContext';
-import { useInterpreterTokenUsage } from '@/hooks/useInterpreterTokenUsage';
-import { supabase } from '@/utils/supabase/client';
+import { findSupportedResponsesApiBaseUrlOption } from '../../shared/types/provider';
 import { LayoutContext } from '../../src/contexts/LayoutContext';
 import { useToast } from '../../src/contexts/ToastContext';
 import { formatWorkstationContext, WORKSTATION_CONTEXT_TAG } from '../../shared/utils/formatWorkstationContext';
@@ -19,18 +21,22 @@ import {
   type ChatMessage,
   type PlanChecklistState,
   type UseChatReturn,
+  type SendMessageOverrides,
 } from '../../src/hooks/use-chat';
 import { useBrowserProjectHost, type BrowserProjectHost } from '../../src/browser-project/host';
-import { agentTabs, getApiUrl, tts as ttsIpc } from '../../src/ipc';
+import { agentTabs, getApiUrl, getNativeLocal, profiles, tts as ttsIpc } from '../../src/ipc';
 import { useAgentNotifications } from '../hooks/useAgentNotifications';
 import { ThreadMessages } from './prompt-kit/thread-messages';
 import { computeUnreadCount } from '../../shared/utils/agentAttention';
 import { removeAgentActivity, updateAgentActivity } from '../../src/stores/agentActivityStore';
 import {
   addAgentPendingInput,
+  pendingOrigin,
+  registerPendingOrigin,
   findAgentPendingInputBySubmittedText,
   getAgentPendingInputs,
   getNextDispatchableAgentPendingInput,
+  holdRetiredAgentInputs,
   isAgentPendingInputSteerLocked,
   normalizeAgentPendingInputSubmittedText,
   removeAgentPendingInput,
@@ -50,12 +56,9 @@ import { extractSkillMentionsFromText } from '../../shared/utils/skillMentions';
 import type { MessageSendSource } from '../../shared/types/messageSendSource';
 import type { StreamImageAttachment } from '../../src/lib/codex/api-types';
 import {
-  INSUFFICIENT_INTERPRETER_TOKENS_KEY,
-  INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
-} from '../../src/lib/codex/errors';
-import {
   AGENT_SEED_COMPOSER_EVENT,
   enqueuePendingAgentComposerSeed,
+  type AgentRuntimeState,
   type AgentSeedComposerDetail,
 } from '../../shared/agentEvents';
 
@@ -81,11 +84,6 @@ interface AgentRuntimeSendDetail {
 interface AgentRuntimeSteerDetail {
   tabId: string;
   pendingInputId: string;
-}
-
-interface DesktopUserTokensRow {
-  monthly_tokens: number | null;
-  purchased_tokens: number | null;
 }
 
 // NOTE(victor): Extracted from the inline useEffect guard for unit testability
@@ -149,14 +147,14 @@ export function shouldConsumeProgrammaticStartup(params: {
 export function hasLockedAfterNextToolPendingInput(
   pendingInputs: AgentPendingInput[],
 ): boolean {
-  return pendingInputs.some((input) => isAgentPendingInputSteerLocked(input));
+  return pendingInputs.some((input) => !input.heldForRetiredModel && isAgentPendingInputSteerLocked(input));
 }
 
 export function moveUnlockedAfterNextToolInputsToEndOfTurn(
   pendingInputs: AgentPendingInput[],
 ): AgentPendingInput[] {
   return pendingInputs.map((input) => (
-    input.stage === 'afterNextTool' && !isAgentPendingInputSteerLocked(input)
+    !input.heldForRetiredModel && input.stage === 'afterNextTool' && !isAgentPendingInputSteerLocked(input)
       ? {
         ...input,
         stage: 'endOfTurn',
@@ -221,12 +219,14 @@ interface AgentThreadProps {
   codexThreadId?: string;
   callerToken: string;
   workspacePath?: string;
+  verifyProject?: () => Promise<boolean>;
   agentChannel?: MessagingChannel;
   isVisible: boolean;
   onLabelUpdate?: (agentId: string, label: string, isRunning: boolean) => void;
   onMessageCountChange?: (agentId: string, count: number) => void;
   onLatestAssistantMessage?: (text: string, messageId: string) => void;
   onCodexThreadIdAssigned?: (agentId: string, threadId: string) => void;
+  onBlockedThread?: (threadId: string | null, caller: string) => void;
   modelConfig: AgentModelConfig;
   didSwitchRuntimeDuringConversation?: boolean;
   onModelConfigUpdate: (agentId: string, modelConfig: AgentModelConfig) => void;
@@ -240,6 +240,7 @@ interface AgentThreadProps {
   suggestionOverlayHeight?: number;
   onSuggestionOverlayOpacityChange?: (opacity: number) => void;
   readOnly?: boolean;
+  onOpenModels?: () => void;
   allowConversationRestart?: boolean;
 }
 
@@ -253,7 +254,9 @@ export function AgentThread({
   onMessageCountChange,
   onLatestAssistantMessage,
   onCodexThreadIdAssigned,
+  onBlockedThread,
   workspacePath,
+  verifyProject,
   modelConfig,
   didSwitchRuntimeDuringConversation,
   startupId,
@@ -266,9 +269,14 @@ export function AgentThread({
   suggestionOverlayHeight,
   onSuggestionOverlayOpacityChange,
   readOnly = false,
+  onOpenModels,
   allowConversationRestart = true,
 }: AgentThreadProps) {
   const browserProjectHost = useBrowserProjectHost();
+  const nativeLocal = !browserProjectHost && isNativeLocal(modelConfig);
+  useLayoutEffect(() => {
+    if (nativeLocal) holdRetiredAgentInputs(agentId);
+  }, [nativeLocal, agentId, modelConfig.profileId, modelConfig.modelId, providedConversationId]);
   const runtimeKey = useMemo(
     () => getAgentThreadRuntimeKey({ agentId, conversationId: providedConversationId }),
     [agentId, providedConversationId],
@@ -288,10 +296,12 @@ export function AgentThread({
       didSwitchRuntimeDuringConversation={didSwitchRuntimeDuringConversation}
       codexThreadId={codexThreadId}
       onCodexThreadIdAssigned={onCodexThreadIdAssigned}
+      onBlockedThread={onBlockedThread}
       workspacePath={workspacePath}
-      startupId={startupId}
-      requestId={requestId}
-      initialMessage={initialMessage}
+      verifyProject={verifyProject}
+      startupId={nativeLocal ? undefined : startupId}
+      requestId={nativeLocal ? undefined : requestId}
+      initialMessage={nativeLocal ? undefined : initialMessage}
       systemPrompt={systemPrompt}
       emptyLabel={emptyLabel}
       isEditorPane={isEditorPane}
@@ -299,17 +309,13 @@ export function AgentThread({
       suggestionOverlayHeight={suggestionOverlayHeight}
       onSuggestionOverlayOpacityChange={onSuggestionOverlayOpacityChange}
       readOnly={readOnly}
+      onOpenModels={onOpenModels}
       allowConversationRestart={allowConversationRestart}
     />
   );
 }
 
 const AgentThreadChatContext = createContext<UseChatReturn | null>(null);
-const AgentThreadCreditsContext = createContext<{
-  isAuthenticated: boolean;
-  userId: string | null;
-  cachedInterpreterCredits: number | null;
-}>({ isAuthenticated: false, userId: null, cachedInterpreterCredits: null });
 type AgentThreadRuntimeProps = Parameters<typeof AgentThreadWithRuntime>[0];
 
 function AgentThreadRuntimeBridge({ browserProjectHost, ...props }: AgentThreadRuntimeProps & {
@@ -338,8 +344,6 @@ function BrowserProjectChatBridge({ browserProjectHost, ...props }: AgentThreadR
 }
 
 function DesktopChatBridge(props: AgentThreadRuntimeProps) {
-  const { isAuthenticated, user } = useAuth();
-  const { totalCredits: cachedInterpreterCredits } = useInterpreterTokenUsage();
   const handleCommittedUserMessage = useCallback(({ text }: { text: string }) => {
     const pendingInput = findAgentPendingInputBySubmittedText(
       props.agentId, text, ['afterNextTool', 'interrupting'],
@@ -349,9 +353,33 @@ function DesktopChatBridge(props: AgentThreadRuntimeProps) {
     setLastSentContext(props.agentId, pendingInput.contextSnapshot);
     return true;
   }, [props.agentId]);
+  const { modelConfig, verifyProject } = props;
+  const verifyRecovery = useCallback(async () => {
+    if (!modelConfig.profileId || !modelConfig.destinationRevision || (verifyProject && !await verifyProject())) return false;
+    const saved = await profiles.get(modelConfig.profileId);
+    return !!saved && saved.id === modelConfig.profileId && saved.destinationRevision === modelConfig.destinationRevision
+      && saved.provider === modelConfig.provider && saved.providerId === modelConfig.providerId
+      && saved.modelId === modelConfig.modelId && saved.codexProfileId === modelConfig.codexProfileId
+      && saved.baseURL === modelConfig.baseURL && (!isNativeLocal(saved) || matchesNativeLocal(saved, saved.id));
+  }, [modelConfig, verifyProject]);
+  const verifyLocalHistory = useCallback(async (cwd: string) => {
+    if (!cwd || cwd !== props.workspacePath || !modelConfig.destinationRevision
+      || !matchesNativeLocal(modelConfig, modelConfig.profileId)) return false;
+    const catalog = await getNativeLocal()?.list();
+    const items = catalog?.models.filter(item => item.id === modelConfig.modelId);
+    if (!catalog?.engineAvailable || items?.length !== 1 || !items[0].downloaded) return false;
+    const saved = (await profiles.list()).profiles.filter((profile: Profile) => profile.id === modelConfig.profileId);
+    return saved.length === 1 && saved[0].destinationRevision === modelConfig.destinationRevision
+      && saved[0].harness === modelConfig.harness && matchesNativeLocal(saved[0], saved[0].id);
+  }, [modelConfig, props.workspacePath]);
   const chat = useChat(props.modelConfig.profileId || '', {
+    verifyRecovery,
+    // Simple has its own project verifier and a separate control workspace.
+    verifyLocalHistory: verifyProject ? undefined : verifyLocalHistory,
     agentId: props.agentId,
     callerToken: props.callerToken,
+    retiredModel: isRetiredModel(props.modelConfig),
+    destinationRevision: props.modelConfig.destinationRevision,
     model: props.modelConfig.modelId,
     codexProfileId: props.modelConfig.codexProfileId,
     customEndpoint: props.modelConfig.baseURL,
@@ -362,15 +390,21 @@ function DesktopChatBridge(props: AgentThreadRuntimeProps) {
     system: props.systemPrompt,
     onCommittedUserMessage: handleCommittedUserMessage,
   });
-  return <AgentThreadCreditsContext.Provider value={{
-    isAuthenticated, userId: user?.id ?? null, cachedInterpreterCredits,
-  }}><AgentThreadChatContext.Provider value={chat}>
+  useEffect(() => {
+    const blocked = chat.historyLoaded && (chat.historyBlocked || chat.retiredThread)
+      && chat.threadId === props.codexThreadId;
+    props.onBlockedThread?.(blocked ? chat.threadId : null, props.callerToken);
+  }, [chat.historyLoaded, chat.historyBlocked, chat.retiredThread, chat.threadId,
+    props.codexThreadId, props.callerToken, props.onBlockedThread]);
+  return <AgentThreadChatContext.Provider value={chat}>
       <AgentThreadWithRuntime {...props} />
-    </AgentThreadChatContext.Provider></AgentThreadCreditsContext.Provider>;
+    </AgentThreadChatContext.Provider>;
 }
 
 function AgentThreadWithRuntime({
   agentId,
+  callerToken,
+  workspacePath,
   isVisible,
   onLabelUpdate,
   onMessageCountChange,
@@ -389,6 +423,7 @@ function AgentThreadWithRuntime({
   suggestionOverlayHeight,
   onSuggestionOverlayOpacityChange,
   readOnly,
+  onOpenModels,
   allowConversationRestart,
   browserProject = false,
 }: {
@@ -402,7 +437,9 @@ function AgentThreadWithRuntime({
   didSwitchRuntimeDuringConversation?: boolean;
   codexThreadId?: string;
   onCodexThreadIdAssigned?: (agentId: string, threadId: string) => void;
+  onBlockedThread?: (threadId: string | null, caller: string) => void;
   workspacePath?: string;
+  verifyProject?: () => Promise<boolean>;
   startupId?: string;
   requestId?: string;
   initialMessage?: string;
@@ -413,6 +450,7 @@ function AgentThreadWithRuntime({
   suggestionOverlayHeight?: number;
   onSuggestionOverlayOpacityChange?: (opacity: number) => void;
   readOnly: boolean;
+  onOpenModels?: () => void;
   allowConversationRestart: boolean;
   browserProject?: boolean;
 }) {
@@ -420,7 +458,9 @@ function AgentThreadWithRuntime({
   const {
     messages,
     streamingMessage,
-    historyLoaded,
+    historyLoaded: historyFinished,
+    historyBlocked,
+    retiredThread,
     hasOlderHistory,
     loadingOlderHistory,
     loadOlderHistory,
@@ -429,6 +469,9 @@ function AgentThreadWithRuntime({
     errorDetails,
     errorEndpointBaseUrl,
     retrying,
+    recovery,
+    windowsSandboxInactive,
+    slowFirstReply,
     planChecklist,
     showError: showChatError,
     sendMessage: rawSendMessage,
@@ -437,7 +480,36 @@ function AgentThreadWithRuntime({
     threadId,
     observedActiveTurnId,
   } = useContext(AgentThreadChatContext)!;
-  const previousErrorForToastRef = useRef<string | null>(null);
+  const historyLoaded = historyFinished && !historyBlocked;
+  const origin = useMemo(() => ({
+    workspace: workspacePath, caller: callerToken, thread: codexThreadId ?? threadId ?? undefined,
+    revision: browserProject ? callerToken : modelConfig.destinationRevision,
+  }), [workspacePath, callerToken, codexThreadId, threadId, browserProject, modelConfig.destinationRevision,
+    modelConfig.profileId, modelConfig.provider, modelConfig.providerId, modelConfig.modelId,
+    modelConfig.baseURL, modelConfig.codexProfileId]);
+  useLayoutEffect(() => registerPendingOrigin(agentId, origin), [agentId, origin]);
+
+  const validatePending = useCallback(async (id: string) => {
+    let valid = !!origin.revision;
+    if (valid && !browserProject) {
+      try {
+        const profile = modelConfig.profileId && await profiles.get(modelConfig.profileId);
+        valid = !!profile && profile.id === modelConfig.profileId && profile.destinationRevision === origin.revision
+          && profile.provider === modelConfig.provider && profile.providerId === modelConfig.providerId
+          && profile.modelId === modelConfig.modelId && profile.codexProfileId === modelConfig.codexProfileId
+          && profile.baseURL === modelConfig.baseURL;
+      } catch {
+        valid = false;
+      }
+    }
+    const item = getAgentPendingInputs(agentId).find(input => input.id === id);
+    if (!item || item.origin !== origin || item.heldForRetiredModel) return false;
+    if (valid && pendingOrigin(agentId) === origin) return true;
+    updateAgentPendingInput(agentId, id, input => ({ ...input, heldForRetiredModel: true }));
+    return false;
+  }, [agentId, browserProject, modelConfig, origin]);
+
+  const retired = retiredThread || isRetiredModel(modelConfig);
   const reportedAssistantMessageRef = useRef<string | null>(null);
   const pendingInputs = useSyncExternalStore(
     subscribeAgentPendingInputs,
@@ -456,7 +528,6 @@ function AgentThreadWithRuntime({
 
   const layout = useContext(LayoutContext);
   const layoutRef = useRef(layout);
-  const { isAuthenticated, userId, cachedInterpreterCredits } = useContext(AgentThreadCreditsContext);
 
   const voiceResetRef = useRef<{ enabled: boolean; phrase: string }>({
     enabled: false,
@@ -538,8 +609,9 @@ function AgentThreadWithRuntime({
     layoutRef.current?.closeTab(agentId);
   }, [agentId, error, isStreaming, messages, threadId]);
 
+  const nativeLocal = isNativeLocal(modelConfig);
   const enrichMessageWithRuntimeContext = useCallback((text: string) => {
-    if (browserProject) return text;
+    if (browserProject || nativeLocal) return text;
     const ctx = layoutRef.current?.getWorkstationContext();
     if (!ctx) {
       return text;
@@ -547,100 +619,31 @@ function AgentThreadWithRuntime({
 
     const formatted = formatWorkstationContext(ctx);
     return `<${WORKSTATION_CONTEXT_TAG}>\n${formatted}\n</${WORKSTATION_CONTEXT_TAG}>\n${text}`;
-  }, [browserProject]);
-
-  const isHostedInterpreterProfile = modelConfig.provider === 'hosted'
-    && modelConfig.providerId === BUILTIN_PROVIDER_IDS.HOSTED;
-
-  const hasAvailableInterpreterCredits = useCallback(async (): Promise<boolean> => {
-    if (!isHostedInterpreterProfile) {
-      return true;
-    }
-
-    if (browserProject || !isAuthenticated || !userId) {
-      return true;
-    }
-
-    if (typeof cachedInterpreterCredits === 'number' && cachedInterpreterCredits > 0) {
-      return true;
-    }
-
-    let tokens: DesktopUserTokensRow | null = null;
-    try {
-      const { data, error } = await supabase
-        .from('desktop_user_tokens')
-        .select('monthly_tokens, purchased_tokens')
-        .eq('user_id', userId)
-        .maybeSingle();
-
-      if (error) {
-        return true;
-      }
-      if (!data) {
-        return true;
-      }
-      tokens = data as DesktopUserTokensRow;
-    } catch (checkError) {
-      console.warn('[AgentThread] Failed to preflight Interpreter token balance', {
-        agentId,
-        error: checkError,
-      });
-      return true;
-    }
-
-    const remainingCredits = Math.max(
-      0,
-      Number(tokens.monthly_tokens ?? 0) + Number(tokens.purchased_tokens ?? 0),
-    );
-    return remainingCredits > 0;
-  }, [
-    agentId,
-    cachedInterpreterCredits,
-    isAuthenticated,
-    isHostedInterpreterProfile,
-    userId,
-  ]);
+  }, [browserProject, nativeLocal]);
 
   const dispatchRuntimeMessage = useCallback((
     runtimeText: string,
     plainText: string,
-    options?: {
-      workspacePath?: string | null;
-      attachments?: import('../../src/lib/codex/api-types').StreamImageAttachment[];
-      messageSource?: MessageSendSource | null;
-    },
+    options?: SendMessageOverrides,
   ) => {
+    if (retired || !historyLoaded) return false;
     if (browserProject && options?.attachments?.length) {
       showChatError('Browser project image attachments are unavailable');
       return;
     }
     const { enabled, phrase } = voiceResetRef.current;
-    console.log('[VoiceReset] check:', { enabled, phrase, textSnippet: plainText.slice(0, 100), agentId });
     if (enabled && phrase && plainText.toLowerCase().includes(phrase.toLowerCase())) {
       console.log('[VoiceReset] phrase matched — resetting agent tab', agentId);
       layoutRef.current?.resetAgentTab(agentId, { autoStartVoiceMode: true });
       return;
     }
 
-    if (browserProject || !isHostedInterpreterProfile || (typeof cachedInterpreterCredits === 'number' && cachedInterpreterCredits > 0)) {
-      rawSendMessage(runtimeText, options);
-      return;
-    }
-
-    void hasAvailableInterpreterCredits().then((hasCredits) => {
-      if (!hasCredits) {
-        showChatError(INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE);
-        return;
-      }
-
-      rawSendMessage(runtimeText, options);
-    });
+    return rawSendMessage(runtimeText, options);
   }, [
     agentId,
     browserProject,
-    cachedInterpreterCredits,
-    hasAvailableInterpreterCredits,
-    isHostedInterpreterProfile,
+    retired,
+    historyLoaded,
     rawSendMessage,
     showChatError,
   ]);
@@ -662,7 +665,7 @@ function AgentThreadWithRuntime({
 
   useEffect(() => {
     const activeStartupId = startupId;
-    if (!activeStartupId) {
+    if (retired || !activeStartupId) {
       return;
     }
     const startupIsReady = shouldConsumeProgrammaticStartup({
@@ -758,6 +761,7 @@ function AgentThreadWithRuntime({
     isStreaming,
     messages.length,
     onStartupConsumed,
+    retired,
     rawSendMessage,
     sendMessage,
     startupId,
@@ -957,7 +961,7 @@ function AgentThreadWithRuntime({
 
   const steerPendingInput = useCallback(async (pendingInputId: string): Promise<void> => {
     const pendingInput = getAgentPendingInputs(agentId).find((input) => input.id === pendingInputId);
-    if (!pendingInput) {
+    if (retired || !historyLoaded || !pendingInput || pendingInput.heldForRetiredModel) {
       return;
     }
 
@@ -1015,6 +1019,11 @@ function AgentThreadWithRuntime({
       return;
     }
 
+    // Profile sync may have held or removed the draft during URL lookup.
+    if (!(await validatePending(pendingInputId)) || pendingOrigin(agentId) !== origin) {
+      queueUnsentSteer();
+      return;
+    }
     let response: Response;
     try {
       response = await fetch(steerUrl, {
@@ -1060,6 +1069,10 @@ function AgentThreadWithRuntime({
   }, [
     agentId,
     currentTurnId,
+    origin,
+    validatePending,
+    retired,
+    historyLoaded,
     enrichMessageWithRuntimeContext,
     isStreaming,
     showToast,
@@ -1073,6 +1086,7 @@ function AgentThreadWithRuntime({
 
     const pendingSteer = pendingInputs.find((input) => (
       input.stage === 'afterNextTool'
+      && !input.heldForRetiredModel
       && input.afterNextToolState === 'local'
     ));
     if (!pendingSteer) {
@@ -1122,15 +1136,21 @@ function AgentThreadWithRuntime({
       void steerPendingInput(e.detail.pendingInputId);
     };
 
-    const handleGetState = (e: CustomEvent<{ tabId: string; callback: (state: { isRunning: boolean }) => void }>) => {
+    const handleGetState = (e: CustomEvent<{ tabId: string; callback: (state: AgentRuntimeState) => void }>) => {
       if (e.detail.tabId !== agentId) return;
-      e.detail.callback({ isRunning: isStreaming });
+      e.detail.callback({
+        isRunning: isStreaming,
+        blockedReason: retired ? RETIRED_MODEL_MESSAGE
+          : historyFinished && historyBlocked
+            ? (error === tr('local.historyBlocked') || error === tr('local.historyRead') ? error : tr('errors.chat.threadHistoryLoadFailed'))
+          : !historyLoaded ? 'Wait for chat history to load.' : undefined,
+      });
     };
 
-    const handleCancel = (e: CustomEvent<{ tabId: string }>) => {
+    const handleCancel = (e: CustomEvent<{ tabId: string; explicitStop?: boolean }>) => {
       if (e.detail.tabId !== agentId) return;
       updateAgentPendingInputs(agentId, moveUnlockedAfterNextToolInputsToEndOfTurn);
-      stopGeneration();
+      stopGeneration(undefined, e.detail.explicitStop === true);
     };
 
     window.addEventListener('agent-runtime:send', handleSend as EventListener);
@@ -1144,18 +1164,20 @@ function AgentThreadWithRuntime({
       window.removeEventListener('agent-runtime:get-state', handleGetState as EventListener);
       window.removeEventListener('agent-runtime:cancel', handleCancel as EventListener);
     };
-  }, [agentId, browserProject, isStreaming, queuePendingInput, sendMessage, showToast, steerPendingInput, stopGeneration]);
+  }, [agentId, browserProject, error, historyFinished, historyBlocked, historyLoaded, retired, isStreaming, queuePendingInput, sendMessage, showToast, steerPendingInput, stopGeneration]);
 
   useEffect(() => {
-    if (isStreaming) {
+    if (retired || (historyFinished && historyBlocked)) {
+      holdRetiredAgentInputs(agentId);
       return;
     }
+    if (isStreaming || !historyLoaded) return;
 
     if (hasLockedAfterNextToolPendingInput(pendingInputs)) {
       return;
     }
 
-    if (pendingInputs.some((input) => input.stage === 'afterNextTool')) {
+    if (pendingInputs.some((input) => !input.heldForRetiredModel && input.stage === 'afterNextTool')) {
       updateAgentPendingInputs(agentId, moveUnlockedAfterNextToolInputsToEndOfTurn);
       return;
     }
@@ -1165,18 +1187,35 @@ function AgentThreadWithRuntime({
       return;
     }
 
-    removeAgentPendingInput(agentId, nextInput.id);
-    setLastSentContext(agentId, nextInput.contextSnapshot);
-
     const runtimeText = enrichMessageWithRuntimeContext(nextInput.messageText);
+    if (nextInput.origin !== origin || pendingOrigin(agentId) !== origin) return;
     dispatchRuntimeMessage(runtimeText, nextInput.messageText, {
       workspacePath: nextInput.workspacePath,
       messageSource: nextInput.messageSource,
+      pendingDelivery: {
+        validate: () => validatePending(nextInput.id),
+        finish: delivered => {
+          const item = getAgentPendingInputs(agentId).find(input => input.id === nextInput.id);
+          if (!item || item.origin !== origin || item.heldForRetiredModel) return;
+          if (!delivered || pendingOrigin(agentId) !== origin) {
+            updateAgentPendingInput(agentId, item.id, input => ({ ...input, heldForRetiredModel: true }));
+            return;
+          }
+          removeAgentPendingInput(agentId, item.id);
+          setLastSentContext(agentId, item.contextSnapshot);
+        },
+      },
     });
   }, [
     agentId,
     dispatchRuntimeMessage,
     enrichMessageWithRuntimeContext,
+    origin,
+    validatePending,
+    retired,
+    historyFinished,
+    historyBlocked,
+    historyLoaded,
     isStreaming,
     pendingInputs,
   ]);
@@ -1200,19 +1239,6 @@ function AgentThreadWithRuntime({
     if (!threadId || !onCodexThreadIdAssigned) return;
     onCodexThreadIdAssigned(agentId, threadId);
   }, [agentId, onCodexThreadIdAssigned, threadId]);
-
-  useEffect(() => {
-    // This effect re-runs on every render where `error` is set, but we only want
-    // to show the toast once per error. previousErrorForToastRef remembers the
-    // last error we already toasted; if it hasn't changed, do nothing this time.
-    if (error === previousErrorForToastRef.current) {
-      return;
-    }
-    previousErrorForToastRef.current = error;
-    if (error === INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE) {
-      showToast(tr(INSUFFICIENT_INTERPRETER_TOKENS_KEY), 'error', 8000);
-    }
-  }, [error, showToast]);
 
   useEffect(() => {
     const recoveredThreadId = getRecoveredStaleThreadIdForToast({
@@ -1280,10 +1306,10 @@ function AgentThreadWithRuntime({
 
   useEffect(() => {
     const last = allMessages.length > 0 ? allMessages[allMessages.length - 1] : null;
-    const lastMessagePreview = last
+    const lastMessagePreview = !nativeLocal && last
       ? stripWorkstationContext(textContent(last) || '').trim().slice(0, 200)
       : '';
-    const label = lastMessagePreview ? lastMessagePreview.slice(0, 100) : emptyLabel;
+    const label = nativeLocal ? 'Local' : lastMessagePreview ? lastMessagePreview.slice(0, 100) : emptyLabel;
 
     let updatedAt = lastLiveUpdatedAtRef.current;
     if (historyLoaded) {
@@ -1326,7 +1352,7 @@ function AgentThreadWithRuntime({
 
     if (!onLabelUpdate) return;
     onLabelUpdate(agentId, label, isStreaming);
-  }, [allMessages, agentId, browserProject, emptyLabel, historyLoaded, onLabelUpdate, isStreaming]);
+  }, [allMessages, agentId, browserProject, nativeLocal, emptyLabel, historyLoaded, onLabelUpdate, isStreaming]);
 
   useEffect(() => {
     return () => {
@@ -1336,7 +1362,7 @@ function AgentThreadWithRuntime({
 
   const hasSentInitialRef = useRef(false);
   useEffect(() => {
-    if (!shouldSendInitialMessage({
+    if (retired || !shouldSendInitialMessage({
       initialMessage,
       requestId,
       hasSentInitial: hasSentInitialRef.current,
@@ -1346,12 +1372,18 @@ function AgentThreadWithRuntime({
     })) return;
     hasSentInitialRef.current = true;
     sendMessage(initialMessage!);
-  }, [initialMessage, requestId, messages.length, isStreaming, historyLoaded, sendMessage]);
+  }, [retired, initialMessage, requestId, messages.length, isStreaming, historyLoaded, sendMessage]);
 
-  const openSettings = layout?.openSettings;
-  const retryWithContinue = useCallback(() => {
-    sendMessage('Continue');
-  }, [sendMessage]);
+  const setup = useContext(WindowsSetupContext);
+  const showSandboxNotice = windowsSandboxInactive && !readOnly && !browserProject && !retired && historyLoaded;
+  const openSettings = useMemo(() => {
+    const openTab = layout?.openSettings;
+    if (!onOpenModels) return openTab;
+    return (pane?: string, section?: string) => {
+      if (section === 'models') onOpenModels();
+      else openTab?.(pane, section);
+    };
+  }, [layout?.openSettings, onOpenModels]);
   const startNewChatWithHistory = useCallback(() => {
     const prompt = buildConversationRestartPrompt(messages);
     const newAgentId = layoutRef.current?.resetAgentTab(agentId);
@@ -1381,6 +1413,10 @@ function AgentThreadWithRuntime({
       data-read-only={readOnly ? 'true' : undefined}
     >
       {threadId && !browserProject && !isMarketingDemoMode() ? <ThreadWakeIndicator threadId={threadId} /> : null}
+      {slowFirstReply && <div role="status" className="px-4 py-2 text-ui-sm text-muted-foreground">
+        {tr('threadError.waiting')}
+      </div>}
+      {showSandboxNotice && <WindowsSandboxAdvisory hasReviewAction={recovery?.sandboxBlocked} />}
       <ThreadMessages
         agentId={agentId}
         messages={messages}
@@ -1390,7 +1426,7 @@ function AgentThreadWithRuntime({
         errorDetails={errorDetails}
         errorEndpointBaseUrl={errorEndpointBaseUrl}
         retrying={retrying}
-        historyLoaded={historyLoaded}
+        historyLoaded={historyFinished}
         hasOlderHistory={hasOlderHistory}
         loadingOlderHistory={loadingOlderHistory}
         onLoadOlderHistory={loadOlderHistory}
@@ -1398,8 +1434,9 @@ function AgentThreadWithRuntime({
         onStopBackgroundProcess={readOnly || browserProject ? undefined : stopBackgroundProcess}
         isEditorPane={isEditorPane}
         openSettings={readOnly ? undefined : openSettings}
-        onStartNewChatWithHistory={readOnly || !allowConversationRestart ? undefined : startNewChatWithHistory}
-        onRetry={readOnly ? undefined : retryWithContinue}
+        onStartNewChatWithHistory={readOnly || retired || !historyLoaded || !allowConversationRestart ? undefined : startNewChatWithHistory}
+        recovery={readOnly || retired || !historyLoaded || (showSandboxNotice && setup?.awaitingResult)
+          ? undefined : recovery}
         showProfileSwitchWarning={didSwitchRuntimeDuringConversation === true}
         suggestionOverlayHeight={suggestionOverlayHeight}
         onSuggestionOverlayOpacityChange={onSuggestionOverlayOpacityChange}

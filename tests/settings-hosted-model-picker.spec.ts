@@ -60,7 +60,7 @@ function writeOpenRouterModelCache(): void {
   );
 }
 
-test('Settings > Models smoke persists a hosted model selection', async ({ page }) => {
+test('Settings > Models smoke persists a direct OpenRouter selection without a hosted tab', async ({ page }) => {
   const profileId = `test-hosted-picker-${Date.now()}`;
   let profileCreated = false;
 
@@ -74,11 +74,14 @@ test('Settings > Models smoke persists a hosted model selection', async ({ page 
 
     const createResponse = await apiCall(page, 'POST', '/api/profiles', {
       id: profileId,
-      name: 'Hosted Picker Test',
-      modelId: 'interpreter-smart',
+      name: 'OpenRouter Picker Test',
+      modelId: 'openai/gpt-5.4',
       isBuiltin: false,
-      provider: 'hosted',
-      providerId: 'builtin:hosted',
+      provider: 'api',
+      apiFormat: 'openai',
+      baseURL: 'https://openrouter.ai/api/v1',
+      codexProfileId: 'openrouter',
+      environmentKey: 'SYNTHETIC_OPENROUTER_KEY',
     });
     expect(createResponse.ok).toBe(true);
     profileCreated = true;
@@ -95,19 +98,12 @@ test('Settings > Models smoke persists a hosted model selection', async ({ page 
     await expect(settingsView.getByText('API keys are set per model.')).toBeVisible();
     await settingsView.locator(sel.profileCard(profileId)).click();
 
-    await expect(page.locator(sel.profileProviderTab('hosted'))).toBeVisible({ timeout: 5000 });
-    await expect(page.getByRole('button', { name: 'GPT-5.4-mini' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Claude Sonnet 4.6' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'GPT-5.4-nano' })).toHaveCount(0);
-    const opusWarning = page.getByRole('button', { name: 'Claude Opus 4.6 Expensive' }).getByText('Expensive');
-    await expect(opusWarning).toBeVisible();
-    const opusNameRow = page
-      .getByRole('button', { name: 'Claude Opus 4.6 Expensive' })
-      .locator('span', { hasText: 'Claude Opus 4.6' })
-      .locator('xpath=..');
-    await expect(opusNameRow).toHaveClass(/gap-2\.5/);
-
-    const desiredModel = page.getByRole('button', { name: 'GPT-5.4-mini' });
+    await expect(page.locator(sel.profileProviderTab('hosted'))).toHaveCount(0);
+    await expect(page.locator(sel.profileProviderTab('api'))).toBeVisible();
+    await expect(page.locator(sel.hostedModelPickerOption('interpreter-smart'))).toHaveCount(0);
+    await page.locator(sel('hostedModelPickerSearchInput')).fill('GPT-5.4-mini');
+    const desiredModel = page.locator(sel.hostedModelPickerOption('openai/gpt-5.4-mini'));
+    await expect(desiredModel).toBeVisible();
     await desiredModel.focus();
     await desiredModel.press('Enter');
     await expect(page.locator(sel('hostedModelPickerTrigger'))).toContainText('GPT-5.4-mini');

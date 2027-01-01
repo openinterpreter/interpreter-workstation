@@ -1,75 +1,74 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { clearConfigCache, setConfigOverride } from '../../../configStore';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { estimateMediaCostTool } from './estimateCostTool';
+import * as proxy from './proxy';
 
-beforeEach(() => {
-  clearConfigCache();
-  setConfigOverride({
-    agents: {},
-    authToken: 'test-access-token',
-  } as any);
-});
-
-afterEach(() => {
-  setConfigOverride(null);
-  clearConfigCache();
-});
+const endpointId = 'fal-ai/nano-banana-pro/edit';
 
 describe('estimateMediaCostTool', () => {
-  test('returns raw fal and Interpreter-balance estimates', async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: string | URL | Request) => {
-      const url = typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url;
-      expect(url).toContain('/v0/media-ai/pricing?endpoint_id=fal-ai%2Fnano-banana-pro%2Fedit');
-      return new Response(JSON.stringify({
-        prices: [
-          {
-            endpoint_id: 'fal-ai/nano-banana-pro/edit',
-            unit_price: 0.15,
+  test('requires an endpoint before requesting pricing', async () => {
+    const result = await estimateMediaCostTool.handler({ endpoint_id: ' / ' });
+    expect(result).toEqual({
+      isError: true,
+      content: [{ type: 'text', text: 'Error: endpoint_id is required.' }],
+    });
+  });
+
+  for (const [label, metadata] of [
+    ['standard pricing', {}],
+    ['pricing with obsolete account fields', {
+      interpreter_pricing: { token_price_usd: 0.000003, profit_margin_percent: 8 },
+    }],
+  ] as const) {
+    test(`returns only raw provider cost for ${label}`, async () => {
+      // Exercise price arithmetic with supplied data only. The real hosted proxy is retired.
+      const pricing = spyOn(proxy, 'fetchMediaAiJson').mockResolvedValue({
+        prices: [{ endpoint_id: endpointId, unit_price: 0.15, unit: 'image', currency: 'USD' }],
+        ...metadata,
+      });
+      try {
+        const result = await estimateMediaCostTool.handler({
+          endpoint_id: endpointId,
+          num_outputs: 2,
+        });
+        expect(pricing).toHaveBeenCalledWith('/pricing?endpoint_id=fal-ai%2Fnano-banana-pro%2Fedit');
+        expect(result.isError).toBe(false);
+        const text = result.content?.[0]?.type === 'text' ? result.content[0].text : '';
+        expect(JSON.parse(String(text))).toEqual({
+          endpoint_id: endpointId,
+          pricing: {
+            raw_fal_per_unit_usd: 0.15,
             unit: 'image',
             currency: 'USD',
+            num_outputs: 2,
+            raw_fal_total_usd: 0.3,
           },
-        ],
-        interpreter_pricing: {
-          token_price_usd: 0.000003,
-          profit_margin_percent: 8,
-        },
-      }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }) as typeof fetch;
+        });
+      } finally {
+        pricing.mockRestore();
+      }
+    });
+  }
 
+  test('retired pricing stays offline for legacy, external and local callers', async () => {
+    const network = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'));
     try {
-      const result = await estimateMediaCostTool.handler({
-        endpoint_id: 'fal-ai/nano-banana-pro/edit',
-        num_outputs: 2,
-      });
-
-      expect(result.isError).toBe(false);
-      const text = result.content?.[0]?.type === 'text' ? result.content[0].text : '';
-      const payload = JSON.parse(String(text));
-
-      expect(payload).toEqual({
-        endpoint_id: 'fal-ai/nano-banana-pro/edit',
-        pricing: {
-          raw_fal_per_unit_usd: 0.15,
-          unit: 'image',
-          currency: 'USD',
-          num_outputs: 2,
-          raw_fal_total_usd: 0.3,
-          estimated_interpreter_credits: 108000,
-          estimated_interpreter_charge_usd: 0.324,
-          interpreter_token_price_usd: 0.000003,
-          interpreter_profit_margin_percent: 8,
-        },
-      });
+      for (const provider of [undefined, 'hosted', 'openai-oauth', 'local'] as const) {
+        const result = await estimateMediaCostTool.handler(
+          { endpoint_id: endpointId, num_outputs: 2 },
+          provider && { modelConfig: { provider, modelId: 'synthetic-model' } },
+        );
+        expect(result).toEqual({
+          isError: true,
+          content: [{
+            type: 'text',
+            text: 'Failed to estimate media cost: Interpreter hosted media is unavailable.',
+          }],
+        });
+      }
+      expect(network).not.toHaveBeenCalled();
+      expect(estimateMediaCostTool.description).toBe('Hosted media pricing is unavailable.');
     } finally {
-      globalThis.fetch = originalFetch;
+      network.mockRestore();
     }
   });
 });

@@ -1,3 +1,4 @@
+import { isNativeLocal } from '../shared/nativeLocal';
 import type { JsonValue } from './handlers/codex-generated-types/serde_json/JsonValue';
 import { isDeepStrictEqual } from 'node:util';
 import type { Profile } from '../shared/types/profile';
@@ -6,8 +7,6 @@ import { MODEL_OPTIONS } from '../shared/types/model';
 import {
   API_PROVIDER_MODEL_DEFAULTS,
   getDefaultApiProviderModelId,
-  getHostedOnboardingFastProfileId,
-  getOnboardingModelPack,
   LOCAL_MODEL_DEFAULTS,
 } from '../shared/types/modelDefaults';
 import {
@@ -20,23 +19,61 @@ import {
   type Provider,
 } from '../shared/types/provider';
 import { isBuiltinProfile } from '../shared/types/profile';
-import { isValidHostedModelId } from '../shared/utils/modelIdValidation';
+import { isRetiredEndpoint, isRetiredModel, isRetiredProfileId, isRetiredProvider, type RetiredSelections } from '../shared/retiredModels';
 import { inferProfileIdFromEndpoint } from '../src/lib/codex/profile-options';
 import { getCodexClient } from './utils/codexServiceBridge';
 
 const MODEL_CONFIG_SECTION_KEY = 'interpreter_app';
 const MODEL_CONFIG_STORAGE_VERSION = 1;
 const REMOVED_PROVIDER_TYPES = new Set(['acp', 'claude-oauth']);
+// Keep the read version out of serialized settings and renderer responses.
+// The generation also covers same-value commits (unchanged OIX version).
+type ModelRevision = {
+  generation: number;
+  version: string;
+  filePath: string;
+  root: Record<string, unknown>;
+};
+const revisions = new WeakMap<object, ModelRevision>();
+let generation = 0;
 let inMemoryModelConfigState: ModelConfigState | null = null;
+
+export class ModelConfigChanged extends Error {
+  constructor() {
+    super('Model settings changed. Reload the current settings and try again.');
+  }
+}
+
+async function readRevision(): Promise<ModelRevision> {
+  const started = generation;
+  const response = await getCodexClient().configRead({ includeLayers: true });
+  if (started !== generation) throw new ModelConfigChanged();
+  const user = response.layers?.find(layer => layer.name.type === 'user');
+  if (!user || user.name.type !== 'user' || !user.version || !isRecord(user.config)) {
+    throw new Error('Could not verify the current model settings. Try again.');
+  }
+  return { generation, version: user.version, filePath: user.name.file, root: structuredClone(user.config) };
+}
+
+export function isModelSnapshot(config: object): boolean {
+  return revisions.has(config);
+}
+
+export async function assertCurrentModelConfig(state: ModelConfigState): Promise<void> {
+  const expected = revisions.get(state);
+  if (!expected || !isDeepStrictEqual(expected, await readRevision())) throw new ModelConfigChanged();
+}
 
 export type ModelConfigState = {
   profiles: Profile[];
   providers: Record<string, Provider>;
+  retiredSelections?: RetiredSelections;
   defaultProfileId: string | null;
   fastProfileId: string | null;
 };
 
 export interface LoadedModelConfigState {
+  retirementPending: boolean;
   state: ModelConfigState;
   issues: string[];
   filePath: string | null;
@@ -59,19 +96,6 @@ export function createDefaultModelConfigState(): ModelConfigState {
     providers: createBuiltinProviderRecord(),
     defaultProfileId: null,
     fastProfileId: null,
-  };
-}
-
-export function createHostedFallbackModelConfigState(): ModelConfigState {
-  const hostedPack = getOnboardingModelPack('hosted');
-  return {
-    profiles: hostedPack.profiles.map((profile) => ({
-      ...profile,
-      isBuiltin: false,
-    })),
-    providers: createBuiltinProviderRecord(),
-    defaultProfileId: hostedPack.defaultProfileId,
-    fastProfileId: getHostedOnboardingFastProfileId(hostedPack),
   };
 }
 
@@ -108,38 +132,14 @@ function cloneModelConfigState(state: ModelConfigState): ModelConfigState {
   return {
     profiles: state.profiles.map((profile) => ({ ...profile })),
     providers,
+    ...(state.retiredSelections && { retiredSelections: { ...state.retiredSelections } }),
     defaultProfileId: state.defaultProfileId,
     fastProfileId: state.fastProfileId,
   };
 }
 
-function createUsableInMemoryModelConfigState(state: ModelConfigState): ModelConfigState {
-  const nextState = cloneModelConfigState(state);
-  repairModelConfigState(nextState);
-
-  if (nextState.profiles.length === 0) {
-    return createHostedFallbackModelConfigState();
-  }
-
-  const profileIds = new Set(nextState.profiles.map((profile) => profile.id));
-  if (!nextState.defaultProfileId || !profileIds.has(nextState.defaultProfileId)) {
-    nextState.defaultProfileId = nextState.profiles[0]?.id ?? null;
-  }
-
-  if (!nextState.fastProfileId || !profileIds.has(nextState.fastProfileId)) {
-    nextState.fastProfileId = nextState.profiles.find(
-      (profile) => profile.id !== nextState.defaultProfileId,
-    )?.id ?? nextState.defaultProfileId;
-  }
-
-  return nextState;
-}
-
-function setInMemoryModelConfigState(state: ModelConfigState | null): void {
-  inMemoryModelConfigState = state ? createUsableInMemoryModelConfigState(state) : null;
-}
-
 export function clearInMemoryModelConfigState(): void {
+  generation++;
   inMemoryModelConfigState = null;
 }
 
@@ -300,10 +300,6 @@ function isNestedModelValid(model: ModelConfig | undefined, providers: Record<st
   const providerType = referencedProvider?.type ?? model.provider;
 
   switch (providerType) {
-    case 'hosted': {
-      const modelId = trimToUndefined(model.modelId);
-      return Boolean(modelId && isValidHostedModelId(modelId));
-    }
     case 'openai-oauth':
       return Boolean(trimToUndefined(model.modelId));
     case 'local': {
@@ -334,10 +330,6 @@ function isProfileValid(profile: Profile, providers: Record<string, Provider>): 
   const referencedProvider = profile.providerId ? providers[profile.providerId] : undefined;
 
   switch (profile.provider) {
-    case 'hosted': {
-      const modelId = trimToUndefined(profile.modelId);
-      return Boolean(modelId && isValidHostedModelId(modelId));
-    }
     case 'openai-oauth':
       return Boolean(trimToUndefined(profile.modelId));
     case 'local': {
@@ -398,17 +390,6 @@ function repairNestedModel(
   const providerType = referencedProvider?.type ?? model.provider;
 
   switch (providerType) {
-    case 'hosted': {
-      const modelId = trimToUndefined(model.modelId);
-      if (!modelId || !isValidHostedModelId(modelId)) {
-        return undefined;
-      }
-      return {
-        provider: 'hosted',
-        providerId: BUILTIN_PROVIDER_IDS.HOSTED,
-        modelId,
-      };
-    }
     case 'openai-oauth': {
       const modelId = trimToUndefined(model.modelId);
       if (!modelId) {
@@ -498,32 +479,9 @@ function repairTerminalProfile(profile: Profile, referencedProvider: Provider | 
 
 function repairProfile(profile: Profile, providers: Record<string, Provider>): Profile | null {
   const referencedProvider = profile.providerId ? providers[profile.providerId] : undefined;
-  const providerType = referencedProvider?.type
-    ?? ((profile.provider === 'hosted' && (trimToUndefined(profile.baseURL) || trimToUndefined(profile.apiKey)))
-      ? 'api'
-      : profile.provider);
+  const providerType = referencedProvider?.type ?? profile.provider;
 
   switch (providerType) {
-    case 'hosted': {
-      const modelId = trimToUndefined(profile.modelId);
-      if (!modelId || !isValidHostedModelId(modelId)) {
-        return null;
-      }
-
-      return {
-        ...profile,
-        provider: 'hosted',
-        providerId: BUILTIN_PROVIDER_IDS.HOSTED,
-        modelId,
-        apiKey: undefined,
-        baseURL: undefined,
-        apiFormat: undefined,
-        codexProfileId: undefined,
-        providerConfig: undefined,
-        wireApi: undefined,
-        useResponsesApi: undefined,
-      };
-    }
     case 'openai-oauth': {
       const modelId = trimToUndefined(profile.modelId);
       if (!modelId) {
@@ -633,10 +591,12 @@ function repairProfile(profile: Profile, providers: Record<string, Provider>): P
 export function hasLegacyModelConfigFields(config: {
   profiles?: Profile[];
   providers?: Record<string, Provider>;
+  retiredSelections?: RetiredSelections;
   defaultProfileId?: string;
   fastProfileId?: string;
 }): boolean {
-  return config.profiles !== undefined
+  return config.retiredSelections !== undefined
+    || config.profiles !== undefined
     || config.providers !== undefined
     || config.defaultProfileId !== undefined
     || config.fastProfileId !== undefined;
@@ -645,6 +605,7 @@ export function hasLegacyModelConfigFields(config: {
 export function extractModelConfigState(config: {
   profiles?: Profile[];
   providers?: Record<string, Provider>;
+  retiredSelections?: RetiredSelections;
   defaultProfileId?: string;
   fastProfileId?: string;
 }): ModelConfigState {
@@ -658,6 +619,7 @@ export function extractModelConfigState(config: {
   return {
     profiles: (config.profiles ?? []).map((profile) => ({ ...profile })),
     providers,
+    ...(config.retiredSelections && { retiredSelections: { ...config.retiredSelections } }),
     defaultProfileId: config.defaultProfileId ?? null,
     fastProfileId: config.fastProfileId ?? null,
   };
@@ -666,12 +628,14 @@ export function extractModelConfigState(config: {
 export function stripLegacyModelConfigFields<T extends {
   profiles?: Profile[];
   providers?: Record<string, Provider>;
+  retiredSelections?: RetiredSelections;
   defaultProfileId?: string;
   fastProfileId?: string;
 }>(config: T): T {
   const next = { ...config };
   delete next.profiles;
   delete next.providers;
+  delete next.retiredSelections;
   delete next.defaultProfileId;
   delete next.fastProfileId;
   return next;
@@ -683,16 +647,21 @@ export function mergeModelConfigState<T extends Record<string, unknown>>(
 ): T & {
   profiles: Profile[];
   providers: Record<string, Provider>;
+  retiredSelections?: RetiredSelections;
   defaultProfileId?: string;
   fastProfileId?: string;
 } {
-  return {
+  const merged = {
     ...stripLegacyModelConfigFields(config),
     profiles: state.profiles,
     providers: state.providers,
+    ...(state.retiredSelections && { retiredSelections: state.retiredSelections }),
     ...(state.defaultProfileId ? { defaultProfileId: state.defaultProfileId } : {}),
     ...(state.fastProfileId ? { fastProfileId: state.fastProfileId } : {}),
   };
+  const revision = revisions.get(state);
+  if (revision) revisions.set(merged, revision);
+  return merged;
 }
 
 export function repairModelConfigState(state: ModelConfigState, issues?: string[]): boolean {
@@ -714,6 +683,70 @@ export function repairModelConfigState(state: ModelConfigState, issues?: string[
     state.providers = {};
     modified = true;
     addIssue('Cleared a malformed provider store.');
+  }
+
+  // Apply on JSON migration, TOML reads and writes, and in-memory recovery.
+  // Do not remove conversations or invent credentials for a replacement model.
+  const ambiguous = new Set<string>();
+  const retired = (model: ModelConfig, profileId?: string) => {
+    const provider = model.providerId ? state.providers[model.providerId] : undefined;
+    if (isRetiredEndpoint(model.baseURL) || (!model.baseURL && isRetiredEndpoint(provider?.baseURL))) return true;
+    const retiredReference = isRetiredProvider(provider?.type)
+      || (isRetiredProvider(model.providerId) && !provider);
+    // Older editors could leave the previous provider reference on a direct profile.
+    if (retiredReference && (model.provider === 'local' || model.provider === 'api') && model.baseURL) {
+      // A saved remote URL plus a retired reference is ambiguous. Keep the
+      // editable profile, but do not authorize it for a prior selection.
+      if (!detectLocalRuntime(model.baseURL)) {
+        if (!profileId) return true;
+        ambiguous.add(profileId);
+      }
+      delete model.providerId;
+      modified = true;
+    }
+    // A custom gateway may use the same model name. Keep its editable
+    // settings, but never use that name to authorize a saved route.
+    if (profileId && model.provider === 'api' && normalizeHttpUrl(model.baseURL ?? provider?.baseURL)
+        && isRetiredModel({ modelId: model.modelId }) && !isRetiredModel({ ...model, modelId: '' })) {
+      ambiguous.add(profileId);
+      return false;
+    }
+    return isRetiredModel(model) || (retiredReference && model.providerId !== undefined);
+  };
+  const removed = new Set<string>();
+  state.profiles = state.profiles.filter((profile) => {
+    if (retired(profile, profile.id)) {
+      removed.add(profile.id);
+      modified = true;
+      return false;
+    }
+    for (const key of ['fastModel', 'visionModel'] as const) {
+      if (profile[key] && retired(profile[key])) {
+        if (key === 'visionModel') profile.requiresVisionSelection = true;
+        delete profile[key];
+        modified = true;
+      }
+    }
+    return true;
+  });
+
+  // An absent selection normally permits automatic recovery. Remember why it
+  // is absent across saves, failed writes and subsequent unrelated repairs.
+  for (const slot of ['default', 'fast'] as const) {
+    const key = slot === 'default' ? 'defaultProfileId' : 'fastProfileId';
+    const id = state[key];
+    if (id && !removed.has(id) && !ambiguous.has(id) && state.profiles.some(profile => profile.id === id)) {
+      if (state.retiredSelections?.[slot]) {
+        delete state.retiredSelections[slot];
+        if (!Object.keys(state.retiredSelections).length) delete state.retiredSelections;
+        modified = true;
+      }
+    } else if ((removed.size || ambiguous.size || (id && isRetiredProfileId(id)))
+        && (id || !state.retiredSelections?.[slot])) {
+      state[key] = null;
+      (state.retiredSelections ??= {})[slot] = true;
+      modified = true;
+    }
   }
 
   for (let i = 0; i < state.profiles.length; i++) {
@@ -752,10 +785,12 @@ export function repairModelConfigState(state: ModelConfigState, issues?: string[
     }
 
     const providerType = (provider as { type?: unknown }).type;
-    if (typeof providerType === 'string' && REMOVED_PROVIDER_TYPES.has(providerType)) {
+    const retiredProvider = isRetiredEndpoint(provider.baseURL)
+      || (typeof providerType === 'string' && isRetiredProvider(providerType));
+    if (retiredProvider || (typeof providerType === 'string' && REMOVED_PROVIDER_TYPES.has(providerType))) {
       delete state.providers[providerId];
       modified = true;
-      addIssue(`Removed unsupported provider "${providerId}".`);
+      if (!retiredProvider) addIssue(`Removed unsupported provider "${providerId}".`);
     }
   }
 
@@ -793,11 +828,15 @@ export function recoverLoadedModelConfigState(state: ModelConfigState, issues: s
     issues.push(message);
   };
 
+  const normalized = repairModelConfigState(state, issues);
   let modified = false;
 
   const repairedProfiles: Profile[] = [];
   for (const profile of state.profiles) {
-    const baseProfile = isProfileValid(profile, state.providers)
+    // Never repair an unavailable native choice into an endpoint-backed service.
+    // Keep the saved identity visible. Selection and use require a fresh catalog match.
+    const baseProfile = isNativeLocal(profile)
+      || isProfileValid(profile, state.providers)
       ? profile
       : repairProfile(profile, state.providers);
     if (!baseProfile) {
@@ -834,43 +873,19 @@ export function recoverLoadedModelConfigState(state: ModelConfigState, issues: s
   }
   state.profiles = repairedProfiles;
 
-  if (state.defaultProfileId && !state.profiles.some((profile) => profile.id === state.defaultProfileId)) {
-    state.defaultProfileId = null;
-    modified = true;
+  // Neither structural repair nor a failed repair write can authorize another
+  // profile. Keep intact selections, and require a choice for unresolved slots.
+  for (const slot of ['default', 'fast'] as const) {
+    const key = slot === 'default' ? 'defaultProfileId' : 'fastProfileId';
+    if (state[key] && state.profiles.some(profile => profile.id === state[key])) continue;
+    if (state[key] || modified || issues.length) {
+      state[key] = null;
+      (state.retiredSelections ??= {})[slot] = true;
+      modified = true;
+    }
   }
 
-  if (state.fastProfileId && !state.profiles.some((profile) => profile.id === state.fastProfileId)) {
-    state.fastProfileId = null;
-    modified = true;
-  }
-
-  if (state.profiles.length === 0 && issues.length > 0) {
-    const fallbackState = createHostedFallbackModelConfigState();
-    state.profiles = fallbackState.profiles;
-    state.defaultProfileId = fallbackState.defaultProfileId;
-    state.fastProfileId = fallbackState.fastProfileId;
-    modified = true;
-    addIssue('Restored Interpreter hosted fallback profiles so the app remains usable.');
-    return modified;
-  }
-
-  if (!state.defaultProfileId && (modified || issues.some((issue) => issue.includes('default profile selection')))) {
-    state.defaultProfileId = state.profiles[0]?.id ?? null;
-    modified = true;
-    addIssue('Restored the default profile selection.');
-  }
-
-  if (!state.fastProfileId && (modified || issues.some((issue) => issue.includes('fast profile selection')))) {
-    const preferredFastProfile = state.profiles.find((profile) => {
-      const haystack = `${profile.id} ${profile.name}`.toLowerCase();
-      return haystack.includes('fast');
-    });
-    state.fastProfileId = preferredFastProfile?.id ?? state.defaultProfileId;
-    modified = true;
-    addIssue('Restored the fast profile selection.');
-  }
-
-  return modified;
+  return modified || normalized;
 }
 
 function parseModelConfigState(section: unknown, issues?: string[]): ModelConfigState {
@@ -880,7 +895,13 @@ function parseModelConfigState(section: unknown, issues?: string[]): ModelConfig
   }
 
   if (Array.isArray(section.profiles)) {
+    // A partial legacy record can fail structural validation before the
+    // ordinary retirement pass sees it. Retain the reason for the missing ID.
     const validProfiles = section.profiles.filter(isProfileRecord).map((profile) => ({ ...profile }));
+    if (section.profiles.some(profile => !isProfileRecord(profile) && isRecord(profile) && isRetiredModel(profile))) {
+      state.retiredSelections = { default: true, fast: true };
+      issues?.push('Removed an incomplete retired profile. Choose a provider in Settings > Models.');
+    }
     if (validProfiles.length !== section.profiles.length && issues) {
       issues.push('Removed malformed profile entries from the saved configuration.');
     }
@@ -896,6 +917,12 @@ function parseModelConfigState(section: unknown, issues?: string[]): ModelConfig
       if (isProviderRecord(provider)) {
         providers[id] = { ...provider };
       } else {
+        // Preserve only routing evidence until repair removes the alias and
+        // its dependents. Dropping a malformed record here loses that link.
+        if (isRecord(provider) && (isRetiredEndpoint(provider.baseURL)
+          || (typeof provider.type === 'string' && isRetiredProvider(provider.type)))) {
+          providers[id] = { id, name: '', type: 'hosted', createdAt: 0, updatedAt: 0 };
+        }
         invalidProvidersRemoved = true;
       }
     }
@@ -907,6 +934,10 @@ function parseModelConfigState(section: unknown, issues?: string[]): ModelConfig
     issues.push('Cleared a malformed provider store from the saved configuration.');
   }
 
+  if (isRecord(section.retired_selections)) {
+    if (section.retired_selections.default === true) (state.retiredSelections ??= {}).default = true;
+    if (section.retired_selections.fast === true) (state.retiredSelections ??= {}).fast = true;
+  }
   if (typeof section.default_profile_id === 'string') {
     state.defaultProfileId = section.default_profile_id;
   } else if (section.default_profile_id !== undefined && issues) {
@@ -919,7 +950,6 @@ function parseModelConfigState(section: unknown, issues?: string[]): ModelConfig
     issues.push('Cleared a malformed fast profile selection from the saved configuration.');
   }
 
-  repairModelConfigState(state, issues);
   return state;
 }
 
@@ -946,6 +976,7 @@ function toTomlSection(state: ModelConfigState): Record<string, JsonValue> {
     providers: omitNullishTomlValues(state.providers),
   };
 
+  if (state.retiredSelections) section.retired_selections = { ...state.retiredSelections };
   if (state.defaultProfileId) {
     section.default_profile_id = state.defaultProfileId;
   }
@@ -962,27 +993,29 @@ export async function loadModelConfigState(): Promise<ModelConfigState> {
 }
 
 export async function loadModelConfigStateWithIssues(): Promise<LoadedModelConfigState> {
-  if (inMemoryModelConfigState) {
-    return {
-      state: cloneModelConfigState(inMemoryModelConfigState),
-      issues: [],
-      filePath: null,
-      authCredentialsMissing: false,
-    };
+  const revision = await readRevision();
+  const { root, filePath } = revision;
+  if (inMemoryModelConfigState && isDeepStrictEqual(revisions.get(inMemoryModelConfigState), revision)) {
+    const state = cloneModelConfigState(inMemoryModelConfigState);
+    revisions.set(state, revision);
+    return { state, retirementPending: false, issues: [], filePath, authCredentialsMissing: false };
   }
 
-  const response = await getCodexClient().configRead({ includeLayers: true });
-  const userLayer = response.layers?.find((layer) => layer.name.type === 'user');
-  const root = isRecord(userLayer?.config) ? userLayer.config : {};
   const issues: string[] = [];
-  const state = parseModelConfigState(root[MODEL_CONFIG_SECTION_KEY], issues);
-  recoverLoadedModelConfigState(state, issues);
+  // Runtime provider tables are user-owned. Block retired routes at dispatch
+  // without rewriting the selected entry or a similarly named custom endpoint.
+  const state = parseModelConfigState(structuredClone(root[MODEL_CONFIG_SECTION_KEY]), issues);
+  revisions.set(state, revision);
+  // Retirement modifies the stored section without constituting damage.
+  // Any independent repair issue still requires a private recovery copy.
+  const retirementPending = recoverLoadedModelConfigState(state, issues) && issues.length === 0;
   const authCredentialsMissing = root.cli_auth_credentials_store !== 'file'
     || root.mcp_oauth_credentials_store !== 'file';
   return {
     state,
+    retirementPending,
     issues,
-    filePath: userLayer?.name.type === 'user' ? userLayer.name.file : null,
+    filePath,
     authCredentialsMissing,
   };
 }
@@ -1001,39 +1034,56 @@ const AUTH_FILE_CREDENTIALS_EDITS = [
   { keyPath: 'mcp_oauth_credentials_store', value: 'file' as JsonValue, mergeStrategy: 'upsert' as const },
 ];
 
-export async function saveModelConfigState(state: ModelConfigState): Promise<void> {
+export async function saveModelConfigState(
+  state: ModelConfigState,
+  options?: { readRecovery?: boolean; source?: object },
+): Promise<void> {
   const nextState = cloneModelConfigState(state);
   repairModelConfigState(nextState);
-  try {
-    let lastError: unknown;
-    for (let attempt = 0; attempt <= CONFIG_WRITE_MAX_RETRIES; attempt++) {
-      try {
-        await getCodexClient().configBatchWrite({
-          edits: [
-            {
-              keyPath: MODEL_CONFIG_SECTION_KEY,
-              value: toTomlSection(nextState),
-              mergeStrategy: 'replace',
-            },
-            ...AUTH_FILE_CREDENTIALS_EDITS,
-          ],
-        });
-        clearInMemoryModelConfigState();
-        return;
-      } catch (error) {
-        lastError = error;
-        const msg = error instanceof Error ? error.message : '';
-        const isTransientPersistError = msg.includes('failed to persist');
-        if (!isTransientPersistError || attempt === CONFIG_WRITE_MAX_RETRIES) {
-          break;
+  const section = toTomlSection(nextState);
+  const baseline = revisions.get(options?.source ?? state) ?? await readRevision();
+  const client = getCodexClient();
+  const edits = [
+    { keyPath: MODEL_CONFIG_SECTION_KEY, value: section, mergeStrategy: 'replace' as const },
+    ...AUTH_FILE_CREDENTIALS_EDITS,
+  ];
+
+  for (let attempt = 0; ; attempt++) {
+    if (generation !== baseline.generation) throw new ModelConfigChanged();
+    let version: string;
+    try {
+      const receipt = await client.configBatchWrite({ expectedVersion: baseline.version, edits });
+      version = receipt.version;
+    } catch (error) {
+      if (generation !== baseline.generation) throw new ModelConfigChanged();
+      // A lost reply can follow a durable commit. Never undo a later writer,
+      // or publish an unconfirmed edit as a successful in-memory selection.
+      const current = await readRevision();
+      if (!isDeepStrictEqual(current, baseline)) {
+        if (current.filePath !== baseline.filePath || current.generation !== baseline.generation
+          || !edits.every(edit => isDeepStrictEqual(current.root[edit.keyPath], edit.value))) {
+          throw new ModelConfigChanged();
         }
-        await new Promise((resolve) => setTimeout(resolve, CONFIG_WRITE_RETRY_BASE_MS * (2 ** attempt)));
+        version = current.version;
+      } else if (error instanceof Error && error.message.includes('failed to persist')
+        && attempt < CONFIG_WRITE_MAX_RETRIES) {
+        await new Promise(resolve => setTimeout(resolve, CONFIG_WRITE_RETRY_BASE_MS * (2 ** attempt)));
+        continue;
+      } else {
+        if (options?.readRecovery) {
+          revisions.set(nextState, baseline);
+          inMemoryModelConfigState = nextState;
+        }
+        throw error;
       }
     }
-    throw lastError;
-  } catch (error) {
-    setInMemoryModelConfigState(nextState);
-    throw error;
+    if (generation !== baseline.generation) throw new ModelConfigChanged();
+    clearInMemoryModelConfigState();
+    const root = { ...baseline.root, ...Object.fromEntries(edits.map(edit => [edit.keyPath, edit.value])) };
+    const saved = { ...baseline, generation, version, root };
+    revisions.set(state, saved);
+    if (options?.source) revisions.set(options.source, saved);
+    return;
   }
 }
 

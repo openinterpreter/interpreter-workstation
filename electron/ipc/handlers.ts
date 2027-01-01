@@ -8,10 +8,6 @@
 import { openOrganizationWindow } from './organizationWindow';
 import { ipcMain, dialog, shell, BrowserWindow, systemPreferences, clipboard, WebContents, app, Notification, desktopCapturer, screen, type IpcMainInvokeEvent } from 'electron';
 import { BOOLEAN_UI_SETTING_IDS, BOOLEAN_UI_SETTINGS, booleanSettingChannels, type BooleanSettingGetResponse, type BooleanSettingSetResult } from '../../shared/booleanSettings';
-import { getInterpreterFeedbackUrl } from '../../shared/hostedApi';
-import { distributionProductConfig } from '../../shared/productConfig';
-import { needsSignedFeedback, requireSignedFeedback, submitSignedFeedback, type FeedbackOriginal } from '../utils/feedbackSignedUpload';
-
 // Type extension for WebContents.getOwnerBrowserWindow (exists at runtime but missing from types)
 type WebContentsWithOwner = WebContents & { getOwnerBrowserWindow(): BrowserWindow | null };
 import http from 'node:http';
@@ -20,6 +16,8 @@ import { pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { IPC_CHANNELS } from './registry';
+import { APP_VERSION } from '../../shared/version';
+import { sendPublicFeedback } from './publicFeedback';
 import { assertTrustedAppIpcFrame, isWhatsAppApiPath } from './trustedRenderer';
 import type {
   ApiRequestParams,
@@ -186,8 +184,6 @@ import type {
   WindowCreateResponse,
   WindowDetachTabRequest,
   WindowDetachTabResponse,
-  FeedbackSubmitRequest,
-  FeedbackSubmitResponse,
   GlobalToolsListResponse,
   GlobalToolsGetRequest,
   GlobalToolsGetResponse,
@@ -235,6 +231,7 @@ import { setElectronAudienceCounter, setElectronBroadcaster, type BroadcastScope
 import * as settingsHandlers from '../../server/handlers/settings';
 import * as approvalsHandlers from '../../server/handlers/approvals';
 import * as agentTabsHandlers from '../../server/handlers/agentTabs';
+import { nativeLocalRequest, observeDesktopProfiles } from './nativeLocal';
 import * as profilesHandlers from '../../server/handlers/profiles';
 import * as toolServersHandlers from '../../server/handlers/toolServers';
 import { checkpointManager } from '../../server/utils/checkpointManager';
@@ -243,12 +240,9 @@ import { DEFAULT_STT_SETTINGS } from '../../shared/types/stt';
 import { getCurrentWorkspace, runWithWorkspaceOverride } from '../../server/utils/workspace';
 import { resolvePathWithWorkspace } from '../../server/utils/permissions';
 import { getSandboxDir } from '../../server/utils/sandboxManager';
-import { redactFeedbackMetadata } from '../utils/feedbackMetadata';
-import { buildFeedbackLogAttachment } from '../utils/feedbackLogAttachment';
-import { resolveDefaultLogDir } from '../utils/defaultLogPath';
-import { getCurrentRuntimeLogFilePath } from '../utils/runtimeLogFile';
 import { measureAsync, isPerfEnabled } from '../utils/perf';
 import { sendToWindow } from '../utils/safeIpcSend';
+import { createSandboxPrompt, isElevatedSetup } from '../utils/windowsSandboxPrompt';
 import { installDownloadedUpdate, checkForUpdatesManually } from '../autoUpdater';
 import { emitWorkspaceFilesChanged } from './events';
 import { getBroadcastWindowIds as getScopedBroadcastWindowIds } from './broadcastWindowIds';
@@ -320,70 +314,6 @@ function formatRendererLogArg(arg: unknown): string {
 }
 
 const APP_SERVER_HOST = '127.0.0.1';
-
-type FeedbackConfigDumpSection = {
-  path: string | null;
-  config: unknown;
-  error?: string;
-};
-
-function feedbackDumpErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-async function getFeedbackMetadataDump(): Promise<{
-  interpreterConfigJson: FeedbackConfigDumpSection;
-  codexUserConfigToml: FeedbackConfigDumpSection;
-}> {
-  const [{ loadConfig }, { resolveInterpreterConfigFile }, { getCodexClient }] = await Promise.all([
-    import('../../server/configStore'),
-    import('../../shared/interpreterConfigPaths'),
-    import('../../server/utils/codexServiceBridge'),
-  ]);
-
-  const interpreterConfigPath = resolveInterpreterConfigFile();
-  const [interpreterConfigResult, codexConfigResult] = await Promise.allSettled([
-    loadConfig(),
-    getCodexClient().configRead({ includeLayers: true }),
-  ]);
-
-  const interpreterConfigJson: FeedbackConfigDumpSection = interpreterConfigResult.status === 'fulfilled'
-    ? {
-        path: interpreterConfigPath,
-        config: redactFeedbackMetadata(interpreterConfigResult.value),
-      }
-    : {
-        path: interpreterConfigPath,
-        config: null,
-        error: feedbackDumpErrorMessage(interpreterConfigResult.reason),
-      };
-
-  let codexUserConfigToml: FeedbackConfigDumpSection;
-  if (codexConfigResult.status === 'fulfilled') {
-    const userLayer = codexConfigResult.value.layers?.find((layer) => layer.name.type === 'user');
-    codexUserConfigToml = userLayer && 'file' in userLayer.name
-      ? {
-          path: userLayer.name.file,
-          config: redactFeedbackMetadata(userLayer.config),
-        }
-      : {
-          path: null,
-          config: null,
-          error: 'Codex user config layer unavailable',
-        };
-  } else {
-    codexUserConfigToml = {
-      path: null,
-      config: null,
-      error: feedbackDumpErrorMessage(codexConfigResult.reason),
-    };
-  }
-
-  return {
-    interpreterConfigJson,
-    codexUserConfigToml,
-  };
-}
 
 interface HandlerDependencies {
   serverPort: number;
@@ -636,12 +566,18 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
     return win?.id ?? 1;
   });
 
+  const sandboxPrompt = createSandboxPrompt<ApiRequestResponse>();
+
   /**
    * Generic API request handler - forwards HTTP-like requests to Express server
    */
   registerHandle(
     IPC_CHANNELS.API_REQUEST,
     async (event, params: ApiRequestParams): Promise<ApiRequestResponse> => {
+      if (params.path.startsWith('/api/ipc/nativeLocal/')) {
+        if (!getWindowSessionKeyForWindowId(getEventWindowId(event))) return { ok: false, status: 403, data: null };
+        return nativeLocalRequest(event, params);
+      }
       // Express accepts query/trailing-slash variants of the same route. Guard
       // the entire channel namespace, rather than only one spelling of PUT.
       if (isWhatsAppApiPath(params.path)) {
@@ -652,7 +588,7 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
           throw new Error('Access denied: no registered application window.');
         }
       }
-      return new Promise((resolve, reject) => {
+      const forward = () => new Promise<ApiRequestResponse>((resolve, reject) => {
         const url = `http://${APP_SERVER_HOST}:${serverPort}${params.path}`;
         const senderWindowId = getEventWindowId(event);
         const senderSessionKey = getWindowSessionKeyForWindowId(senderWindowId);
@@ -697,6 +633,13 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
         }
         req.end();
       });
+
+      if (!isElevatedSetup(process.platform, params)) return forward();
+      const owner = BrowserWindow.fromWebContents(event.sender);
+      if (!owner || !getWindowSessionKeyForWindowId(owner.id)) {
+        return { ok: false, status: 403, data: null };
+      }
+      return sandboxPrompt(owner, forward);
     }
   );
 
@@ -1668,7 +1611,7 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
 
   registerHandle(
     IPC_CHANNELS.SIMPLE_PRIMARY_THREAD_CLEAR,
-    async (_event, request: { expectedThreadId: string }) => {
+    async (_event, request: import('../../shared/types/primaryPhone').ClearPrimaryRequest) => {
       const { clearSimplePrimaryThread } = await import('../../server/handlers/simplePrimaryThread');
       return clearSimplePrimaryThread(request);
     },
@@ -3402,8 +3345,10 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   // Profile Handlers
   // ============================================================================
 
-  registerHandle(IPC_CHANNELS.PROFILES_LIST, async () => {
-    return profilesHandlers.listProfiles();
+  registerHandle(IPC_CHANNELS.PROFILES_LIST, async (event) => {
+    const profiles = profilesHandlers.listProfiles();
+    void observeDesktopProfiles(event, BrowserWindow.fromWebContents(event.sender), profiles).catch(() => {});
+    return profiles;
   });
 
   registerHandle(IPC_CHANNELS.PROFILES_GET, async (_event, profileId: string) => {
@@ -3433,148 +3378,6 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   registerHandle(IPC_CHANNELS.PROFILES_RESET, async (_event, profileId: string) => {
     return profilesHandlers.resetProfile(profileId);
   });
-
-  // ============================================================================
-  // Feedback Handler
-  // ============================================================================
-
-  const FEEDBACK_URL = getInterpreterFeedbackUrl();
-  const FEEDBACK_EXTRA_LOG_FILES = [
-    {
-      fileName: 'browser-extension-relay.log',
-      label: 'browser_extension_relay_log',
-    },
-    {
-      fileName: 'browser-extension-relay-cdp.jsonl',
-      label: 'browser_extension_relay_cdp_log',
-    },
-  ] as const;
-
-  /**
-   * Submit user feedback to the API
-   */
-  registerHandle(
-    IPC_CHANNELS.FEEDBACK_SUBMIT,
-    async (_event, request: FeedbackSubmitRequest): Promise<FeedbackSubmitResponse> => {
-      const dedicatedFeedback = Boolean(distributionProductConfig.feedbackUrl?.trim());
-      const reportPasscode = dedicatedFeedback ? request.reportPasscode : undefined;
-      if (dedicatedFeedback && (typeof reportPasscode !== 'string' ||
-          Buffer.byteLength(reportPasscode, 'utf8') < 12 || Buffer.byteLength(reportPasscode, 'utf8') > 128)) {
-        return { success: false, error: 'A report passcode of 12–128 bytes is required' };
-      }
-      try {
-        const formData = new FormData();
-        const originals: FeedbackOriginal[] = [];
-
-        formData.append('email', request.email);
-        formData.append('message', request.message);
-        if (reportPasscode) formData.append('report_passcode', reportPasscode);
-        formData.append('version', app.getVersion());
-        formData.append('platform', process.platform);
-        formData.append('arch', process.arch);
-
-        if (request.includeLogs) {
-          const feedbackMetadata = await getFeedbackMetadataDump();
-          const logsDir = resolveDefaultLogDir({
-            devDirname: __dirname,
-            getPackagedLogDir: () => {
-              app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));
-              return app.getPath('logs');
-            },
-            isPackaged: app.isPackaged,
-          });
-          try {
-            const feedbackLogAttachment = await buildFeedbackLogAttachment({
-              logFilePath: getCurrentRuntimeLogFilePath(),
-              logsDir,
-              metadata: feedbackMetadata,
-              extraLogFiles: FEEDBACK_EXTRA_LOG_FILES.map((file) => ({
-                filePath: path.join(logsDir, file.fileName),
-                label: file.label,
-              })),
-            });
-            if (feedbackLogAttachment) {
-              const logBlob = new Blob([feedbackLogAttachment.content], { type: 'text/plain' });
-              formData.append(
-                'logs',
-                logBlob,
-                feedbackLogAttachment.filename
-              );
-              originals.push({ name: feedbackLogAttachment.filename, contentType: 'text/plain', blob: logBlob });
-            }
-          } catch {
-            // Logs not available
-          }
-        }
-
-        if (request.images) {
-          for (const image of request.images) {
-            const imageBuffer = Buffer.from(image.data, 'base64');
-            const ext = image.name.split('.').pop()?.toLowerCase() || 'png';
-            const contentType = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : `image/${ext}`;
-            const imageBlob = new Blob([imageBuffer], { type: contentType });
-            formData.append('images', imageBlob, image.name);
-            originals.push({ name: image.name, contentType, blob: imageBlob });
-          }
-        }
-
-        // Keep small multipart requests unchanged, but never proxy a large
-        // original if an older endpoint does not support direct signed uploads.
-        if (needsSignedFeedback(originals)) {
-          await requireSignedFeedback(FEEDBACK_URL);
-          const id = await submitSignedFeedback(FEEDBACK_URL, {
-            email: request.email, message: request.message, version: app.getVersion(),
-            platform: process.platform, arch: process.arch, reportPasscode,
-          }, originals);
-          console.log('[FEEDBACK] Submitted successfully:', id);
-          return { success: true, id };
-        }
-
-        const response = await fetch(FEEDBACK_URL, {
-          method: 'POST',
-          body: formData,
-        });
-
-        if (!response.ok) {
-          if (dedicatedFeedback) return { success: false, error: `Feedback endpoint returned HTTP ${response.status}` };
-          const errorText = await response.text();
-          return { success: false, error: `HTTP ${response.status}: ${errorText.slice(0, 200)}` };
-        }
-
-        const responseText = await response.text();
-        let result: { success?: boolean; id?: string; error?: string; detail?: unknown };
-        try {
-          result = JSON.parse(responseText);
-        } catch {
-          if (dedicatedFeedback) return { success: false, error: 'Invalid feedback response' };
-          return { success: false, error: `Invalid JSON response: ${responseText.slice(0, 100)}` };
-        }
-
-        if (!result.success) {
-          if (dedicatedFeedback) return { success: false, error: 'Feedback submission was not accepted' };
-          let errorMsg = 'Unknown error';
-          if (typeof result.error === 'string') {
-            errorMsg = result.error;
-          } else if (result.detail) {
-            errorMsg = typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail);
-          }
-          return { success: false, error: errorMsg };
-        }
-
-        console.log('[FEEDBACK] Submitted successfully:', result.id);
-        return { success: true, id: result.id };
-      } catch (error: any) {
-        if (dedicatedFeedback) {
-          console.error('[FEEDBACK] Submission failed');
-          return { success: false, error: 'Feedback could not be submitted' };
-        }
-        const errorMsg = error.message || 'Unknown network error';
-        console.error('[FEEDBACK] Submit error:', errorMsg);
-        console.error('[FEEDBACK] Full error:', error.stack || error);
-        return { success: false, error: errorMsg };
-      }
-    }
-  );
 
   // ============================================================================
   // Global Tools Handlers
@@ -3978,26 +3781,22 @@ export function setupIpcHandlers(deps: HandlerDependencies): void {
   );
 
   // ============================================================================
+  // Manual report only. Use the packaged release version, never Electron's dev version.
+  const feedbackRuntime = () => ({
+    version: app.isPackaged ? app.getVersion() : APP_VERSION, platform: process.platform, arch: process.arch,
+  });
+  registerHandle(IPC_CHANNELS.PUBLIC_FEEDBACK_RUNTIME, feedbackRuntime);
+  registerHandle(IPC_CHANNELS.PUBLIC_FEEDBACK_SEND, (_event, reviewed: unknown, confirmed: unknown) =>
+    sendPublicFeedback(feedbackRuntime(), reviewed, confirmed));
+
   // Newsletter Handler
   // ============================================================================
 
   registerHandle(
     IPC_CHANNELS.NEWSLETTER_SUBSCRIBE,
-    async (_event, request: import('./registry').NewsletterSubscribeRequest): Promise<import('./registry').NewsletterSubscribeResponse> => {
-      const { distributionProductConfig } = await import('../../shared/productConfig');
-      const apiUrl = distributionProductConfig.newsletterUrl;
-      if (!apiUrl) {
-        throw new Error('Newsletter subscription is not configured for this distribution.');
-      }
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: request.email }),
-      });
-      if (!response.ok) {
-        throw new Error(`Newsletter subscription failed (${response.status})`);
-      }
-      return { success: true };
+    async (_event, request: import('./registry').NewsletterSubscribeRequest) => {
+      const { subscribeToNewsletter } = await import('./newsletter');
+      return subscribeToNewsletter(request);
     }
   );
 

@@ -388,16 +388,11 @@ export const IPC_CHANNELS = {
   SIMPLE_INTERFACE_AGENT_START: 'simpleInterfaceAgents:start',
   SIMPLE_INTERFACE_AGENT_EVENT: 'simpleInterfaceAgents:event',
 
-  // Feedback
-  FEEDBACK_SUBMIT: 'feedback:submit',
-
   // Global Tools (camelCase namespace for browser proxy: globalTools.onChanged)
   GLOBAL_TOOLS_LIST: 'global-tools:list',
   GLOBAL_TOOLS_GET: 'global-tools:get',
   GLOBAL_TOOLS_SET: 'global-tools:set',
   GLOBAL_TOOLS_CHANGED: 'globalTools:changed',
-
-  AUTH_DEEP_LINK: 'auth:deep-link',
 
   // Terminal (camelCase namespace for browser proxy: terminal.onData)
   TERMINAL_CREATE: 'terminal:create',
@@ -438,6 +433,9 @@ export const IPC_CHANNELS = {
 
   // Environment Detection
   ENVIRONMENT_DETECTION_DETECT: 'environment-detection:detect',
+
+  PUBLIC_FEEDBACK_RUNTIME: 'public-feedback:runtime',
+  PUBLIC_FEEDBACK_SEND: 'public-feedback:send',
 
   // Newsletter
   NEWSLETTER_SUBSCRIBE: 'newsletter:subscribe',
@@ -839,9 +837,8 @@ export interface ProfilesChangedEvent {
 }
 
 export interface ProfilesConfigRecoveredEvent {
-  filePath: string;
-  backupPath: string | null;
-  issues: string[];
+  backupSaved: boolean;
+  persisted: boolean;
 }
 
 // Workspace
@@ -2088,23 +2085,6 @@ export interface SimpleInterfaceAgentStartResponse {
 // - FOCUS_AGENT: Toggle the right sidebar (CMD+L)
 // - NEW_SIDEBAR_AGENT: Create a new pinned sidebar agent (CMD+Shift+L)
 
-// Feedback
-
-export interface FeedbackSubmitRequest {
-  email: string;
-  message: string;
-  /** Dedicated feedback receiver only; never sent to the legacy endpoint. */
-  reportPasscode?: string;
-  includeLogs: boolean;
-  images?: Array<{ data: string; name: string }>;
-}
-
-export interface FeedbackSubmitResponse {
-  success: boolean;
-  id?: string;
-  error?: string;
-}
-
 // ============================================================================
 // Type Guards
 // ============================================================================
@@ -2160,10 +2140,6 @@ export interface GlobalToolsSetResponse {
 export interface GlobalToolsChangedEvent {
   serverId: string;
   enabled: boolean;
-}
-
-export interface AuthDeepLinkEvent {
-  url: string;
 }
 
 // Terminal
@@ -2329,9 +2305,10 @@ export interface EnvironmentDetectionResponse {
 
 export interface NewsletterSubscribeRequest {
   email: string;
+  consent: true;
+  locale: string;
 }
 
-export interface NewsletterSubscribeResponse {
-  success: boolean;
-}
+export type NewsletterSubscribeResponse = 'accepted' | 'limited' | 'unavailable' | 'failed';
+
 import type { MessagingChannel } from '../../shared/types/messaging';

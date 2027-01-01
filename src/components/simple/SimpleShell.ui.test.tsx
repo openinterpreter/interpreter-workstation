@@ -2,9 +2,14 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useEffect } from "react";
 import { describe, expect, test, vi } from "vitest";
+import { nativeLocalProfile } from "../../../shared/nativeLocal";
+import { addAgentPendingInput, getNextDispatchableAgentPendingInput, resetAgentPendingInputStoreForTests } from "../../stores/agentPendingInputStore";
 import type { ComposerVoiceAdapter } from '../../../agent/components/composerVoiceAdapter';
 
 const ipcMocks = vi.hoisted(() => ({
+  assigned: vi.fn(),
+  localProfile: false,
+  getComposerState: vi.fn(async () => ({ draft: "" })),
   openFolderDialog: vi.fn(async () => ({
     canceled: true,
     filePaths: [] as string[],
@@ -38,8 +43,9 @@ vi.mock("../../../agent/components/AgentThread", () => ({
     agentId: string;
     codexThreadId?: string;
     onCodexThreadIdAssigned: (agentId: string, threadId: string) => void;
-  }) => (
-    <div>
+  }) => {
+    ipcMocks.assigned(onCodexThreadIdAssigned);
+    return <div>
       Thread {agentId} {codexThreadId ?? "new"}
       <button
         type="button"
@@ -47,8 +53,8 @@ vi.mock("../../../agent/components/AgentThread", () => ({
       >
         Assign thread
       </button>
-    </div>
-  ),
+    </div>;
+  },
 }));
 vi.mock('../Approvals', () => ({ Approvals: () => <div>Pending approval card</div> }));
 vi.mock('./SimpleWhatsNew', () => ({ SimpleWhatsNew: ({ onVisibilityChange }: { onVisibilityChange: (visible: boolean) => void }) => {
@@ -103,7 +109,10 @@ vi.mock("../../../agent/contexts/AgentErrorContext", () => ({
   AgentErrorProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 vi.mock("../../api", () => ({
-  getProfiles: async () => ({
+  getProfiles: async () => ipcMocks.localProfile ? {
+    profiles: [nativeLocalProfile({ id: "fixture", displayName: "Example", downloaded: true, sizeBytes: 10 })],
+    defaultProfileId: "onboarding:native-local:fixture",
+  } : ({
     profiles: [
       {
         id: "openai",
@@ -113,10 +122,11 @@ vi.mock("../../api", () => ({
         provider: "api",
         reasoningEffort: "low",
       },
+      { id: "other", name: "Other", modelId: "synthetic", isBuiltin: false, provider: "local" },
     ],
     defaultProfileId: "openai",
   }),
-  setDefaultProfile: async () => ({ success: true }),
+  setDefaultProfile: async (defaultProfileId: string) => ({ success: true, defaultProfileId }),
 }));
 vi.mock("../../remote/workstationConnection", () => ({
   isRemoteWorkstationHost: () => ipcMocks.remote,
@@ -133,7 +143,7 @@ vi.mock("@/ipc", () => ({
     onOverlaySubmit: () => () => {},
   },
   simpleComposerState: {
-    get: async () => ({ draft: "" }),
+    get: ipcMocks.getComposerState,
     set: ipcMocks.setComposerState,
     onChanged: () => () => {},
   },
@@ -174,7 +184,7 @@ vi.mock("./simpleInterfaceClient", () => ({
   },
 }));
 vi.mock("../../utils/layoutHelpers", () => ({
-  createAgentCallerToken: () => "token-for-test",
+  createAgentCallerToken: () => crypto.randomUUID(),
 }));
 vi.mock("../settings/ExperienceSection", () => ({
   ExperienceSectionContent: () => <div>Experience choices</div>,
@@ -386,6 +396,20 @@ describe("Simple shell", () => {
     ).toThrow("not ready");
   });
 
+  test("a previous model cannot claim the empty primary slot after replacement", async () => {
+    const user = userEvent.setup();
+    const bind = vi.fn();
+    render(<SimpleShell {...props} onBindThread={bind} settingsOpen />);
+    await screen.findByRole("radio", { name: /Other/ });
+    const stale = ipcMocks.assigned.mock.lastCall![0];
+    await user.click(screen.getByRole("radio", { name: /Other/ }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: /Other/ })).toBeChecked());
+    await act(async () => { stale(SIMPLE_PRIMARY_AGENT_ID, "stale-thread"); });
+    expect(bind).not.toHaveBeenCalled();
+    await act(async () => { ipcMocks.assigned.mock.lastCall![0](SIMPLE_PRIMARY_AGENT_ID, "fresh-thread"); });
+    expect(bind).toHaveBeenCalledExactlyOnceWith("fresh-thread");
+  });
+
   test("binds assigned thread and opens Settings above the persistent pill", async () => {
     const user = userEvent.setup();
     const onBindThread = vi.fn();
@@ -512,6 +536,26 @@ describe("Simple shell", () => {
     expect(screen.getByText(/messages in this conversation/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Close drawer' }));
     expect(screen.getByRole('button', { name: 'Open drawer' })).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  test("fresh Local holds pre-existing queued input and never uses the shared draft bridge", async () => {
+    ipcMocks.localProfile = true;
+    ipcMocks.getComposerState.mockClear();
+    ipcMocks.setComposerState.mockClear();
+    addAgentPendingInput({ id: "previous", agentId: SIMPLE_PRIMARY_AGENT_ID, draftText: "held",
+      previewText: "held", messageText: "held", submittedText: null, stage: "endOfTurn",
+      contextSnapshot: null, createdAt: 0, afterNextToolState: null });
+    try {
+      const user = userEvent.setup();
+      render(<SimpleShell {...props} />);
+      await user.click(await screen.findByRole("button", { name: "Change draft" }));
+      expect(getNextDispatchableAgentPendingInput(SIMPLE_PRIMARY_AGENT_ID)).toBeNull();
+      expect(ipcMocks.getComposerState).not.toHaveBeenCalled();
+      expect(ipcMocks.setComposerState).not.toHaveBeenCalled();
+    } finally {
+      ipcMocks.localProfile = false;
+      resetAgentPendingInputStoreForTests();
+    }
   });
 
   test("persists an unfinished draft for the app and overlay to share", async () => {

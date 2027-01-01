@@ -11,6 +11,7 @@ import {
   resolveInlineGroupApproval,
   shouldStackToolHeader,
 } from './tool-fallback';
+import { buildToolCallInfoFromItem } from '../../../src/lib/codex/tool-call-info';
 import { ApprovalSupportContent, normalizeApprovalOptionCopy } from '../../../src/components/approvals/ApprovalSupportContent';
 
 function makeApproval(overrides: {
@@ -533,6 +534,19 @@ describe('ToolCallGroup', () => {
     assert.match(html, /Listing Records/);
     assert.doesNotMatch(html, /oa-tool-service-mention/);
     assert.doesNotMatch(html, /Running command/);
+  });
+
+  test('a declined Windows stdin call does not expand into a raw command transcript', () => {
+    const command = String.raw`pwsh.exe -Command "'{\"app\":\"Example\",\"text\":\"sample input\"}' | & "'$env:INTERPRETER_CLI_PATH tools builtin-cua-driver type_text --stdin-json'`;
+    const tc = buildToolCallInfoFromItem({
+      type: 'commandExecution', id: 'projected', command, cwd: '/', processId: null,
+      pluginId: null, scriptPath: null, source: 'agent', status: 'declined',
+      commandActions: [], aggregatedOutput: null, exitCode: null, durationMs: null,
+    });
+    const html = renderToStaticMarkup(React.createElement(ToolCallGroup, { toolCalls: [tc] }));
+    assert.match(html, /cua-screen-artifact/);
+    assert.match(html, /data-state="error"/);
+    assert.doesNotMatch(html, /sample input|INTERPRETER_CLI_PATH|Typed text/);
   });
 
   test('does not render brand icons for builtin interpreter-app command executions', () => {

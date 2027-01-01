@@ -1,4 +1,7 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { isRetiredModel } from '../../../shared/retiredModels';
+import { savedLocalPresentation } from '../../../src/utils/nativeLocalPresentation';
+import { isNativeLocal } from '../../../shared/nativeLocal';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown } from 'lucide-react';
 import { AgentModelConfig } from '../../../shared/types/model';
@@ -15,11 +18,8 @@ import { Tooltip, TooltipTrigger, TooltipContent } from '../../../src/components
 import { Popover, PopoverTrigger, PopoverContent } from '../../../src/components/ui/popover';
 import { ModelSelectorPopoverPanel } from '../../../src/components/ModelSelectorPopoverPanel';
 import { ReasoningEffortControl } from '../../../src/components/ReasoningEffortControl';
-import { UsageRemainingBadge } from '../../../src/components/ModelSignalBadges';
 import { AGENT_SETTINGS_BUTTON_ID, SETTINGS_POPOVER_CLOSE_BUTTON_ID, SETTINGS_POPOVER_ID } from '../../../shared/element-ids';
 import { useLayout } from '../../../src/hooks/useLayout';
-import { useInterpreterTokenUsage } from '../../../src/hooks/useInterpreterTokenUsage';
-import { LOW_USAGE_PERCENT_THRESHOLD, formatRemainingPercentLabel } from '../../../src/utils/modelCostSignals';
 import { COMPOSER_PROFILE_SHORTCUT_EVENT, type ComposerProfileShortcutDetail } from './BaseTiptapComposer';
 import { useCommandOverlay } from '../../../src/contexts/CommandOverlayContext';
 import { ProfileShortcutWheel } from '../../../src/components/ProfileShortcutWheel';
@@ -62,7 +62,11 @@ function resolveSelectedProfile(
   modelConfig: AgentModelConfig,
 ): Profile | undefined {
   if (modelConfig.profileId) {
-    return profiles.find((profile) => profile.id === modelConfig.profileId);
+    const saved = profiles.find(profile => profile.id === modelConfig.profileId);
+    if (saved && (isNativeLocal(modelConfig) || isNativeLocal(saved))) {
+      return modelConfigMatchesProfile(modelConfig, saved) ? saved : undefined;
+    }
+    return saved;
   }
 
   return profiles.find((profile) => modelConfigMatchesProfile(modelConfig, profile));
@@ -103,10 +107,6 @@ function resolveRuntimeModelProviderFromModelConfig(
     });
   }
 
-  if (modelConfig.provider === 'hosted') {
-    return getRuntimeProfile('interpreter').modelProvider;
-  }
-
   if (modelConfig.provider === 'openai-oauth') {
     return getRuntimeProfile('default').modelProvider;
   }
@@ -137,10 +137,6 @@ function resolveRuntimeModelProviderFromProfile(profile: Profile): string | null
     });
   }
 
-  if (profile.provider === 'hosted') {
-    return getRuntimeProfile('interpreter').modelProvider;
-  }
-
   if (profile.provider === 'openai-oauth') {
     return getRuntimeProfile('default').modelProvider;
   }
@@ -166,9 +162,11 @@ function shouldOpenNewChatTabForProfileSwitch(params: {
   nextProfile: Profile;
   hasConversationToPreserve: boolean;
 }): boolean {
-  if (!params.hasConversationToPreserve || isTerminalProfile(params.nextProfile)) {
-    return false;
-  }
+  if (isTerminalProfile(params.nextProfile)) return false;
+  // An empty retired tab can still own queued input. Never reuse its ID.
+  if (isRetiredModel(params.currentModelConfig) || isNativeLocal(params.currentModelConfig)
+    || isNativeLocal(params.nextProfile)) return true;
+  if (!params.hasConversationToPreserve) return false;
 
   const currentProvider = resolveRuntimeModelProviderFromModelConfig(
     params.currentModelConfig,
@@ -198,13 +196,15 @@ export function SettingsPopover({
   const { openAgentTab, openSettings, updateTab, updateTabModelConfig } = useLayout();
   const { isCommandHeld } = useCommandOverlay();
   const [isOpen, setIsOpen] = useState(false);
+  const selectionPending = useRef<symbol | null>(null);
+  useEffect(() => () => { selectionPending.current = null; }, [agentId, isOpen, modelConfig.profileId, modelConfig.modelId]);
+  const [selectionFailed, setSelectionFailed] = useState(false);
   const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
   const [isShortcutWheelVisible, setIsShortcutWheelVisible] = useState(false);
   const [openAiOAuthModels, setOpenAiOAuthModels] = useState<SupportedOpenAIOAuthModel[]>([]);
   const [openRouterCatalog, setOpenRouterCatalog] = useState<OpenRouterModelCatalogResult | null>(null);
   const [hasLoadedOpenAiOAuthModels, setHasLoadedOpenAiOAuthModels] = useState(false);
   const [hasLoadedOpenRouterCatalog, setHasLoadedOpenRouterCatalog] = useState(false);
-  const { percentRemaining } = useInterpreterTokenUsage();
   const showShortcutPreview = isCommandHeld && !isOpen;
   const newChatActionLabel = 'New Chat';
 
@@ -231,7 +231,7 @@ export function SettingsPopover({
   // because changing profile mid-conversation would alter the model. To change an active
   // conversation's profile, the user must do it explicitly via the popover.
   // Cross-provider picks open a new tab; same-provider picks stay in the current chat.
-  const shouldSyncDefaultProfile = _messageCount === 0 && !_hasCodexThread;
+  const shouldSyncDefaultProfile = _messageCount === 0 && !_hasCodexThread && !isRetiredModel(modelConfig);
   useEffect(() => {
     const unsubscribe = profilesIpc.onChanged(async () => {
       try {
@@ -239,7 +239,7 @@ export function SettingsPopover({
         setAllProfiles(data.profiles);
         if (shouldSyncDefaultProfile) {
           const dp = data.profiles.find((p: Profile) => p.id === data.defaultProfileId);
-          if (dp && !isTerminalProfile(dp)) {
+          if (dp && !isTerminalProfile(dp) && !isNativeLocal(dp) && !isNativeLocal(modelConfig)) {
             const nextModelConfig = profileToModelConfig(dp);
             const preferredReasoningEffort = modelConfig.reasoningEffort ?? getStoredDefaultReasoningEffort();
             updateTabModelConfig(agentId, profileToModelConfig(dp, {
@@ -260,7 +260,7 @@ export function SettingsPopover({
     return unsubscribe;
   }, [
     agentId,
-    modelConfig.reasoningEffort,
+    modelConfig,
     openAiOAuthModels,
     openRouterCatalog,
     shouldSyncDefaultProfile,
@@ -308,13 +308,9 @@ export function SettingsPopover({
     [allProfiles, modelConfig],
   );
   const selectedProfileId = matchingProfile?.id ?? modelConfig.profileId ?? null;
-  const currentProfileLabel = matchingProfile?.name ?? (allProfiles.length > 0 ? 'Custom Agent' : 'Profile');
-  const lowUsageLabel = useMemo(() => {
-    if (percentRemaining === null || percentRemaining >= LOW_USAGE_PERCENT_THRESHOLD) return null;
-    return `${formatRemainingPercentLabel(percentRemaining)} left`;
-  }, [percentRemaining]);
-  const showLowUsagePill = (matchingProfile?.provider === 'hosted' || modelConfig.provider === 'hosted')
-    && !!lowUsageLabel;
+  const currentProfileLabel = isNativeLocal(modelConfig)
+    ? matchingProfile ? savedLocalPresentation(matchingProfile).name : t('local.unmatched')
+    : matchingProfile?.name ?? (allProfiles.length > 0 ? 'Custom Agent' : 'Profile');
   const reasoningCapability = useMemo(
     () => getReasoningCapabilityForModelConfig(modelConfig, {
       openAiOAuthModels,
@@ -329,11 +325,6 @@ export function SettingsPopover({
   const reasoningCapabilityPending = useMemo(() => {
     if (modelConfig.provider === 'openai-oauth') {
       return !hasLoadedOpenAiOAuthModels;
-    }
-    if (modelConfig.provider === 'hosted') {
-      return modelConfig.modelId !== 'interpreter-smart'
-        && modelConfig.modelId !== 'interpreter-fast'
-        && !hasLoadedOpenRouterCatalog;
     }
     if (modelConfig.provider === 'api') {
       return !!modelConfig.baseURL?.includes('openrouter.ai') && !hasLoadedOpenRouterCatalog;
@@ -410,6 +401,8 @@ export function SettingsPopover({
     shouldReplaceCurrentTabWithTerminalProfile,
   ]);
   const handleProfileSelect = useCallback(async (profile: Profile, shouldClose: boolean) => {
+    if (selectionPending.current) return;
+    setSelectionFailed(false);
     setAllProfiles((previous) => {
       const existingIndex = previous.findIndex((candidate) => candidate.id === profile.id);
       if (existingIndex === -1) {
@@ -424,7 +417,7 @@ export function SettingsPopover({
     const persistedReasoningEffort = getStoredDefaultReasoningEffort();
     const nextProfileModelConfig = profileToModelConfig(profile);
     const preferredReasoningEffort = modelConfig.reasoningEffort ?? persistedReasoningEffort;
-    const nextModelConfig = {
+    const nextModelConfig = isNativeLocal(profile) ? nextProfileModelConfig : {
       ...nextProfileModelConfig,
       reasoningEffort: resolveReasoningEffort(
         getReasoningCapabilityForModelConfig(nextProfileModelConfig, {
@@ -465,6 +458,17 @@ export function SettingsPopover({
       return;
     }
 
+    const attempt = Symbol();
+    selectionPending.current = attempt;
+    const result = await setDefaultProfile(profile.id).catch(() => null);
+    if (selectionPending.current !== attempt) return;
+    selectionPending.current = null;
+    if (!result?.success || result.defaultProfileId !== profile.id) {
+      setSelectionFailed(true);
+      setIsOpen(true);
+      return;
+    }
+
     if (shouldOpenNewChatTab) {
       openAgentTab(
         `agent-${Date.now()}`,
@@ -475,15 +479,9 @@ export function SettingsPopover({
         },
         isSidebar ? 'sidebar' : undefined,
       );
-      await setDefaultProfile(profile.id);
-      if (shouldClose) {
-        setIsOpen(false);
-      }
-      return;
+    } else {
+      updateTabModelConfig(agentId, nextModelConfig);
     }
-
-    updateTabModelConfig(agentId, nextModelConfig);
-    await setDefaultProfile(profile.id);
     if (shouldClose) {
       setIsOpen(false);
     }
@@ -573,7 +571,6 @@ export function SettingsPopover({
                 transition: 'opacity 280ms cubic-bezier(0.2, 0.72, 0.25, 1)',
               }}
             >
-              {showLowUsagePill ? <UsageRemainingBadge label={lowUsageLabel ?? ''} /> : null}
               <ProfileShortcutWheel
                 profiles={allProfiles}
                 selectedProfileId={selectedProfileId}
@@ -600,6 +597,7 @@ export function SettingsPopover({
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
+        {selectionFailed && <div className="p-2 text-sm" role="alert">Could not save the selected model. Try again.</div>}
         <ModelSelectorPopoverPanel
           selectedProfileId={selectedProfileId ?? undefined}
           onProfileSelect={handleProfileSelect}

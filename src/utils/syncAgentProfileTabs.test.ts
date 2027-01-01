@@ -3,15 +3,17 @@ import { isAgentTab, type Tab } from '../../shared/types/layout';
 import type { AgentModelConfig } from '../../shared/types/model';
 import type { Profile } from '../../shared/types/profile';
 import { getDefaultModelConfig, profileToModelConfig } from '../../shared/types/profile';
+import { addAgentPendingInput, clearAgentPendingInputs, getAgentPendingInputs,
+  getNextDispatchableAgentPendingInput } from '../stores/agentPendingInputStore';
 import { syncAgentProfileTabs } from './syncAgentProfileTabs';
 
 function makeProfile(overrides: Partial<Profile> = {}): Profile {
   return {
     id: 'profile-1',
     name: 'Profile 1',
-    modelId: 'interpreter-smart',
+    modelId: 'local-example',
     isBuiltin: false,
-    provider: 'hosted',
+    provider: 'local',
     ...overrides,
   };
 }
@@ -43,6 +45,75 @@ function getAgentModelConfig(tab: Tab | undefined): AgentModelConfig | undefined
 }
 
 describe('syncAgentProfileTabs', () => {
+  test.each(['seed', 'history'])('protects a bound tab during refresh: %s', kind => {
+    const original = makeProfile({ provider: 'api', providerId: 'alias' });
+    const tab = makeAgentTab(original);
+    if (!isAgentTab(tab)) throw new Error('missing agent');
+    if (kind === 'seed') tab.agent.session.initialMessage = 'old text';
+    if (kind === 'history') tab.agent.session.codexThreadId = 'saved-id';
+    const next = makeProfile({ id: 'new', provider: 'api',
+      providerId: 'replacement', baseURL: 'https://example.invalid', modelId: 'remote' });
+    const args = {
+      tabs: { [tab.id]: tab }, profiles: [next], defaultProfileId: next.id,
+      pendingTabIds: new Set<string>(), isAgentRunning: () => false,
+    };
+    const result = syncAgentProfileTabs(args);
+    expect(result.tabs[tab.id]).toBe(tab);
+    expect(getAgentModelConfig(result.tabs[tab.id])?.providerId).toBe('alias');
+  });
+
+  test('a provider-only edit holds a queue even when every profile field stays the same', () => {
+    const profile = makeProfile({ provider: 'api', providerId: 'alias', destinationRevision: 'a' });
+    const tab = makeAgentTab(profile);
+    addAgentPendingInput({ id: 'draft', agentId: tab.id, draftText: 'old', messageText: 'old', previewText: 'old',
+      stage: 'endOfTurn', afterNextToolState: null, submittedText: null, contextSnapshot: null, createdAt: 1 });
+    try {
+      const sync = (revision: string) => syncAgentProfileTabs({
+        tabs: { [tab.id]: tab }, profiles: [{ ...profile, destinationRevision: revision }], defaultProfileId: profile.id,
+        pendingTabIds: new Set(), isAgentRunning: () => false,
+      });
+      sync('a');
+      expect(getNextDispatchableAgentPendingInput(tab.id)?.id).toBe('draft');
+      expect(sync('b').tabs[tab.id]).toBe(tab);
+      expect(getNextDispatchableAgentPendingInput(tab.id)).toBeNull();
+      expect(getAgentPendingInputs(tab.id)[0].draftText).toBe('old');
+    } finally {
+      clearAgentPendingInputs(tab.id);
+    }
+  });
+
+  test.each(['new', 'profile-1'])('a missing or edited alias cannot release a draft to %s', id => {
+    const old = makeAgentTab(makeProfile({ provider: 'api', providerId: 'alias' }));
+    const fresh = makeProfile({ id, provider: 'api', providerId: 'remote', modelId: 'new-model',
+      baseURL: 'https://example.invalid' });
+    addAgentPendingInput({
+      id: 'draft', agentId: old.id, draftText: 'old', messageText: 'old', previewText: 'old',
+      stage: 'endOfTurn', afterNextToolState: null, submittedText: null, contextSnapshot: null, createdAt: 1,
+    });
+    try {
+      const result = syncAgentProfileTabs({
+        tabs: { [old.id]: old }, profiles: [fresh], defaultProfileId: fresh.id,
+        pendingTabIds: new Set(), isAgentRunning: () => false,
+      });
+      expect(getNextDispatchableAgentPendingInput(old.id)).toBeNull();
+      expect(getAgentPendingInputs(old.id)[0].draftText).toBe('old');
+      expect(getAgentModelConfig(result.tabs[old.id])?.providerId).toBe('alias');
+    } finally {
+      clearAgentPendingInputs(old.id);
+    }
+  });
+
+  test('never rebinds a retired chat to a paid default, even after a new selection', () => {
+    const old = makeAgentTab(makeProfile({ provider: 'hosted', modelId: 'interpreter-smart' }));
+    const paid = makeProfile({ id: 'paid', provider: 'openai-oauth', modelId: 'example' });
+    const result = syncAgentProfileTabs({
+      tabs: { [old.id]: old }, profiles: [paid], defaultProfileId: paid.id,
+      pendingTabIds: new Set([old.id]), isAgentRunning: () => false,
+    });
+    expect(result.tabs[old.id]).toBe(old);
+    expect(result.pendingTabIds.size).toBe(0);
+  });
+
   test('refreshes an idle agent tab to the latest profile snapshot', () => {
     const originalProfile = makeProfile();
     const updatedProfile = makeProfile({

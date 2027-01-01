@@ -39,11 +39,8 @@ import {
 } from '../utils/telemetry';
 import {
   getDefaultOpenAIOAuthModelId,
-  PROVIDER_MODEL_DEFAULTS,
 } from '../../shared/types/modelDefaults';
 import { pullOllamaModel, downloadLmStudioModel } from '../api';
-import { useAuth } from '../contexts/AuthContext';
-import { AuthSignIn } from './auth/AuthSignIn';
 import { providers as providersIpc, openExternal } from '@/ipc';
 import { cn } from '@/lib/utils';
 import {
@@ -64,7 +61,6 @@ import {
   type LmStudioStatus,
 } from '../../shared/types/provider';
 import { pickLocalModelId } from '../utils/localModelSelection';
-import { PlanSectionContent } from './settings/PlanSection';
 import { PROFILE_CUSTOM_MODEL_INPUT_ID, PROFILE_MODEL_SELECT_ID, PROFILE_PROVIDER_TAB_ID } from '../../shared/element-ids';
 import { inferProfileIdFromEndpoint, isProfileId } from '../lib/codex/profile-options';
 import { getCustomPreset } from '../lib/codex/profiles';
@@ -84,7 +80,6 @@ import {
   buildApiModelFieldConfig,
   normalizeApiModelOptions,
 } from '../utils/apiProviderModelOptions';
-import { ACTIVE_APP_BRAND } from '@/branding';
 import { useHostedModelCatalog } from '../hooks/use-hosted-model-catalog';
 import { useDeepSeekModelOptions } from '../hooks/use-deepseek-model-options';
 import { useInterpreterModels } from '../hooks/use-interpreter-models';
@@ -95,7 +90,7 @@ import {
 
 // Base provider types
 // 'agent' covers direct CLI providers (Claude Code, Codex)
-type ProviderType = 'hosted' | 'local' | 'openai-oauth' | 'agent' | 'api' | 'terminal';
+type ProviderType = 'local' | 'openai-oauth' | 'agent' | 'api' | 'terminal';
 
 interface ProviderTab {
   id: ProviderType;
@@ -105,7 +100,6 @@ interface ProviderTab {
 }
 
 const CUSTOM_MODEL_VALUE = '__custom_model__';
-const DEFAULT_HOSTED_MODEL = PROVIDER_MODEL_DEFAULTS.hosted.main;
 const DEFAULT_OPENAI_MODEL = '';
 const DEFAULT_API_BASE_URL = getDefaultResponsesApiBaseURL();
 
@@ -121,12 +115,6 @@ const DEFAULT_API_BASE_URL = getDefaultResponsesApiBaseURL();
 // (see localModelOptions below).
 // ACP is intentionally hidden from creation UI.
 const SELECTABLE_PROVIDER_TABS: ProviderTab[] = [
-  {
-    id: 'hosted',
-    label: 'Hosted',
-    icon: <ACTIVE_APP_BRAND.SymbolMark aria-hidden="true" className="size-4" />,
-    description: 'Use our hosted AI service. Sign in with your account to access Claude, GPT, and other models without managing API keys.',
-  },
   {
     id: 'openai-oauth',
     label: 'OpenAI',
@@ -324,17 +312,15 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
   "use no memo";
 
   const { t } = useTranslation();
-  const { isAuthenticated } = useAuth();
 
   const getCurrentType = (): ProviderType => {
-    if (profile.provider === 'hosted' && !profile.apiKey && !profile.baseURL) return 'hosted';
     if (profile.provider === 'local') return 'local';
     if (profile.provider === 'openai-oauth') return 'openai-oauth';
     if (profile.provider === 'agent') return 'agent';
     if (profile.provider === 'terminal') return 'terminal';
     if (profile.provider === 'api') return 'api';
     if (profile.apiKey || profile.baseURL) return 'api';
-    return 'hosted';
+    return 'api';
   };
 
   const [selectedType, setSelectedType] = useState<ProviderType>(getCurrentType);
@@ -755,13 +741,6 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
     setSelectedType(type);
 
     switch (type) {
-      case 'hosted':
-        onChange(buildProviderChange({
-          provider: 'hosted',
-          providerId: 'builtin:hosted',
-          modelId: DEFAULT_HOSTED_MODEL,
-        }));
-        break;
       case 'local':
         {
           const isLmStudio = localRuntime === 'lmstudio';
@@ -1083,7 +1062,6 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
   };
 
   const providerLabelKeys: Record<ProviderType, string> = {
-    hosted: 'settings.profiles.provider.hosted.label',
     'openai-oauth': 'settings.profiles.provider.openaiOauth.label',
     local: 'settings.profiles.provider.local.label',
     api: 'settings.profiles.provider.api.label',
@@ -1103,31 +1081,6 @@ export function ProfileProviderConfig({ profile, onChange }: ProfileProviderConf
 
   const providerContent = (() => {
     switch (selectedType) {
-      case 'hosted':
-        return (
-          <ProviderPanel tab={PROVIDER_TAB_BY_ID.hosted}>
-            <FieldGroup className="gap-3">
-              <HostedModelPicker
-                label={t('settings.profiles.provider.model.label')}
-                description={t('settings.profiles.provider.hosted.modelDescription')}
-                modelId={profile.modelId || DEFAULT_HOSTED_MODEL}
-                catalog={hostedCatalog}
-                loading={hostedCatalogLoading}
-                error={hostedCatalogError}
-                onModelChange={(modelId, name) => onChange({ modelId, ...(name ? { name } : {}) })}
-                onRefresh={refreshHostedCatalog}
-              />
-
-              {isAuthenticated ? (
-                <div className="rounded-control bg-muted/40 p-3">
-                  <PlanSectionContent />
-                </div>
-              ) : (
-                <AuthSignIn />
-              )}
-            </FieldGroup>
-          </ProviderPanel>
-        );
       case 'openai-oauth':
         return (
           <ProviderPanel tab={PROVIDER_TAB_BY_ID['openai-oauth']}>

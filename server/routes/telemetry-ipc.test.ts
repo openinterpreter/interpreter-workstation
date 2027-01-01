@@ -8,9 +8,12 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import express from 'express';
 import request from 'supertest';
-import { clearConfigCache, setConfigOverride } from '../configStore';
+import { CURRENT_CONFIG_VERSION } from '../configMigrations';
 import { distributionProductConfig } from '../../shared/productConfig';
 
 // Capture every outbound fetch so we can assert what actually reached Supabase.
@@ -18,6 +21,8 @@ type CapturedFetch = { url: string; init: RequestInit | undefined };
 const capturedFetches: CapturedFetch[] = [];
 
 const originalFetch = globalThis.fetch;
+const originalDataDir = process.env.INTERPRETER_USER_DATA_DIR;
+const dataDir = mkdtempSync(join(tmpdir(), 'telemetry-ipc-'));
 
 // This suite verifies the optional official-distribution telemetry transport.
 // The community product intentionally ships with no telemetry endpoints, so
@@ -29,6 +34,7 @@ distributionProductConfig.telemetry.eventsAnonKey = 'test-anon-key';
 
 // Now import the router (imports the real telemetry handler under the hood).
 const { clearTelemetryCache } = await import('../telemetry');
+const { clearConfigCache, loadConfig } = await import('../configStore');
 const ipcRouter = (await import('./ipc')).default;
 Object.assign(distributionProductConfig.telemetry, originalTelemetryConfig);
 
@@ -50,7 +56,7 @@ function parseBody(init: RequestInit | undefined): Record<string, unknown> {
   return JSON.parse(init.body) as Record<string, unknown>;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   capturedFetches.length = 0;
   clearConfigCache();
   clearTelemetryCache();
@@ -61,13 +67,19 @@ beforeEach(() => {
     });
     return new Response(null, { status: 200 });
   }) as typeof globalThis.fetch;
-  setConfigOverride({
+  // Delivery requires a current, persisted opt-in even when a reader says yes.
+  process.env.INTERPRETER_USER_DATA_DIR = dataDir;
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({
+    configVersion: CURRENT_CONFIG_VERSION,
+    agents: {},
     telemetryEnabled: true,
     appLaunchCount: 2,
     deviceId: 'device-test-1234',
     authToken: null,
     refreshToken: null,
-  });
+  }));
+  // Startup must finish preparing the file before a new event is attributed to it.
+  await loadConfig();
 });
 
 afterEach(() => {
@@ -80,10 +92,13 @@ afterAll(() => {
   clearConfigCache();
   clearTelemetryCache();
   globalThis.fetch = originalFetch;
+  if (originalDataDir === undefined) delete process.env.INTERPRETER_USER_DATA_DIR;
+  else process.env.INTERPRETER_USER_DATA_DIR = originalDataDir;
+  rmSync(dataDir, { recursive: true });
 });
 
 describe('telemetry IPC end-to-end', () => {
-  test('track carries event name AND properties through to Supabase', async () => {
+  test('track carries the event and approved metrics without a profile identifier', async () => {
     // Frontend helper: `telemetry.track(event, data, undefined)` → proxy rest
     // args → HTTP body = [event, data, undefined].
     const body = [
@@ -107,12 +122,12 @@ describe('telemetry IPC end-to-end', () => {
     // Properties must survive the pipeline — this is the core bug.
     expect(payload.properties).toMatchObject({
       messageLength: 42,
-      profileId: 'interpreter',
       isFirstMessage: false,
     });
+    expect(payload.properties).not.toHaveProperty('profileId');
   });
 
-  test('trackError carries error message AND context through to Supabase', async () => {
+  test('trackError keeps the category and known context without raw text or flow IDs', async () => {
     // Frontend helper: `telemetry.trackError(errorType, error, context)` →
     // HTTP body = [errorType, error, context].
     const body = [
@@ -131,15 +146,8 @@ describe('telemetry IPC end-to-end', () => {
 
     const payload = parseBody(supabaseWrite!.init);
     expect(payload.event).toBe('oauth_signin_failed');
-    // Regression guard: this is exactly what was arriving as {} in production
-    // because the error message (a string) was being mis-parsed as the
-    // properties object.
-    expect(payload.properties).toMatchObject({
-      error: 'OAuth callback failed',
-      errorType: 'oauth_signin_failed',
-      provider: 'openai',
-      surface: 'onboarding',
-      flowId: 'openai-789',
+    expect(payload.properties).toEqual({
+      provider: 'openai', surface: 'onboarding', launchCount: 2, isFirstLaunch: false,
     });
   });
 

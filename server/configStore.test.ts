@@ -9,9 +9,6 @@ import {
   configStoreFs,
   getConfigPath,
   getWatchedConfigFilePathForTests,
-  getAuthTokens,
-  setAuthTokens,
-  clearAuthTokens,
   getPermissions,
   setPermissions,
   setCodexReadAccessMode,
@@ -206,87 +203,25 @@ describe('loadConfig recovers from corrupt config files', () => {
   }
 });
 
-describe('auth and workspace writes recover from malformed config', () => {
-  test('setAuthTokens repairs truncated config and persists tokens', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
-
-    const storedTokens = await getAuthTokens();
-    expect(storedTokens).toEqual({
-      access_token: 'access-token',
-      refresh_token: 'refresh-token',
+describe('settings and workspace writes recover from malformed config', () => {
+  for (const input of ['null', '{"agents":']) {
+    test(`recovers malformed config (${input}) and persists settings`, async () => {
+      await writeCorruptConfig(input);
+      await setUserName('Test User');
+      const config = await loadConfig();
+      assertValidConfig(config);
+      expect(config.userName).toBe('Test User');
+      expect(JSON.parse(await readFile(CONFIG_FILE, 'utf-8')).userName).toBe('Test User');
     });
+  }
 
-    const persistedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(persistedConfig.authToken).toBe('access-token');
-    expect(persistedConfig.refreshToken).toBe('refresh-token');
-  });
-
-  test('setAuthTokens repairs non-object JSON and persists tokens', async () => {
-    await writeCorruptConfig('null');
-
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
-  });
-
-  test('clearAuthTokens repairs malformed config and clears stored tokens', async () => {
+  test('concurrent workspace and settings writes both persist after malformed config recovery', async () => {
     await writeCorruptConfig('{"agents":');
-
-    await clearAuthTokens();
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.authToken).toBeUndefined();
-    expect(config.refreshToken).toBeUndefined();
-
-    const storedTokens = await getAuthTokens();
-    expect(storedTokens).toEqual({
-      access_token: null,
-      refresh_token: null,
-    });
-  });
-
-  test('workspace save and auth token write both persist after malformed config recovery', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await setLastWorkspace('/tmp/issue-1102-workspace');
-    await setAuthTokens('access-token', 'refresh-token');
-
-    const config = await loadConfig();
-    assertValidConfig(config);
-    expect(config.lastWorkspace).toBe('/tmp/issue-1102-workspace');
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
-
-    const persistedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(persistedConfig.lastWorkspace).toBe('/tmp/issue-1102-workspace');
-    expect(persistedConfig.authToken).toBe('access-token');
-    expect(persistedConfig.refreshToken).toBe('refresh-token');
-  });
-
-  test('concurrent workspace and auth writes recover from malformed config without losing either update', async () => {
-    await writeCorruptConfig('{"agents":');
-
-    await Promise.all([
-      setLastWorkspace('/tmp/issue-1102-concurrent-workspace'),
-      setAuthTokens('concurrent-access-token', 'concurrent-refresh-token'),
-    ]);
-
+    await Promise.all([setLastWorkspace('/tmp/issue-1102-concurrent-workspace'), setUserName('Test User')]);
     const config = await loadConfig();
     assertValidConfig(config);
     expect(config.lastWorkspace).toBe('/tmp/issue-1102-concurrent-workspace');
-    expect(config.authToken).toBe('concurrent-access-token');
-    expect(config.refreshToken).toBe('concurrent-refresh-token');
+    expect(config.userName).toBe('Test User');
   });
 });
 
@@ -294,7 +229,7 @@ describe('loadConfig recovers from unexpected errors', () => {
   // NOTE(victor): chmod 0o000 is a Unix concept -- on Windows it silently succeeds
   // without restricting read access, so conf reads the corrupt content and its
   // debounced onChange handler throws an async SyntaxError outside the test's try/catch.
-  test.skipIf(process.platform === 'win32')('should return in-memory defaults when config file is unreadable (EACCES)', async () => {
+  test.skipIf(process.platform === 'win32')('refuses an unreadable profile instead of writing defaults (EACCES)', async () => {
     const { chmod } = await import('node:fs/promises');
     await writeCorruptConfig('{"this will not parse');
     try {
@@ -312,8 +247,7 @@ describe('loadConfig recovers from unexpected errors', () => {
     }
 
     try {
-      const config = await loadConfig();
-      assertValidConfig(config);
+      await expect(loadConfig()).rejects.toMatchObject({ code: 'EACCES' });
     } finally {
       await chmod(CONFIG_FILE, 0o644).catch(() => {});
     }
@@ -364,12 +298,12 @@ describe('loadConfig migrates config.json to the user data directory', () => {
 
     const config = await loadConfig();
     expect(config.theme).toBe('dark');
-    expect(config.authToken).toBe('access-token');
-    expect(config.refreshToken).toBe('refresh-token');
+    expect(config.authToken).toBeUndefined();
+    expect(config.refreshToken).toBeUndefined();
 
     const migratedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
     expect(migratedConfig.theme).toBe('dark');
-    expect(migratedConfig.authToken).toBe('access-token');
+    expect(migratedConfig.authToken).toBeUndefined();
 
     let legacyExists = true;
     try {
@@ -404,97 +338,39 @@ describe('loadConfig migrates config.json to the user data directory', () => {
     }
   });
 
-  test('imports the restored legacy config even when userData config.json already exists', async () => {
-    const existingConfig = {
-      agents: {},
-      userName: 'Branch User',
-      authToken: 'branch-access-token',
-      refreshToken: 'branch-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-    const legacyConfig = {
-      agents: {},
-      userName: 'Legacy User',
-      authToken: 'legacy-access-token',
-      refreshToken: 'legacy-refresh-token',
-      profiles: [
-        {
-          id: 'custom:test',
-          name: 'Legacy Profile',
-          modelId: 'gpt-5.4',
-          provider: 'api',
-          isBuiltin: false,
-        },
-      ],
-      providers: {},
-      defaultProfileId: 'custom:test',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-
-    await writeCorruptConfig(JSON.stringify(existingConfig));
-    await mkdir(LEGACY_CONFIG_DIR, { recursive: true });
-    await writeFile(LEGACY_CONFIG_FILE, JSON.stringify(legacyConfig), 'utf-8');
+  test('a stale legacy grant cannot replace the active profile on restart', async () => {
+    const legacy = JSON.stringify({ agents: {}, telemetryEnabled: true });
+    await writeLegacyConfig(legacy);
+    await writeCorruptConfig(JSON.stringify({ agents: {}, telemetryEnabled: false, theme: 'dark' }));
     clearConfigCache();
-
-    const config = await loadConfig();
-    expect(config.userName).toBe('Legacy User');
-    expect(config.authToken).toBe('legacy-access-token');
-    expect(config.refreshToken).toBe('legacy-refresh-token');
-    expect(config.defaultProfileId).toBe('custom:test');
-    expect(config.profiles).toHaveLength(1);
-    expect(config.profiles?.[0]?.name).toBe('Legacy Profile');
-
-    const migratedConfig = JSON.parse(await readFile(CONFIG_FILE, 'utf-8'));
-    expect(migratedConfig.userName).toBe('Legacy User');
-    expect(migratedConfig.authToken).toBe('legacy-access-token');
-    expect(migratedConfig.refreshToken).toBe('legacy-refresh-token');
-
-    await expect(access(LEGACY_CONFIG_FILE)).rejects.toThrow();
-  });
-
-  test('does not fail when the legacy config disappears before import copy runs', async () => {
-    const existingConfig = {
-      agents: {},
-      userName: 'Branch User',
-      authToken: 'branch-access-token',
-      refreshToken: 'branch-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-    const legacyConfig = {
-      agents: {},
-      userName: 'Legacy User',
-      authToken: 'legacy-access-token',
-      refreshToken: 'legacy-refresh-token',
-      configVersion: CURRENT_CONFIG_VERSION,
-    };
-
-    await writeCorruptConfig(JSON.stringify(existingConfig));
-    await mkdir(LEGACY_CONFIG_DIR, { recursive: true });
-    await writeFile(LEGACY_CONFIG_FILE, JSON.stringify(legacyConfig), 'utf-8');
-    clearConfigCache();
-
-    const originalCopyFile = configStoreFs.copyFile;
-    configStoreFs.copyFile = async (...args: Parameters<typeof originalCopyFile>) => {
-      const [source, destination] = args;
-      if (source === LEGACY_CONFIG_FILE && destination === CONFIG_FILE) {
-        await unlink(LEGACY_CONFIG_FILE).catch(() => {});
-        throw Object.assign(new Error('legacy config disappeared during import'), { code: 'ENOENT' });
-      }
-      return originalCopyFile(...args);
-    };
-
-    try {
-      const config = await loadConfig();
-      expect(config.userName).toBe('Branch User');
-      expect(config.authToken).toBe('branch-access-token');
-      expect(config.refreshToken).toBe('branch-refresh-token');
-      await expect(access(LEGACY_CONFIG_FILE)).rejects.toThrow();
-    } finally {
-      configStoreFs.copyFile = originalCopyFile;
-      await unlink(LEGACY_CONFIG_FILE).catch(() => {});
-      await unlink(CONFIG_FILE).catch(() => {});
+    for (let restart = 0; restart < 2; restart++) {
+      expect(await loadConfig()).toMatchObject({ telemetryEnabled: false, theme: 'dark' });
+      expect(await readFile(LEGACY_CONFIG_FILE, 'utf8')).toBe(legacy);
       clearConfigCache();
     }
+    await unlink(LEGACY_CONFIG_FILE);
+  });
+
+  test('an unreadable active file is not evidence of a fresh installation', async () => {
+    const legacy = JSON.stringify({ agents: {}, telemetryEnabled: true });
+    await writeLegacyConfig(legacy);
+    const current = JSON.stringify({ agents: {}, telemetryEnabled: false });
+    await writeCorruptConfig(current);
+    clearConfigCache();
+    const accessFile = configStoreFs.access;
+    configStoreFs.access = async path => {
+      if (path === CONFIG_FILE) throw Object.assign(new Error('unavailable'), { code: 'EACCES' });
+      return accessFile(path);
+    };
+    try {
+      await expect(loadConfig()).rejects.toMatchObject({ code: 'EACCES' });
+      expect(await readFile(CONFIG_FILE, 'utf8')).toBe(current);
+      expect(await readFile(LEGACY_CONFIG_FILE, 'utf8')).toBe(legacy);
+    } finally {
+      configStoreFs.access = accessFile;
+      await unlink(LEGACY_CONFIG_FILE);
+    }
+    expect((await loadConfig()).telemetryEnabled).toBe(false);
   });
 
   test('falls back to defaults instead of crashing when migration throws unexpectedly', async () => {
@@ -879,17 +755,17 @@ describe('interpreter overlay tool guard setting', () => {
       ...current,
       readToolPromptInjectionGuard: {
         enabled: true,
-        modelProfileId: '  interpreter-smart  ',
+        modelProfileId: '  custom:guard-model  ',
       },
     });
 
     expect(saved.readToolPromptInjectionGuard).toEqual({
       enabled: true,
-      modelProfileId: 'interpreter-smart',
+      modelProfileId: 'custom:guard-model',
     });
     expect((await getInterpreterOverlaySettings()).readToolPromptInjectionGuard).toEqual({
       enabled: true,
-      modelProfileId: 'interpreter-smart',
+      modelProfileId: 'custom:guard-model',
     });
   });
 });

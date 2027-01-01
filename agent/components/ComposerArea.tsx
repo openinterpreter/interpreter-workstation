@@ -6,6 +6,7 @@
  * session based on the active tab type.
  */
 
+import { isNativeLocal } from "../../shared/nativeLocal";
 import React, { useState, useEffect, useCallback, useRef, useContext, useImperativeHandle, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BaseTiptapComposer, BaseTiptapComposerRef } from './composer/BaseTiptapComposer';
@@ -62,6 +63,7 @@ import {
 import { DEFAULT_TTS_MODEL_ID, getTtsModelById, type TtsModelId } from '../../shared/types/tts';
 import {
   AGENT_SEED_COMPOSER_EVENT,
+  readAgentRuntimeState,
   consumePendingAgentComposerSeed,
   peekPendingAgentComposerSeed,
   type AgentSeedComposerDetail,
@@ -104,6 +106,7 @@ import {
 import {
   addAgentPendingInput,
   getAgentPendingInputs,
+  pendingOrigin,
   getLatestPendingInputContextSnapshot,
   isAgentPendingInputSteerLocked,
   removeAgentPendingInput,
@@ -282,7 +285,7 @@ function resolveManagedSttBackend(backend: SttBackend): SttBackend {
 export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerAreaProps>(function ComposerArea({
   isTerminal,
   agentId,
-  modelConfig: _modelConfig, // Reserved for future use
+  modelConfig,
   workspacePath,
   isStreaming = false,
   autoStartVoiceMode = false,
@@ -334,6 +337,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   const { showToast } = useToast();
   const browserProjectHost = useBrowserProjectHost();
   const marketingDemoMode = !isTerminal && isMarketingDemoMode();
+  const nativeLocal = !browserProjectHost && !marketingDemoMode && !!modelConfig && isNativeLocal(modelConfig);
   const localConversation = marketingDemoMode && isLanternWorkspace();
   const marketingDemoPromptOptions = marketingDemoMode ? getMarketingDemoPromptOptions() : [];
   const marketingDemoPromptOptionsById = useRef<Map<string, MarketingDemoPromptOption>>(new Map());
@@ -760,18 +764,23 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     };
   }, [agentId, openManualTtsInstallModal]);
 
-  const pendingInputs = useSyncExternalStore(
+  const allPendingInputs = useSyncExternalStore(
     subscribeAgentPendingInputs,
     () => getAgentPendingInputs(agentId),
     () => getAgentPendingInputs(agentId),
   );
-  const hasQueue = pendingInputs.length > 0;
+  const pendingInputs = allPendingInputs.filter(item => {
+    if (nativeLocal && item.heldForRetiredModel) return false;
+    const workspace = item.origin?.workspace ?? item.workspacePath;
+    return !workspace || workspace === (workspacePath || windowWorkspacePath);
+  });
+  const hasQueue = pendingInputs.some(item => !item.heldForRetiredModel);
 
   const buildComposerMessageText = useCallback((text: string): {
     messageText: string;
     contextSnapshot: AgentPendingInput['contextSnapshot'];
   } => {
-    if (!layout?.getWorkstationContext || !agentId || !isContextEnabled(agentId)) {
+    if (nativeLocal || !layout?.getWorkstationContext || !agentId || !isContextEnabled(agentId)) {
       return {
         messageText: text,
         contextSnapshot: null,
@@ -788,16 +797,16 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       messageText: contextPrefix ? `${contextPrefix}\n\n${text}` : text,
       contextSnapshot: currentContext,
     };
-  }, [agentId, layout]);
+  }, [agentId, layout, nativeLocal]);
 
   const commitContextSnapshot = useCallback((contextSnapshot: AgentPendingInput['contextSnapshot']) => {
-    if (!agentId) return;
+    if (!agentId || nativeLocal) return;
     setLastSentContext(agentId, contextSnapshot);
     // NOTE(victor): removeAllRanges() destroys contenteditable caret -- redundant with clearSelection() below
     // window.getSelection()?.removeAllRanges();
     // Clear any unified selection (files, etc.)
     layout?.clearSelection();
-  }, [agentId, layout]);
+  }, [agentId, layout, nativeLocal]);
 
   const findExistingWorkspacePickerPath = useCallback(async (
     candidatePath?: string | null,
@@ -990,6 +999,14 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     const submission = resolveSubmission(text, submissionArg);
     if (!hasSubmissionContent(submission)) return false;
 
+    // The desktop's loading placeholder has no destination. Return false so
+    // the editor keeps the draft until the user chooses a model and sends.
+    if (!isTerminal && !browserProjectHost && !marketingDemoMode && !compactLayout && messageCount === 0
+      && modelConfig?.provider === 'local' && !modelConfig.modelId && !modelConfig.profileId && !modelConfig.codexProfileId) {
+      showToast(t('onboarding.browserProject.selectModel'), 'error', 7000);
+      return false;
+    }
+
     if (
       !isTerminal
       && submission.attachments.length === 0
@@ -1031,6 +1048,11 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
           return false;
         }
 
+        const blockedReason = agentId && readAgentRuntimeState(agentId)?.blockedReason;
+        if (blockedReason) {
+          showToast(blockedReason, 'error', 7000);
+          return false;
+        }
         onBeforeSend?.(submission.text);
         setShowSendButtonPulse(false);
         const messageSource = resolveMessageSource(submission, sendOptions);
@@ -1063,6 +1085,12 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     }
   }, [
     agentId,
+    browserProjectHost,
+    compactLayout,
+    marketingDemoMode,
+    messageCount,
+    modelConfig,
+    t,
     buildComposerMessageText,
     commitContextSnapshot,
     ensureAgentWorkspaceReady,
@@ -1157,6 +1185,8 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
   }, [marketingDemoMode, playMarketingDemoPrompt]);
 
   useEffect(() => {
+    // Global prompts and pending seeds have no profile / conversation owner.
+    if (nativeLocal) return;
     const prompt = layout?.pendingPrompt;
     if (!prompt) {
       processedPromptRef.current = null;
@@ -1182,10 +1212,10 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
         }
       }
     }
-  }, [flashComposer, layout?.pendingPrompt, layout?.pendingAutoSend, layout?.setComposerPrompt, restoreTextToComposer]);
+  }, [nativeLocal, flashComposer, layout?.pendingPrompt, layout?.pendingAutoSend, layout?.setComposerPrompt, restoreTextToComposer]);
 
   useEffect(() => {
-    if (isTerminal || !agentId) {
+    if (nativeLocal || isTerminal || !agentId) {
       return;
     }
 
@@ -1260,7 +1290,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       }
       window.removeEventListener(AGENT_SEED_COMPOSER_EVENT, handleSeedComposer as EventListener);
     };
-  }, [agentId, flashComposer, isTerminal, restoreTextToComposer]);
+  }, [agentId, flashComposer, isTerminal, nativeLocal, restoreTextToComposer]);
 
   const buildPendingInput = useCallback(async (
     submission: SerializedComposerSubmission,
@@ -1281,6 +1311,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
       return null;
     }
 
+    const origin = pendingOrigin(agentId);
     const workspaceResult = await ensureAgentWorkspaceReady();
     if (!workspaceResult.ok) {
       return null;
@@ -1293,6 +1324,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
     return {
       id: crypto.randomUUID(),
       agentId,
+      origin,
       draftText: submission.text,
       previewText: buildPendingPreviewText(submission),
       messageText,
@@ -1447,7 +1479,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
 
     if (agentId) {
       window.dispatchEvent(new CustomEvent('agent-runtime:cancel', {
-        detail: { tabId: agentId }
+        detail: { tabId: agentId, explicitStop: true }
       }));
     }
   }, [isTerminal, agentId]);
@@ -3605,7 +3637,7 @@ export const ComposerArea = React.forwardRef<BaseTiptapComposerRef, ComposerArea
           <TooltipContent side="top">Open access settings. {sandboxNotice.description}</TooltipContent>
         </Tooltip>
       ) : null}
-      <ContextPreview agentId={agentId} />
+      {!nativeLocal && <ContextPreview agentId={agentId} />}
     </div>
   ) : undefined;
 

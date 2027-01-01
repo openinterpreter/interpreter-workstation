@@ -8,5 +8,12 @@ export type PhoneStatus = {
   invitation?: { id: string; url: string; image: string; expiresAt: string };
 };
 
+export type ClearPrimaryRequest = {
+  expectedThreadId: string;
+  expectedWorkspace: string;
+  profileId: string;
+  destinationRevision: string;
+};
+
 export type ConversationAction = { action: 'primary' } | { action: 'interface'; threadId: string };
 export type ConversationTarget = { threadId: string; workspace: string; path: string; label: string };

@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import getPort from 'get-port';
+import simpleRuntime from '../../resources/simple-interface-runtime/package.json';
 import type { BroadcastScope } from './broadcast';
 import { broadcastEvent } from './broadcast';
 import { resolvePathWithWorkspace } from '../utils/permissions';
@@ -90,6 +91,30 @@ function getPnpmSpawnOptions(
   _platform: NodeJS.Platform = process.platform,
 ): { command: string; args: string[]; shell: false; env: NodeJS.ProcessEnv } {
   return getBundledPnpmCommand(['run', runScript]);
+}
+
+// pnpm's Windows next.cmd looks for node.exe or a bare node on PATH. Only
+// bypass it for the packaged, managed Simple preview, never for user scripts.
+async function windowsSimpleLaunch(projectPath: string) {
+  if (process.platform !== 'win32' || !process.versions.electron || process.defaultApp) return null;
+
+  const manifest = JSON.parse(await fs.readFile(path.join(projectPath, 'package.json'), 'utf8'));
+  const scripts = manifest.scripts;
+  if (manifest.interpreter?.runtime !== 'next' || manifest.interpreter.version !== 2 ||
+      scripts?.dev !== 'next dev --hostname 127.0.0.1' || scripts.start !== scripts.dev ||
+      Object.keys(scripts).length !== 2 ||
+      !Object.entries(simpleRuntime.dependencies).every(([name, version]) => manifest.dependencies?.[name] === version)) {
+    return null;
+  }
+
+  // Neither the executable nor its entry point comes from the project.
+  const cli = path.join(process.resourcesPath, 'simple-interface-runtime', 'node_modules', 'next', 'dist', 'bin', 'next');
+  return {
+    command: process.execPath,
+    args: [cli, 'dev', '--hostname', '127.0.0.1'],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    shell: false as const,
+  };
 }
 
 function formatSpawnError(error: NodeJS.ErrnoException): string {
@@ -398,14 +423,17 @@ async function startProjectAtResolvedPath(
   const runnableProject = await assertRunnableProject(normalizedPath);
   const port = await getPort({ port: PROJECT_PORT_CANDIDATES });
   const url = `http://127.0.0.1:${port}`;
-  const pnpmSpawn = getPnpmSpawnOptions(runnableProject.runScript);
+  const simpleLaunch = envOverrides.INTERPRETER_WORKSTATION_ORIGIN && runnableProject.runScript === 'dev'
+    ? await windowsSimpleLaunch(normalizedPath)
+    : null;
+  const launch = simpleLaunch ?? getPnpmSpawnOptions(runnableProject.runScript);
   const broadcastScope = getBroadcastScope();
   const preview = envOverrides.INTERPRETER_WORKSTATION_ORIGIN ? createPrimaryPreviewLease() : undefined;
 
-  const child = spawn(pnpmSpawn.command, pnpmSpawn.args, {
+  const child = spawn(launch.command, launch.args, {
     cwd: runnableProject.projectPath,
     env: {
-      ...pnpmSpawn.env,
+      ...launch.env,
       PORT: String(port),
       HOST: '127.0.0.1',
       BROWSER: 'none',
@@ -417,7 +445,7 @@ async function startProjectAtResolvedPath(
     },
     stdio: 'pipe',
     detached: process.platform !== 'win32',
-    shell: pnpmSpawn.shell,
+    shell: launch.shell,
   });
   console.log(`[projectRunner] start new port=${port}`);
 

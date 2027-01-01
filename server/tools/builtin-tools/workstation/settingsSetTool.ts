@@ -367,6 +367,9 @@ export const settingsSetTool: BuiltinToolDefinition = {
         };
       }
 
+      // A delayed approval cannot authorize a grant after a newer revocation.
+      const privacyRevision = path === 'telemetryEnabled' && value === true
+        ? (await configStore.getTelemetryPreference()).revision : undefined;
       const approvalRequirement = getApprovalRequirement(path);
       const effect = getSettingEffect(path);
 
@@ -544,7 +547,7 @@ export const settingsSetTool: BuiltinToolDefinition = {
           };
         }
       } else if (path.match(/^providers\.[^.]+$/)) {
-        // Agent is setting a specific provider (providers.builtin:hosted)
+        // Agent is setting a specific provider (providers.builtin:local)
         // Extract the provider ID from the path
         const providerId = path.replace('providers.', '');
         if (isBuiltinProvider(providerId) && (value === null || value === undefined)) {
@@ -611,7 +614,7 @@ export const settingsSetTool: BuiltinToolDefinition = {
 
       if (path === 'telemetryEnabled') {
         const nextValue = Boolean(value);
-        await configStore.setTelemetryEnabled(nextValue);
+        await configStore.setTelemetryEnabled(nextValue, privacyRevision);
         return buildSuccessResponse(path, nextValue, effect);
       }
 
@@ -777,8 +780,15 @@ export const settingsSetTool: BuiltinToolDefinition = {
         return buildSuccessResponse(path, nextValue, effect);
       }
 
-      // Config is valid - save it
-      await configStore.saveConfig(modifiedConfig);
+      // Keep the version on model edits. Ordinary settings update only their
+      // own field on the latest JSON, never the model snapshot.
+      if (['profiles', 'providers', 'defaultProfileId', 'fastProfileId', 'retiredSelections'].includes(rootPath)) {
+        await configStore.saveConfig(Object.assign(config, modifiedConfig));
+      } else {
+        const latest = await configStore.loadConfig();
+        set(latest as unknown as Record<string, unknown>, path, value);
+        await configStore.saveConfig(latest);
+      }
 
       // Broadcast if this path has an event
       const broadcastInfo = broadcastMap[rootPath];

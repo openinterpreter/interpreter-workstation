@@ -12,96 +12,15 @@ import {
 import { inferProfileIdFromEndpoint } from "@/lib/codex/profile-options";
 
 describe("codex profiles", () => {
-  test("community interpreter profile has no hosted base URL by default", () => {
-    const originalUseLocalApi = process.env.USE_LOCAL_API;
-    const originalPythonApiPort = process.env.PYTHON_API_PORT;
-    const originalHostedApiBaseUrl = process.env.INTERPRETER_HOSTED_API_BASE_URL;
-
-    delete process.env.USE_LOCAL_API;
-    delete process.env.PYTHON_API_PORT;
-    delete process.env.INTERPRETER_HOSTED_API_BASE_URL;
-
+  test("no runtime profile for the retired service even with an override", () => {
+    const old = process.env.INTERPRETER_HOSTED_API_BASE_URL;
     try {
-      const profile = getProfile("interpreter");
-      assert.equal(profile.providerConfig?.base_url, "");
+      process.env.INTERPRETER_HOSTED_API_BASE_URL = "https://api.example.test";
+      expect(() => getProfile("interpreter" as never)).toThrow("Unknown profile");
+      expect(getProfile("default").modelProvider).toBe("openai");
     } finally {
-      if (originalUseLocalApi === undefined) {
-        delete process.env.USE_LOCAL_API;
-      } else {
-        process.env.USE_LOCAL_API = originalUseLocalApi;
-      }
-      if (originalPythonApiPort === undefined) {
-        delete process.env.PYTHON_API_PORT;
-      } else {
-        process.env.PYTHON_API_PORT = originalPythonApiPort;
-      }
-      if (originalHostedApiBaseUrl === undefined) {
-        delete process.env.INTERPRETER_HOSTED_API_BASE_URL;
-      } else {
-        process.env.INTERPRETER_HOSTED_API_BASE_URL = originalHostedApiBaseUrl;
-      }
-    }
-  });
-
-  test("interpreter profile uses a compatible local hosted API when enabled", () => {
-    const originalUseLocalApi = process.env.USE_LOCAL_API;
-    const originalPythonApiPort = process.env.PYTHON_API_PORT;
-    const originalHostedApiBaseUrl = process.env.INTERPRETER_HOSTED_API_BASE_URL;
-
-    process.env.USE_LOCAL_API = "true";
-    process.env.PYTHON_API_PORT = "19000";
-    delete process.env.INTERPRETER_HOSTED_API_BASE_URL;
-
-    try {
-      const profile = getProfile("interpreter");
-      assert.equal(profile.providerConfig?.base_url, "http://localhost:19000/v0/openrouter");
-    } finally {
-      if (originalUseLocalApi === undefined) {
-        delete process.env.USE_LOCAL_API;
-      } else {
-        process.env.USE_LOCAL_API = originalUseLocalApi;
-      }
-      if (originalPythonApiPort === undefined) {
-        delete process.env.PYTHON_API_PORT;
-      } else {
-        process.env.PYTHON_API_PORT = originalPythonApiPort;
-      }
-      if (originalHostedApiBaseUrl === undefined) {
-        delete process.env.INTERPRETER_HOSTED_API_BASE_URL;
-      } else {
-        process.env.INTERPRETER_HOSTED_API_BASE_URL = originalHostedApiBaseUrl;
-      }
-    }
-  });
-
-  test("interpreter profile uses the explicit hosted API override when configured", () => {
-    const originalUseLocalApi = process.env.USE_LOCAL_API;
-    const originalPythonApiPort = process.env.PYTHON_API_PORT;
-    const originalHostedApiBaseUrl = process.env.INTERPRETER_HOSTED_API_BASE_URL;
-
-    process.env.USE_LOCAL_API = "true";
-    process.env.PYTHON_API_PORT = "19000";
-    process.env.INTERPRETER_HOSTED_API_BASE_URL = "https://api.example.test/";
-
-    try {
-      const profile = getProfile("interpreter");
-      assert.equal(profile.providerConfig?.base_url, "https://api.example.test/v0/openrouter");
-    } finally {
-      if (originalUseLocalApi === undefined) {
-        delete process.env.USE_LOCAL_API;
-      } else {
-        process.env.USE_LOCAL_API = originalUseLocalApi;
-      }
-      if (originalPythonApiPort === undefined) {
-        delete process.env.PYTHON_API_PORT;
-      } else {
-        process.env.PYTHON_API_PORT = originalPythonApiPort;
-      }
-      if (originalHostedApiBaseUrl === undefined) {
-        delete process.env.INTERPRETER_HOSTED_API_BASE_URL;
-      } else {
-        process.env.INTERPRETER_HOSTED_API_BASE_URL = originalHostedApiBaseUrl;
-      }
+      if (old === undefined) delete process.env.INTERPRETER_HOSTED_API_BASE_URL;
+      else process.env.INTERPRETER_HOSTED_API_BASE_URL = old;
     }
   });
 

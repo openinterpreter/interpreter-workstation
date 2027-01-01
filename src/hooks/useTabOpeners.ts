@@ -68,7 +68,7 @@ interface UseTabOpenersArgs {
   closeTab: (tabId: string) => void;
   workspacePathRef: React.MutableRefObject<string | null>;
   getDefaultAgentModelConfig: () => AgentModelConfig;
-  getFastAgentModelConfig: () => AgentModelConfig | null;
+  getFastAgentModelConfig: () => AgentModelConfig | null | 'selection-required';
 }
 
 const DEFAULT_RIGHT_SIDEBAR_WIDTH = 540;
@@ -281,12 +281,20 @@ export function useTabOpeners({
     initialMessage: string,
     options?: { paneId?: string; preferFastProfile?: boolean },
   ) => {
+    const fast = options?.preferFastProfile ? getFastAgentModelConfig() : null;
+    const modelConfig = fast && fast !== 'selection-required' ? fast : getDefaultAgentModelConfig();
+    if (fast === 'selection-required') {
+      if (!modelConfig.modelId) {
+        window.alert('Choose a model in Settings > Models before searching with an agent.');
+        return '';
+      }
+      if (!window.confirm(
+        `The previous fast model is unavailable. Send this search to ${modelConfig.modelId} (${modelConfig.provider}) instead?`,
+      )) return '';
+    }
     let newTabId = '';
     trackNewChat();
     updateState(prev => {
-      const modelConfig = options?.preferFastProfile
-        ? getFastAgentModelConfig() ?? getDefaultAgentModelConfig()
-        : getDefaultAgentModelConfig();
       const newTab = createConfiguredAgentTab({
         label: tr('common.newAgent'),
         modelConfig,

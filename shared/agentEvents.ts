@@ -1,3 +1,17 @@
+export interface AgentRuntimeState {
+  isRunning: boolean;
+  blockedReason?: string;
+}
+
+// Ask the mounted thread before clearing a draft or acknowledging an overlay send.
+export function readAgentRuntimeState(tabId: string): AgentRuntimeState | undefined {
+  let state: AgentRuntimeState | undefined;
+  window.dispatchEvent(new CustomEvent('agent-runtime:get-state', {
+    detail: { tabId, callback: (value: AgentRuntimeState) => { state = value; } },
+  }));
+  return state;
+}
+
 export const AGENT_SEED_COMPOSER_EVENT = 'agent:seed-composer' as const;
 
 export interface AgentSeedComposerDetail {

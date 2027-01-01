@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, test } from "bun:test";
 import assert from "node:assert/strict";
+import { RETIRED_PROXY_HOST } from "../../shared/retiredModels";
 
 import {
   buildLmStudioManagementUrl,
@@ -8,6 +9,7 @@ import {
   getGitHubMcpAuthSetupErrorMessage,
   getLmStudioStatus,
   getOllamaStatus,
+  probeResponsesApiSupport,
   isLmStudioModelUsableForChat,
   isLikelyEmbeddingModelId,
   inferLocalRuntimeFromBaseUrl,
@@ -15,6 +17,14 @@ import {
 } from "./providers";
 
 const originalFetch = globalThis.fetch;
+
+test('retired endpoints are never probed as local or custom servers', async () => {
+  let attempts = 0;
+  globalThis.fetch = (async () => { attempts++; throw new Error('offline'); }) as typeof fetch;
+  const url = `https://${RETIRED_PROXY_HOST}/v0/openrouter`;
+  await Promise.allSettled([probeResponsesApiSupport(url), getOllamaStatus(url), getLmStudioStatus(url)]);
+  assert.equal(attempts, 0);
+});
 
 beforeEach(() => {
   globalThis.fetch = originalFetch;
@@ -738,4 +748,22 @@ describe("formatLocalModelToolUseError", () => {
       'LM Studio model "qwen2.5-7b-instruct" could not be verified for tool use. Change the model in Settings and start a new chat.',
     );
   });
+});
+
+test('loopback discovery rejects redirects and retains tool metadata without a digest', async () => {
+  const paths: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.hostname, '127.0.0.1');
+    assert.equal(init?.redirect, 'error');
+    paths.push(url.pathname);
+    if (url.pathname === '/api/tags') return jsonResponse({
+      models: [{ name: 'chat' }, { name: 'embed' }, { name: 'remote:cloud' }, { name: 'remote', remote_model: 'chat' }],
+    });
+    if (url.pathname === '/api/show') return jsonResponse({ capabilities: ['tools'] });
+    return jsonResponse({});
+  };
+  const status = await getOllamaStatus('http://127.0.0.1:11434/v1');
+  assert.deepEqual(status.models, ['chat']);
+  assert.equal(paths.filter(path => path === '/api/show').length, 2);
 });

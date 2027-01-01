@@ -9,6 +9,8 @@
  * - Browser mode: HTTP for requests, SSE for events
  */
 
+import type { WindowsSetupStatus } from '../shared/windowsSandboxSetup';
+import type { HarnessSource } from '../shared/interpreterHarness';
 import { organizationOrigin } from '../shared/organizationOrigin';
 import type {
   OAuthStatus,
@@ -724,22 +726,26 @@ const client = isMarketingDemoMode()
 type OAuthProviderType = 'openai' | 'claude';
 
 interface ProvidersIpc {
+  saveSetupSelection(selection: import('../shared/types/setupConnection').SetupSelection): Promise<import('../shared/types/setupConnection').SetupSaveResult>;
+  checkSetupConnection(id: string, input: import('../shared/types/setupConnection').SetupConnection): Promise<import('../shared/types/setupConnection').SetupCheckResult>;
+  cancelSetupConnection(id: string): Promise<{ success: boolean }>;
+  cancelOAuth(flowId: string): Promise<{ success: boolean }>;
   initiateOAuth(providerType: OAuthProviderType): Promise<{ authUrl: string; flowId: string }>;
   completeOAuth(providerType: OAuthProviderType, code: string, flowId: string): Promise<{ success: boolean; email?: string; error?: string }>;
-  getOAuthStatus(providerType: OAuthProviderType): Promise<OAuthStatus>;
+  getOAuthStatus(providerType: OAuthProviderType, flowId?: string): Promise<OAuthStatus>;
   listOpenAIOAuthModels(): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
   listOpenRouterModels(options?: { forceRefresh?: boolean }): Promise<OpenRouterModelCatalogResult>;
   listDeepSeekModels(apiKey: string): Promise<{ models: ApiProviderModelOption[] }>;
   listInterpreterProviders(includeUnconfigured?: boolean): Promise<{ providers: v2.InterpreterProvider[] }>;
   setInterpreterProvider(providerId: string, profile?: string): Promise<{ success: true }>;
   listInterpreterModels(providerId?: string, includeHidden?: boolean): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
-  listLatestOnboardingModels?(providerId: string, limit?: number): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
+  listLatestOnboardingModels?(providerId: string, limit?: number, offline?: boolean): Promise<{ models: SupportedOpenAIOAuthModel[] }>;
   setInterpreterModel(
     model: string,
     reasoningEffort?: v2.InterpreterModelSetParams["reasoningEffort"],
     profile?: string,
   ): Promise<{ success: true }>;
-  listInterpreterHarnesses(providerId: string, model?: string): Promise<{ harnesses: v2.InterpreterHarness[] }>;
+  listInterpreterHarnesses(providerId: string, model?: string): Promise<{ harnesses: v2.InterpreterHarness[]; source?: HarnessSource }>;
   setInterpreterHarness(harness?: string, profile?: string): Promise<{ success: true }>;
   disconnectOAuth(providerType: OAuthProviderType): Promise<{ success: boolean }>;
   getOllamaStatus(baseURL?: string, apiKey?: string): Promise<OllamaStatus>;
@@ -772,7 +778,7 @@ interface ProvidersIpc {
     claude: { found: boolean; path?: string };
     codex: { found: boolean; path?: string };
   }>;
-  getAllProfileStatuses(isAuthenticated?: boolean): Promise<Record<string, ProfileSetupStatus>>;
+  getAllProfileStatuses(): Promise<Record<string, ProfileSetupStatus>>;
 }
 
 interface RuntimeIpc {
@@ -847,11 +853,8 @@ interface NativeToolsIpc {
   setCuaAccessPolicy(policy: CuaAccessPolicy): Promise<{ success: boolean; policy: CuaAccessPolicy }>;
   getApprovalAutoApproveForTests(): Promise<{ enabled: boolean }>;
   setApprovalAutoApproveForTests(enabled: boolean): Promise<{ success: boolean }>;
-  setupWindowsSandbox(mode: 'elevated' | 'unelevated'): Promise<{
-    success: boolean;
-    error: string | null;
-    mode: 'elevated' | 'unelevated';
-  }>;
+  setupWindowsSandbox(mode: 'elevated' | 'unelevated'): Promise<WindowsSetupStatus>;
+  getWindowsSandboxSetupStatus(attempt: string, wait: boolean): Promise<WindowsSetupStatus>;
 }
 
 interface BrowserControlIpc {
@@ -938,7 +941,7 @@ export const primaryDesktop = isElectron ? window.electron.primaryDesktop : unde
 export const simplePrimaryThread: {
   get: () => Promise<{ threadId: string | null }>;
   bind: (request: { threadId: string; expectedThreadId?: string | null }) => Promise<{ threadId: string }>;
-  clear: (request: { expectedThreadId: string }) => Promise<{ threadId: null }>;
+  clear: (request: import('../shared/types/primaryPhone').ClearPrimaryRequest) => Promise<{ threadId: null }>;
   onOverlaySubmit: (callback: (event: { text: string; interfacePath?: string }) => void) => () => void;
 } = client.simplePrimaryThread;
 export const simpleComposerState: {
@@ -995,9 +998,11 @@ const browserProjectProfiles = {
     const all = profile && saved.length === 0
       ? [structuredClone(profile), ...saved] : saved;
     const requestedDefault = browserProjectStored<string | null>('defaultProfileId', null);
-    return { profiles: all,
-      defaultProfileId: all.some(item => item.id === requestedDefault)
-        ? requestedDefault : all[0]?.id ?? null, fastProfileId: null };
+    // A saved profile may be the first half of an interrupted setup. Only a
+    // host with no saved profiles can supply its already-bound local model.
+    const defaultProfileId = saved.length === 0 ? profile?.id ?? null
+      : saved.some(item => item.id === requestedDefault) ? requestedDefault : null;
+    return { profiles: all, defaultProfileId, fastProfileId: null };
   },
   get: async (id: string) => {
     const stored = browserProjectStored<Profile[]>('profiles', [])
@@ -1100,6 +1105,18 @@ export const mcpDiscovery: McpDiscoveryIpc = (
   isMarketingDemoMode() ? marketingDemoMcpDiscoveryIpc : client.mcpDiscovery
 ) as McpDiscoveryIpc;
 export const subagentTools = client.subagentTools;
+let nativeLocalClient: import('../shared/nativeLocal').NativeLocalIpc | undefined;
+export function getNativeLocal(): import('../shared/nativeLocal').NativeLocalIpc | null {
+  if (!isElectron || isMarketingDemoMode() || isWorkstationReadOnly() || isRemoteWorkstationHost()
+    || getHostCapabilities().modelSetup.runtimeLocalModels || !getHostCapabilities().modelSetup.localRuntimeProbes
+    || typeof window.electron.onNativeLocalProgress !== 'function') return null;
+  const rpc = client.nativeLocal;
+  return nativeLocalClient ??= {
+    list: rpc.list, acquire: rpc.acquire, cancel: rpc.cancel,
+    onProgress: window.electron.onNativeLocalProgress,
+  };
+}
+
 export const providers: ProvidersIpc = isMarketingDemoMode()
   ? marketingDemoProvidersIpc as ProvidersIpc
   : client.providers;
@@ -1127,7 +1144,6 @@ export const telemetry = isMarketingDemoMode() || isWorkstationReadOnly()
   : client.telemetry;
 export const globalTools = isMarketingDemoMode() ? marketingDemoGlobalToolsIpc : client.globalTools;
 export const nativeTools: NativeToolsIpc = client.nativeTools;
-export const auth = client.auth;
 export const terminal = client.terminal;
 // Codex Server IPC removed - Codex Server profile removed in model system redesign
 // export const codex = client.codex;
@@ -1155,7 +1171,19 @@ export const userEmail = client.userEmail;
 export const onboardingPersona = client.onboardingPersona;
 export const onboardingState = client.onboardingState;
 export const environmentDetection = client.environmentDetection;
-export const newsletter = client.newsletter;
+// A manual report must never use the generic browser or remote IPC transport.
+export function getDesktopFeedback() {
+  if (!isElectron || isMarketingDemoMode() || isRemoteWorkstationHost() || isWorkstationReadOnly()
+    || getHostCapabilities().workspace !== 'filesystem') return undefined;
+  return window.electron?.publicFeedback;
+}
+
+// Never use the generic browser/HTTP fallback for desktop subscription consent.
+export function getNewsletter() {
+  if (!isElectron || isMarketingDemoMode() || isRemoteWorkstationHost() || isWorkstationReadOnly()
+    || getHostCapabilities().workspace !== 'filesystem') return undefined;
+  return window.electron?.newsletter;
+}
 
 // ============================================================================
 // Top-level Methods

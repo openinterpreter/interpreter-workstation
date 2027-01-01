@@ -26,6 +26,18 @@ describe('readImageTool', () => {
     expect(result.content[0]?.text).toContain('model configuration');
   });
 
+  test('a retired vision override refuses images instead of using the main remote model', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'read-image-tool-'));
+    tempDirectories.push(directory);
+    await writeFile(path.join(directory, 'image.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const result = await readImageTool.handler({ path: 'image.png' }, {
+      workspace: directory,
+      modelConfig: { provider: 'openai-oauth', modelId: 'remote', requiresVisionSelection: true },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('Select a vision model');
+  });
+
   test('rejects non-image input before starting a vision turn', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'read-image-tool-'));
     tempDirectories.push(directory);

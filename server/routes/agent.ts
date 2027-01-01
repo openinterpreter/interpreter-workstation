@@ -17,7 +17,6 @@ import { outcomeReturns, readyOutcomeReturns, readyCreatedTurnReturns, recordCre
   from '../utils/outcomeReturnsRuntime';
 import { stat } from 'node:fs/promises';
 import { getCustomInstructions } from '../configStore';
-import { getServerJWT } from '../lib/jwtStore';
 import { AgentModelConfig } from '../../shared/types/model';
 import { messageQueueStore } from '../utils/messageQueueStore';
 import { enrichThreadTurnsFromRollout } from '../utils/threadRolloutEnrichment';
@@ -45,6 +44,9 @@ import {
 } from '../utils/runningAgentRegistry';
 import { taskStore } from '../tools/builtin-tools/tasks/taskStore';
 import { buildAgentTurnErrorTrace } from '../utils/agentTurnErrorTrace';
+import { LocalPreflightError } from '../handlers/nativeLocal';
+import { LOCAL_PROFILE_PREFIX } from '../../shared/nativeLocal';
+import { getCurrentWindowSessionKey, getWindowSessionByKey } from '../utils/windowSessions';
 import {
   forkAgentTaskThread,
   coldBindAgentTaskThread,
@@ -74,7 +76,7 @@ import type {
   StreamRequestBody,
 } from '../../src/lib/codex/api-types';
 import {
-  mapNotificationToUiEvents,
+  mapLiveChatNotification,
   type UiStreamEvent,
 } from '../../src/lib/codex/event-mapper';
 import {
@@ -105,9 +107,7 @@ import { GoalRevisionConflictError, goalCasExpectedParams,
 import {
   buildProfileFromPreset,
   getCustomPreset,
-  getProfile as getCodexProfile,
   type Profile as CodexProfile,
-  withAuthToken,
 } from '../../src/lib/codex/profiles';
 import { inferProfileIdFromEndpoint } from '../../src/lib/codex/profile-options';
 import type { JsonValue } from '../handlers/codex-generated-types/serde_json/JsonValue';
@@ -722,8 +722,7 @@ function parseProgrammaticTaskDefaultProfileConfig(
   const provider = value.provider;
   const modelId = value.modelId;
   if (
-    (provider !== 'hosted'
-      && provider !== 'local'
+    (provider !== 'local'
       && provider !== 'openai-oauth'
       && provider !== 'agent'
       && provider !== 'api'
@@ -1851,7 +1850,8 @@ router.get('/threads/:threadId', async (req: Request, res: Response) => {
 
     // A page costs one bounded native read regardless of how long the
     // conversation is; `before` is the runtime's opaque cursor.
-    const page = await getCodexService().readThreadPage(req.params.threadId, { limit, cursor: before });
+    const service = getCodexService();
+    const page = await service.readThreadPage(req.params.threadId, { limit, cursor: before });
     // Restores saved tool source and older reasoning for this page by reading
     // only the end of the saved history, within a fixed budget. The passive
     // refresh poll repeats every few seconds, and a single turn can itself be
@@ -1864,6 +1864,7 @@ router.get('/threads/:threadId', async (req: Request, res: Response) => {
     );
     res.json({
       thread: pageThread,
+      ...(!before && !passiveRefresh && { historyRoute: await service.historyRoute(page.thread) }),
       historyPage: {
         nextCursor: page.nextCursor,
         hasMore: page.nextCursor !== null,
@@ -2076,6 +2077,19 @@ router.all('/groq-proxy/{*path}', async (req: Request<WildcardParams>, res: Resp
   }
 });
 
+// Only the originating desktop stream receives this one-use handle. Keep it
+// separate from registry IDs, which can target descendants.
+const pendingLocalStops = new Map<string, {
+  sessionKey: string; agentId: string; callerToken: string;
+  controller: AbortController; dispatched: boolean; cancelled: boolean;
+}>();
+
+function desktopSession(req: Request) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress ?? '')
+    || isRelayedRequest(req)) return null;
+  return getWindowSessionByKey(getCurrentWindowSessionKey())?.sessionKey;
+}
+
 router.post('/chat/stream', async (req: Request, res: Response) => {
   let body: StreamRequestBody;
   let request: NormalizedStreamRequest;
@@ -2088,7 +2102,9 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
   }
   body = req.body;
   request = normalizeStreamRequestBody(body);
-  console.log(
+  const nativeLocal = request.codexProfileId === 'local'
+    || (request.selection === 'stored-profile' && request.profileId.startsWith(LOCAL_PROFILE_PREFIX));
+  if (!nativeLocal) console.log(
     `[AGENT] turn_start selection=${request.selection} profileId=${request.selection === 'stored-profile' ? request.profileId : 'none'} agentId=${request.agentId ?? 'none'} threadId=${request.threadId ?? 'new'} model=${request.model ?? 'default'} attachmentCount=${request.attachments.length} skillCount=${request.skills.length}`,
   );
 
@@ -2118,6 +2134,15 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
   let turnMessageId: string | null = null;
   const runningAgentId = `chat:${request.agentId ?? 'stream'}:${randomUUID()}`;
   let targetThreadId: string | undefined = request.threadId ?? undefined;
+  const sessionKey = nativeLocal && !targetThreadId && desktopSession(req);
+  const pending = sessionKey && request.agentId && request.callerToken ? {
+    sessionKey, agentId: request.agentId, callerToken: request.callerToken,
+    controller: abortController, dispatched: false, cancelled: false, id: randomUUID(),
+  } : undefined;
+  if (pending) {
+    res.setHeader('X-Local-Stop', pending.id);
+    res.setHeader('Access-Control-Expose-Headers', 'X-Local-Stop');
+  }
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2143,9 +2168,11 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
   // The stream's signal is the sole registry-stop path. Only the service can
   // bind that signal to the acknowledged native turn for this request.
   registerRunningAgent(runningAgentId, abortController);
+  if (pending) pendingLocalStops.set(pending.id, pending);
 
   try {
-    const resolvedRequest = await resolveCodexProfileForStreamRequest(request);
+    const resolvedRequest = await resolveCodexProfileForStreamRequest(request, abortController.signal);
+    if (pending?.cancelled) return;
     const workspacePath = requireExistingWorkspacePath(
       resolveStreamWorkspacePathForAgentRequest(request),
     );
@@ -2186,10 +2213,15 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
       providerLabel: resolvedRequest.profile.label,
     };
     await ensureOpenAIOAuthAccountReady(service, resolvedRequest.isChatGptProfile);
-    console.log(
+    if (activeProfileProvider !== 'local') console.log(
       `[AGENT] runtime_resolved selection=${request.selection} profileId=${request.selection === 'stored-profile' ? request.profileId : 'none'} agentId=${request.agentId ?? 'none'} threadId=${targetThreadId ?? 'new'} model=${resolvedRequest.requestedModel ?? resolvedRequest.profile.model ?? 'unknown'} provider=${resolvedRequest.profile.modelProvider} workspacePath=${JSON.stringify(workspacePath)}`,
     );
+    if (pending?.cancelled) return;
     const runtimeResult = await runCodexAgentTurn({
+      beforeFreshDispatch: pending ? () => {
+        if (pending.cancelled) throw new Error('Local send cancelled before dispatch.');
+        pending.dispatched = true;
+      } : undefined,
       service,
       profile: resolvedRequest.profile,
       requestedModel: resolvedRequest.requestedModel,
@@ -2220,7 +2252,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
       // Simple mode is the quick, conversational surface. Codex/OpenAI accepts
       // this as the request-level fast/priority processing tier. Keep Advanced
       // mode on its existing account default unless it opts in separately.
-      config: getAgentServiceTierConfig(request.agentId),
+      config: activeProfileProvider === 'local' ? undefined : getAgentServiceTierConfig(request.agentId),
       signal: abortController.signal,
       turnErrorContext,
       onEvent: (event) => {
@@ -2260,7 +2292,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
           });
           return;
         }
-        const uiEvents = mapNotificationToUiEvents(event.notification, turnErrorContext);
+        const uiEvents = mapLiveChatNotification(event.notification, turnErrorContext, process.platform);
         for (const uiEvent of uiEvents) {
           emit(uiEvent.event, uiEvent.payload);
         }
@@ -2268,11 +2300,19 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     });
     activeProfileProvider = runtimeResult.profile.modelProvider;
     activeModelId = runtimeResult.resolvedModel;
-    console.log(
+    if (activeProfileProvider !== 'local') console.log(
       `[AGENT] turn_end threadId=${runtimeResult.completion.threadId} turnId=${runtimeResult.completion.turnId} status=${runtimeResult.completion.status} model=${runtimeResult.resolvedModel} durationMs=${Date.now() - streamStartedAt}`,
     );
   } catch (error) {
     const durationMs = Date.now() - streamStartedAt;
+    if (nativeLocal || activeProfileProvider === 'local') {
+      // Runtime errors and traces may echo input. Keep admission metadata for safe recovery.
+      emit('error', {
+        ...createAgentStreamErrorPayload('', null, error),
+        errorInfo: { kind: 'key', key: error instanceof LocalPreflightError ? error.category : 'local.unknown' },
+      });
+      return;
+    }
     const rawMessage = error instanceof Error ? error.message : 'Unknown error';
     const formattedMessage = isLmStudioProviderId(activeProfileProvider) &&
       isLmStudioPromptTemplateFailure(rawMessage, null)
@@ -2294,6 +2334,7 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
     );
     emit('error', createAgentStreamErrorPayload(formattedMessage, errorTrace, error));
   } finally {
+    if (pending) pendingLocalStops.delete(pending.id);
     unregisterRunningAgent(runningAgentId);
     setCurrentTurnMessageId(null);
     if (!streamClosed) {
@@ -2303,6 +2344,19 @@ router.post('/chat/stream', async (req: Request, res: Response) => {
 });
 
 router.post('/chat/stop', async (req: Request, res: Response) => {
+  if (req.body?.pendingLocalId !== undefined) {
+    const { pendingLocalId, agentId, callerToken } = req.body;
+    const pending = pendingLocalStops.get(pendingLocalId);
+    if (!pending || pending.sessionKey !== desktopSession(req)
+      || pending.agentId !== agentId || pending.callerToken !== callerToken) {
+      return res.status(409).json({ cancelled: false });
+    }
+    pendingLocalStops.delete(pendingLocalId);
+    pending.cancelled = true;
+    pending.controller.abort();
+    // After dispatch only the exact live receipt can authorize an interrupt.
+    return res.status(pending.dispatched ? 202 : 200).json({ cancelled: !pending.dispatched });
+  }
   let body: StopRequestBody;
 
   if (!validateStopRequestBody(req.body)) {
@@ -2578,11 +2632,10 @@ async function testModelViaCodex(
   return { success: true, response: text.trim() };
 }
 
-type TestModelRuntimeProvider = 'hosted' | 'openai' | 'groq' | 'local';
+type TestModelRuntimeProvider = 'openai' | 'groq' | 'local';
 
 function isTestModelRuntimeProvider(value: unknown): value is TestModelRuntimeProvider {
-  return value === 'hosted'
-    || value === 'openai'
+  return value === 'openai'
     || value === 'groq'
     || value === 'local';
 }
@@ -2598,15 +2651,6 @@ export function resolveTestModelRuntime({
   apiKey?: string;
   baseURL?: string;
 }): { profile: CodexProfile; modelId: string } {
-  if (provider === 'hosted') {
-    const jwtToken = getServerJWT();
-    let hostedProfile = getCodexProfile('interpreter');
-    if (jwtToken) {
-      hostedProfile = withAuthToken(hostedProfile, jwtToken);
-    }
-    return { profile: hostedProfile, modelId };
-  }
-
   if (provider === 'openai') {
     const preset = getCustomPreset('openai-api');
     if (!preset) throw new Error('OpenAI preset not found');

@@ -1,21 +1,16 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { Bug, Loader2, X, Paperclip } from 'lucide-react';
+import { Bug, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from './ui/button';
-import { Input } from './ui/input';
-import { Checkbox } from './ui/checkbox';
 import { Label } from './ui/label';
-import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
-import { isBrowserDevMode } from '@/ipc';
+import { getDesktopFeedback, writeClipboardText } from '@/ipc';
+import { feedbackBody, publicFeedbackEnabled, PUBLIC_FEEDBACK_URL, validFeedbackMessage } from '../../shared/publicFeedback';
 import { FEEDBACK_BUTTON_ID, FEEDBACK_POPOVER_ID } from '../../shared/element-ids';
 import { FEEDBACK_BUTTON_FLASH_EVENT, FEEDBACK_POPOVER_OPEN_EVENT } from '../utils/feedback';
-import { isMeaningfulFeedbackMessage } from '../utils/feedbackValidation';
-import { distributionProductConfig } from '../../shared/productConfig';
-import { trackFeedbackSubmitted, trackFeedbackOpened } from '../utils/telemetry';
+import { isMeaningfulFeedbackMessage, redactOrdinaryFeedback } from '../utils/feedbackValidation';
 import { cn } from '@/lib/utils';
-import { formatPrimaryShortcut } from '../utils/platformShortcuts';
 import {
   Popover,
   PopoverContent,
@@ -31,16 +26,12 @@ interface FeedbackPopoverProps {
   openRequested?: boolean;
 }
 
-const DEFAULT_INCLUDE_LOGS = true;
-
 export function FeedbackPopover({ className, iconOnly = false, onOpenChange, openRequested = false }: FeedbackPopoverProps) {
-  const { session } = useAuth();
-  const { dismissToast, showToast } = useToast();
+  const { showToast } = useToast();
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
   const [isOpen, setIsOpen] = useState(false);
   const [showPulse, setShowPulse] = useState(false);
-  const [email, setEmail] = useState('');
 
   useEffect(() => {
     const handleFlash = () => {
@@ -60,10 +51,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
   }, []);
 
   useEffect(() => {
-    const handleOpen = () => {
-      setIsOpen(true);
-      trackFeedbackOpened();
-    };
+    const handleOpen = () => setIsOpen(true);
 
     window.addEventListener(FEEDBACK_POPOVER_OPEN_EVENT, handleOpen);
 
@@ -75,199 +63,99 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
   // closes. Carry the request as state instead of racing a one-shot event
   // against the new trigger's effect subscription.
   useEffect(() => {
-    if (openRequested) {
-      setIsOpen(true);
-      trackFeedbackOpened();
-    }
+    if (openRequested) setIsOpen(true);
   }, [openRequested]);
+
   const [message, setMessage] = useState('');
-  const [reportPasscode, setReportPasscode] = useState('');
-  const requiresReportPasscode = Boolean(distributionProductConfig.feedbackUrl?.trim());
-
+  const desktop = publicFeedbackEnabled() ? getDesktopFeedback() : undefined;
+  const help = desktop ? t('feedback.reviewHelp') : t('feedback.manualHelp');
+  const [reviewed, setReviewed] = useState<string | null>(null);
+  const preview = useRef<HTMLPreElement>(null);
   useEffect(() => {
-    if (!email && session?.user?.email) {
-      setEmail(session.user.email);
-    }
-  }, [session?.user?.email]);
-  const [includeLogs, setIncludeLogs] = useState(DEFAULT_INCLUDE_LOGS);
-  const [images, setImages] = useState<File[]>([]);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const wasOpenRef = useRef(false);
-  const feedbackMessagePlaceholder = t('feedback.messagePlaceholder', {
-    shortcut: formatPrimaryShortcut('V'),
-  });
+    if (reviewed) preview.current?.focus();
+  }, [reviewed]);
+  const [sent, setSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const sending = useRef(false);
+  const generation = useRef(0);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!wasOpenRef.current && isOpen && message.trim().length === 0 && images.length === 0) {
-      setIncludeLogs(DEFAULT_INCLUDE_LOGS);
+  const changeOpen = (open: boolean) => {
+    if (sending.current) return;
+    setIsOpen(open);
+    if (!open) {
+      generation.current++;
+      setBusy(false);
+      setReviewed(null);
+      setSent(false);
+      setMessage('');
+      setError(null);
     }
-    wasOpenRef.current = isOpen;
-  }, [images.length, isOpen, message]);
-
-  const addImages = (files: File[]) => {
-    setImages(prev => [...prev, ...files]);
+    onOpenChange?.(open);
   };
 
-  const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      addImages([file]);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  };
-
-  const handlePaste = (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-
-    const newFiles: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) {
-          newFiles.push(new File([file], `screenshot-${Date.now()}.png`, { type: file.type }));
-        }
-      }
-    }
-    if (newFiles.length > 0) {
-      addImages(newFiles);
-      e.preventDefault();
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    const newFiles: File[] = [];
-    for (const file of Array.from(e.dataTransfer.files)) {
-      if (file.type.startsWith('image/')) {
-        newFiles.push(file);
-      }
-    }
-    if (newFiles.length > 0) {
-      addImages(newFiles);
-    }
-  };
-
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedEmail = email.trim();
-    const trimmedMessage = message.trim();
-
-    if (!trimmedEmail || !trimmedMessage) {
-      setSubmitError(t('feedback.errorRequired'));
+  const handleCopy = async () => {
+    if (busy) return;
+    if (!isMeaningfulFeedbackMessage(message)) {
+      setError(t('feedback.errorMoreDetails'));
       return;
     }
-
-    if (!isMeaningfulFeedbackMessage(trimmedMessage)) {
-      setSubmitError(t('feedback.errorMoreDetails'));
-      return;
-    }
-
-    if (requiresReportPasscode && (new TextEncoder().encode(reportPasscode).length < 12 ||
-        new TextEncoder().encode(reportPasscode).length > 128)) {
-      setSubmitError(t('feedback.reportPasscodeError', { defaultValue: 'Enter a report passcode of 12–128 bytes.' }));
-      return;
-    }
-
-    if (isBrowserDevMode() || !window.electron?.feedback) {
-      setSubmitError(t('feedback.errorDesktopOnly'));
-      return;
-    }
-
-    const imagesToSubmit = images;
-    const passcodeToSubmit = requiresReportPasscode ? reportPasscode : undefined;
-    const includeLogsToSubmit = includeLogs;
-    setIsSubmitting(true);
-    setSubmitError(null);
-    const sendingToastId = showToast(t('feedback.sendingToast'), 'info');
-    setIsOpen(false);
-    setMessage('');
-    setReportPasscode('');
-    setImages([]);
-    setIncludeLogs(DEFAULT_INCLUDE_LOGS);
-
+    const current = generation.current;
+    setError(null);
+    setBusy(true);
     try {
-      let encodedImages: Array<{ data: string; name: string }> | undefined;
-
-      if (imagesToSubmit.length > 0) {
-        // NOTE(victor): btoa(String.fromCharCode(...bytes)) causes stack overflow on large images
-        encodedImages = await Promise.all(
-          imagesToSubmit.map(
-            (img) =>
-              new Promise<{ data: string; name: string }>((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onerror = reject;
-                reader.onload = () => {
-                  const dataUrl = reader.result as string;
-                  resolve({
-                    data: dataUrl.replace('data:', '').replace(/^.+,/, ''),
-                    name: img.name,
-                  });
-                };
-                reader.readAsDataURL(img);
-              })
-          )
-        );
-      }
-
-      const result = await window.electron.feedback.submit({
-        email: trimmedEmail,
-        message: trimmedMessage,
-        reportPasscode: passcodeToSubmit,
-        includeLogs: includeLogsToSubmit,
-        images: encodedImages,
-      });
-
-      if (result.success) {
-        trackFeedbackSubmitted({
-          hasImages: imagesToSubmit.length > 0,
-          includedLogs: includeLogsToSubmit,
-          messageLength: trimmedMessage.length,
-        });
-        dismissToast(sendingToastId);
-        const reportId = typeof result.id === 'string' && /^[a-f0-9]{32}$/i.test(result.id)
-          ? result.id
-          : null;
-        showToast(reportId ? `${t('feedback.success')} Report ID: ${reportId}` : t('feedback.success'), 'success', 15000);
-      } else {
-        let errorMessage = result.error;
-        if (!errorMessage) {
-          errorMessage = t('feedback.errorSendFailed');
-        }
-        dismissToast(sendingToastId);
-        showToast(errorMessage, 'error', 8000);
-      }
-    } catch (err: any) {
-      let errorMsg = t('feedback.errorSendFailed');
-      if (!requiresReportPasscode && err?.message) {
-        errorMsg = err.message;
-      }
-      // Dedicated transport errors may contain a signed URL or secret in their
-      // exception text. Neither diagnostics nor toasts may echo those bytes.
-      if (requiresReportPasscode) console.error('[FEEDBACK] Submission failed');
-      else console.error('[FEEDBACK] Submit error:', errorMsg, err);
-      dismissToast(sendingToastId);
-      showToast(errorMsg, 'error', 8000);
+      await writeClipboardText(redactOrdinaryFeedback(message.trim()));
+      if (current === generation.current) showToast(t(desktop ? 'feedback.localCopy' : 'feedback.copied'), 'info', 5000);
+    } catch {
+      if (current === generation.current) setError(t('feedback.copyFailed'));
+    } finally {
+      if (current === generation.current) setBusy(false);
     }
-
-    setIsSubmitting(false);
   };
 
+  const review = async () => {
+    if (!desktop || busy) return;
+    const redacted = redactOrdinaryFeedback(message.trim());
+    if (!validFeedbackMessage(redacted)) {
+      setError(t('feedback.limits'));
+      return;
+    }
+    const current = generation.current;
+    setError(null);
+    setBusy(true);
+    try {
+      const body = feedbackBody(await desktop.runtime(), redacted);
+      if (current !== generation.current) return;
+      if (body) setReviewed(body);
+      else setError(t('feedback.unavailable'));
+    } catch {
+      if (current === generation.current) setError(t('feedback.unavailable'));
+    } finally {
+      if (current === generation.current) setBusy(false);
+    }
+  };
 
+  const send = async () => {
+    if (!desktop || !reviewed || busy || sent || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await desktop.send(reviewed, true);
+      if (result === 'sent') setSent(true);
+      else if (result === 'limited') setError(t('feedback.limited'));
+      else if (result === 'rejected') setError(t('feedback.errorSendFailed'));
+      else setError(t('feedback.unconfirmed'));
+    } catch {
+      setError(t('feedback.unconfirmed'));
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  };
 
   return (
-// we use the popover component here over dropdownmenu as it is makes we the form fields keyboard navigatable
-    <Popover open={isOpen} onOpenChange={(open) => {
-      setIsOpen(open);
-      if (!open) setReportPasscode('');
-      onOpenChange?.(open);
-    }}>
+    <Popover open={isOpen} onOpenChange={changeOpen}>
       <Tooltip>
         <TooltipTrigger asChild>
           <span>
@@ -285,7 +173,7 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
                 onAnimationEnd={() => setShowPulse(false)}
                 aria-label={iconOnly ? t('feedback.button') : undefined}
                 data-help-title={t('feedback.helpTitle')}
-                data-help-description={t('feedback.helpDescription')}
+                data-help-description={help}
               >
                 <motion.button
                   whileTap={reducedMotion ? undefined : { scale: 0.982 }}
@@ -307,10 +195,10 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
         align="center"
         side="top"
         sideOffset={8}
-        className="z-50 w-[22rem] overflow-hidden rounded-[18px] p-0"
+        className="z-[2147483001] w-[22rem] overflow-y-auto rounded-[18px] p-0"
         onCloseAutoFocus={(e) => e.preventDefault()}
       >
-        <form onSubmit={handleSubmit} onDrop={handleDrop} onDragOver={handleDragOver}>
+        <div>
           <div
             className="flex items-start justify-between gap-3 px-4 pb-2.5 pt-4"
             style={{
@@ -326,150 +214,53 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
               variant="ghost"
               size="icon-xs"
               className="mt-[-2px] text-muted-foreground hover:bg-black/[0.03] hover:text-foreground dark:hover:bg-white/[0.05]"
-              onClick={() => { setIsOpen(false); onOpenChange?.(false); }}
+              disabled={busy && !!reviewed}
+              aria-label={t('common.close')}
+              onClick={() => changeOpen(false)}
             >
               <X className="h-3 w-3" />
             </Button>
           </div>
 
-          <div className="space-y-3.5 px-4 py-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="feedback-email" className="text-ui-sm text-muted-foreground">{t('feedback.emailLabel')}</Label>
-              <Input
-                id="feedback-email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder={t('feedback.emailPlaceholder')}
-                className="h-9 rounded-[12px] text-ui-sm shadow-none"
-                style={{
-                  border:
-                    'var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 76%, transparent)',
-                  backgroundColor:
-                    'color-mix(in srgb, var(--oa-bg-app, var(--background)) 86%, var(--oa-bg-subtle, var(--muted)) 14%)',
-                }}
-                required
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="feedback-message" className="text-ui-sm text-muted-foreground">{t('feedback.messageLabel')}</Label>
-              <textarea
-                id="feedback-message"
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                onPaste={handlePaste}
-                placeholder={feedbackMessagePlaceholder}
-                className="w-full resize-none rounded-[12px] px-3 py-2.5 text-ui-sm leading-5 focus:outline-none focus:ring-1 focus:ring-ring"
-                style={{
-                  border:
-                    'var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 76%, transparent)',
-                  backgroundColor:
-                    'color-mix(in srgb, var(--oa-bg-app, var(--background)) 86%, var(--oa-bg-subtle, var(--muted)) 14%)',
-                  minHeight: 'calc(var(--unit-element-height) * 3.2)',
-                }}
-                required
-              />
-            </div>
-
-            {requiresReportPasscode && (
-              <div className="space-y-1.5">
-                <Label htmlFor="feedback-report-passcode" className="text-ui-sm text-muted-foreground">
-                  {t('feedback.reportPasscodeLabel', { defaultValue: 'Report passcode' })}
-                </Label>
-                <Input
-                  id="feedback-report-passcode"
-                  type="password"
-                  autoComplete="new-password"
-                  spellCheck={false}
-                  value={reportPasscode}
-                  onChange={(e) => setReportPasscode(e.target.value)}
-                  className="h-9 rounded-[12px] text-ui-sm shadow-none"
-                  required
-                />
-                <p className="text-ui-xs text-muted-foreground">
-                  {t('feedback.reportPasscodeHelp', { defaultValue: 'Keep this separate from your message. Support needs it to retrieve this report.' })}
-                </p>
-              </div>
+          <div className="min-w-0 space-y-3 px-4 py-4 text-ui-sm">
+            {sent ? (
+              <p role="status">{t('feedback.success')}</p>
+            ) : reviewed ? (
+              <>
+                <p>{t('feedback.destination')} <strong className="break-all select-text">{PUBLIC_FEEDBACK_URL}</strong></p>
+                <pre ref={preview} tabIndex={0} dir="ltr" className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted p-2 select-text">{reviewed}</pre>
+                <p>{t('feedback.retention')}</p>
+              </>
+            ) : (
+              <>
+                <p className="text-muted-foreground">{help}</p>
+                <div className="space-y-1.5">
+                  <Label htmlFor="feedback-message" className="text-ui-sm text-muted-foreground">{t('feedback.messageLabel')}</Label>
+                  <textarea
+                    id="feedback-message"
+                    value={message}
+                    disabled={busy}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(e) => { setMessage(e.target.value); setError(null); }}
+                    placeholder={t('feedback.textPlaceholder')}
+                    className="w-full resize-none rounded-[12px] px-3 py-2.5 text-ui-sm leading-5 focus:outline-none focus:ring-1 focus:ring-ring"
+                    style={{
+                      border:
+                        'var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 76%, transparent)',
+                      backgroundColor:
+                        'color-mix(in srgb, var(--oa-bg-app, var(--background)) 86%, var(--oa-bg-subtle, var(--muted)) 14%)',
+                      minHeight: 'calc(var(--unit-element-height) * 3.2)',
+                    }}
+                    required
+                  />
+                </div>
+              </>
             )}
 
-            <div
-              className="space-y-1.5 rounded-[12px] px-3 py-2.5"
-              style={{
-                backgroundColor:
-                  'color-mix(in srgb, var(--oa-bg-app, var(--background)) 78%, var(--oa-bg-subtle, var(--muted)) 22%)',
-              }}
-            >
-              <Label htmlFor="include-logs" className="flex min-w-0 flex-1 items-center gap-2.5 text-ui-sm font-normal text-[var(--oa-text-strong, var(--foreground))]">
-                <Checkbox
-                  id="include-logs"
-                  checked={includeLogs}
-                  onCheckedChange={(checked) => setIncludeLogs(checked === true)}
-                />
-                <span className="truncate">
-                  {t('feedback.includeLogs')}
-                </span>
-              </Label>
-              <p className="pl-6 text-ui-xs leading-snug text-muted-foreground">
-                {t('feedback.logsWarningDescription')}
-              </p>
-            </div>
-
-            <div className="space-y-[var(--unit-padding-small)]">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                onChange={handleImageSelect}
-                className="hidden"
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="default"
-                className="h-auto w-full items-start justify-start gap-2.5 rounded-[12px] px-3 py-2.5 text-left hover:bg-black/[0.03] dark:hover:bg-white/[0.05]"
-                style={{
-                  backgroundColor:
-                    'color-mix(in srgb, var(--oa-bg-app, var(--background)) 78%, var(--oa-bg-subtle, var(--muted)) 22%)',
-                }}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <Paperclip className="h-3.5 w-3.5 flex-shrink-0 mt-px" />
-                <span className="whitespace-normal leading-snug">
-                  {images.length > 0
-                    ? (images.length === 1
-                      ? t('feedback.imageAttached', { count: 1 })
-                      : t('feedback.imagesAttached', { count: images.length }))
-                    : t('feedback.attachImage')}
-                </span>
-              </Button>
-              {images.length > 0 && (
-                <div
-                  className="space-y-1 rounded-[12px] p-2.5"
-                  style={{
-                    backgroundColor:
-                      'color-mix(in srgb, var(--oa-bg-app, var(--background)) 74%, var(--oa-bg-subtle, var(--muted)) 26%)',
-                  }}
-                >
-                  {images.map((img, i) => (
-                    <div key={i} className="flex items-center justify-between gap-[var(--unit-padding-small)] text-ui-sm text-muted-foreground">
-                      <span className="truncate flex-1">{img.name}</span>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        onClick={() => setImages(prev => prev.filter((_, idx) => idx !== i))}
-                      >
-                        <X className="h-3 w-3" />
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {submitError && (
+            {error && (
               <div
+                role="alert"
                 className="rounded-[12px] p-2.5 text-ui-sm text-destructive"
                 style={{
                   border:
@@ -477,44 +268,39 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
                   backgroundColor: 'color-mix(in srgb, var(--oa-danger, var(--destructive)) 9%, transparent)',
                 }}
               >
-                {submitError}
-                <div className="mt-1 text-muted-foreground">
-                  {t('feedback.orEmailUs')}{' '}
-                  <a
-                    href="mailto:help@openinterpreter.com"
-                    className="underline hover:text-foreground"
-                  >
-                    help@openinterpreter.com
-                  </a>
-                </div>
+                {error}
               </div>
             )}
           </div>
 
-          <div
-            className="flex items-center justify-end px-4 pb-4 pt-2.5"
-            style={{
-              borderTop:
-                'var(--border-width) solid color-mix(in srgb, var(--oa-border, var(--border)) 74%, transparent)',
-            }}
-          >
-            <Button
-              type="submit"
-              size="sm"
-              className="min-w-[120px] font-medium disabled:bg-muted disabled:text-muted-foreground disabled:border-border disabled:opacity-100"
-              disabled={isSubmitting}
-            >
-              {isSubmitting ? (
+          {!sent && (
+            <div className="flex flex-wrap items-center justify-end gap-2 px-4 pb-4">
+              {reviewed ? (
                 <>
-                  <Loader2 className="h-3 w-3 animate-spin mr-1" />
-                  {t('feedback.sending')}
+                  <Button key="send" type="button" size="sm" disabled={busy}
+                    onClick={(event) => { if (event.detail <= 1) void send(); }}>
+                    {busy ? t('feedback.sending') : t('feedback.sendButton')}
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" disabled={busy}
+                    onClick={() => { setReviewed(null); setError(null); }}>
+                    {t('common.edit')}
+                  </Button>
                 </>
               ) : (
-                t('feedback.sendButton')
+                <>
+                  <Button type="button" size="sm" variant={desktop ? 'outline' : 'default'} disabled={busy} onClick={handleCopy}>
+                    {t('feedback.copy')}
+                  </Button>
+                  {desktop && (
+                    <Button key="review" type="button" size="sm" disabled={busy} onClick={review}>
+                      {t('feedback.review')}
+                    </Button>
+                  )}
+                </>
               )}
-            </Button>
-          </div>
-        </form>
+            </div>
+          )}
+        </div>
       </PopoverContent>
     </Popover>
   );

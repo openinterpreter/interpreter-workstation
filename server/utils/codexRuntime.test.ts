@@ -1,3 +1,4 @@
+import { RETIRED_PROXY_HOST } from '../../shared/retiredModels';
 import { afterEach, describe, expect, test } from 'bun:test';
 
 import {
@@ -506,7 +507,7 @@ describe('selectAgentRuntimeLogEvent', () => {
       `rawMessagePreview="Error running remote compact task: You've hit your usage limit."`,
     );
     expect(turnCompletedLogLine?.message).toContain(
-      `formattedMessagePreview="You've hit your ChatGPT usage limit. This limit is set by your ChatGPT account and is separate from Interpreter plan usage shown in Settings."`,
+      `formattedMessagePreview="You've hit your ChatGPT usage limit. This limit is set by your ChatGPT account."`,
     );
     expect(turnCompletedLogLine?.message).toContain('formattedChanged=true');
   });
@@ -847,6 +848,21 @@ describe('summarizeVisibleRuntimeSkills', () => {
 });
 
 describe('resolveCodexProfileForStreamRequest', () => {
+  test('rejects legacy profiles and aliases before dispatch', async () => {
+    expect(() => resolveCodexProfileFromModelConfig({
+      provider: 'hosted', modelId: 'openai/gpt-5.4',
+    })).toThrow('Choose a provider');
+    for (const selection of [
+      { codexProfileId: 'custom', customEndpoint: `https://${RETIRED_PROXY_HOST}/v0/openrouter`, model: 'vendor/model' },
+      { codexProfileId: 'interpreter', model: 'openai/gpt-5.4' },
+      { codexProfileId: 'openrouter', model: 'interpreter-fast' },
+    ]) {
+      await expect(resolveCodexProfileForStreamRequest({
+        selection: 'explicit', ...selection, message: 'hello', attachments: [], skills: [],
+      })).rejects.toThrow('Choose a provider');
+    }
+  });
+
   test('routes a provider added by OIX without a Workstation profile allowlist', async () => {
     setConfigOverride({
       agents: {},
@@ -1166,6 +1182,20 @@ describe('resolveCodexProfileForStreamRequest', () => {
 
     expect(profile.modelProvider).toBe('anthropic');
     expect(profile.harness).toBe('claude-code');
+  });
+
+  test('keeps an explicit user API provider with a colliding name and path', async () => {
+    const baseURL = 'https://example.test/v0/openrouter';
+    setConfigOverride({ agents: {}, profiles: [
+      { id: 'linked', name: 'Interpreter', provider: 'api', providerId: 'interpreter', modelId: 'mine', isBuiltin: false },
+    ], providers: {
+      interpreter: { id: 'interpreter', name: 'Interpreter', type: 'api', baseURL, createdAt: 1, updatedAt: 1 },
+    } } as AppConfig);
+    const result = await resolveCodexProfileForStreamRequest({
+      selection: 'stored-profile', profileId: 'linked', message: 'synthetic', attachments: [], skills: [],
+    });
+    expect(result.profile.providerConfig?.base_url).toBe(baseURL);
+    expect(result.profile.modelProvider).not.toBe('interpreter');
   });
 
   test('hydrates provider-backed API profiles before building the runtime provider config', async () => {

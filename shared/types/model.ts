@@ -9,7 +9,6 @@ import type { ApiPreset } from './provider';
 import type { ReasoningEffort } from './reasoning';
 import {
   ANTHROPIC_MODEL_OPTIONS,
-  INTERPRETER_MODEL_OPTIONS,
   GROQ_MODEL_OPTIONS,
   OPENAI_MODEL_OPTIONS,
   OPENROUTER_MODEL_OPTIONS,
@@ -26,7 +25,7 @@ const DEEPSEEK_MODEL_OPTIONS = [
 /**
  * Model provider type - what kind of provider is this
  *
- * - 'hosted' = Our hosted service
+ * - 'hosted' = Legacy saved configurations only
  * - 'local' = Local runtime (Ollama or LM Studio)
  * - 'openai-oauth' = OpenAI via OAuth (sign in with ChatGPT)
  * - 'agent' = CLI agent (Claude Code) - modelId selects which
@@ -92,11 +91,12 @@ export type VisionModelConfig = ModelConfig;
  * OAuth tokens or other provider-specific configuration.
  */
 export interface AgentModelConfig extends ModelConfig {
+  destinationRevision?: string | null;
   profileId?: string; // Reference to a saved profile
   codexProfileId?: string; // Explicit codex runtime profile ID (e.g. 'ollama', 'lmstudio')
   /**
-   * OIX agent harness override. Undefined lets OIX choose the recommended
-   * harness for the provider/model; null explicitly selects native Codex.
+   * Omitted inherits runtime settings. Both legacy null and a stored empty
+   * string represent an explicit Native choice until session dispatch.
    */
   harness?: string | null;
   reasoningEffort?: ReasoningEffort; // Per-chat reasoning effort override/default
@@ -114,6 +114,8 @@ export interface AgentModelConfig extends ModelConfig {
   maxSubagentDepth?: number;
   // Vision model settings - separate model for vision tasks (read_image tool)
   visionModel?: ModelConfig;
+  /** A retired vision override must not silently fall back to the main model. */
+  requiresVisionSelection?: boolean;
   // Fast model settings - optional cheaper/faster model for subagents
   // When set, subagent tools default to using this model instead of the main (smart) model.
   // The main model serves as the "smart" model that subagents can escalate to.
@@ -156,8 +158,7 @@ export const MODEL_OPTIONS: Record<ModelOptionsKey, { id: string; name: string }
   groq: [...GROQ_MODEL_OPTIONS],
   openrouter: [...OPENROUTER_MODEL_OPTIONS],
   deepseek: [...DEEPSEEK_MODEL_OPTIONS],
-  // Our hosted service uses Interpreter aliases plus a curated remote catalog elsewhere.
-  hosted: [...INTERPRETER_MODEL_OPTIONS],
+  hosted: [],
   agent: [
     { id: 'claude-code', name: 'Claude Code' },
     { id: 'codex', name: 'Codex' },

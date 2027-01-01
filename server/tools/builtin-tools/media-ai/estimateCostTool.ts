@@ -11,10 +11,6 @@ interface FalPricingEntry {
 
 interface FalPricingResponse {
   prices?: FalPricingEntry[];
-  interpreter_pricing?: {
-    token_price_usd?: number;
-    profit_margin_percent?: number;
-  };
 }
 
 function pickPriceEntry(response: FalPricingResponse): FalPricingEntry | null {
@@ -25,11 +21,7 @@ function pickPriceEntry(response: FalPricingResponse): FalPricingEntry | null {
 
 export const estimateMediaCostTool: BuiltinToolDefinition = {
   name: "estimate_media_cost",
-  description: `Estimate Media AI cost before running a model.
-
-Returns both the raw fal.ai price and the approximate charge against the user's Interpreter balance when pricing data is available.
-
-Use this before \`run_media_model\`, then tell the user the expected cost clearly before spending it.`,
+  description: "Hosted media pricing is unavailable.",
   inputSchema: {
     type: "object",
     properties: {
@@ -82,28 +74,6 @@ Use this before \`run_media_model\`, then tell the user the expected cost clearl
       }
 
       const total = price.unit_price * numOutputs;
-      const interpreterTokenPriceUsd =
-        typeof response.interpreter_pricing?.token_price_usd === "number"
-          ? response.interpreter_pricing.token_price_usd
-          : null;
-      const interpreterProfitMarginPercent =
-        typeof response.interpreter_pricing?.profit_margin_percent === "number"
-          ? response.interpreter_pricing.profit_margin_percent
-          : null;
-      const estimatedInterpreterCredits = (
-        interpreterTokenPriceUsd && interpreterTokenPriceUsd > 0
-        && interpreterProfitMarginPercent !== null
-      )
-        ? Math.floor(
-            (total / interpreterTokenPriceUsd)
-              * (1 + interpreterProfitMarginPercent / 100),
-          )
-        : null;
-      const estimatedInterpreterChargeUsd = (
-        interpreterTokenPriceUsd && estimatedInterpreterCredits !== null
-      )
-        ? estimatedInterpreterCredits * interpreterTokenPriceUsd
-        : null;
 
       return {
         content: [
@@ -118,12 +88,6 @@ Use this before \`run_media_model\`, then tell the user the expected cost clearl
                   currency: price.currency || "USD",
                   num_outputs: numOutputs,
                   raw_fal_total_usd: total,
-                  estimated_interpreter_credits: estimatedInterpreterCredits,
-                  estimated_interpreter_charge_usd:
-                    estimatedInterpreterChargeUsd,
-                  interpreter_token_price_usd: interpreterTokenPriceUsd,
-                  interpreter_profit_margin_percent:
-                    interpreterProfitMarginPercent,
                 },
               },
               null,

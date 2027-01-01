@@ -88,6 +88,9 @@ export const readImageTool: BuiltinToolDefinition = {
         throw new Error('Unsupported image format. Use PNG, JPEG, GIF, or WebP.');
       }
 
+      if (context.modelConfig.requiresVisionSelection && !context.modelConfig.visionModel) {
+        throw new Error('Select a vision model in Settings > Models before sending images.');
+      }
       const modelConfig = context.modelConfig.visionModel ?? context.modelConfig;
       const prompt =
         typeof args.prompt === 'string' && args.prompt.trim()

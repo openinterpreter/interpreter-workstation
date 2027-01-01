@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { resolveInterpreterConfigFile } from '../../shared/interpreterConfigPaths';
+import { hasActiveConsent, profileStamp, registerAutomaticReport } from '../../server/telemetry';
 import {
   APPROVED_DIRECT_ERROR_INGEST_URL,
   APPROVED_MINIDUMP_GCS_BUCKET,
@@ -58,7 +60,11 @@ export interface ErrorReporterRuntimeConfig {
   processKind?: ErrorReporterProcessKind;
   ignoreErrors?: readonly RegExp[];
   getTelemetryEnabled: () => Promise<boolean | null>;
-  onBeforeSendTelemetry?: (telemetry: NonNullable<ReturnType<typeof getMainProcessBeforeSendTelemetry>>) => void;
+  onBeforeSendTelemetry?: (
+    telemetry: Pick<NonNullable<ReturnType<typeof getMainProcessBeforeSendTelemetry>>, 'errorType' | 'context'>,
+    dispatch: ReportDispatch,
+    signal: AbortSignal,
+  ) => void | Promise<void>;
   fetchImpl?: typeof fetch;
 }
 
@@ -396,11 +402,15 @@ function validateEndpointHttpsUrl(rawUrl: string): URL {
   return parsed;
 }
 
+// An authorization refusal terminates the report, including its retry loop.
+type ReportFetch = (url: string, init: RequestInit) => Promise<Response | undefined>;
+type ReportDispatch = <T>(start: () => T) => T | undefined;
+
 async function sendSingleErrorPost(
   endpointUrl: string,
   rawJson: string,
-  fetchImpl: typeof fetch,
-): Promise<Response> {
+  fetchImpl: ReportFetch,
+): Promise<Response | undefined> {
   const target = validateEndpointHttpsUrl(endpointUrl);
   const bodyBytes = new Uint8Array(Buffer.from(rawJson, 'utf8'));
   const headers = {
@@ -416,6 +426,7 @@ async function sendSingleErrorPost(
     body: bodyBytes,
   });
 
+  if (!current) return;
   if (current.status === 308 || (current.status >= 300 && current.status < 400 && current.status !== 307)) {
     return new Response(null, { status: 400 });
   }
@@ -440,11 +451,12 @@ async function sendSingleErrorPost(
 export async function postWireErrorEvent(
   endpointUrl: string,
   rawJson: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: ReportFetch = fetch,
 ): Promise<WireErrorIngestResponse | null> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const response = await sendSingleErrorPost(endpointUrl, rawJson, fetchImpl);
+      if (!response) return null;
       if (response.ok) {
         const body = (await response.json()) as Record<string, unknown>;
         if (!body || typeof body.event_id !== 'string' || !EVENT_ID_RE.test(body.event_id)) {
@@ -629,17 +641,38 @@ export async function uploadNativeCrashMinidump(options: {
 
 let activeConfig: ErrorReporterRuntimeConfig | null = null;
 let breadcrumbsBuffer: ErrorBreadcrumb[] = [];
+let stopWatchingBreadcrumbs: (() => void) | undefined;
+
+function clearBreadcrumbs(): void {
+  stopWatchingBreadcrumbs?.();
+  stopWatchingBreadcrumbs = undefined;
+  breadcrumbsBuffer = [];
+}
 let globalTagsStore: Record<string, string> = {};
-const pendingRequests = new Set<Promise<unknown>>();
+const pendingRequests = new Map<Promise<unknown>, AbortController | undefined>();
+const AUTOMATIC_REPORT_TIMEOUT_MS = 5000;
 let removeGlobalProcessHandlers: (() => void) | null = null;
 
 export function initErrorReporter(config: ErrorReporterRuntimeConfig): void {
   activeConfig = config;
-  breadcrumbsBuffer = [];
+  clearBreadcrumbs();
   globalTagsStore = {};
 }
 
 export function addErrorBreadcrumb(breadcrumb: ErrorBreadcrumb): void {
+  if (!activeConfig?.enabled || !activeConfig.endpointUrl.trim()) return;
+  try {
+    const file = resolveInterpreterConfigFile();
+    const stamp = profileStamp(file);
+    if (!stamp || !hasActiveConsent(file, stamp)) return clearBreadcrumbs();
+    if (!stopWatchingBreadcrumbs) {
+      const controller = new AbortController();
+      controller.signal.addEventListener('abort', clearBreadcrumbs, { once: true });
+      stopWatchingBreadcrumbs = registerAutomaticReport(file, stamp, controller);
+    }
+  } catch {
+    return clearBreadcrumbs();
+  }
   breadcrumbsBuffer.push({
     ...breadcrumb,
     timestamp: breadcrumb.timestamp ?? Date.now() / 1000,
@@ -678,67 +711,124 @@ function matchesIgnoredErrors(event: ErrorEvent, hint: ErrorEventHint | undefine
   return candidates.some((text) => patterns.some((re) => re.test(text)));
 }
 
-function trackPending<T>(promise: Promise<T>): Promise<T> {
-  pendingRequests.add(promise);
-  void promise.finally(() => {
-    pendingRequests.delete(promise);
-  });
+function trackPending<T>(promise: Promise<T>, controller?: AbortController): Promise<T> {
+  pendingRequests.set(promise, controller);
+  const remove = () => pendingRequests.delete(promise);
+  void promise.then(remove, remove);
   return promise;
 }
 
-export function captureErrorEvent(event: ErrorEvent, hint?: ErrorEventHint): Promise<WireErrorIngestResponse | null> {
-  const cfg = activeConfig;
-  if (!cfg || !cfg.enabled || !cfg.endpointUrl.trim()) {
-    return Promise.resolve(null);
-  }
+// Automatic reports must not forward arbitrary exception text, breadcrumbs,
+// filenames or caller-supplied tags. Explicit native reports use their own path.
+function automaticEvent(event: ErrorEvent): ErrorEvent {
+  const process = event.tags?.process;
+  const family = event.contexts?.codex?.errorFamily;
+  return {
+    level: event.level,
+    tags: {
+      ...(process === 'renderer' || process === 'oo-editors' ? { process } : {}),
+      ...(typeof family === 'string' ? { error_family: family } : {}),
+    },
+    exception: { values: (event.exception?.values ?? []).map(item => ({
+      type: /^(Type|Reference|Syntax|Range|URI|Eval)Error$/.test(item.type ?? '') ? item.type : 'Error',
+      value: 'Unhandled application error',
+      stacktrace: { frames: item.stacktrace?.frames?.map(({ lineno, colno, in_app }) => ({ lineno, colno, in_app })) },
+    })) },
+  };
+}
 
-  return trackPending((async () => {
-    try {
-      if (matchesIgnoredErrors(event, hint, cfg.ignoreErrors ?? [])) {
-        return null;
-      }
+function runAutomaticReport(
+  file: string,
+  stamp: string,
+  deliver: (signal: AbortSignal, live: () => boolean) => Promise<WireErrorIngestResponse | null>,
+): Promise<WireErrorIngestResponse | null> {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const unregister = registerAutomaticReport(file, stamp, controller);
+  const deadline = performance.now() + AUTOMATIC_REPORT_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), AUTOMATIC_REPORT_TIMEOUT_MS);
+  const cancelled = new Promise<null>(resolve => {
+    signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  // Register before calling any async hooks. The outer race also releases
+  // the caller if a hook, fetch or response body ignores cancellation.
+  const live = () => !signal.aborted && performance.now() < deadline;
+  const work = Promise.resolve().then(() => live() ? deliver(signal, live) : null).catch(() => null);
+  return trackPending(Promise.race([work, cancelled]).finally(() => {
+    clearTimeout(timer);
+    unregister();
+  }), controller);
+}
 
-      const consent = await cfg.getTelemetryEnabled();
-      if (!shouldSendSentryEvent(consent)) {
-        return null;
-      }
-
-      const candidate: ErrorEvent = {
-        ...event,
-        breadcrumbs: event.breadcrumbs ?? [...breadcrumbsBuffer],
-        tags: {
-          ...globalTagsStore,
-          ...(event.tags ?? {}),
-        },
+export async function postAutomaticErrorEvent(
+  cfg: ErrorReporterRuntimeConfig,
+  event: ErrorEvent,
+  hint?: ErrorEventHint,
+  isCurrent: () => boolean = () => true,
+): Promise<WireErrorIngestResponse | null> {
+  const { endpointUrl } = cfg;
+  if (!cfg.enabled || !endpointUrl.trim()) return null;
+  try {
+    if (matchesIgnoredErrors(event, hint, cfg.ignoreErrors ?? [])) return null;
+    // Bind the event before even the first asynchronous settings read. Never
+    // refresh this evidence after a denial, regrant or profile replacement.
+    const file = resolveInterpreterConfigFile();
+    const stamp = profileStamp(file);
+    if (!stamp || !hasActiveConsent(file, stamp)) return null;
+    return runAutomaticReport(file, stamp, async (signal, live) => {
+      if (!shouldSendSentryEvent(await cfg.getTelemetryEnabled()) || !live()) return null;
+      const dispatch: ReportDispatch = start => {
+        try {
+          if (!live() || !isCurrent() || !cfg.enabled || cfg.endpointUrl !== endpointUrl) return;
+          if (hasActiveConsent(file, stamp) && live()) return start();
+        } catch {
+          return;
+        }
       };
 
-      const sanitized = sanitizeCodexSentryEvent(candidate, hint);
-      if (!sanitized) {
-        return null;
-      }
-
+      // Only the local classifier may populate the diagnostic family.
+      const sanitized = sanitizeCodexSentryEvent({
+        ...event, contexts: { ...event.contexts, codex: undefined },
+      }, hint);
+      if (!sanitized) return null;
+      let secondary: void | Promise<void> = undefined;
       if (cfg.onBeforeSendTelemetry) {
         const telemetry = getMainProcessBeforeSendTelemetry(sanitized);
         if (telemetry) {
-          cfg.onBeforeSendTelemetry(telemetry);
+          const { errorType, context } = telemetry;
+          secondary = dispatch(() => cfg.onBeforeSendTelemetry?.({ errorType, context }, dispatch, signal));
         }
       }
-
-      const { json } = buildWireErrorPayload(sanitized, {
+      const { json } = buildWireErrorPayload(automaticEvent(sanitized), {
         release: cfg.release,
         platform: cfg.platform ?? process.platform,
         arch: cfg.arch ?? process.arch,
         processKind: cfg.processKind ?? 'main',
         environment: cfg.environment,
-        globalTags: globalTagsStore,
-        breadcrumbs: breadcrumbsBuffer,
       });
+      const send = cfg.fetchImpl ?? fetch;
+      const report = postWireErrorEvent(endpointUrl, json, async (url, init) => {
+        try {
+          if (!live() || !shouldSendSentryEvent(await cfg.getTelemetryEnabled())) return;
+        } catch {
+          return;
+        }
+        const response = await dispatch(() => send(url, { ...init, signal }));
+        // Even a transport ignoring abort must not start a late body read.
+        return live() ? response : undefined;
+      });
+      const [result] = await Promise.all([report, Promise.resolve(secondary).catch(() => {})]);
+      return result;
+    });
+  } catch {
+    return null;
+  }
+}
 
-      return await postWireErrorEvent(cfg.endpointUrl, json, cfg.fetchImpl ?? fetch);
-    } catch {
-      return null;
-    }
-  })());
+export function captureErrorEvent(event: ErrorEvent, hint?: ErrorEventHint): Promise<WireErrorIngestResponse | null> {
+  const cfg = activeConfig;
+  if (!cfg) return Promise.resolve(null);
+  return postAutomaticErrorEvent(cfg, event, hint, () => activeConfig === cfg);
 }
 
 export function captureErrorException(
@@ -751,7 +841,9 @@ export function captureErrorException(
   },
 ): Promise<WireErrorIngestResponse | null> {
   const mechanism = options?.mechanismType ?? 'manual';
-  const values = parseErrorToExceptionValues(error, mechanism);
+  let values: ErrorExceptionValue[];
+  try { values = parseErrorToExceptionValues(error, mechanism); }
+  catch { return Promise.resolve(null); }
   return captureErrorEvent(
     {
       level: options?.level ?? 'error',
@@ -849,9 +941,15 @@ export async function flushErrorReporter(timeoutMs = 2000): Promise<boolean> {
   }
   let timer: NodeJS.Timeout | undefined;
   try {
-    const allDone = Promise.allSettled([...pendingRequests]).then(() => true);
+    const snapshot = [...pendingRequests.keys()];
+    const allDone = Promise.allSettled(snapshot).then(() => true);
     const timedOut = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), timeoutMs);
+      timer = setTimeout(() => {
+        resolve(false);
+        // Only automatic work pending at the start of this flush. Manual
+        // approvals and later captures have independent lifetimes.
+        for (const request of snapshot) pendingRequests.get(request)?.abort();
+      }, timeoutMs);
     });
     return await Promise.race([allDone, timedOut]);
   } finally {
@@ -864,8 +962,12 @@ export async function closeErrorReporter(timeoutMs = 1000): Promise<boolean> {
     removeGlobalProcessHandlers();
     removeGlobalProcessHandlers = null;
   }
+  const closing = activeConfig;
   const flushed = await flushErrorReporter(timeoutMs);
-  activeConfig = null;
+  if (activeConfig === closing) {
+    activeConfig = null;
+    clearBreadcrumbs();
+  }
   return flushed;
 }
 

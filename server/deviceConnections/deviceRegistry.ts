@@ -271,7 +271,9 @@ export function configDevicePersistence(): DevicePersistence {
     write: async (devices) => {
       const { loadConfig, saveConfig } = await import('../configStore');
       const config = await loadConfig();
-      await saveConfig({ ...config, connectedDevices: devices });
+      // Keep the loaded object so saveConfig can merge only the changed field.
+      config.connectedDevices = devices;
+      await saveConfig(config);
     },
   };
 }

@@ -1,3 +1,5 @@
+import { isNativeLocal, matchesNativeLocal } from '../../shared/nativeLocal';
+import { listNativeLocal } from './nativeLocal';
 /**
  * Provider Handlers
  *
@@ -5,6 +7,8 @@
  * Both Electron IPC and HTTP routes call these same functions.
  */
 
+import { isRetiredEndpoint, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
+import type { HarnessSource } from '../../shared/interpreterHarness';
 import * as providerStore from '../services/providerStore';
 import type { v2 } from './codex-generated-types/index';
 import { openRouterModelCatalog } from '../utils/openRouterModelCatalog';
@@ -42,13 +46,17 @@ import {
 } from './automaticProfiles';
 
 type OAuthProviderType = 'openai' | 'claude';
-const OAUTH_FLOW_TIMEOUT_MS = 10 * 60 * 1000;
-const pendingOAuthFlows = new Map<string, {
-  providerType: OAuthProviderType;
-  cleanup: () => void;
-  timeoutId: NodeJS.Timeout;
-  loginId?: string;
-}>();
+const OAUTH_FLOW_TIMEOUT_MS = 5 * 60 * 1000;
+// The pinned server replaces the previous interactive login on start. Keep
+// one owner across windows, including while start or cancellation is in flight.
+type LoginState =
+  | { phase: 'starting'; early: Map<string, boolean>; retired: boolean }
+  | { phase: 'pending'; loginId: string; cancel: () => Promise<void> }
+  | { phase: 'cancelling'; loginId: string }
+  | { phase: 'finished'; success: boolean };
+type OpenAiLogin = { flowId: string; state: LoginState; timer: NodeJS.Timeout };
+let activeLogin: OpenAiLogin | undefined;
+let disconnecting = false;
 const DEFAULT_OLLAMA_BASE_URL = 'http://localhost:11434/v1';
 const DEFAULT_OLLAMA_TAGS_URL = 'http://localhost:11434/api/tags';
 const DEFAULT_OLLAMA_PULL_URL = 'http://localhost:11434/api/pull';
@@ -66,91 +74,44 @@ export interface LocalModelToolUseResult {
 }
 type LocalRuntimeStatus = OllamaStatus | LmStudioStatus;
 type LocalRuntimeModelInfo = OllamaModelInfo | LmStudioModelInfo;
-let accountLoginSubscribed = false;
-export const lastOAuthErrors = new Map<OAuthProviderType, string>();
+let subscribedClient: ReturnType<typeof getCodexClient> | undefined;
+let unsubscribeLogin: (() => void) | undefined;
+
+function forgetLogin(login: OpenAiLogin) {
+  clearTimeout(login.timer);
+  if (activeLogin === login) activeLogin = undefined;
+}
 
 function ensureAccountLoginSubscription() {
-  if (accountLoginSubscribed) return;
-  accountLoginSubscribed = true;
   const client = getCodexClient();
+  if (subscribedClient === client) return;
+  unsubscribeLogin?.();
+  if (activeLogin) forgetLogin(activeLogin);
 
-  client.onAuthInvalidated((reason) => {
+  const offAuth = client.onAuthInvalidated((reason) => {
     broadcastEvent('codex:auth-invalidated', { reason });
   });
-
-  client.subscribe((notification) => {
-    if (notification.method === 'account/login/completed') {
-      const { loginId, success, error } = notification.params;
-      if (!loginId) {
-        return;
-      }
-
-      const pendingFlowId = findPendingOAuthFlowId('openai', loginId);
-      if (!pendingFlowId) {
-        return;
-      }
-
-      clearPendingOAuthFlow(pendingFlowId, { runCleanup: false });
-
-      if (success) {
-        lastOAuthErrors.delete('openai');
-        return;
-      }
-
-      if (error) {
-        lastOAuthErrors.set('openai', error);
-      }
+  const offDisconnect = client.onDisconnect(() => {
+    // Never issue a cancel RPC on a stopped client: it can reconnect.
+    if (client === subscribedClient && activeLogin) forgetLogin(activeLogin);
+  });
+  const offLogin = client.subscribe(notification => {
+    if (client !== subscribedClient || notification.method !== 'account/login/completed') return;
+    const { loginId, success } = notification.params ?? {};
+    if (typeof loginId !== 'string' || !loginId || typeof success !== 'boolean') return;
+    const login = activeLogin;
+    if (!login) return;
+    const state = login.state;
+    if (state.phase === 'starting') {
+      // The callback task can publish before the start response reaches JS.
+      if (!state.early.has(loginId)) state.early.set(loginId, success);
+    } else if (state.phase !== 'finished' && state.loginId === loginId) {
+      if (state.phase === 'cancelling') forgetLogin(login);
+      else login.state = { phase: 'finished', success };
     }
   });
-}
-
-function clearPendingOAuthFlow(flowId: string, options?: { runCleanup?: boolean }): void {
-  const pending = pendingOAuthFlows.get(flowId);
-  if (!pending) return;
-
-  clearTimeout(pending.timeoutId);
-  pendingOAuthFlows.delete(flowId);
-
-  if (options?.runCleanup === false) {
-    return;
-  }
-
-  try {
-    pending.cleanup();
-  } catch (error) {
-    console.warn(`[OAuth] Failed cleanup for flow ${flowId}:`, error);
-  }
-}
-
-function clearPendingOAuthFlowsForProvider(providerType: OAuthProviderType): void {
-  for (const [flowId, pending] of pendingOAuthFlows.entries()) {
-    if (pending.providerType === providerType) {
-      clearPendingOAuthFlow(flowId);
-    }
-  }
-}
-
-function findPendingOAuthFlowId(providerType: OAuthProviderType, loginId: string): string | undefined {
-  for (const [flowId, pending] of pendingOAuthFlows.entries()) {
-    if (pending.providerType === providerType && pending.loginId === loginId) {
-      return flowId;
-    }
-  }
-
-  return undefined;
-}
-
-function registerPendingOAuthFlow(
-  flowId: string,
-  providerType: OAuthProviderType,
-  cleanup: () => void,
-  loginId?: string,
-): void {
-  const timeoutId = setTimeout(() => {
-    clearPendingOAuthFlow(flowId);
-  }, OAUTH_FLOW_TIMEOUT_MS);
-
-  pendingOAuthFlows.set(flowId, { providerType, cleanup, timeoutId, loginId });
+  subscribedClient = client;
+  unsubscribeLogin = () => { offLogin(); offDisconnect(); offAuth(); };
 }
 
 function trimTrailingSlash(value: string): string {
@@ -185,6 +146,7 @@ function getLocalRuntimeModels(status: LocalRuntimeStatus): LocalRuntimeModelInf
 }
 
 function buildOllamaManagementUrl(baseURL: string | undefined, endpoint: '/api/tags' | '/api/pull' | '/api/show' | '/api/version'): string {
+  if (isRetiredEndpoint(baseURL)) throw new Error(RETIRED_MODEL_MESSAGE);
   const candidate = baseURL?.trim() || DEFAULT_OLLAMA_BASE_URL;
 
   try {
@@ -211,6 +173,7 @@ function buildOllamaManagementUrl(baseURL: string | undefined, endpoint: '/api/t
 }
 
 export function buildLmStudioManagementUrl(baseURL: string | undefined, endpoint: '/api/v1/models' | '/api/v1/models/download'): string {
+  if (isRetiredEndpoint(baseURL)) throw new Error(RETIRED_MODEL_MESSAGE);
   const candidate = baseURL?.trim() || DEFAULT_LM_STUDIO_BASE_URL;
 
   try {
@@ -352,20 +315,67 @@ export async function initiateOAuth(
   authUrl: string;
   flowId: string;
 }> {
-  const flowId = `${providerType}-${Date.now()}`;
-  clearPendingOAuthFlowsForProvider(providerType);
+  if (providerType !== 'openai') throw new Error('Unknown OAuth provider type');
+  try {
+    ensureAccountLoginSubscription();
+  } catch {
+    throw new Error('Could not start sign-in');
+  }
+  if (disconnecting || (activeLogin && activeLogin.state.phase !== 'finished')) {
+    throw new Error('Sign-in already in progress');
+  }
+  if (activeLogin) forgetLogin(activeLogin);
 
-  if (providerType === 'openai') {
-    lastOAuthErrors.delete('openai');
+  const flowId = `openai-${crypto.randomUUID()}`;
+  const starting: Extract<LoginState, { phase: 'starting' }> = {
+    phase: 'starting', early: new Map(), retired: false,
+  };
+  const login: OpenAiLogin = {
+    flowId, state: starting,
+    timer: setTimeout(() => {
+      if (activeLogin !== login) return;
+      if (login.state.phase === 'finished') forgetLogin(login);
+      else cancelOAuth(flowId);
+    }, OAUTH_FLOW_TIMEOUT_MS),
+  };
+  login.timer.unref();
+  activeLogin = login;
+  try {
     const service = getCodexService();
     const { loginId, authUrl } = await service.loginWithChatGPT();
-    const cleanup = () => { service.cancelLogin(loginId).catch(() => {}); };
-    registerPendingOAuthFlow(flowId, providerType, cleanup, loginId);
-    ensureAccountLoginSubscription();
+    if (!loginId || activeLogin !== login) throw new Error('Invalid start');
+    const success = starting.early.get(loginId);
+    login.state = success === undefined
+      ? { phase: 'pending', loginId, cancel: () => service.cancelLogin(loginId) }
+      : { phase: 'finished', success };
+    if (starting.retired) {
+      if (success === undefined) cancelOAuth(flowId);
+      else forgetLogin(login);
+      throw new Error('Sign-in expired');
+    }
     return { authUrl, flowId };
+  } catch {
+    if (login.state.phase === 'starting') forgetLogin(login);
+    throw new Error('Could not start sign-in');
   }
+}
 
-  throw new Error(`Unknown OAuth provider type: ${providerType}`);
+export function cancelOAuth(flowId: string): void {
+  const login = activeLogin;
+  if (!login || login.flowId !== flowId) return;
+  const state = login.state;
+  if (state.phase === 'starting') {
+    // No upstream ID yet. Releasing the slot here would allow a delayed
+    // start to replace a newer login. Retire it as soon as its ID arrives.
+    state.retired = true;
+    return;
+  }
+  if (state.phase !== 'pending') return;
+  clearTimeout(login.timer);
+  login.state = { phase: 'cancelling', loginId: state.loginId };
+  void state.cancel().then(() => forgetLogin(login)).catch(() => {
+    // No acknowledgement. Wait for matching completion or runtime shutdown.
+  });
 }
 
 export async function completeOAuth(
@@ -377,38 +387,41 @@ export async function completeOAuth(
   email?: string;
   error?: string;
 }> {
-  const pending = pendingOAuthFlows.get(flowId);
-  if (!pending || pending.providerType !== providerType) {
+  if (providerType !== 'openai' || !activeLogin || activeLogin.flowId !== flowId || activeLogin.state.phase !== 'pending') {
     return { success: false, error: 'No pending OAuth flow for this provider. Please initiate again.' };
   }
 
-  if (providerType === 'openai') {
-    // OpenAI handles code exchange internally via callback server
-    clearPendingOAuthFlow(flowId);
-    return { success: false, error: 'OpenAI OAuth completes automatically via callback' };
-  }
-
-  return { success: false, error: `Unknown OAuth provider type: ${providerType}` };
+  cancelOAuth(flowId);
+  return { success: false, error: 'OpenAI OAuth completes automatically via callback' };
 }
 
 export async function getOAuthStatus(
-  providerType: OAuthProviderType
+  providerType: OAuthProviderType,
+  flowId?: string,
 ): Promise<OAuthStatus> {
-  if (providerType === 'openai') {
-    const error = lastOAuthErrors.get('openai');
-    if (error) {
-      lastOAuthErrors.delete('openai');
-      return { isConnected: false, error };
-    }
-    const service = getCodexService();
-    const { account } = await service.getAccount();
-    if (account && account.type === 'chatgpt') {
-      return { isConnected: true, email: account.email ?? undefined };
-    }
-    return { isConnected: false };
+  if (providerType !== 'openai') return { isConnected: false };
+
+  // Account discovery is deliberately unscoped. Interactive sign-in requires
+  // confirmation from the exact login, even if a working account already exists.
+  const login = activeLogin;
+  const failed = { isConnected: false, flowId, error: 'Sign-in failed' };
+  if (flowId !== undefined) {
+    if (!login || login.flowId !== flowId || login.state.phase === 'cancelling') return failed;
+    if (login.state.phase !== 'finished') return { isConnected: false, flowId };
+    if (!login.state.success) return failed;
   }
 
-  return { isConnected: false };
+  try {
+    const { account } = await getCodexService().getAccount();
+    if (flowId !== undefined && activeLogin !== login) return failed;
+    const scope = flowId === undefined ? {} : { flowId };
+    if (account?.type === 'chatgpt') {
+      return { ...scope, isConnected: true, email: account.email ?? undefined };
+    }
+    return { ...scope, isConnected: false };
+  } catch {
+    throw new Error('Could not read account status');
+  }
 }
 
 export async function listOpenAIOAuthModels(): Promise<{
@@ -426,6 +439,7 @@ export async function listOpenAIOAuthModels(): Promise<{
 
   do {
     const response = await service.listModels({
+      modelProvider: 'openai',
       limit: 100,
       ...(cursor ? { cursor } : {}),
     });
@@ -613,7 +627,11 @@ export async function listInterpreterModels(
 export async function listLatestOnboardingModels(
   providerId: string,
   limit = 4,
+  offline = false,
 ): Promise<{ models: SupportedOpenAIOAuthModel[] }> {
+  if (offline) {
+    return { models: await getLatestModelsForProvider(providerId, [], { limit, offline }) };
+  }
   let oixModels: SupportedOpenAIOAuthModel[] = [];
   try {
     const result = await listInterpreterModels(providerId);
@@ -647,13 +665,13 @@ export async function setInterpreterModel(
 export async function listInterpreterHarnesses(
   providerId: string,
   model?: string,
-): Promise<{ harnesses: v2.InterpreterHarness[] }> {
+): Promise<{ harnesses: v2.InterpreterHarness[]; source: HarnessSource }> {
   const service = getCodexService();
   const response = await service.listInterpreterHarnesses({
     providerId,
     ...(model == null ? {} : { model }),
   });
-  return { harnesses: response.data };
+  return { harnesses: response.data, source: response.source };
 }
 
 export async function setInterpreterHarness(
@@ -670,12 +688,21 @@ export async function setInterpreterHarness(
 export async function disconnectOAuth(
   providerType: OAuthProviderType
 ): Promise<{ success: boolean }> {
-  clearPendingOAuthFlowsForProvider(providerType);
-
   if (providerType === 'openai') {
-    const service = getCodexService();
-    await service.logout();
-    return { success: true };
+    if (disconnecting) return { success: false };
+    disconnecting = true;
+    const login = activeLogin;
+    try {
+      if (login?.state.phase === 'finished') forgetLogin(login);
+      else if (login) cancelOAuth(login.flowId);
+      await getCodexService().logout();
+      if (login && login.state.phase !== 'starting') forgetLogin(login);
+      return { success: true };
+    } catch {
+      throw new Error('Could not disconnect account');
+    } finally {
+      disconnecting = false;
+    }
   }
 
   return { success: false };
@@ -727,6 +754,8 @@ function buildBearerHeaders(apiKey?: string): Record<string, string> {
 interface OllamaTagEntry {
   name?: string;
   digest?: string;
+  remote_model?: string;
+  remote_host?: string;
   details?: { parameter_size?: string; quantization_level?: string; family?: string };
 }
 
@@ -769,6 +798,7 @@ async function probeOllamaShowBody(
 ): Promise<OllamaShowProbe> {
   try {
     const response = await fetch(showUrl, {
+      redirect: 'error',
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
       body: JSON.stringify(body),
@@ -965,6 +995,7 @@ export async function probeResponsesApiSupport(baseURL: string): Promise<{
   supported: boolean;
   reachable: boolean;
 }> {
+  if (isRetiredEndpoint(baseURL)) throw new Error(RETIRED_MODEL_MESSAGE);
   try {
     const trimmed = baseURL.trim();
     const base = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
@@ -1000,6 +1031,7 @@ async function fetchOllamaVersion(
   const versionUrl = buildOllamaManagementUrl(baseURL, '/api/version');
   try {
     const response = await fetch(versionUrl, {
+      redirect: 'error',
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(OLLAMA_SHOW_PER_CALL_MS),
@@ -1027,6 +1059,7 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
 
   try {
     const response = await fetch(statusUrl, {
+      redirect: 'error',
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(5000),
@@ -1043,6 +1076,7 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
     for (const entry of data.models || []) {
       const name = typeof entry.name === 'string' ? entry.name.trim() : '';
       if (!name || seen.has(name)) continue;
+      if (entry.remote_model || entry.remote_host || /[:-]cloud$/i.test(name)) continue;
       if (isLikelyEmbeddingModelId(name)) continue;
       seen.add(name);
       const digest = typeof entry.digest === 'string' ? entry.digest.trim() : '';
@@ -1051,6 +1085,7 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
 
     const totalChatModels = chatEntries.length;
 
+    const uncached = new Map<string, string[]>();
     // Identify cache misses by digest -- only probe models we haven't seen before
     const cacheMisses: Array<{ name: string; digest: string; index: number }> = [];
     for (let i = 0; i < chatEntries.length; i++) {
@@ -1070,9 +1105,10 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
         const outcome = await probeOllamaShow(
           showUrl, miss.name, headers, Math.min(OLLAMA_SHOW_PER_CALL_MS, remaining),
         );
-        if (miss.digest && outcome.kind === 'ok') {
+        if (outcome.kind === 'ok') {
           const capabilities = Array.isArray(outcome.body.capabilities) ? outcome.body.capabilities : [];
-          ollamaCapabilityCache.set(miss.digest, capabilities);
+          if (miss.digest) ollamaCapabilityCache.set(miss.digest, capabilities);
+          else uncached.set(miss.name, capabilities);
         }
       }
 
@@ -1083,7 +1119,7 @@ export async function getOllamaStatus(baseURL?: string, apiKey?: string): Promis
     }
 
     const ollamaModels: OllamaModelInfo[] = chatEntries.map(({ name, digest, entry }) => {
-      const capabilities = (digest && ollamaCapabilityCache.get(digest)) || [];
+      const capabilities = (digest ? ollamaCapabilityCache.get(digest) : uncached.get(name)) ?? [];
       const toolUseSupport = capabilitiesSupportTools(capabilities);
       const paramsString = entry.details?.parameter_size || undefined;
       return { id: name, displayName: name, paramsString, toolUseSupport };
@@ -1146,6 +1182,7 @@ function extractLmStudioDisplayName(entry: LmStudioModelEntry, modelId: string):
 }
 
 export function buildLmStudioInferenceUrl(baseURL: string | undefined): string {
+  if (isRetiredEndpoint(baseURL)) throw new Error(RETIRED_MODEL_MESSAGE);
   const candidate = baseURL?.trim() || DEFAULT_LM_STUDIO_BASE_URL;
 
   try {
@@ -1179,11 +1216,13 @@ export async function getLmStudioStatus(baseURL?: string, apiKey?: string): Prom
   try {
     const [managementResult, inferenceResult] = await Promise.allSettled([
       fetch(managementUrl, {
+        redirect: 'error',
         method: 'GET',
         headers,
         signal: AbortSignal.timeout(5000),
       }),
       fetch(inferenceUrl, {
+        redirect: 'error',
         method: 'GET',
         headers,
         signal: AbortSignal.timeout(3000),
@@ -1288,6 +1327,7 @@ export async function getLmStudioStatus(baseURL?: string, apiKey?: string): Prom
       lmStudioModels,
       totalChatModels,
       inferenceAvailable: inferenceReachable,
+      inferenceModelIds: inferenceModels.map(extractLmStudioModelId).filter(Boolean),
     };
   } catch (error) {
     return { running: false, error: String(error) };
@@ -1344,6 +1384,7 @@ export function getEnvApiKeys(): EnvApiKeysResult {
       masked: deepseekKey ? maskApiKey(deepseekKey) : undefined,
     },
     gemini: {
+      environmentKey: process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY' : 'GOOGLE_API_KEY',
       found: !!geminiKey && geminiKey.length > 0,
       masked: geminiKey ? maskApiKey(geminiKey) : undefined,
     },
@@ -2472,13 +2513,13 @@ export async function getCodexStatus(): Promise<CodexStatus> {
  * Get setup statuses for all profiles in a single round-trip.
  * Runs all detection in parallel for speed.
  */
-export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<Record<string, ProfileSetupStatus>> {
+export async function getAllProfileStatuses(): Promise<Record<string, ProfileSetupStatus>> {
   const config = await configStore.loadConfigWithModelState();
   let profiles = config.profiles ?? [];
   const localConfigs = Array.from(
     new Map(
       profiles
-        .filter((profile) => profile.provider === 'local')
+        .filter((profile) => profile.provider === 'local' && !isNativeLocal(profile))
         .map((profile) => {
           const baseURL = (profile.baseURL || '').trim();
           const apiKey = (profile.apiKey || '').trim();
@@ -2499,6 +2540,7 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
     profiles = [...profiles, buildAutomaticClaudeCodeTerminalProfile()];
   }
 
+  const native = profiles.some(isNativeLocal) ? await listNativeLocal().catch(() => null) : null;
   const localStatusByConfig = new Map<string, LocalRuntimeStatus>();
   await Promise.all(
     localConfigs.map(async ({ baseURL, apiKey }) => {
@@ -2517,6 +2559,14 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
     let ready = false;
     let detail = 'Not configured';
     let badge: string | undefined;
+
+    if (isNativeLocal(profile)) {
+      ready = matchesNativeLocal(profile, id) && !!native?.engineAvailable
+        && native.models.some(m => m.id === profile.modelId && m.downloaded);
+      statuses[id] = { profileId: id, ready,
+        detail: ready ? 'Local · Download verified' : 'Local unavailable · Check Settings' };
+      continue;
+    }
 
     switch (profile.provider) {
       case 'local': {
@@ -2615,16 +2665,7 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
       }
 
       case 'hosted':
-        if (isAuthenticated) {
-          ready = true;
-          detail = 'Interpreter-managed model, signed in';
-          badge = 'Ready';
-        } else {
-          ready = false;
-          detail = 'Interpreter-managed model, sign in required';
-          badge = 'Available';
-        }
-        break;
+        continue;
 
       case 'openai-oauth':
         if (oauthResult.isConnected) {

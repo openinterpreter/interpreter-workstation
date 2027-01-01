@@ -1,3 +1,4 @@
+import { nativeLocalProfile } from '../../../shared/nativeLocal';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Profile } from '../../../shared/types/profile';
@@ -69,13 +70,74 @@ describe('useSimpleStoredProfile', () => {
     expect(api.setDefaultProfile).not.toHaveBeenCalled();
   });
 
-  test.each([null, 'deleted-default', terminal.id])('falls back to the first stored non-terminal profile for default %s', async (defaultId) => {
+  test.each([null, 'deleted-default', terminal.id])('requires an explicit choice for missing or unusable default %s', async (defaultId) => {
     api.getProfiles.mockResolvedValue(response([terminal, first, second], defaultId));
     const { result } = renderHook(() => useSimpleStoredProfile());
-    await waitFor(() => expect(result.current.status).toBe('ready'));
-    expect(result.current.profileId).toBe(first.id);
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.profileId).toBeNull();
+    expect(result.current.modelConfig).toBeNull();
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+    await act(async () => { expect(await result.current.selectProfile(first.id)).toBe(true); });
+    expect(api.setDefaultProfile).toHaveBeenCalledExactlyOnceWith(first.id);
     expect(result.current.modelConfig?.profileId).toBe(first.id);
     expect(result.current.modelConfig?.reasoningEffort).toBe('low');
+  });
+
+  test('requires explicit selection after migration even with only one remaining paid profile', async () => {
+    api.getProfiles.mockResolvedValue({ ...response([first], null), retiredSelections: { default: true } });
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+    await act(async () => { expect(await result.current.selectProfile(first.id)).toBe(true); });
+    expect(result.current.modelConfig?.profileId).toBe(first.id);
+  });
+
+  test('requires a choice when the default was retired', async () => {
+    const retired: Profile = { ...first, id: 'old', provider: 'hosted', modelId: 'interpreter-smart' };
+    api.getProfiles.mockResolvedValue(response([retired, second], retired.id));
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(result.current.availableProfiles.map(profile => profile.id)).toEqual([second.id]);
+    expect(await result.current.selectProfile(retired.id)).toBe(false);
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+  });
+
+  test('returns to model selection when only a retired profile remains', async () => {
+    const retired: Profile = { ...first, providerId: 'builtin:hosted' };
+    api.getProfiles.mockResolvedValue(response([retired], retired.id));
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(result.current.availableProfiles).toEqual([]);
+  });
+
+  test('a Local default change does not move an existing Simple conversation or draft', async () => {
+    const local = { ...nativeLocalProfile({ id: 'fixture', displayName: 'Example', sizeBytes: 10, downloaded: true }), destinationRevision: 'verified' };
+    api.getProfiles.mockResolvedValue(response([first, local], first.id));
+    const { result } = renderHook(() => useSimpleStoredProfile(true));
+    await waitFor(() => expect(result.current.profileId).toBe(first.id));
+    api.getProfiles.mockResolvedValue(response([first, local], local.id));
+    await act(async () => { for (const notify of subscribers) notify(); });
+    expect(result.current.profileId).toBe(first.id);
+    await act(async () => { expect(await result.current.selectProfile(local.id)).toBe(false); });
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
+    act(() => result.current.startFresh(local.id, 'verified'));
+    expect(result.current.profileId).toBe(local.id);
+    act(() => result.current.startFresh(local.id, 'stale'));
+    expect(result.current.profileId).toBeNull();
+  });
+
+  test('a damaged Local default stays unselected even alongside a usable external choice', async () => {
+    const damaged = { ...nativeLocalProfile({ id: 'fixture', displayName: 'Example', sizeBytes: 10, downloaded: true }),
+      codexProfileId: undefined };
+    api.getProfiles.mockResolvedValue(response([damaged, first], damaged.id));
+    const { result } = renderHook(() => useSimpleStoredProfile());
+    await waitFor(() => expect(result.current.status).toBe('missing'));
+    expect(result.current.modelConfig).toBeNull();
+    expect(result.current.availableProfiles.map(p => p.id)).toEqual([first.id]);
+    expect(api.setDefaultProfile).not.toHaveBeenCalled();
   });
 
   test('reports missing when only terminal profiles are stored', async () => {

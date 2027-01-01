@@ -7,11 +7,13 @@ import {
 import type { AppConfig } from '../configStore';
 
 describe('Simple primary conversation', () => {
+  const replacement = { expectedWorkspace: '/Documents/Interpreter', profileId: 'local', destinationRevision: 'rev' };
   function fixture() {
     let workspace = '/Documents/Interpreter';
     let stored = { agents: {} } as AppConfig;
     return {
       deps: {
+        verifyReplacement: async () => {},
         workspace: async () => workspace,
         load: async () => structuredClone(stored),
         save: async (config: AppConfig) => { stored = structuredClone(config); },
@@ -51,10 +53,19 @@ describe('Simple primary conversation', () => {
   test('clears only the exact observed binding before a provider change', async () => {
     const { deps } = fixture();
     await bindSimplePrimaryThread({ threadId: 'thread-12345678' }, deps);
-    await expect(clearSimplePrimaryThread({ expectedThreadId: 'thread-wrong000' }, deps)).rejects.toThrow('changed');
-    expect(await clearSimplePrimaryThread({ expectedThreadId: 'thread-12345678' }, deps)).toEqual({ threadId: null });
-    expect(await clearSimplePrimaryThread({ expectedThreadId: 'thread-12345678' }, deps)).toEqual({ threadId: null });
+    await expect(clearSimplePrimaryThread({ ...replacement, expectedThreadId: 'thread-wrong000' }, deps)).rejects.toThrow('changed');
+    expect(await clearSimplePrimaryThread({ ...replacement, expectedThreadId: 'thread-12345678' }, deps)).toEqual({ threadId: null });
+    expect(await clearSimplePrimaryThread({ ...replacement, expectedThreadId: 'thread-12345678' }, deps)).toEqual({ threadId: null });
     expect(await getSimplePrimaryThread(deps)).toEqual({ threadId: null });
+  });
+
+  test('a new primary survives reload and a stale clear cannot erase it', async () => {
+    const { deps } = fixture();
+    await bindSimplePrimaryThread({ threadId: 'retired-thread' }, deps);
+    await clearSimplePrimaryThread({ ...replacement, expectedThreadId: 'retired-thread' }, deps);
+    await bindSimplePrimaryThread({ threadId: 'independent-thread', expectedThreadId: null }, deps);
+    await expect(clearSimplePrimaryThread({ ...replacement, expectedThreadId: 'retired-thread' }, deps)).rejects.toThrow('changed');
+    expect(await getSimplePrimaryThread({ ...deps })).toEqual({ threadId: 'independent-thread' });
   });
 
   test('lets a remounted runtime claim a slot that was just cleared', async () => {

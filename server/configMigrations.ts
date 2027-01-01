@@ -1,3 +1,4 @@
+import { isNativeLocal } from '../shared/nativeLocal';
 import type { AppConfig } from './configStore';
 import { isValidHostedModelId as isKnownHostedModelId } from '../shared/utils/modelIdValidation';
 import { inferProfileIdFromEndpoint } from '../src/lib/codex/profile-options';
@@ -198,7 +199,7 @@ export function migrateConfig(config: AppConfig): boolean {
         }
       }
 
-      if (profile.provider === 'local') {
+      if (profile.provider === 'local' && !isNativeLocal(profile)) {
         if (!profile.baseURL) {
           profile.baseURL = profile.id?.startsWith('onboarding:lmstudio-')
             ? 'http://localhost:1234/v1'
@@ -248,7 +249,6 @@ export function migrateConfig(config: AppConfig): boolean {
     }
 
     // Remove deprecated provider types and Anthropic API format profiles
-    const beforeRemoval = config.profiles?.length ?? 0;
     if (config.profiles) {
       config.profiles = config.profiles.filter(
         (p) =>
@@ -256,12 +256,13 @@ export function migrateConfig(config: AppConfig): boolean {
           && !(p.provider === 'api' && p.apiFormat === 'anthropic'),
       );
     }
-    if (
-      beforeRemoval !== (config.profiles?.length ?? 0)
-      && config.defaultProfileId
-      && !config.profiles?.some((p) => p.id === config.defaultProfileId)
-    ) {
-      config.defaultProfileId = config.profiles?.[0]?.id ?? undefined;
+    // A removed or unresolved selection is not consent to use the first survivor.
+    for (const slot of ['default', 'fast'] as const) {
+      const key = slot === 'default' ? 'defaultProfileId' : 'fastProfileId';
+      if (config[key] && !config.profiles?.some(profile => profile.id === config[key])) {
+        delete config[key];
+        (config.retiredSelections ??= {})[slot] = true;
+      }
     }
 
     // Clean up stale provider entries for removed provider types

@@ -1,3 +1,5 @@
+import { mapLiveChatNotification, mapNotificationToUiEvents } from "./event-mapper";
+import { RETIRED_PROXY_HOST } from '../../../shared/retiredModels';
 import { describe, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { JSONRPCErrorCode, JSONRPCErrorException } from "json-rpc-2.0";
@@ -12,6 +14,7 @@ import {
 } from "@/lib/codex/protocol";
 import {
   type CodexClient,
+  checkModelRoute,
   CodexService,
   extractNotificationTurnId,
   NativeCustodyPhaseError,
@@ -1588,6 +1591,46 @@ describe("CodexService", () => {
     ]);
   });
 
+  for (const order of ['before ack', 'after ack', 'disconnected', 'terminal receipt', 'old server']) {
+    test('live Windows advisory matches the exact active turn only: ' + order, async () => {
+      let fake!: ReturnType<typeof createFakeClient>;
+      const route = { threadId: 'thr_new', turnId: 'turn_new' };
+      const notice = { method: SERVER_METHOD.windowsSandboxBackendInactive, params: route } as const;
+      const finish = () => fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+        threadId: route.threadId, turn: createTurn(route.turnId, 'completed'),
+      } });
+      fake = createFakeClient({ startTurn: async () => {
+        fake.emit({ ...notice, params: { ...route, threadId: 'other' } });
+        fake.emit({ ...notice, params: { ...route, turnId: 'old' } });
+        fake.emit({ ...notice, params: { ...route, extra: true } } as AppServerNotification);
+        if (order === 'disconnected') fake.emitDisconnect('closed');
+        if (order !== 'after ack' && order !== 'old server') fake.emit(notice);
+        return createTurn(route.turnId, order === 'terminal receipt' ? 'completed' : 'inProgress');
+      } });
+      const events: string[] = [];
+      const result = await new CodexService(fake.client).runTurn({
+        message: 'synthetic task', model: 'test-model',
+        onEvent(event) {
+          if (event.kind === 'turn') queueMicrotask(() => {
+            if (order === 'after ack') fake.emit(notice);
+            if (order === 'before ack') fake.emit(notice);
+            finish();
+            if (order !== 'old server') fake.emit(notice);
+          });
+          if (event.kind !== 'notification') return;
+          for (const mapped of mapLiveChatNotification(event.notification, {}, 'win32')) events.push(mapped.event);
+        },
+      });
+      assert.equal(result.status, 'completed');
+      assert.deepEqual(events, order === 'before ack' || order === 'after ack'
+        ? ['windowsSandboxInactive', 'completed'] : ['completed']);
+      assert.deepEqual(mapNotificationToUiEvents(notice), []);
+      assert.deepEqual(mapLiveChatNotification(notice, {}, 'linux'), []);
+      assert.equal(fake.calls.startTurn, 1);
+      assert.deepEqual(fake.calls.interruptTurn, []);
+    });
+  }
+
   test('does not confuse an old pre-ack completion with the newly acknowledged native turn', async () => {
     let fake!: ReturnType<typeof createFakeClient>;
     fake = createFakeClient({ startTurn: async () => {
@@ -2592,6 +2635,106 @@ describe("CodexService", () => {
     );
   });
 
+  test("Local waits through cold prefill, then uses the usual stream watchdog", async () => {
+    const fake = createFakeClient();
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const run = new CodexService(fake.client).runTurn({
+        modelProvider: "local", model: "test-model", message: "hello", onEvent: () => {},
+      });
+      await waitFor(() => fake.calls.startTurn === 1);
+      const ids = { threadId: "thr_new", turnId: "turn_1" };
+      fake.emit({ method: SERVER_METHOD.itemCompleted, params: {
+        ...ids, completedAtMs: 1, item: { id: "input", type: "userMessage", clientId: null, content: [] },
+      } });
+      fake.emit({ method: SERVER_METHOD.agentMessageDelta, params: {
+        ...ids, turnId: "old", itemId: "stale", delta: "x",
+      } });
+      const deadlines = () => timers.mock.calls.flatMap(([, ms]: readonly unknown[]) =>
+        typeof ms === "number" && ms >= 180_000 ? [ms] : []);
+      const beforeOutput = deadlines();
+      fake.emit({ method: SERVER_METHOD.reasoningTextDelta, params: {
+        ...ids, itemId: "item", contentIndex: 0, delta: "x",
+      } });
+      fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+        threadId: ids.threadId, turn: createTurn(ids.turnId, "completed"),
+      } });
+      assert.equal((await run).status, "completed");
+      assert.deepEqual(beforeOutput, [420_000]);
+      assert.equal(deadlines()[1], 180_000);
+      assert.deepEqual(fake.calls.interruptTurn, []);
+      assert.equal(fake.calls.startTurn, 1);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  test("Local preserves caller deadlines and other providers retain the default", async () => {
+    for (const [modelProvider, idleTimeoutMs, expected] of [
+      ["local", 12_345, 12_345], ["external", undefined, 180_000],
+    ] as const) {
+      const fake = createFakeClient();
+      const timers = spyOn(globalThis, "setTimeout");
+      try {
+        const run = new CodexService(fake.client).runTurn({
+          modelProvider, idleTimeoutMs, model: "test-model", message: "hello", onEvent: () => {},
+        });
+        await waitFor(() => fake.calls.startTurn === 1);
+        const delays = timers.mock.calls.map(([, ms]: readonly unknown[]) => ms);
+        fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+          threadId: "thr_new", turn: createTurn("turn_1", "completed"),
+        } });
+        await run;
+        assert.ok(delays.includes(expected));
+        assert.ok(!delays.includes(420_000));
+      } finally {
+        timers.mockRestore();
+      }
+    }
+  });
+
+  test("silent Local startup remains bounded and interrupts only its own turn", async () => {
+    const fake = createFakeClient();
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const run = new CodexService(fake.client).runTurn({
+        modelProvider: "local", model: "test-model", message: "hello", onEvent: () => {},
+      });
+      await waitFor(() => fake.calls.startTurn === 1);
+      const expiry = timers.mock.calls.find(([, ms]: readonly unknown[]) => ms === 420_000)?.[0];
+      assert.ok(expiry);
+      const rejected = assert.rejects(run, /went idle for 420000ms/);
+      expiry();
+      await rejected;
+      assert.deepEqual(fake.calls.interruptTurn, [{ threadId: "thr_new", turnId: "turn_1" }]);
+      assert.equal(fake.calls.startTurn, 1);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  test("Local cold startup forwards cancellation and native failure without retry", async () => {
+    for (const status of ["interrupted", "failed"] as const) {
+      const fake = createFakeClient();
+      const controller = new AbortController();
+      const run = new CodexService(fake.client).runTurn({
+        modelProvider: "local", model: "test-model", message: "hello",
+        signal: controller.signal, onEvent: () => {},
+      });
+      await waitFor(() => fake.calls.startTurn === 1);
+      if (status === "interrupted") {
+        controller.abort();
+        await waitFor(() => fake.calls.interruptTurn.length === 1);
+      }
+      fake.emit({ method: SERVER_METHOD.turnCompleted, params: {
+        threadId: "thr_new", turn: createTurn("turn_1", status),
+      } });
+      assert.equal((await run).status, status);
+      assert.equal(fake.calls.interruptTurn.length, status === "interrupted" ? 1 : 0);
+      assert.equal(fake.calls.startTurn, 1);
+    }
+  });
+
   test("rejects and interrupts when an active turn goes idle without completion", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
@@ -3323,12 +3466,12 @@ describe("CodexService", () => {
     const run = service.runTurn({
       message: "hello",
       model: "test-model",
-      modelProvider: "interpreter",
+      modelProvider: "external",
       onEvent: () => {},
     });
 
     await waitFor(() => fake.calls.startTurn === 1);
-    assert.equal(fake.calls.startThreadModelProvider[0], "interpreter");
+    assert.equal(fake.calls.startThreadModelProvider[0], "external");
 
     fake.emit({
       method: SERVER_METHOD.turnCompleted,
@@ -3556,7 +3699,7 @@ describe("CodexService", () => {
           thread: {
             id: 'thr_existing',
             preview: '',
-            modelProvider: 'interpreter',
+            modelProvider: 'external',
             createdAt: 0,
             updatedAt: 0,
             status: { type: 'idle' },
@@ -3578,15 +3721,15 @@ describe("CodexService", () => {
     const run = service.runTurn({
       threadId: "thr_existing",
       message: "hello",
-      model: "interpreter-smart",
-      modelProvider: "interpreter",
+      model: "external-model",
+      modelProvider: "external",
       onEvent: () => {},
     });
 
     await waitFor(() => fake.calls.startTurn === 1);
     assert.equal(fake.calls.resumeThread, 1);
-    assert.equal(fake.calls.resumeThreadModelProvider[0], "interpreter");
-    assert.equal(fake.calls.resumeThreadModel[0], "interpreter-smart");
+    assert.equal(fake.calls.resumeThreadModelProvider[0], "external");
+    assert.equal(fake.calls.resumeThreadModel[0], "external-model");
 
     fake.emit({
       method: SERVER_METHOD.turnCompleted,
@@ -3606,8 +3749,8 @@ describe("CodexService", () => {
     const run = service.runTurn({
       threadId: "thr_existing",
       message: "hello",
-      model: "interpreter-smart",
-      modelProvider: "interpreter",
+      model: "external-model",
+      modelProvider: "external",
       onEvent: () => {},
     });
 
@@ -3615,8 +3758,8 @@ describe("CodexService", () => {
     // Only the metadata load-state probe; saved history is never hydrated.
     assert.deepEqual(fake.calls.threadReadParams, [{ threadId: "thr_existing", includeTurns: false }]);
     assert.equal(fake.calls.resumeThread, 1);
-    assert.equal(fake.calls.resumeThreadModelProvider[0], "interpreter");
-    assert.equal(fake.calls.resumeThreadModel[0], "interpreter-smart");
+    assert.equal(fake.calls.resumeThreadModelProvider[0], "external");
+    assert.equal(fake.calls.resumeThreadModel[0], "external-model");
     assert.equal(fake.calls.startThread, 0);
 
     fake.emit({
@@ -3792,17 +3935,129 @@ describe("CodexService", () => {
     assert.equal(fake.calls.startTurn, 0);
   });
 
+  test('retired thread refuses resume, scheduled input and a replacement provider without reading history', async () => {
+    for (const action of ['resume', 'schedule', 'replacement']) {
+      const fake = createFakeClient({ threadRead: async ({ threadId }) => ({ thread: {
+        id: threadId, modelProvider: 'interpreter', status: { type: 'idle' }, turns: [],
+      } as unknown as v2.Thread }) });
+      const service = new CodexService(fake.client);
+      const attempt = action === 'schedule'
+        ? service.startExistingThreadTurn('saved', 'synthetic')
+        : service.resumeThread({ threadId: 'saved', model: null, modelProvider: action === 'replacement' ? 'openai' : null });
+      await assert.rejects(attempt, /Choose a provider/);
+      assert.equal(fake.calls.resumeThread, 0);
+      assert.equal(fake.calls.startTurn, 0);
+      assert.ok(fake.calls.threadReadParams.every(read => !read.includeTurns));
+    }
+  });
+
+  test('fresh runtime checks provider-only history before accepting a replacement', async () => {
+    const config = { model_provider: 'gateway', model_providers: {
+      gateway: { name: 'Interpreter', base_url: 'https://gateway.example.test/v0/openrouter' },
+      renamed: { name: 'Other', base_url: `https://${RETIRED_PROXY_HOST}/v0/openrouter` },
+    } };
+    for (const modelProvider of ['gateway', 'renamed', 'interpreter', 'builtin:hosted']) {
+      const fake = createFakeClient({ configRead: async () => ({ config: config as never, origins: {}, layers: null }) });
+      const metadata = { modelProvider, model: null } as v2.Thread;
+      const route = checkModelRoute(fake.client, { modelProvider: 'gateway' }, metadata);
+      if (modelProvider === 'gateway') await route;
+      else await assert.rejects(route, /Choose a provider/);
+      assert.equal(fake.calls.resumeThread, 0);
+      assert.equal(fake.calls.startTurn, 0);
+    }
+  });
+
+  test('a replacement cannot inherit an unresolved alias or hide retirement with a different workspace', async () => {
+    const fake = createFakeClient();
+    const service = new CodexService(fake.client);
+    const original = { id: 'saved', modelProvider: 'alias', model: 'custom', cwd: '/original', status: { type: 'idle' }, turns: [] } as unknown as v2.Thread;
+    fake.client.threadRead = async () => ({ thread: original });
+    for (const base_url of [undefined, 'invalid', `https://${RETIRED_PROXY_HOST}/v1`]) {
+      fake.client.configRead = async params => ({
+        config: { model_providers: params?.cwd === original.cwd
+          ? (base_url ? { alias: { base_url } } : {})
+          : { alias: { base_url: 'https://other.example.test/v1' } } } as never,
+        origins: {}, layers: null,
+      });
+      await assert.rejects(service.resumeThread({
+        threadId: original.id, model: 'custom', modelProvider: 'openai', cwd: '/replacement',
+      }), /Choose a provider|verify/);
+      assert.equal(fake.calls.resumeThread, 0);
+      assert.equal(fake.calls.startTurn, 0);
+    }
+    fake.client.configRead = async () => ({
+      config: { model_providers: { alias: { base_url: 'https://gateway.example.test/v0/openrouter' } } } as never,
+      origins: {}, layers: null,
+    });
+    await service.resumeThread({ threadId: original.id, model: 'custom', modelProvider: 'openai', cwd: '/replacement' });
+    assert.equal(fake.calls.resumeThread, 1);
+  });
+
+  test('a stale explicit provider cannot be queried through the thread model list', async () => {
+    const fake = createFakeClient();
+    let calls = 0;
+    fake.client.modelList = async () => { calls++; return { data: [], nextCursor: null }; };
+    const service = new CodexService(fake.client);
+    await assert.rejects(service.listModels({ modelProvider: 'interpreter' }), /Choose a provider/);
+    assert.equal(calls, 0);
+    await service.listModels({ modelProvider: 'openai' });
+    assert.equal(calls, 1);
+  });
+
+  test('checks aliased proxy URLs but permits unrelated custom paths and external sign-in', async () => {
+    const proxy = { name: 'Other', base_url: `https://${RETIRED_PROXY_HOST}./v0/openrouter/` };
+    const custom = { name: 'Interpreter', base_url: 'https://example.test/v0/openrouter' };
+    const config = { model_provider: 'renamed', model_providers: { renamed: proxy, custom } };
+    const fake = createFakeClient({ configRead: async () => ({ config: config as never, origins: {}, layers: null }) });
+    const service = new CodexService(fake.client);
+    await assert.rejects(service.createThread(), /Choose a provider/);
+    await assert.rejects(service.createThread({ modelProvider: 'renamed' }), /Choose a provider/);
+    await assert.rejects(service.listInterpreterModels(), /Choose a provider/);
+    await assert.rejects(service.setInterpreterProvider({ providerId: 'renamed' }), /Choose a provider/);
+    await assert.rejects(service.resumeThread({ threadId: 'saved', model: null,
+      modelProvider: 'inline', config: { model_providers: { inline: proxy } } }), /Choose a provider/);
+    assert.equal(fake.calls.startThreadWithConfig, 0);
+    assert.equal(fake.calls.resumeThread, 0);
+    assert.equal(fake.calls.configValueWrite.length, 0);
+    await service.createThread({ modelProvider: 'custom' });
+    assert.equal(fake.calls.startThreadModelProvider[0], 'custom');
+    assert.equal((await service.loginWithChatGPT()).loginId, 'test-login');
+  });
+
+  test('retired runtime selection refuses implicit and explicit starts before dispatch', async () => {
+    const fake = createFakeClient({ configRead: async () => ({
+      config: { model_provider: 'interpreter' } as never, layers: null, origins: {},
+    }) });
+    const service = new CodexService(fake.client);
+    await assert.rejects(service.createThread(), /Choose a provider/);
+    await assert.rejects(service.createThread({ modelProvider: 'interpreter' }), /Choose a provider/);
+    assert.equal(fake.calls.startThreadWithConfig, 0);
+    await service.createThread({ modelProvider: 'openai' });
+    assert.equal(fake.calls.startThreadWithConfig, 1);
+  });
+
+  test("rejects retired providers before provisioning or changing the runtime", async () => {
+    const fake = createFakeClient();
+    const service = new CodexService(fake.client);
+    await assert.rejects(service.ensureProvider({
+      id: "interpreter", label: "Legacy", modelProvider: "interpreter",
+    }), /Choose a provider/);
+    await assert.rejects(service.setInterpreterProvider({ providerId: "interpreter" }), /Choose a provider/);
+    await assert.rejects(service.setInterpreterModel({ model: "interpreter-fast" }), /Choose a provider/);
+    assert.equal(fake.calls.configValueWrite.length, 0);
+  });
+
   test("ensureProvider writes config on first call and skips on second", async () => {
     const fake = createFakeClient();
     const service = new CodexService(fake.client);
 
     const profile: Profile = {
-      id: "interpreter",
-      label: "Interpreter",
-      modelProvider: "interpreter",
+      id: "external",
+      label: "External",
+      modelProvider: "external",
       providerConfig: {
         base_url: "https://example.com",
-        name: "Interpreter",
+        name: "External",
         requires_openai_auth: false,
       },
     };
@@ -3811,7 +4066,7 @@ describe("CodexService", () => {
     assert.equal(fake.calls.configValueWrite.length, 1);
     assert.equal(
       fake.calls.configValueWrite[0]?.keyPath,
-      "model_providers.interpreter",
+      "model_providers.external",
     );
 
     await service.ensureProvider(profile);

@@ -31,6 +31,14 @@ describe('QueuedMessagesDisplay', () => {
     vi.clearAllMocks();
   });
 
+  test.each(['interrupting', 'afterNextTool', 'endOfTurn'] as const)('held %s drafts require review', stage => {
+    render(<QueuedMessagesDisplay pendingInputs={[makePendingInput({ stage, heldForRetiredModel: true })]}
+      isStreaming onEdit={vi.fn()} onRemove={vi.fn()} onInterruptNow={vi.fn()}
+      onQueueForEndOfTurn={vi.fn()} onSendAfterNextTool={vi.fn()} />);
+    expect(screen.getByText(/Model retired/)).toBeVisible();
+    expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['edit', 'remove']);
+  });
+
   test('labels unconfirmed steer custody and offers no replacement action', () => {
     render(
       <QueuedMessagesDisplay

@@ -82,6 +82,7 @@ export function createFakeNative(state: FakeNativeState, options: {
   const client = {
     connectedRuntimeGeneration: () => generation,
     subscribe: () => () => {},
+    configRead: async () => ({ config: {}, origins: {}, layers: null }),
     onDisconnect: () => () => {},
     onAuthInvalidated: () => () => {},
     threadRead: async ({ threadId }: { threadId: string }, expected?: number) => {

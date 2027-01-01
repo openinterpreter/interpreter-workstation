@@ -1,15 +1,17 @@
 /**
  * FeedbackScreen - Final onboarding screen
  *
- * Points new users accurately to Settings -> General -> Send Feedback
- * and Help -> Leave Feedback, and completes onboarding on Start.
+ * Points new users to Feedback in Settings
+ * and the Simple mode Help menu.
  */
 
 import { useCallback, useEffect, useRef } from 'react';
-import { Trans, useTranslation } from 'react-i18next';
+import { useTranslation } from 'react-i18next';
 import { motion, useReducedMotion } from 'motion/react';
 import { MessageSquare, Settings } from 'lucide-react';
 import { Button } from '../../ui/button';
+import { getDesktopFeedback } from '@/ipc';
+import { publicFeedbackEnabled } from '../../../../shared/publicFeedback';
 import { openFeedbackPopover } from '../../../utils/feedback';
 import { OnboardingHeading, OnboardingScreenShell, OnboardingSection } from '../components/OnboardingScreenShell';
 import { useOnboarding } from '../OnboardingContext';
@@ -74,10 +76,10 @@ export function FeedbackScreen({ onComplete, name }: FeedbackScreenProps) {
                 </div>
                 <div className="min-w-0">
                   <p className="text-ui-sm font-medium text-[var(--oa-text-strong)]">
-                    {t('onboarding.feedback.settingsPath', 'Settings → General → Feedback')}
+                    {t('onboarding.feedback.settingsPath', 'Feedback in Settings')}
                   </p>
                   <p className="text-ui-xs text-[var(--oa-text-muted)]">
-                    {t('onboarding.feedback.helpMenuHint', 'Or Help → Leave Feedback')}
+                    {t('onboarding.feedback.helpMenuHint', 'In Simple mode, you can also use Help → Leave Feedback')}
                   </p>
                 </div>
               </div>
@@ -90,22 +92,15 @@ export function FeedbackScreen({ onComplete, name }: FeedbackScreenProps) {
                 className="shrink-0"
               >
                 <MessageSquare className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                {t('settings.general.sendFeedback', 'Send Feedback')}
+                {t('settings.general.sendFeedback', 'Open feedback')}
               </Button>
             </div>
           </OnboardingSection>
         </motion.div>
 
         <div className="mx-auto max-w-[42rem] space-y-3 text-center text-[15px] leading-7 text-[var(--oa-text-muted)]">
-          <p>
-            <Trans
-              i18nKey="onboarding.feedback.descriptionIntro"
-              components={{
-                strong: <strong className="font-semibold text-[var(--oa-text-strong)]" />,
-              }}
-            />
-          </p>
-          <p>{t('onboarding.feedback.descriptionResponseTime')}</p>
+          <p>{t('onboarding.feedback.descriptionIntro')}</p>
+          <p>{t(publicFeedbackEnabled() && getDesktopFeedback() ? 'feedback.reviewHelp' : 'feedback.manualHelp')}</p>
         </div>
 
         <p className="mx-auto max-w-[28rem] pt-2 text-[15px] leading-7 text-[var(--oa-text-muted)]">

@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { WindowsSetupContext } from '../../contexts/WindowsSetupContext';
 import { NativeToolsSection } from './NativeToolsSection';
 
 const nativeToolsMocks = vi.hoisted(() => ({
@@ -80,6 +81,17 @@ describe('NativeToolsSection', () => {
     });
     nativeToolsMocks.setCuaAccessPolicy.mockImplementation(async (policy: unknown) => ({ success: true, policy }));
     nativeToolsMocks.restart.mockResolvedValue({ success: true });
+  });
+
+  test('reopens skipped Windows setup without changing permissions or restarting', async () => {
+    runtimeSystemInfoMock.platform = 'win32';
+    const reopen = vi.fn();
+    render(<WindowsSetupContext.Provider value={{ reopen, awaitingResult: false }}><NativeToolsSection /></WindowsSetupContext.Provider>);
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Review Windows setup' }));
+    expect(reopen).toHaveBeenCalledTimes(1);
+    expect(nativeToolsMocks.setSandboxMode).not.toHaveBeenCalled();
+    expect(nativeToolsMocks.setApprovalPolicy).not.toHaveBeenCalled();
+    expect(nativeToolsMocks.restart).not.toHaveBeenCalled();
   });
 
   test('requires an explicit confirmation before enabling Full Access', async () => {

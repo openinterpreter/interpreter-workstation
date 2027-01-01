@@ -1,13 +1,13 @@
+import { LayoutContext } from '../../src/contexts/LayoutContext';
 import { act, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { ChatMessage } from '../../src/hooks/use-chat';
-import i18n, { tr } from '../../src/i18n';
 import {
-  INSUFFICIENT_INTERPRETER_TOKENS_KEY,
   INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
 } from '../../src/lib/codex/errors';
 import {
+  addAgentPendingInput,
   clearAgentPendingInputs,
   findAgentPendingInputBySubmittedText,
   getAgentPendingInputs,
@@ -40,7 +40,7 @@ const useChatState = vi.hoisted(() => ({
       parts: [],
     } as ChatMessage | null,
     observedActiveTurnId: null as string | null,
-    historyLoaded: true,
+    historyLoaded: true, historyBlocked: false,
     isStreaming: true,
     error: null as string | null,
     errorDetails: null as string | null,
@@ -64,6 +64,7 @@ vi.mock('../../src/hooks/use-chat', () => ({
 
 vi.mock('../../src/ipc', () => ({
   getApiUrl,
+  profiles: { get: async () => ({ id: 'profile-test', provider: 'api', modelId: 'gpt-test', destinationRevision: 'v1' }) },
   agentTabs: {
     consumeStartup,
     reportActivity,
@@ -76,20 +77,6 @@ vi.mock('../../src/ipc', () => ({
       },
     })),
     onSettingsChanged: vi.fn(() => () => undefined),
-  },
-}));
-
-vi.mock('@/contexts/AuthContext', () => ({
-  useAuth: () => ({ isAuthenticated: false, user: null }),
-}));
-
-vi.mock('@/hooks/useInterpreterTokenUsage', () => ({
-  useInterpreterTokenUsage: () => ({ totalCredits: null }),
-}));
-
-vi.mock('@/utils/supabase/client', () => ({
-  supabase: {
-    from: vi.fn(),
   },
 }));
 
@@ -113,6 +100,7 @@ const modelConfig: AgentModelConfig = {
   provider: 'api',
   modelId: 'gpt-test',
   profileId: 'profile-test',
+  destinationRevision: 'v1',
 };
 
 describe('AgentThread runtime sends', () => {
@@ -126,7 +114,7 @@ describe('AgentThread runtime sends', () => {
         parts: [],
       } satisfies ChatMessage,
       observedActiveTurnId: null,
-      historyLoaded: true,
+      historyLoaded: true, historyBlocked: false,
       isStreaming: true,
       error: null,
       errorDetails: null,
@@ -157,6 +145,70 @@ describe('AgentThread runtime sends', () => {
   afterEach(() => {
     clearAgentPendingInputs('agent-1');
     vi.unstubAllGlobals();
+  });
+
+  test('a held submitted steer stays intact and does not block the next deliberate draft', async () => {
+    useChatState.current = { ...useChatState.current, isStreaming: false, streamingMessage: null };
+    const prior = {
+      id: 'prior', agentId: 'agent-1', draftText: 'old', messageText: 'old', previewText: 'old',
+      stage: 'afterNextTool', afterNextToolState: 'submitted', submittedText: 'old',
+      contextSnapshot: null, createdAt: 1, heldForRetiredModel: true,
+    } as const;
+    addAgentPendingInput(prior);
+    rawSendMessage.mockImplementationOnce((_text, options) => options.pendingDelivery.finish(true));
+    render(<AgentThread agentId="agent-1" callerToken="synthetic" workspacePath="/workspace" isVisible
+      modelConfig={modelConfig} onModelConfigUpdate={vi.fn()} />);
+    act(() => addAgentPendingInput({ id: 'fresh', agentId: 'agent-1', draftText: 'new', messageText: 'new',
+      previewText: 'new', stage: 'endOfTurn', afterNextToolState: null, submittedText: null,
+      contextSnapshot: null, createdAt: 2 }));
+    expect(rawSendMessage).toHaveBeenCalledOnce();
+    expect(rawSendMessage.mock.calls[0][0]).toBe('new');
+    expect(getAgentPendingInputs('agent-1')).toEqual([prior]);
+  });
+
+  test('unclassified saved history holds drafts, startup and retries without claiming a send', () => {
+    useChatState.current = { ...useChatState.current, isStreaming: false, historyBlocked: true };
+    addAgentPendingInput({
+      id: 'queued', agentId: 'agent-1', draftText: 'draft', messageText: 'draft', previewText: 'draft',
+      stage: 'endOfTurn', afterNextToolState: null, submittedText: null, contextSnapshot: null, createdAt: 1,
+    });
+    render(<AgentThread agentId="agent-1" callerToken="synthetic" workspacePath="/workspace" isVisible startupId="startup"
+      codexThreadId="thread_active" modelConfig={modelConfig} onModelConfigUpdate={vi.fn()} />);
+    expect(consumeStartup).not.toHaveBeenCalled();
+    expect(rawSendMessage).not.toHaveBeenCalled();
+    expect(getAgentPendingInputs('agent-1')).toMatchObject([{ id: 'queued', submittedText: null }]);
+  });
+
+  test('a synchronous admission refusal retains the queued draft', () => {
+    useChatState.current = { ...useChatState.current, isStreaming: false };
+    rawSendMessage.mockReturnValue(false);
+    render(<AgentThread agentId="agent-1" callerToken="synthetic" workspacePath="/workspace" isVisible
+      codexThreadId="thread_active" modelConfig={modelConfig} onModelConfigUpdate={vi.fn()} />);
+    act(() => addAgentPendingInput({
+      id: 'queued', agentId: 'agent-1', draftText: 'draft', messageText: 'draft', previewText: 'draft',
+      stage: 'endOfTurn', afterNextToolState: null, submittedText: null, contextSnapshot: null, createdAt: 1,
+    }));
+    expect(rawSendMessage).toHaveBeenCalledOnce();
+    expect(getAgentPendingInputs('agent-1')).toMatchObject([{ id: 'queued', submittedText: null }]);
+  });
+
+  test('retired tabs keep queued steers and cannot consume startup input or dispatch on completion', async () => {
+    addAgentPendingInput({
+      id: 'queued', agentId: 'agent-1', draftText: 'draft', messageText: 'draft', previewText: 'draft',
+      stage: 'afterNextTool', afterNextToolState: 'local', submittedText: null, contextSnapshot: null, createdAt: 1,
+    });
+    const thread = () => <AgentThread
+      agentId="agent-1" callerToken="synthetic" workspacePath="/workspace" isVisible startupId="startup"
+      modelConfig={{ provider: 'hosted', modelId: 'interpreter-smart' }}
+      onModelConfigUpdate={vi.fn()}
+    />;
+    const { rerender } = render(thread());
+    useChatState.current = { ...useChatState.current, isStreaming: false, streamingMessage: null };
+    rerender(thread());
+    expect(getAgentPendingInputs('agent-1')).toMatchObject([{ id: 'queued', heldForRetiredModel: true }]);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/chat/steer'))).toBe(false);
+    expect(consumeStartup).not.toHaveBeenCalled();
+    expect(rawSendMessage).not.toHaveBeenCalled();
   });
 
   test.each([
@@ -323,6 +375,28 @@ describe('AgentThread runtime sends', () => {
     });
   });
 
+  test('Local holds unrelated startup, queue and editor selection until a deliberate new send', async () => {
+    useChatState.current = { ...useChatState.current, isStreaming: false, streamingMessage: null, threadId: '' };
+    addAgentPendingInput({ id: 'prior', agentId: 'agent-1', draftText: 'held', messageText: 'held', previewText: 'held',
+      stage: 'endOfTurn', afterNextToolState: null, submittedText: null, contextSnapshot: null, createdAt: 1 });
+    const getWorkstationContext = vi.fn();
+    render(<LayoutContext.Provider value={{ getWorkstationContext } as never}>
+      <AgentThread agentId="agent-1" callerToken="fixture" isVisible startupId="old"
+        initialMessage="held" requestId="prior" onModelConfigUpdate={vi.fn()}
+        modelConfig={{ provider: 'local', modelId: 'exact', profileId: 'onboarding:native-local:exact',
+          codexProfileId: 'local', wireApi: 'chat', useResponsesApi: false }} />
+    </LayoutContext.Provider>);
+    expect(consumeStartup).not.toHaveBeenCalled();
+    expect(rawSendMessage).not.toHaveBeenCalled();
+    expect(getAgentPendingInputs('agent-1')[0]?.heldForRetiredModel).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('agent-runtime:send', { detail: { tabId: 'agent-1', text: 'synthetic' } }));
+    });
+    expect(rawSendMessage).toHaveBeenCalledOnce();
+    expect(rawSendMessage.mock.calls[0][0] === 'synthetic').toBe(true);
+    expect(getWorkstationContext).not.toHaveBeenCalled();
+  });
+
   test('consumes backend-owned startup payloads and sends the startup message', async () => {
     useChatState.current = {
       ...useChatState.current,
@@ -366,7 +440,7 @@ describe('AgentThread runtime sends', () => {
     );
   });
 
-  test('shows a toast when the thread reports exhausted Interpreter tokens', async () => {
+  test('does not prompt for payment when a saved chat contains a legacy credit error', async () => {
     useChatState.current = {
       ...useChatState.current,
       isStreaming: false,
@@ -384,13 +458,18 @@ describe('AgentThread runtime sends', () => {
       />,
     );
 
-    await waitFor(() => {
-      expect(showToast).toHaveBeenCalledWith(
-        INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
-        'error',
-        8000,
-      );
-    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  test('Local activity reports counts without transcript previews or file-derived labels', async () => {
+    useChatState.current = { ...useChatState.current, isStreaming: false, streamingMessage: null,
+      messages: [{ id: 'private', role: 'user', parts: [{ kind: 'text', content: 'private-fixture.png' }] }] };
+    render(<AgentThread agentId="agent-1" callerToken="fixture" isVisible onModelConfigUpdate={vi.fn()}
+      modelConfig={{ provider: 'local', modelId: 'exact', profileId: 'onboarding:native-local:exact',
+        codexProfileId: 'local', wireApi: 'chat', useResponsesApi: false }} />);
+    await waitFor(() => expect(reportActivity).toHaveBeenCalled());
+    expect(JSON.stringify(reportActivity.mock.calls).includes('private-fixture')).toBe(false);
+    expect(JSON.stringify(reportActivity.mock.calls).includes('Local')).toBe(true);
   });
 
   test('reports compact agent activity through local agent tab IPC', async () => {
@@ -434,39 +513,6 @@ describe('AgentThread runtime sends', () => {
         unreadCount: 0,
       },
     });
-  });
-
-  test('localizes the insufficient-tokens toast to the active UI locale', async () => {
-    useChatState.current = {
-      ...useChatState.current,
-      isStreaming: false,
-      error: INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE,
-    };
-
-    await i18n.changeLanguage('ru');
-    try {
-      const localized = tr(INSUFFICIENT_INTERPRETER_TOKENS_KEY);
-      // Guard: the detection key still resolves to a non-English string under ru,
-      // so a passing assertion below proves the toast follows the UI locale.
-      expect(localized).not.toBe(INSUFFICIENT_INTERPRETER_TOKENS_MESSAGE);
-
-      render(
-        <AgentThread
-          agentId="agent-1"
-          callerToken="caller-token"
-          workspacePath="/workspace"
-          isVisible={true}
-          modelConfig={modelConfig}
-          onModelConfigUpdate={vi.fn()}
-        />,
-      );
-
-      await waitFor(() => {
-        expect(showToast).toHaveBeenCalledWith(localized, 'error', 8000);
-      });
-    } finally {
-      await i18n.changeLanguage('en');
-    }
   });
 
 });

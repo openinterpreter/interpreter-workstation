@@ -1,6 +1,10 @@
+import { isRetiredModel, RETIRED_MODEL_MESSAGE } from '../../shared/retiredModels';
+import { isNativeLocal, LOCAL_PROFILE_PREFIX, matchesNativeLocal } from '../../shared/nativeLocal';
+import { requireNativeLocal } from '../handlers/nativeLocal';
+import { getCurrentWindowSessionKey } from './windowSessions';
 import { nanoid } from 'nanoid';
+import { profileHarnessOverride } from '../../shared/interpreterHarness';
 import type { v2 } from '../handlers/codex-generated-types/index';
-import type { ServerNotification } from '../handlers/codex-generated-types/index';
 import type { JsonValue } from '../handlers/codex-generated-types/serde_json/JsonValue';
 import {
   getCodexNetworkAccess,
@@ -9,14 +13,15 @@ import {
   getCustomInstructions,
   getProfile as getStoredProfile,
 } from '../configStore';
-import { getServerJWT } from '../lib/jwtStore';
 import { getServerPort } from './serverPort';
 import { validateRuntimeModelId } from './runtimeModelValidation';
 import { formatLocalModelToolUseError, resolveLocalModelToolUseSupport, getOllamaVersion } from '../handlers/providers';
+import { workerProfileMetadata } from './workerProfile';
 import { appendCustomInstructionsToPrompt } from './customInstructions';
 import { getCodexService } from './codexSkillsBridge';
 import {
   getMainAgentBaseInstructions,
+  getSimpleLocalBaseInstructions,
   getMainAgentDeveloperPrompt,
   type PromptVisibleSkill,
 } from './mainAgentPrompt';
@@ -39,7 +44,6 @@ import {
   isCustomPreset,
   isProfileId,
   type Profile as CodexProfile,
-  withAuthToken,
 } from '../../src/lib/codex/profiles';
 import { inferProfileIdFromEndpoint } from '../../src/lib/codex/profile-options';
 import type {
@@ -48,6 +52,7 @@ import type {
 } from '../../src/lib/codex/api-types';
 import {
   SERVER_METHOD,
+  type AppServerNotification as ServerNotification,
   type NotificationOfMethod,
 } from '../../src/lib/codex/protocol';
 import type { CodexService, StreamEvent } from '../../src/lib/codex/service';
@@ -67,7 +72,6 @@ import {
   isDeepSeekApiBaseURL,
   resolveLocalRuntimeModelId,
 } from '../../shared/types/provider';
-import { hasHostedApi } from '../../shared/productConfig';
 import { getProvider as getStoredProvider } from '../services/providerStore';
 import {
   formatTurnError,
@@ -80,7 +84,6 @@ const PROMPT_BUNDLED_SKILL_NAMES = [
   'doc',
   'spreadsheets',
   'slides',
-  ...(hasHostedApi() ? ['media-creation'] : []),
   'pdf',
   'transcribe',
   'playwright',
@@ -382,6 +385,7 @@ export interface RunCodexAgentTurnOptions {
   config?: Record<string, JsonValue> | null;
   idleTimeoutMs?: number | null;
   signal?: AbortSignal;
+  beforeFreshDispatch?: () => void;
   onEvent?: (event: StreamEvent) => void;
   turnErrorContext?: TurnErrorFormattingContext;
 }
@@ -458,6 +462,8 @@ function resolveEnvironmentApiKey(environmentKey: string | undefined): string | 
 }
 
 async function hydrateStoredProfileProviderConfig(profile: AppProfile): Promise<AppProfile> {
+  assertAvailableModel(profile);
+  if (isNativeLocal(profile)) return profile;
   const environmentApiKey = resolveEnvironmentApiKey(profile.environmentKey);
   if (!profile.providerId) {
     return environmentApiKey && !profile.apiKey
@@ -472,6 +478,7 @@ async function hydrateStoredProfileProviderConfig(profile: AppProfile): Promise<
     );
   }
 
+  assertAvailableModel({ provider: provider.type, baseURL: getProviderBaseURL(provider) });
   return {
     ...profile,
     apiKey: profile.apiKey ?? environmentApiKey ?? provider.apiKey,
@@ -485,7 +492,18 @@ async function hydrateStoredProfileProviderConfig(profile: AppProfile): Promise<
   };
 }
 
+function assertAvailableModel(config: Parameters<typeof isRetiredModel>[0]): void {
+  if (isRetiredModel(config)) throw new Error(RETIRED_MODEL_MESSAGE);
+}
+
+function nativeRuntimeProfile(config: AgentModelConfig, id?: string): CodexProfile {
+  if (!matchesNativeLocal(config, id)) throw new Error('Invalid built-in Local profile.');
+  return { id: 'local', label: 'Local', modelProvider: 'local', model: config.modelId, harness: config.harness };
+}
+
 function codexProfileFromStoredProfile(profile: AppProfile): CodexProfile {
+  assertAvailableModel(profile);
+  if (isNativeLocal(profile)) return nativeRuntimeProfile(profile, profile.id);
   if (profile.provider === 'api' && isDeepSeekApiBaseURL(profile.baseURL)) {
     const preset = getCustomPreset('deepseek');
     if (!preset) {
@@ -563,10 +581,6 @@ function codexProfileFromStoredProfile(profile: AppProfile): CodexProfile {
     };
   }
 
-  if (profile.provider === 'hosted') {
-    return getCodexProfile('interpreter');
-  }
-
   if (profile.provider === 'openai-oauth') {
     return getCodexProfile('default');
   }
@@ -593,6 +607,14 @@ function applyStoredProfileRuntimeOverrides(
   profile: AppProfile,
   request: StoredProfileStreamRequest,
 ): AppProfile {
+  if (isNativeLocal(profile) || request.codexProfileId === 'local' || request.profileId.startsWith(LOCAL_PROFILE_PREFIX)) {
+    if (request.profileId !== profile.id || !matchesNativeLocal(profile, profile.id) || request.customEndpoint || request.customApiKey
+      || (request.model !== undefined && request.model !== profile.modelId)
+      || (request.codexProfileId !== undefined && request.codexProfileId !== 'local')) {
+      throw new Error('Local profile changed. Start a new chat.');
+    }
+    return profile;
+  }
   return {
     ...profile,
     modelId: request.model ?? profile.modelId,
@@ -604,20 +626,31 @@ function applyStoredProfileRuntimeOverrides(
 
 export async function resolveCodexProfileForStreamRequest(
   request: NormalizedStreamRequest,
+  foreground?: AbortSignal,
 ): Promise<{
   profile: CodexProfile;
   requestedModel?: string;
   isChatGptProfile: boolean;
 }> {
+  assertAvailableModel(request);
   if (request.selection === 'stored-profile') {
     const storedProfile = await getStoredProfile(request.profileId);
     if (!storedProfile) {
       throw new Error(buildProfileSyncResetMessage(`Profile "${request.profileId}" was not found.`));
     }
+    assertAvailableModel(storedProfile);
     const effectiveProfile = applyStoredProfileRuntimeOverrides(
       storedProfile,
       request,
     );
+    if (isNativeLocal(effectiveProfile)) {
+      const session = foreground && !request.threadId && request.agentId && request.callerToken
+        ? getCurrentWindowSessionKey() : null;
+      await requireNativeLocal(effectiveProfile.modelId, request.threadId, session && foreground ? {
+        session, signal: foreground, profileId: effectiveProfile.id, harness: effectiveProfile.harness,
+        advancedMode: request.agentId !== 'simple-primary-agent',
+      } : undefined);
+    }
     return {
       profile: {
         ...codexProfileFromStoredProfile(
@@ -632,6 +665,7 @@ export async function resolveCodexProfileForStreamRequest(
     };
   }
 
+  if (request.codexProfileId === 'local') throw new Error('Select a saved Local profile.');
   if (request.codexProfileId && isProfileId(request.codexProfileId)) {
     const profile = codexProfileFromExplicitId(request.codexProfileId, request);
     return {
@@ -659,21 +693,13 @@ export async function resolveCodexProfileForStreamRequest(
     };
   }
 
-  if (request.model?.startsWith('interpreter-')) {
-    const profile = getCodexProfile('interpreter');
-    return {
-      profile,
-      requestedModel: selectRequestedRuntimeModel(request, profile.model),
-      isChatGptProfile: false,
-    };
-  }
-
   throw new Error(buildProfileSyncResetMessage('No resolvable profile was provided for this request.'));
 }
 
 export async function resolveAgentModelConfigForStreamRequest(
   request: NormalizedStreamRequest,
 ): Promise<AgentModelConfig | undefined> {
+  assertAvailableModel(request);
   if (request.selection === 'stored-profile') {
     const storedProfile = await getStoredProfile(request.profileId);
     if (!storedProfile) {
@@ -683,6 +709,7 @@ export async function resolveAgentModelConfigForStreamRequest(
       await hydrateStoredProfileProviderConfig(storedProfile),
       request,
     );
+    assertAvailableModel(effectiveProfile);
     return profileToModelConfig(effectiveProfile);
   }
 
@@ -697,14 +724,6 @@ export async function resolveAgentModelConfigForStreamRequest(
       codexProfileId: request.codexProfileId ?? presetId,
       wireApi: presetId === 'deepseek' ? 'chat' : undefined,
       useResponsesApi: presetId === 'deepseek' ? false : undefined,
-      reasoningEffort: request.reasoningEffort,
-    };
-  }
-
-  if (request.model?.startsWith('interpreter-')) {
-    return {
-      provider: 'hosted',
-      modelId: request.model,
       reasoningEffort: request.reasoningEffort,
     };
   }
@@ -733,6 +752,8 @@ function withModelConfigHarness(
 export function resolveCodexProfileFromModelConfig(
   modelConfig: AgentModelConfig,
 ): CodexProfile {
+  assertAvailableModel(modelConfig);
+  if (isNativeLocal(modelConfig)) return nativeRuntimeProfile(modelConfig, modelConfig.profileId);
   if (modelConfig.codexProfileId && isProfileId(modelConfig.codexProfileId)) {
     const explicit = isDeepSeekApiBaseURL(modelConfig.baseURL)
       ? 'deepseek'
@@ -788,10 +809,6 @@ export function resolveCodexProfileFromModelConfig(
     }, modelConfig);
   }
 
-  if (modelConfig.provider === 'hosted') {
-    return withModelConfigHarness(getCodexProfile('interpreter'), modelConfig);
-  }
-
   if (modelConfig.provider === 'openai-oauth') {
     return withModelConfigHarness(getCodexProfile('default'), modelConfig);
   }
@@ -823,6 +840,22 @@ function appendTaskSpecificInstructions(
     return developerInstructions;
   }
   return `${developerInstructions}\n\n## Task-Specific Instructions\n${system.trim()}`;
+}
+
+function isFreshSimpleLocal(options: RunCodexAgentTurnOptions, model: string): boolean {
+  const { binding, profile } = options;
+  const saved = binding.modelConfig;
+  return options.threadId == null && options.clientUserMessageId == null
+    && binding.agentId === 'simple-primary-agent' && !binding.parentOwner && !binding.allowedToolNames
+    && binding.workspacePath === options.workspacePath && !!options.workspacePath.trim()
+    && !!saved && saved.profileId === binding.toolProfileId && matchesNativeLocal(saved, binding.toolProfileId)
+    && saved.modelId === model && profile.model === model && profile.id === 'local'
+    && profile.modelProvider === 'local' && !profile.providerConfig && saved.harness === profile.harness
+    && (profile.harness === undefined || profile.harness === 'minimal')
+    && (!options.config || (profile.harness === 'minimal' && options.config.harness === 'minimal'
+      && Object.keys(options.config).length === 1))
+    && !options.usesChatGptAuth && !options.sandboxPolicy
+    && !workerProfileMetadata().profileId;
 }
 
 export async function buildCodexDeveloperInstructions(options: {
@@ -1585,6 +1618,8 @@ export function buildStructuredAgentRuntimeLogEvent(
   event: StreamEvent,
   turnErrorContext: TurnErrorFormattingContext = {},
 ): StructuredAgentRuntimeLogEvent | null {
+  // The transcript sink below records message bodies, including reasoning.
+  if (turnErrorContext.modelProvider === 'local') return null;
   const baseEvent = selectAgentRuntimeLogEvent(event);
   if (!baseEvent) {
     return null;
@@ -1958,14 +1993,8 @@ export async function runCodexAgentTurn(
   profile: CodexProfile;
   resolvedModel: string;
 }> {
+  const harnessOverride = profileHarnessOverride(options.profile.harness, options.config?.harness);
   let profile = routeGroqThroughProxy(options.profile);
-  if (profile.modelProvider === 'interpreter') {
-    const jwt = getServerJWT();
-    if (jwt) {
-      profile = withAuthToken(profile, jwt);
-    }
-  }
-
   const requestedModel = options.requestedModel ?? profile.model;
   if (!requestedModel) {
     throw new Error('Model is required.');
@@ -2051,8 +2080,8 @@ export async function runCodexAgentTurn(
   const callerConfig = { ...(options.config ?? {}) };
   delete callerConfig.mcp_servers;
   const threadConfig = {
-    ...(profile.harness !== undefined ? { harness: profile.harness } : {}),
     ...callerConfig,
+    ...harnessOverride,
     ...(options.reasoningEffort ? { model_reasoning_effort: options.reasoningEffort } : {}),
     ...(options.usesChatGptAuth ? { forced_login_method: 'chatgpt' } : {}),
     // App tools are discovered and executed through the shell-visible
@@ -2108,12 +2137,16 @@ export async function runCodexAgentTurn(
     developerInstructions,
   ].filter(Boolean).join('\n\n');
 
-  await logAgentTurnContext({
-    callerToken,
-    systemMessage,
-    runtimeSkills,
-    workspacePath: options.workspacePath,
-  });
+  if (profile.modelProvider === 'local') {
+    turnErrorContext.modelProvider = 'local';
+  } else {
+    await logAgentTurnContext({
+      callerToken,
+      systemMessage,
+      runtimeSkills,
+      workspacePath: options.workspacePath,
+    });
+  }
 
   let completionStatus: string | null = null;
   const { overlaySessionManager } = await import('../overlaySessionManager');
@@ -2146,6 +2179,8 @@ export async function runCodexAgentTurn(
           modelProvider: profile.modelProvider,
           providerConfig: profile.providerConfig,
           baseInstructions: getMainAgentBaseInstructions(),
+          ...(threadId == null && interpreterCliPath && isFreshSimpleLocal(options, resolvedModel)
+            ? { simpleLocalBaseInstructions: getSimpleLocalBaseInstructions() } : {}),
           developerInstructions,
           config: threadConfig,
           additionalWritableRoots: options.additionalWritableRoots,
@@ -2153,6 +2188,7 @@ export async function runCodexAgentTurn(
           summary: options.reasoningSummary ?? null,
           idleTimeoutMs: options.idleTimeoutMs,
           signal: options.signal,
+          beforeFreshDispatch: options.beforeFreshDispatch,
           onEvent: (event) => {
             recordTurnAttemptDiagnostics(attemptDiagnostics, event);
             logStructuredAgentRuntimeEvent(event, turnErrorContext);
@@ -2173,7 +2209,7 @@ export async function runCodexAgentTurn(
         });
       } catch (error) {
         if (
-          isIdleTurnError(error)
+          profile.modelProvider !== 'local' && isIdleTurnError(error)
           && canRetryIdleTurn(attemptDiagnostics, idleRecoveryAttempt, hasExactExistingInput)
         ) {
           idleRecoveryAttempt += 1;
@@ -2212,7 +2248,7 @@ export async function runCodexAgentTurn(
       // session owned by the dispatching controller; it reports back and the
       // owner ends the session.
       const ownsOverlaySession = activeOverlaySession?.agentId === runtimeBinding.agentId;
-      if (completion.status !== 'completed' || !ownsOverlaySession) {
+      if (profile.modelProvider === 'local' || completion.status !== 'completed' || !ownsOverlaySession) {
         return {
           completion: {
             ...completion,

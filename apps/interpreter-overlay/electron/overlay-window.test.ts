@@ -4,11 +4,13 @@ import { EventEmitter } from 'node:events';
 const display = {
   id: 1,
   bounds: { x: 0, y: 0, width: 1200, height: 800 },
+  workArea: { x: 0, y: 30, width: 1200, height: 770 },
 };
 
 class FakeWebContents extends EventEmitter {
   destroyed = false;
   loading = false;
+  setWindowOpenHandler = mock();
 
   isDestroyed(): boolean {
     return this.destroyed;
@@ -76,9 +78,13 @@ class FakeBrowserWindow extends EventEmitter {
     this.focusable = focusable;
   }
 
-  showInactive(): void {
+  show = mock(() => {
     this.visible = true;
-  }
+  });
+
+  showInactive = mock(() => {
+    this.visible = true;
+  });
 
   moveTop(): void {}
 
@@ -168,6 +174,60 @@ mock.module('./world-overlay-window.js', () => ({
 const { OverlayWindow } = await import('./overlay-window');
 
 describe('OverlayWindow', () => {
+  test.if(process.platform === 'linux')('automatic dashboard stays bounded, interactive and inactive until explicitly opened', () => {
+    const overlay = new OverlayWindow();
+    const window = overlay.create() as unknown as FakeBrowserWindow;
+    try {
+      overlay.showLinuxDashboard(1, false);
+      expect(window.visible).toBe(true);
+      expect(window.bounds.y).toBe(display.workArea.y);
+      expect(window.bounds.height).toBeLessThan(display.workArea.height / 4);
+      expect(window.bounds.width).toBeLessThan(display.workArea.width);
+      expect(window.ignoreMouseEvents?.ignore).toBe(false);
+      expect(window.showInactive).toHaveBeenCalledTimes(1);
+      expect(window.show).not.toHaveBeenCalled();
+
+      const compactHeight = window.bounds.height;
+      overlay.showLinuxDashboard(0, true);
+      expect(window.bounds.height).toBeGreaterThan(compactHeight);
+      expect(window.bounds.height).toBeLessThan(display.workArea.height / 2);
+      expect(window.showInactive).toHaveBeenCalledTimes(1);
+      overlay.showLinuxDashboard(0, false);
+      expect(window.visible).toBe(false);
+
+      overlay.showAtCursorDisplay();
+      expect(window.bounds).toEqual(display.bounds);
+      expect(window.show).toHaveBeenCalledTimes(1);
+      overlay.showLinuxDashboard(1, false);
+      expect(window.bounds.height).toBe(compactHeight);
+      overlay.showAtCursorDisplay();
+      overlay.showLinuxDashboard(0, false);
+      expect(window.visible).toBe(false);
+    } finally {
+      overlay.close();
+    }
+  });
+
+  test.if(process.platform === 'linux')('refuses an oversized dashboard and ignores a stale fullscreen show', () => {
+    const overlay = new OverlayWindow();
+    const window = overlay.create() as unknown as FakeBrowserWindow;
+    try {
+      window.webContents.loading = true;
+      overlay.showAtCursorDisplay();
+      window.setBounds = () => {};
+      overlay.showLinuxDashboard(1, false);
+      window.webContents.emit('dom-ready');
+      expect(window.visible).toBe(false);
+      expect(window.show).not.toHaveBeenCalled();
+      expect(window.showInactive).not.toHaveBeenCalled();
+      window.setBounds = () => { throw new Error('Unavailable'); };
+      overlay.showLinuxDashboard(1, false);
+      expect(window.visible).toBe(false);
+    } finally {
+      overlay.close();
+    }
+  });
+
   test('created window starts click-through', () => {
     const overlay = new OverlayWindow();
     const window = overlay.create() as unknown as FakeBrowserWindow;

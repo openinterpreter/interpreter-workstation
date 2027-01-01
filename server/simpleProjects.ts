@@ -288,6 +288,15 @@ function nextDefaultProjectPath(controlPath: string, reserved: string[]): string
   throw new Error('Could not choose a folder for the default Interpreter interface.');
 }
 
+/** Preview the native cwd after a primary clear without creating a project. */
+export function previewFreshPrimaryProject(config: AppConfig, workspace: string): string {
+  const next = { ...config, simpleWorkspacePath: workspace, simplePrimaryThreads: {} };
+  const selected = canonicalSelection(next);
+  return selected ?? nextDefaultProjectPath(workspace, [
+    ...Object.values(config.primaryProjects ?? {}), ...Object.values(config.conversationInterfaces ?? {}),
+  ]);
+}
+
 async function getOrCreateDefaultProject(): Promise<SimpleProject> {
   const controlPath = await getSimpleWorkspacePath();
   const config = await loadConfig();

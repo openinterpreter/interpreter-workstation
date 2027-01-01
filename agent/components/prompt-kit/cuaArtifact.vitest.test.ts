@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'vitest';
+import { buildToolCallInfoFromItem } from '../../../src/lib/codex/tool-call-info';
+import { parseBuiltinToolCallCommand } from '../../../src/lib/codex/tool-call-format';
 import type { ToolCallInfo } from '../../../src/hooks/use-chat';
 import {
   buildCuaArtifactsForToolCalls,
@@ -88,6 +90,58 @@ describe('cuaArtifact', () => {
       actionLabel: 'Clicked (140, 220)',
       screenshotPath: 'C:\\temp\\notepad.png',
     });
+  });
+
+  test('recognizes the Windows literal stdin example without evaluating shell expressions', () => {
+    const target = '& $env:INTERPRETER_CLI_PATH tools builtin-cua-driver get_app_state --stdin-json';
+    const command = String.raw`'{"app":"Example \u0027A\u0027 \"\u03a9\"","path":"C:\\Program Files\\Example"}' | ${target}`;
+    const call = makeCommandToolCall('cua-stdin', command);
+    expect(extractCuaStep(call)).toMatchObject({ toolName: 'get_app_state', appName: `Example 'A' "Ω"` });
+    for (const invalid of [`'{bad}' | ${target}`, `$data | ${target}`, `${command} ; other`]) {
+      expect(isCuaToolCall(makeCommandToolCall('other', invalid))).toBe(false);
+    }
+  });
+
+  // OIX .72 joins argv with shlex. The adjacent double- and single-quoted
+  // fragments after the call operator are a single PowerShell -Command word.
+  const inspect = String.raw`"'{\"app\":\"Calculator\"}' | & "'$env:INTERPRETER_CLI_PATH tools builtin-cua-driver get_app_state --stdin-json'`;
+  test.each([
+    'powershell.exe -Command',
+    String.raw`"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -Command`,
+    String.raw`"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command`,
+  ])('recognizes a projected inspection through %s', (shell) => {
+    const call = makeCommandToolCall('projected', `${shell} ${inspect}`, undefined, 'loading');
+    expect(extractCuaStep(call)).toMatchObject({ toolName: 'get_app_state', appName: 'Calculator', status: 'loading' });
+  });
+
+  test('keeps projected data out of the card and respects a declined item', () => {
+    const command = String.raw`pwsh -Command "'{\"app\":\"Éditeur 東京\",\"text\":\"A \\\"quote\\\"\",\"path\":\"C:\\\\Test Folder\\\\file\"}' | & "'$env:INTERPRETER_CLI_PATH tools builtin-cua-driver type_text --stdin-json'`;
+    expect(parseBuiltinToolCallCommand(command)?.args).toEqual({
+      app: 'Éditeur 東京', text: 'A "quote"', path: String.raw`C:\Test Folder\file`,
+    });
+    const item = makeCommandToolCall('projection', command).item;
+    if (item?.type !== 'commandExecution') throw new Error('Expected command fixture');
+    const call = buildToolCallInfoFromItem({ ...item, status: 'declined', exitCode: null });
+    const step = extractCuaStep(call);
+    expect(step).toMatchObject({ appName: 'Éditeur 東京', status: 'error', actionLabel: 'Type text' });
+    expect(step?.argsSummary).toBeUndefined();
+    expect(JSON.stringify([step, call.label, call.details, call.target])).not.toMatch(/quote|Test Folder|INTERPRETER_CLI_PATH/);
+  });
+
+  test('rejects ambiguous, unrelated and compound projected commands', () => {
+    for (const command of [
+      `other.exe -Command ${inspect}`,
+      `pwsh -File ${inspect}`,
+      `pwsh -Command ${inspect} extra`,
+      `pwsh -Command ${inspect.slice(0, -1)}`,
+      `pwsh -Command ${inspect.replace('| & "', '| & " ')}`,
+      `pwsh -Command ${inspect.replace('Calculator', '$variable')}`,
+      `pwsh -Command ${inspect.replace('Calculator', '‘other’')}`,
+      `pwsh -Command ${inspect.replace('get_app_state', 'unknown_tool')}`,
+      `pwsh -Command ${inspect.replace('builtin-cua-driver', 'other')}`,
+    ]) {
+      expect(isCuaToolCall(makeCommandToolCall('unrelated', command))).toBe(false);
+    }
   });
 
   test('detects and parses mcpToolCall and dynamicToolCall CUA items with inline image content', () => {

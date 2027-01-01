@@ -12,10 +12,13 @@ When `builtin-cua-driver__...` tools are visible as top-level tools, call those
 tools directly so screenshots are delivered as structured image content.
 
 Otherwise use `builtin-cua-driver` through Interpreter's normal CLI transport.
-In Windows command execution, call the fixed CLI path:
+In PowerShell, pipe one ASCII JSON object to the fixed CLI path. Keep JSON
+off the argument list. Use JSON `\uXXXX` escapes for non-ASCII characters
+and apostrophes (`\u0027`). Serialize dynamic values as data. Never splice
+user input into a shell command.
 
 ```text
-cmd.exe /c "%INTERPRETER_CLI_PATH%" tools builtin-cua-driver <tool-name> --json "<json-object>"
+'{"app":"Calculator"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver get_app_state --stdin-json
 ```
 
 Do not use `Start-Process`, shell app launchers, raw Windows UI Automation
@@ -70,17 +73,17 @@ cannot be accessed just because a control is inside web content.
 
 1. Observe:
    ```text
-   cmd.exe /c "%INTERPRETER_CLI_PATH%" tools builtin-cua-driver launch_app --json "{\"app\":\"notepad.exe\",\"window_style\":\"normal\"}"
-   cmd.exe /c "%INTERPRETER_CLI_PATH%" tools builtin-cua-driver get_app_state --json "{\"app\":\"Notepad\"}"
+   '{"app":"notepad.exe","window_style":"normal"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver launch_app --stdin-json
+   '{"app":"Notepad"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver get_app_state --stdin-json
    ```
 2. Act using an index or screenshot coordinate from that state:
    ```text
-   cmd.exe /c "%INTERPRETER_CLI_PATH%" tools builtin-cua-driver click --json "{\"app\":\"Notepad\",\"element_index\":\"0\"}"
-   cmd.exe /c "%INTERPRETER_CLI_PATH%" tools builtin-cua-driver type_text --json "{\"app\":\"Notepad\",\"text\":\"hello\"}"
+   '{"app":"Notepad","element_index":"0"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver click --stdin-json
+   '{"app":"Notepad","text":"hello"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver type_text --stdin-json
    ```
 3. Verify:
    ```text
-   cmd.exe /c "%INTERPRETER_CLI_PATH%" tools builtin-cua-driver get_app_state --json "{\"app\":\"Notepad\"}"
+   '{"app":"Notepad"}' | & $env:INTERPRETER_CLI_PATH tools builtin-cua-driver get_app_state --stdin-json
    ```
 
 ## Choosing Actions
