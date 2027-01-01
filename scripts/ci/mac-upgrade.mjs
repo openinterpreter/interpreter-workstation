@@ -350,6 +350,50 @@ async function inWindow(step, arg) {
     return fetch(url, { credentials: 'include', ...init });
   };
   if (step === 'profiles') return ipc('profiles/list');
+  if (step === 'localchat') {
+    // One turn straight to the chat stream, so the raw error key, the turn
+    // error context (model id) and any token usage are visible, not just the
+    // on-screen sentence. For diagnosing an admitted-but-failed Local turn.
+    const key = bridge.getWindowSessionKey();
+    const port = await bridge.getServerPort();
+    const url = new URL('http://127.0.0.1:' + port + '/api/agent/chat/stream');
+    url.searchParams.set('windowSessionKey', key);
+    const body = { profileId: arg.profileId, model: arg.model, codexProfileId: 'local',
+      agentId: 'simple-primary-agent', workspacePath: arg.workspace, message: 'What is 7 plus 5? Reply with only the number.' };
+    const started = Date.now();
+    let firstEventMs, admittedMs, firstOutputMs, errorKey, errorInfo, usage, turnStatus, modelReadyMs;
+    try {
+      const res = await http('/api/agent/chat/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (res.status !== 200) return { httpStatus: res.status };
+      // SSE blocks are "event: NAME\\ndata: {json}".
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = '';
+      let modelId;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        firstEventMs ??= Date.now() - started;
+        buf += value;
+        let cut;
+        while ((cut = buf.indexOf('\\n\\n')) >= 0) {
+          const block = buf.slice(0, cut);
+          buf = buf.slice(cut + 2);
+          const name = /^event: (\\S+)/m.exec(block)?.[1];
+          const data = /\\ndata: ([^]*)$/.exec(block)?.[1] ?? /^data: ([^]*)$/.exec(block)?.[1];
+          let d; try { d = data && JSON.parse(data); } catch { d = null; }
+          if (!name) continue;
+          if (name === 'turn') modelReadyMs ??= Date.now() - started;
+          if (name === 'admitted') admittedMs ??= Date.now() - started;
+          if (name === 'delta' || name === 'final') firstOutputMs ??= Date.now() - started;
+          if (name === 'error' && d?.errorInfo) { errorKey = d.errorInfo.key ?? d.errorInfo.kind; errorInfo = JSON.stringify(d.errorInfo).slice(0, 200); }
+          if (name === 'completed') { turnStatus = d?.status; errorKey ??= d?.localFailure; if (d?.turnErrorContext) { modelId = d.turnErrorContext.modelId; turnStatus = (d.status || '') + (d.localFailure ? ' ' + d.localFailure : ''); } }
+          if (d?.usage) usage = JSON.stringify(d.usage).slice(0, 200);
+        }
+      }
+      if (modelId) usage = (usage ? usage + ' ' : '') + 'model=' + modelId;
+    } catch (e) { return { streamError: String(e.message ?? e) }; }
+    return { totalMs: Date.now() - started, firstEventMs, admittedMs, modelReadyMs, firstOutputMs, errorKey, errorInfo, usage, turnStatus };
+  }
   if (step === 'setup') {
     await ipc('userName/set', 'Test');
     const { state } = await ipc('onboardingState/get');
@@ -813,7 +857,7 @@ try {
           result.after = memory();
           await picture(stateFile + '.' + i + '.png');
           console.log(JSON.stringify(result));
-          if (!result.answered) refused.push(i);
+          if (!result.answered) { refused.push(i); result.diagnostic = await page('localchat', { profileId: 'onboarding:native-local:' + encodeURIComponent(model), model, workspace: process.env.HOME }).catch(e => String(e)); }
         });
       }
     } finally {
