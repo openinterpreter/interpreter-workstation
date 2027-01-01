@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   API_BASE_URL_PICKER_EDIT_INPUT_ID,
   API_BASE_URL_PICKER_TRIGGER_ID,
@@ -10,7 +10,17 @@ import {
   PROFILE_MODEL_SELECT_ID,
 } from '../../shared/element-ids';
 import type { Profile } from '../../shared/types/profile';
+import type { OAuthStatus } from '../../shared/types/provider';
+import { openExternal, writeClipboardText } from '@/ipc';
+import { trackOAuthModelListFailed, trackOAuthSignInCompleted, trackOAuthSignInFailed } from '../utils/telemetry';
 import { ProfileProviderConfig } from './ProfileProviderConfig';
+
+vi.mock('../utils/telemetry', () => ({
+  trackOAuthModelListFailed: vi.fn(),
+  trackOAuthSignInStarted: vi.fn(),
+  trackOAuthSignInCompleted: vi.fn(),
+  trackOAuthSignInFailed: vi.fn(),
+}));
 
 const providersMocks = vi.hoisted(() => ({
   listOpenAIOAuthModels: vi.fn(async () => ({ models: [] })),
@@ -49,14 +59,15 @@ const providersMocks = vi.hoisted(() => ({
   })),
   getClaudeCodeStatus: vi.fn(async () => ({ installed: true, loggedIn: true })),
   getCodexStatus: vi.fn(async () => ({ installed: true, loggedIn: true })),
-  getOAuthStatus: vi.fn(async () => ({ isConnected: false })),
-  initiateOAuth: vi.fn(async () => ({ authUrl: 'https://example.com', flowId: 'flow-1' })),
+  getOAuthStatus: vi.fn(async (): Promise<OAuthStatus> => ({ isConnected: false })),
+  initiateOAuth: vi.fn(async () => ({ authUrl: 'https://provider.invalid/', flowId: 'flow-1' })),
   disconnectOAuth: vi.fn(async () => undefined),
   runClaudeLogin: vi.fn(async () => undefined),
 }));
 
 vi.mock('@/ipc', () => ({
   openExternal: vi.fn(),
+  writeClipboardText: vi.fn(),
   providers: providersMocks,
 }));
 
@@ -607,5 +618,280 @@ describe('ProfileProviderConfig', () => {
       ([providerId]) => providerId,
     );
     expect(requestedProviderIds).not.toContain('openai_api_key');
+  });
+});
+
+describe('Settings OpenAI login', () => {
+  const deadline = 5 * 60 * 1000;
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<T>((done, fail) => {
+      resolve = done;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  const profile: Profile = {
+    id: 'oauth-profile', name: 'Test', modelId: 'chosen',
+    isBuiltin: false, provider: 'openai-oauth', providerId: 'builtin:openai-oauth',
+  };
+
+  async function setup() {
+    vi.useFakeTimers();
+    const view = render(<Harness profile={profile} onChangeSpy={vi.fn()} />);
+    await act(async () => {});
+    const button = screen.getByRole('button', { name: 'Connect OpenAI' });
+    expect(button).toBeEnabled();
+    providersMocks.getOAuthStatus.mockClear();
+    const connect = () => click(/^(Connect OpenAI|Retry)$/);
+    return { ...view, button, connect };
+  }
+
+  async function click(name: string | RegExp) {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name })); });
+  }
+
+  async function advance(ms: number) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  }
+
+  test('ignores a late success from a timed-out attempt during a manual retry', async () => {
+    const { button, connect } = await setup();
+    const firstPoll = deferred<OAuthStatus>();
+    providersMocks.getOAuthStatus.mockReturnValueOnce(firstPoll.promise);
+    await connect();
+    await advance(deadline);
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    expect(providersMocks.initiateOAuth).toHaveBeenCalledTimes(1);
+    expect(providersMocks.getOAuthStatus).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Timed out while waiting for OpenAI connection/)).toBeVisible();
+    await connect();
+    await act(async () => firstPoll.resolve({ isConnected: true }));
+    expect(trackOAuthSignInCompleted).not.toHaveBeenCalled();
+    expect(providersMocks.listOpenAIOAuthModels).not.toHaveBeenCalled();
+    expect(button).toBeDisabled();
+    providersMocks.getOAuthStatus.mockResolvedValueOnce({ isConnected: true });
+    await advance(2000);
+    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
+    expect(trackOAuthSignInCompleted).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not report a timeout after successful sign-in', async () => {
+    const { connect } = await setup();
+    providersMocks.getOAuthStatus.mockResolvedValueOnce({ isConnected: true });
+    await connect();
+    await advance(deadline);
+    expect(trackOAuthSignInCompleted).toHaveBeenCalledTimes(1);
+    expect(trackOAuthSignInFailed).not.toHaveBeenCalled();
+  });
+
+  test('allows only one start and ignores its late URL after the deadline', async () => {
+    const { button, connect } = await setup();
+    const start = deferred<{ authUrl: string; flowId: string }>();
+    providersMocks.initiateOAuth.mockReturnValueOnce(start.promise);
+    await connect();
+    await connect();
+    expect(button).toBeDisabled();
+    expect(providersMocks.initiateOAuth).toHaveBeenCalledTimes(1);
+    await advance(deadline);
+    expect(button).toBeEnabled();
+    await act(async () => start.resolve({ authUrl: 'https://provider.invalid/', flowId: 'late' }));
+    expect(openExternal).not.toHaveBeenCalled();
+    expect(trackOAuthSignInFailed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stage: 'timeout' }));
+  });
+
+  test('keeps a manual retry busy when the earlier failed attempt would time out', async () => {
+    const { button, connect } = await setup();
+    providersMocks.getOAuthStatus.mockResolvedValueOnce({ isConnected: false, error: 'Declined' });
+    await connect();
+    await advance(2000);
+    expect(screen.getByText('OpenAI authentication failed')).toBeVisible();
+    expect(screen.queryByText('Declined')).toBeNull();
+    expect(button).toBeEnabled();
+    await connect();
+    await advance(deadline - 2000);
+    expect(button).toBeDisabled();
+    expect(trackOAuthSignInFailed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stage: 'poll' }));
+    expect(providersMocks.initiateOAuth).toHaveBeenCalledTimes(2);
+  });
+
+  test('recovers from startup and browser failure and preserves the clipboard fallback', async () => {
+    const { button, connect } = await setup();
+    providersMocks.initiateOAuth.mockRejectedValueOnce(new Error('unavailable'));
+    await connect();
+    expect(screen.getByText('Failed to start OpenAI connection.')).toBeVisible();
+    expect(button).toBeEnabled();
+
+    vi.mocked(openExternal).mockRejectedValue(new Error('no browser'));
+    vi.mocked(writeClipboardText).mockRejectedValueOnce(new Error('no clipboard'));
+    await connect();
+    expect(screen.getByText(/Set a default browser/)).toBeVisible();
+    expect(button).toBeEnabled();
+    await advance(deadline);
+    expect(providersMocks.getOAuthStatus).not.toHaveBeenCalled();
+    expect(trackOAuthSignInFailed).toHaveBeenCalledTimes(2);
+
+    await connect();
+    expect(screen.getByText(/copied to your clipboard/)).toBeVisible();
+    providersMocks.getOAuthStatus.mockResolvedValueOnce({ isConnected: true });
+    await advance(2000);
+    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
+    expect(providersMocks.disconnectOAuth).not.toHaveBeenCalled();
+  });
+
+  test.each(['throw', 'reject', 'response'])('offers safe recovery for a poll failure (%s)', async (kind) => {
+    const { connect } = await setup();
+    const detail = 'synthetic-private-detail';
+    providersMocks.getOAuthStatus.mockImplementationOnce(() => {
+      if (kind === 'throw') throw new Error(detail);
+      if (kind === 'reject') return Promise.reject(new Error(detail));
+      return Promise.resolve({ isConnected: false, error: detail });
+    });
+    await connect();
+    await advance(2000);
+    expect(screen.getByRole('alert')).toHaveTextContent('OpenAI authentication failed');
+    expect(document.body.textContent).not.toContain(detail);
+    expect(JSON.stringify(vi.mocked(trackOAuthSignInFailed).mock.calls)).not.toContain(detail);
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+    await click('Cancel');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Connect OpenAI' })).toBeEnabled();
+    await advance(deadline);
+    expect(providersMocks.initiateOAuth).toHaveBeenCalledTimes(1);
+    expect(providersMocks.getOAuthStatus).toHaveBeenCalledTimes(1);
+    expect(providersMocks.disconnectOAuth).not.toHaveBeenCalled();
+  });
+
+  test('cancel stops only the current wait and a late poll cannot affect a new attempt', async () => {
+    const { connect } = await setup();
+    const poll = deferred<OAuthStatus>();
+    providersMocks.getOAuthStatus.mockReturnValueOnce(poll.promise);
+    await connect();
+    await advance(2000);
+    await click('Cancel');
+    await connect();
+    await act(async () => poll.resolve({ isConnected: true }));
+    expect(trackOAuthSignInCompleted).not.toHaveBeenCalled();
+    expect(providersMocks.disconnectOAuth).not.toHaveBeenCalled();
+    providersMocks.getOAuthStatus.mockResolvedValueOnce({ isConnected: true });
+    await advance(2000);
+    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    await advance(deadline);
+    expect(trackOAuthSignInCompleted).toHaveBeenCalledTimes(1);
+    expect(trackOAuthSignInFailed).not.toHaveBeenCalled();
+  });
+
+  test('cancelling in one Settings view leaves the other view polling', async () => {
+    vi.useFakeTimers();
+    const first = render(<Harness profile={profile} onChangeSpy={vi.fn()} />);
+    const second = render(<Harness profile={{ ...profile, id: 'second' }} onChangeSpy={vi.fn()} />);
+    await act(async () => {});
+    const a = within(first.container);
+    const b = within(second.container);
+    await act(async () => {
+      fireEvent.click(a.getByRole('button', { name: 'Connect OpenAI' }));
+      fireEvent.click(b.getByRole('button', { name: 'Connect OpenAI' }));
+    });
+    expect(providersMocks.initiateOAuth).toHaveBeenCalledTimes(2);
+    fireEvent.click(a.getByRole('button', { name: 'Cancel' }));
+    providersMocks.getOAuthStatus.mockClear().mockResolvedValueOnce({ isConnected: true });
+    await advance(2000);
+    expect(a.getByRole('button', { name: 'Connect OpenAI' })).toBeEnabled();
+    expect(b.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
+    expect(providersMocks.getOAuthStatus).toHaveBeenCalledTimes(1);
+    expect(providersMocks.disconnectOAuth).not.toHaveBeenCalled();
+  });
+
+  test('retries a stalled initial account check without starting a new login', async () => {
+    vi.useFakeTimers();
+    const check = deferred<OAuthStatus>();
+    providersMocks.getOAuthStatus.mockReturnValueOnce(check.promise);
+    render(<Harness profile={profile} onChangeSpy={vi.fn()} />);
+    await advance(deadline);
+    expect(screen.getByRole('alert')).toHaveTextContent(/Timed out/);
+    providersMocks.getOAuthStatus.mockResolvedValueOnce({ isConnected: true });
+    await click('Retry');
+    await act(async () => check.resolve({ isConnected: false }));
+    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
+    expect(providersMocks.initiateOAuth).not.toHaveBeenCalled();
+    expect(providersMocks.disconnectOAuth).not.toHaveBeenCalled();
+    expect(trackOAuthSignInFailed).not.toHaveBeenCalled();
+  });
+
+  test('does not copy a late browser link or start polling after unmount', async () => {
+    const { connect, unmount } = await setup();
+    const browser = deferred<void>();
+    vi.mocked(openExternal).mockReturnValueOnce(browser.promise);
+    await connect();
+    unmount();
+    await act(async () => browser.reject(new Error('browser unavailable')));
+    await advance(deadline);
+    expect(writeClipboardText).not.toHaveBeenCalled();
+    expect(providersMocks.getOAuthStatus).not.toHaveBeenCalled();
+    expect(trackOAuthSignInFailed).not.toHaveBeenCalled();
+  });
+
+  test('keeps the account connected and redacts catalog exceptions after login', async () => {
+    const { connect } = await setup();
+    providersMocks.getOAuthStatus.mockResolvedValueOnce({ isConnected: true });
+    providersMocks.listOpenAIOAuthModels.mockRejectedValueOnce(new Error('synthetic-private-detail'));
+    await connect();
+    await advance(deadline);
+    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
+    expect(document.body.textContent).not.toContain('synthetic-private-detail');
+    expect(JSON.stringify(vi.mocked(trackOAuthModelListFailed).mock.calls)).not.toContain('synthetic-private-detail');
+    expect(trackOAuthSignInFailed).not.toHaveBeenCalled();
+  });
+
+  test('ignores a stale catalog error after disconnecting and starting a new login', async () => {
+    const { connect } = await setup();
+    const models = deferred<never>();
+    providersMocks.getOAuthStatus.mockResolvedValueOnce({ isConnected: true });
+    providersMocks.listOpenAIOAuthModels.mockReturnValueOnce(models.promise);
+    await connect();
+    await advance(2000);
+    expect(providersMocks.listOpenAIOAuthModels).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Disconnect' })); });
+    const retry = screen.getByRole('button', { name: 'Connect OpenAI' });
+    await act(async () => { fireEvent.click(retry); });
+    await act(async () => models.reject(new Error('outdated catalog')));
+    expect(trackOAuthModelListFailed).not.toHaveBeenCalled();
+    expect(screen.queryByText('outdated catalog')).toBeNull();
+    expect(retry).toBeDisabled();
+    expect(providersMocks.disconnectOAuth).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not start polling when the browser opens after teardown', async () => {
+    const { connect, unmount } = await setup();
+    const browser = deferred<void>();
+    vi.mocked(openExternal).mockReturnValueOnce(browser.promise);
+    await connect();
+    unmount();
+    await act(async () => browser.resolve());
+    await advance(deadline);
+    expect(providersMocks.getOAuthStatus).not.toHaveBeenCalled();
+    expect(trackOAuthSignInFailed).not.toHaveBeenCalled();
+    expect(providersMocks.disconnectOAuth).not.toHaveBeenCalled();
+  });
+
+  test('retires the in-flight poll and deadline on unmount', async () => {
+    const { connect, unmount } = await setup();
+    const poll = deferred<OAuthStatus>();
+    providersMocks.getOAuthStatus.mockReturnValueOnce(poll.promise);
+    await connect();
+    await advance(2000);
+    unmount();
+    await act(async () => poll.resolve({ isConnected: false, error: 'late failure' }));
+    await advance(deadline);
+    expect(providersMocks.getOAuthStatus).toHaveBeenCalledTimes(1);
+    expect(trackOAuthSignInFailed).not.toHaveBeenCalled();
+    expect(providersMocks.disconnectOAuth).not.toHaveBeenCalled();
   });
 });
