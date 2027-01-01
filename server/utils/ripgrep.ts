@@ -25,6 +25,7 @@ export async function validateRipgrepBinary(): Promise<{
 
   return new Promise((resolve) => {
     const rg = spawn(resolvedPath, ['--version'], {
+      windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 5000,

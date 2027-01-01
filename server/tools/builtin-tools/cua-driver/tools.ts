@@ -2620,6 +2620,7 @@ async function windowsProcessExecutablePath(pid: number): Promise<string | null>
       '$ErrorActionPreference = "Stop"; $p = Get-Process -Id ([int]$args[0]); if ($p.Path) { [Console]::Out.Write($p.Path) }',
       String(pid),
     ], {
+      windowsHide: true,
       maxBuffer: 1024 * 1024,
     });
     return stdout.trim() || null;

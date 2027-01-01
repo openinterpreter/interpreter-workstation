@@ -1572,11 +1572,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
   }
 
   constructor(
-    private readonly spawnProcess: SpawnProcess = (command, args, env) =>
-      spawn(command, args, {
-        stdio: ["pipe", "pipe", "pipe"],
-        env,
-      }),
+    private readonly spawnProcess?: SpawnProcess,
     private readonly codexHome?: string,
     private readonly runtimeAccessSnapshotLoader: () => Promise<CodexRuntimeAccessSnapshot> = loadCodexRuntimeAccessSnapshot,
     private readonly oixRuntimeResolver: () => Promise<OixRuntimeResolution> = resolveOrInstallOixRuntime,
@@ -1614,6 +1610,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     });
 
     const appServerBinary = await this.resolveInterpreterCliBinary();
+    const managedRuntime = (await this.oixRuntimeResolutionPromise)?.source === "installed";
     const disabledSystemSkillsConfig = formatDisabledSystemSkillsConfig(codeHome);
     console.log(`[interpreter-server] resolved app-server binary path: ${appServerBinary}`);
     // Agent shells resolve `interpreter` through this stable directory (see
@@ -1692,7 +1689,14 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       landing.throwIfAborted();
       spawnEnv.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED = '1';
     }
-    const child = this.spawnProcess(appServerBinary, args, spawnEnv);
+    // The managed app-server speaks JSON-RPC over pipes. Overrides may be interactive wrappers.
+    const child = this.spawnProcess
+      ? this.spawnProcess(appServerBinary, args, spawnEnv)
+      : spawn(appServerBinary, args, {
+          windowsHide: managedRuntime,
+          stdio: ["pipe", "pipe", "pipe"],
+          env: spawnEnv,
+        });
 
     this.process = child;
     this.landingPipeLost = false;

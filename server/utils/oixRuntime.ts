@@ -382,17 +382,19 @@ function pathCandidates(
     .flatMap((entry) => names.map((name) => platformPath.join(entry, name)));
 }
 
-async function defaultProbeBinary(binaryPath: string): Promise<boolean> {
+async function defaultProbeBinary(binaryPath: string, windowsHide = false): Promise<boolean> {
   try {
     const [
       { stdout: versionOut, stderr: versionErr },
       { stdout: helpOut, stderr: helpErr },
     ] = await Promise.all([
       execFileAsync(binaryPath, ["--version"], {
+        windowsHide,
         timeout: 10_000,
         encoding: "utf8",
       }),
       execFileAsync(binaryPath, ["app-server", "--help"], {
+        windowsHide,
         timeout: 10_000,
         encoding: "utf8",
       }),
@@ -682,6 +684,7 @@ async function ensureWindowsUserPath(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", script],
     {
+      windowsHide: true,
       env: { ...env, INTERPRETER_INSTALL_BIN: visibleBinDir },
       timeout: 15_000,
       encoding: "utf8",
@@ -925,7 +928,11 @@ export async function resolveOrInstallOixRuntime(
       packageDir,
       metadata.entrypoint,
     );
-    if (!(await probeBinary(bundledBinary))) {
+    // Only hide bundled probes. Explicit paths and terminal candidates can be wrappers.
+    const valid = options.probeBinary
+      ? await options.probeBinary(bundledBinary)
+      : await defaultProbeBinary(bundledBinary, true);
+    if (!valid) {
       continue;
     }
     return await installBundledPackage(packageDir, metadata, probeBinary, {

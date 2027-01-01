@@ -557,7 +557,12 @@ router.get("/search-content", async (req: Request, res: Response) => {
       currentWorkspace,
     ];
 
-    const rg = spawn(rgBinary, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 });
+    const rg = spawn(rgBinary, args, {
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    });
 
     type ContentMatch = { path: string; line: number; column: number; text: string };
     const matches: ContentMatch[] = [];

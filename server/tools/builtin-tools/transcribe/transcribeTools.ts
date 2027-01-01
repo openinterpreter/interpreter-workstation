@@ -312,6 +312,7 @@ async function runWhisperfile(executablePath: string, audioPath: string): Promis
     ? whisperArgs
     : [executablePath, ...whisperArgs];
   const child = spawn(command, args, {
+    windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: process.env,
   });

@@ -103,7 +103,7 @@ export function startCapture(config: AudioCaptureConfig = {}): AudioCapture {
     }
 
     // Spawn the audio capture process
-    const proc = spawn(command, args);
+    const proc = spawn(command, args, { windowsHide: true });
 
     if (!proc.stdout) {
       throw new Error('Failed to get stdout from audio capture process');
