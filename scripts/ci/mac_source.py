@@ -12,12 +12,12 @@ import unicodedata
 
 # Independent of the early workflow check. Bind each Git tree by SHA-256 of
 # its lowercase hexadecimal object ID, without printing private object names.
-ARCHIVE_SHA256 = "f4fbf441b3d1212cab2ed8c3c19e95a2c874c58d932a42866533f6cf372ed61c"
+ARCHIVE_SHA256 = "dc329ddf5732e9ea7672f5b325cb031ab2b063bf58696e5ee57172b50dc610ea"
 EXPORT_TREES = {
     "cua": "07cb96412a4d0a3ca7463f76a7774b9c6aace0dbafb2555c26e2bde00a48e9eb",
     "desktop": "0cc15cce150e958a8654e741765a6ccff3f771244ba7ccc1ebda586179041496",
     "extension": "4b8da4fe18669ac5009a05f83f450f74b6a80bc46a2f9ede98d3974f3eae154d",
-    "native": "028fe3c2cd9be8b6e7e97b76a73c0f2d8f9b1d32b5920475574c150a32a729f3",
+    "native": "c41d49de9c64ac03f5a96a70378c396f84311cd12426bde423d6d7b8c8ea6dff",
     "playwright": "8903cf28104f5f87ec5cbd5d89fc75e6f198a255e379c0a82a69cddfe8c4d927",
     "support": "d97abd249717b4a0e8e1bcabb22eddfcc458cdbd63170238dd9b9c40a3932677"
 }
