@@ -2090,20 +2090,20 @@ export interface SimpleInterfaceAgentStartResponse {
 
 // Feedback
 
-export interface FeedbackSubmitRequest {
-  email: string;
-  message: string;
-  /** Dedicated feedback receiver only; never sent to the legacy endpoint. */
-  reportPasscode?: string;
-  includeLogs: boolean;
-  images?: Array<{ data: string; name: string }>;
-}
+export type FeedbackSubmitRequest =
+  | { kind: 'feedback'; message: string; email?: string }
+  | {
+      kind: 'diagnostics';
+      email: string;
+      message: string;
+      reportPasscode: string;
+      includeLogs: boolean;
+      images?: Array<{ data: string; name: string }>;
+    };
 
-export interface FeedbackSubmitResponse {
-  success: boolean;
-  id?: string;
-  error?: string;
-}
+export type FeedbackSubmitResponse =
+  | { success: true; id: string }
+  | { success: false; error: 'unavailable' | 'invalid' | 'tooLarge' | 'rateLimited' | 'failed' };
 
 // ============================================================================
 // Type Guards
