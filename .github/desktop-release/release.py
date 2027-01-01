@@ -1,5 +1,6 @@
 """Release policy and transport. Each job receives only its own short-lived identity."""
 import base64
+import gzip
 import hashlib
 import http.client
 import io
@@ -29,6 +30,37 @@ def packages(v):
         "macos-x64": [f"Interpreter-mac-x64-{v}.zip", f"Interpreter-x64-{v}.dmg"],
         "linux-x64": [f"Interpreter-linux-x86_64-{v}.AppImage", f"Interpreter-linux-amd64-{v}.deb"],
     }
+
+
+def objects(v):
+    installers = packages(v)
+    # Electron derives these URLs by adding .blockmap to the final filename.
+    maps = [name + ".blockmap" for target, names in installers.items()
+            if target.startswith(("windows-", "macos-")) for name in names]
+    return {**installers, "blockmaps": maps}
+
+
+def verify_blockmap(path, package):
+    """Check the unprivileged job's gzip v2 map against the signed artifact."""
+    limit = 16 * 1024 * 1024
+    with gzip.open(path, "rb") as stream:
+        data = stream.read(limit + 1)
+    require(len(data) <= limit, "Oversized blockmap")
+    doc = json.loads(data)
+    require(doc["version"] == "2" and len(doc["files"]) == 1, "Invalid blockmap format")
+    entry = doc["files"][0]
+    sizes, checksums = entry["sizes"], entry["checksums"]
+    require(entry["name"] == "file" and entry["offset"] == 0
+            and isinstance(sizes, list) and isinstance(checksums, list)
+            and len(sizes) == len(checksums) > 0, "Invalid blockmap entries")
+    with package.open("rb") as stream:
+        for size, checksum in zip(sizes, checksums):
+            require(type(size) is int and 0 < size <= 32768, "Invalid block size")
+            chunk = stream.read(size)
+            digest = hashlib.blake2b(chunk, digest_size=18).digest()
+            require(len(chunk) == size and base64.b64encode(digest).decode("ascii") == checksum,
+                    f"Blockmap mismatch for {package.name}")
+        require(not stream.read(1), f"Incomplete blockmap for {package.name}")
 
 
 def inventory(stream):
@@ -62,7 +94,7 @@ def checked_lists(version, final_files, release_date, fetch=None):
     """Only issue lists after every public object matches its final package."""
     fetch = fetch or public_file
     groups = feed_names(version)
-    require(set(final_files) == {n for names in groups.values() for n in names},
+    require(set(final_files) == {n for names in objects(version).values() for n in names},
             "Expected the complete final release")
     for name, expected in final_files.items():
         with fetch(name) as response:
@@ -157,13 +189,15 @@ def current_list(name):
 def files(version, root):
     final = {}
     paths = {}
-    for target, names in packages(version).items():
+    for target, names in objects(version).items():
         for name in names:
             path = root / target.split("-")[0] / name
             paths[name] = path
             require(path.is_file() and not path.is_symlink(), f"Missing release file {name}")
             with path.open("rb") as stream:
                 final[name] = inventory(stream)
+    for name in objects(version)["blockmaps"]:
+        verify_blockmap(paths[name], paths[name.removesuffix(".blockmap")])
     for name, item in final.items():
         with paths[name].open("rb") as stream:
             upload(name, stream, item["size"])

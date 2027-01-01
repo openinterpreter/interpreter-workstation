@@ -290,8 +290,53 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  files:
+  blockmaps:
     needs: [authorize, sign-windows, sign-macos]
+    if: *first-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: final-windows, path: signed, digest-mismatch: error}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: final-macos, path: signed, digest-mismatch: error}
+      - name: Generate external Electron blockmaps from the final signed bytes
+        run: |
+          set -euo pipefail
+          # Only the two modules used by electron-builder's blockmap writer.
+          # Verify the tarballs against pnpm-lock.yaml before extracting any code.
+          unpack() {
+            curl -fsS "https://registry.npmjs.org/$1" -o tool.tgz
+            test "$(openssl dgst -sha512 -binary tool.tgz | openssl base64 -A)" = "$2"
+            mkdir -p "$3"
+            tar -xzf tool.tgz --strip-components=1 -C "$3" "${4:-package}"
+          }
+          unpack app-builder-lib/-/app-builder-lib-26.18.0.tgz \
+            'lx+KkuCSZHcbECf4R3IAcC9VOFk0+cMUwljO63s5y8yqS1Lw0sRGmjPaWsPwP3zv3ohZYbMhUvjXeiQXXZhJXA==' builder package/out/targets/blockmap/blockmap.js
+          unpack @noble/hashes/-/hashes-1.8.0.tgz \
+            'jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A==' node_modules/@noble/hashes
+          mkdir maps
+          node - signed/*.exe signed/*.zip signed/*.dmg <<'NODE'
+          const { buildBlockMap } = require('./builder/out/targets/blockmap/blockmap.js');
+          const { basename } = require('node:path');
+          (async () => {
+            const files = process.argv.slice(2);
+            if (files.length !== 5) throw new Error('Expected five signed packages');
+            for (const file of files) {
+              await buildBlockMap(file, 'gzip', 'maps/' + basename(file) + '.blockmap');
+            }
+          })();
+          NODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: final-blockmaps
+          path: maps/*.blockmap
+          if-no-files-found: error
+          retention-days: 1
+
+  files:
+    needs: [authorize, blockmaps]
     if: *first-run
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -312,13 +357,15 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/contents/.github/desktop-release/release.py?ref=$GITHUB_SHA" \
             -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/release.py"
-          echo "ee3d463040d8f4254368d9d78c3e44486672ddb1662d186a0cd4ab3d4cea3a59  $RUNNER_TEMP/release.py" | sha256sum --check --status
+          echo "77b46d120f9ee8be256a768a98625610f05d78d5366fbe965ed5808887b44dc9  $RUNNER_TEMP/release.py" | sha256sum --check --status
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {name: final-windows, path: packages/windows, digest-mismatch: error}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {name: final-macos, path: packages/macos, digest-mismatch: error}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {name: input-linux-x64, path: packages/linux, digest-mismatch: error}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: final-blockmaps, path: packages/blockmaps, digest-mismatch: error}
       - &cloud
         id: cloud
         uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
