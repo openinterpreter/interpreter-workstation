@@ -17,10 +17,10 @@
     "interviewBookingUrl": "https://cal.com/killianlucas/30min",
     "billingApiBaseUrl": "https://oi-new-server.fly.dev",
     "updates": {
-      "provider": "s3",
+      "provider": "generic",
       "bucket": "workstationupdater",
       "endpoint": "https://neyguovvcjxfzhqpkicj.supabase.co/storage/v1/object/public",
-      "path": "releases",
+      "url": "https://downloads.openinterpreter.com/releases/",
       "internalPath": "releasesinternal",
       "region": "us-west-1",
       "acl": "public-read"
