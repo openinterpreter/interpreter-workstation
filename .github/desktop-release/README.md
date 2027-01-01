@@ -24,7 +24,7 @@ Protect workflow changes and the release branch. Limit each environment to the c
 | files | GCP_WIF_PROVIDER, FILES_IDENTITY | Create versioned release objects only |
 | lists | GCP_WIF_PROVIDER, LISTS_IDENTITY | Get, create and delete only the three current list objects |
 
-The Mac owner supplies `.github/desktop-release/sign-macos.sh` and its digest. Arguments are version, input directory and output directory. Read the two architecture ZIPs. Return signed and notarized ZIPs and DMGs after stapling and verification. No certificate or password belongs in this repository.
+Set `MAC_IDENTITY` to the workload identity provider resource name and `MAC_SCRIPT_SHA256` to the reviewed SHA-256 of [sign-macos.sh](sign-macos.sh) (`d2738adfcaf3475e05309c7eff6605e859c1b7d1fe11d46cabf4da201d8013c5`). Both the initial gate and the isolated Mac job compare the script to this variable. The signer takes the version, input directory and output directory. It returns two ZIPs and two DMGs. Keep signing material out of the repository.
 
 Keep `DESKTOP_RELEASE_ENABLED` unset until the release owner approves all inputs and the identities are configured. Only `true` enables this path. A missing signer or identity stops before any artifacts are handed off. The existing manual workflow is unchanged.
 
