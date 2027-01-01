@@ -318,6 +318,7 @@ nsis:
   # Installing under UAC must not launch the app in the elevated installer
   # context and create userData storage with Administrator ownership.
   runAfterFinish: false
+  include: scripts/electron-builder/windows-installer.nsh
 
 linux:
   icon: ./resources/icons/app.png
