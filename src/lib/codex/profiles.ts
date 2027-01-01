@@ -1,5 +1,4 @@
 import type { JsonValue } from "../../../server/handlers/codex-generated-types/serde_json/JsonValue";
-import { getInterpreterOpenRouterBaseUrl } from "../../../shared/hostedApi";
 import {
   LOCAL_MODEL_PROVIDER_RUNTIMES,
   type LocalModelProviderRuntime,
@@ -43,10 +42,6 @@ export type CustomPreset = {
   readonly requiresApiKey: boolean;
   readonly wireApi: WireApi;
 };
-
-function getInterpreterBaseUrl(): string {
-  return getInterpreterOpenRouterBaseUrl();
-}
 
 // Responses remains the default. Local runtimes (Ollama, LM Studio) default to
 // Chat Completions because their upstream endpoints are more stable on it; the
@@ -153,60 +148,20 @@ export function getCustomPreset(id: ProfileId): CustomPreset | undefined {
   return CUSTOM_PRESETS.find((p) => p.id === id);
 }
 
-export function withAuthToken(profile: Profile, token: string): Profile {
-  if (!profile.providerConfig) return profile;
-  return {
-    ...profile,
-    providerConfig: {
-      ...profile.providerConfig,
-      experimental_bearer_token: token,
-      http_headers: { ...profile.providerConfig.http_headers, "x-api-key": token },
-    },
-  };
-}
-
 const OPENAI_PROFILE: Profile = {
   id: "default",
   label: "OpenAI",
   modelProvider: "openai",
 };
 
-const INTERPRETER_HOSTED_PROFILE: Profile = {
-    id: "interpreter",
-    label: "Interpreter",
-    modelProvider: "interpreter",
-    model: "interpreter-smart",
-    providerConfig: {
-      base_url: getInterpreterBaseUrl(),
-      name: "Interpreter",
-      requires_openai_auth: false,
-      wire_api: "responses",
-    },
-};
-
-// Keep the hosted profile definition available for persisted profiles and
-// distribution builds. Community UI surfaces decide whether to offer it based
-// on the configured hosted API; removing the runtime identity would make old
-// conversations impossible to inspect after switching distributions.
 export const PROFILES: readonly Profile[] = [
   OPENAI_PROFILE,
-  INTERPRETER_HOSTED_PROFILE,
 ];
 
 export function getProfile(id: ProfileId): Profile {
   const profile = PROFILES.find((p) => p.id === id);
   if (!profile) {
     throw new Error(`Unknown profile: ${id}`);
-  }
-
-  if (id === "interpreter" && profile.providerConfig) {
-    return {
-      ...profile,
-      providerConfig: {
-        ...profile.providerConfig,
-        base_url: getInterpreterBaseUrl(),
-      },
-    };
   }
 
   return profile;

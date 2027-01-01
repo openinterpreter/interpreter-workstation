@@ -397,8 +397,6 @@ export const IPC_CHANNELS = {
   GLOBAL_TOOLS_SET: 'global-tools:set',
   GLOBAL_TOOLS_CHANGED: 'globalTools:changed',
 
-  AUTH_DEEP_LINK: 'auth:deep-link',
-
   // Terminal (camelCase namespace for browser proxy: terminal.onData)
   TERMINAL_CREATE: 'terminal:create',
   TERMINAL_WRITE: 'terminal:write',
@@ -2160,10 +2158,6 @@ export interface GlobalToolsSetResponse {
 export interface GlobalToolsChangedEvent {
   serverId: string;
   enabled: boolean;
-}
-
-export interface AuthDeepLinkEvent {
-  url: string;
 }
 
 // Terminal

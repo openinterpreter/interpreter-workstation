@@ -17,7 +17,6 @@ import { outcomeReturns, readyOutcomeReturns, readyCreatedTurnReturns, recordCre
   from '../utils/outcomeReturnsRuntime';
 import { stat } from 'node:fs/promises';
 import { getCustomInstructions } from '../configStore';
-import { getServerJWT } from '../lib/jwtStore';
 import { AgentModelConfig } from '../../shared/types/model';
 import { messageQueueStore } from '../utils/messageQueueStore';
 import { enrichThreadTurnsFromRollout } from '../utils/threadRolloutEnrichment';
@@ -105,9 +104,7 @@ import { GoalRevisionConflictError, goalCasExpectedParams,
 import {
   buildProfileFromPreset,
   getCustomPreset,
-  getProfile as getCodexProfile,
   type Profile as CodexProfile,
-  withAuthToken,
 } from '../../src/lib/codex/profiles';
 import { inferProfileIdFromEndpoint } from '../../src/lib/codex/profile-options';
 import type { JsonValue } from '../handlers/codex-generated-types/serde_json/JsonValue';
@@ -722,8 +719,7 @@ function parseProgrammaticTaskDefaultProfileConfig(
   const provider = value.provider;
   const modelId = value.modelId;
   if (
-    (provider !== 'hosted'
-      && provider !== 'local'
+    (provider !== 'local'
       && provider !== 'openai-oauth'
       && provider !== 'agent'
       && provider !== 'api'
@@ -2578,11 +2574,10 @@ async function testModelViaCodex(
   return { success: true, response: text.trim() };
 }
 
-type TestModelRuntimeProvider = 'hosted' | 'openai' | 'groq' | 'local';
+type TestModelRuntimeProvider = 'openai' | 'groq' | 'local';
 
 function isTestModelRuntimeProvider(value: unknown): value is TestModelRuntimeProvider {
-  return value === 'hosted'
-    || value === 'openai'
+  return value === 'openai'
     || value === 'groq'
     || value === 'local';
 }
@@ -2598,15 +2593,6 @@ export function resolveTestModelRuntime({
   apiKey?: string;
   baseURL?: string;
 }): { profile: CodexProfile; modelId: string } {
-  if (provider === 'hosted') {
-    const jwtToken = getServerJWT();
-    let hostedProfile = getCodexProfile('interpreter');
-    if (jwtToken) {
-      hostedProfile = withAuthToken(hostedProfile, jwtToken);
-    }
-    return { profile: hostedProfile, modelId };
-  }
-
   if (provider === 'openai') {
     const preset = getCustomPreset('openai-api');
     if (!preset) throw new Error('OpenAI preset not found');

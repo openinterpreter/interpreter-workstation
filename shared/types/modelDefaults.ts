@@ -2,18 +2,6 @@ import type { ModelProvider } from './model';
 import { BUILTIN_PROVIDER_IDS, type ApiPreset, type SupportedOpenAIOAuthModel } from './provider';
 import { DEFAULT_OPENAI_RESPONSES_CUSTOM_TOOL_MODEL_ID } from '../utils/openAiResponsesTools';
 
-/**
- * Provider model defaults used when creating ad-hoc profiles.
- * Onboarding uses explicit hosted packs and a runtime-built OpenAI OAuth pack.
- */
-export const PROVIDER_MODEL_DEFAULTS = {
-  hosted: {
-    main: 'interpreter-smart',
-    fast: 'interpreter-fast',
-    vision: 'interpreter-smart',
-  },
-} as const;
-
 export const OLLAMA_RECOMMENDED_MODEL_IDS = ['qwen3.5:4b', 'qwen3.5:0.8b', 'qwen3.5:9b'] as const;
 export const LM_STUDIO_RECOMMENDED_MODEL_IDS = ['qwen/qwen3.5-4b', 'qwen/qwen3.5-0.8b', 'qwen/qwen3.5-9b'] as const;
 export const LOCAL_MODEL_DEFAULTS = {
@@ -191,34 +179,6 @@ export interface OnboardingModelPack {
   profiles: OnboardingPackProfile[];
 }
 
-/**
- * Explicit onboarding packs.
- * New users start with zero profiles and these are added after auth.
- */
-export const ONBOARDING_MODEL_PACKS = {
-  hosted: {
-    defaultProfileId: 'onboarding:interpreter-smart',
-    profiles: [
-      {
-        id: 'onboarding:interpreter-smart',
-        name: 'Interpreter Smart',
-        provider: 'hosted',
-        providerId: BUILTIN_PROVIDER_IDS.HOSTED,
-        modelId: PROVIDER_MODEL_DEFAULTS.hosted.main,
-        helpDescription: 'Routes to the smartest model for the best price.',
-      },
-      {
-        id: 'onboarding:interpreter-fast',
-        name: 'Interpreter Fast',
-        provider: 'hosted',
-        providerId: BUILTIN_PROVIDER_IDS.HOSTED,
-        modelId: PROVIDER_MODEL_DEFAULTS.hosted.fast,
-        helpDescription: 'Routes to the fastest model for the best price.',
-      },
-    ],
-  },
-} as const satisfies Record<'hosted', OnboardingModelPack>;
-
 function normalizeSupportedOpenAIOAuthModels(
   supportedModels: SupportedOpenAIOAuthModel[],
 ): SupportedOpenAIOAuthModel[] {
@@ -302,16 +262,4 @@ export function getOpenAIOAuthInitialSelectedProfileIds(
       ...pack.profiles.map((profile) => profile.id),
     ]),
   ).slice(0, limit);
-}
-
-export function getOnboardingModelPack(provider: 'hosted'): OnboardingModelPack {
-  return ONBOARDING_MODEL_PACKS[provider];
-}
-
-export function getHostedOnboardingFastProfileId(pack: OnboardingModelPack): string {
-  const fastProfile = pack.profiles.find((profile) => profile.modelId === PROVIDER_MODEL_DEFAULTS.hosted.fast);
-  if (!fastProfile) {
-    throw new Error(`Hosted onboarding pack is missing ${PROVIDER_MODEL_DEFAULTS.hosted.fast}`);
-  }
-  return fastProfile.id;
 }

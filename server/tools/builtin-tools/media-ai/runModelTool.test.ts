@@ -1,13 +1,6 @@
-import { afterEach, beforeEach, describe, test, expect, mock } from 'bun:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import * as path from 'node:path';
+import { describe, test, expect } from 'bun:test';
 import { pathToFileURL } from 'node:url';
-import { clearConfigCache, setConfigOverride } from '../../../configStore';
-mock.module('../../../utils/hostedProvider', () => ({
-  HOSTED_LLM_SERVER: 'https://api.example.test',
-}));
-
+import { fetchMediaAiJson, runMediaAiProxyStream, uploadLocalFileToHostedMedia } from './proxy';
 const {
   buildValidationFailureMessage,
   normalizeLocalPathInput,
@@ -15,19 +8,6 @@ const {
   runMediaModelTool,
   shouldUploadParam,
 } = await import('./runModelTool');
-
-beforeEach(() => {
-  clearConfigCache();
-  setConfigOverride({
-    agents: {},
-    authToken: 'test-access-token',
-  } as any);
-});
-
-afterEach(() => {
-  setConfigOverride(null);
-  clearConfigCache();
-});
 
 function getExampleLocalPath(): string {
   return process.platform === 'win32'
@@ -190,186 +170,22 @@ describe('runMediaModelTool progress reporting', () => {
     }
   });
 
-  test('emits queue status progress for long-running runs', async () => {
+  test('retired hosted tools cannot upload, enqueue or fetch', async () => {
     const originalFetch = globalThis.fetch;
-    const progress: string[] = [];
-
-    globalThis.fetch = (async (input: string | URL | Request) => {
-      const url = typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url;
-
-      if (url === 'https://api.example.test/v0/media-ai/run') {
-        const streamBody = [
-          JSON.stringify({
-            type: 'progress',
-            fields: {
-              phase: 'queue_submitted',
-              endpointId: 'fal-ai/ben/v2/video',
-              requestId: 'req_media_123',
-            },
-          }),
-          JSON.stringify({
-            type: 'progress',
-            fields: {
-              phase: 'queue_status',
-              endpointId: 'fal-ai/ben/v2/video',
-              requestId: 'req_media_123',
-              status: 'IN_QUEUE',
-              elapsedMs: 10,
-            },
-          }),
-          JSON.stringify({
-            type: 'progress',
-            fields: {
-              phase: 'queue_status',
-              endpointId: 'fal-ai/ben/v2/video',
-              requestId: 'req_media_123',
-              status: 'IN_PROGRESS',
-              elapsedMs: 25,
-            },
-          }),
-          JSON.stringify({
-            type: 'progress',
-            fields: {
-              phase: 'queue_completed',
-              endpointId: 'fal-ai/ben/v2/video',
-              requestId: 'req_media_123',
-              elapsedMs: 50,
-            },
-          }),
-          JSON.stringify({
-            type: 'result',
-            result: {
-              endpoint_id: 'fal-ai/ben/v2/video',
-              request_id: 'req_media_123',
-              output: {
-                video: {
-                  url: 'https://storage.example.com/output.webm',
-                },
-              },
-              output_urls: ['https://storage.example.com/output.webm'],
-              billable_units: 1,
-              cost_usd: 0.25,
-              cost_unit: 'request',
-              billing: {
-                updated_monthly_tokens: 90,
-                updated_purchased_tokens: 10,
-                tokens_not_deducted: 0,
-                estimated_interpreter_tokens: 90000,
-                estimated_interpreter_charge_usd: 0.27,
-                charged_interpreter_tokens: 90000,
-                charged_interpreter_usd: 0.27,
-                interpreter_token_price_usd: 0.000003,
-                interpreter_profit_margin_percent: 8,
-              },
-            },
-          }),
-        ].join('\n');
-        return new Response(streamBody, {
-          status: 200,
-          headers: { 'Content-Type': 'application/x-ndjson' },
-        });
-      }
-
-      throw new Error(`Unexpected fetch URL in test: ${url}`);
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      throw new Error('Unexpected network request');
     }) as typeof fetch;
-
     try {
-      const result = await runMediaModelTool.handler({
-        endpoint_id: 'fal-ai/ben/v2/video',
-        input: '{"video_url":"https://example.com/input.mp4","output_format":"webm"}',
-        save_to_workspace: false,
-        timeout_seconds: 30,
-      }, {
-        reportProgress: (text) => {
-          progress.push(text.trim());
-        },
-      });
-
-      expect(result.isError).toBeFalse();
-      expect(progress.some((line) => line.includes('phase="prepare_input"') || line.includes('phase="queue_submitted"'))).toBeTrue();
-      expect(progress.some((line) => line.includes('phase="queue_submitted"'))).toBeTrue();
-      expect(progress.some((line) => line.includes('phase="queue_status"') && line.includes('status="IN_QUEUE"'))).toBeTrue();
-      expect(progress.some((line) => line.includes('phase="queue_status"') && line.includes('status="IN_PROGRESS"'))).toBeTrue();
-      expect(progress.some((line) => line.includes('phase="queue_completed"'))).toBeTrue();
-      expect(progress.some((line) => line.includes('phase="completed"'))).toBeTrue();
-      expect(result.content[0]?.type).toBe('text');
-      expect((result.content[0] as { text?: string }).text).toContain('"success": true');
-      expect((result.content[0] as { text?: string }).text).toContain('"cost_usd": 0.25');
-      expect((result.content[0] as { text?: string }).text).toContain('"estimated_interpreter_charge_usd": 0.27');
+      await expect(uploadLocalFileToHostedMedia('missing-file')).rejects.toThrow('unavailable');
+      await expect(fetchMediaAiJson('/models')).rejects.toThrow('unavailable');
+      await expect(runMediaAiProxyStream({
+        endpointId: 'example', input: {}, timeoutSeconds: 1,
+      })).rejects.toThrow('unavailable');
+      expect(calls).toBe(0);
     } finally {
       globalThis.fetch = originalFetch;
-    }
-  });
-
-  test('forwards abortSignal to hosted uploads and hosted runs', async () => {
-    const originalFetch = globalThis.fetch;
-    const tempDir = await mkdtemp(path.join(tmpdir(), 'media-ai-abort-'));
-    const localPath = path.join(tempDir, 'input.png');
-    const controller = new AbortController();
-    const seenSignals: AbortSignal[] = [];
-
-    await writeFile(localPath, 'image-bytes');
-
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url;
-      if (init?.signal) {
-        seenSignals.push(init.signal);
-      }
-
-      if (url === 'https://api.example.test/v0/upload?bucket=user-uploads') {
-        return new Response(JSON.stringify({ url: 'https://storage.example.com/input.png' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-
-      if (url === 'https://api.example.test/v0/media-ai/run') {
-        return new Response([
-          JSON.stringify({
-            type: 'result',
-            result: {
-              endpoint_id: 'fal-ai/flux-pro/v1.1-ultra',
-              request_id: 'req_abort_123',
-              output: {
-                images: [{ url: 'https://storage.example.com/output.png' }],
-              },
-              output_urls: ['https://storage.example.com/output.png'],
-              billable_units: 1,
-              cost_usd: 0.25,
-              cost_unit: 'request',
-            },
-          }),
-        ].join('\n'), {
-          status: 200,
-          headers: { 'Content-Type': 'application/x-ndjson' },
-        });
-      }
-
-      throw new Error(`Unexpected fetch URL in test: ${url}`);
-    }) as typeof fetch;
-
-    try {
-      const result = await runMediaModelTool.handler({
-        endpoint_id: 'fal-ai/flux-pro/v1.1-ultra',
-        input: JSON.stringify({ image_url: localPath, prompt: 'demo' }),
-        save_to_workspace: false,
-      }, {
-        abortSignal: controller.signal,
-      });
-
-      expect(result.isError).toBeFalse();
-      expect(seenSignals).toEqual([controller.signal, controller.signal]);
-    } finally {
-      globalThis.fetch = originalFetch;
-      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

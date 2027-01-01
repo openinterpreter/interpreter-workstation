@@ -10,20 +10,14 @@ export function buildOverlayProfileOptions(
   preferredProfileId: string | null;
   profileOptions: OverlayProfileOption[];
 } {
+  profiles = profiles.filter((profile) => profile.provider !== 'hosted');
   const defaultProfile = defaultProfileId
     ? profiles.find((profile) => profile.id === defaultProfileId) ?? null
     : null;
   const preferredProfile = preferredProfileId
     ? profiles.find((profile) => profile.id === preferredProfileId) ?? null
     : null;
-  const ignoreHostedPreferredProfile =
-    defaultProfile !== null
-    && defaultProfile.provider !== 'hosted'
-    && preferredProfile?.provider === 'hosted';
-  const effectivePreferredProfileId =
-    preferredProfile && !ignoreHostedPreferredProfile
-      ? preferredProfile.id
-      : null;
+  const effectivePreferredProfileId = preferredProfile?.id ?? null;
 
   return {
     defaultProfileId: defaultProfile?.id ?? profiles[0]?.id ?? null,

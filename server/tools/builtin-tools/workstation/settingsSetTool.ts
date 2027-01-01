@@ -544,7 +544,7 @@ export const settingsSetTool: BuiltinToolDefinition = {
           };
         }
       } else if (path.match(/^providers\.[^.]+$/)) {
-        // Agent is setting a specific provider (providers.builtin:hosted)
+        // Agent is setting a specific provider (providers.builtin:local)
         // Extract the provider ID from the path
         const providerId = path.replace('providers.', '');
         if (isBuiltinProvider(providerId) && (value === null || value === undefined)) {

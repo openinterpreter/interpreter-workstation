@@ -225,7 +225,6 @@ import type {
   GlobalToolsGetResponse,
   GlobalToolsSetResponse,
   GlobalToolsChangedEvent,
-  AuthDeepLinkEvent,
   TerminalCreateResponse,
   TerminalWriteResponse,
   TerminalResizeResponse,
@@ -792,10 +791,6 @@ export interface ElectronAPI {
     get: (serverId: string) => Promise<GlobalToolsGetResponse>;
     set: (serverId: string, enabled: boolean) => Promise<GlobalToolsSetResponse>;
     onChanged: (callback: (event: GlobalToolsChangedEvent) => void) => () => void;
-  };
-
-  auth: {
-    onDeepLink: (callback: (event: AuthDeepLinkEvent) => void) => () => void;
   };
 
   // Terminal IPC methods
@@ -1914,14 +1909,6 @@ contextBridge.exposeInMainWorld('electron', {
       const listener = (_: any, event: GlobalToolsChangedEvent) => callback(event);
       ipcRenderer.on(IPC_CHANNELS.GLOBAL_TOOLS_CHANGED, listener);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.GLOBAL_TOOLS_CHANGED, listener);
-    },
-  },
-
-  auth: {
-    onDeepLink: (callback: (event: AuthDeepLinkEvent) => void) => {
-      const listener = (_: any, event: AuthDeepLinkEvent) => callback(event);
-      ipcRenderer.on(IPC_CHANNELS.AUTH_DEEP_LINK, listener);
-      return () => ipcRenderer.removeListener(IPC_CHANNELS.AUTH_DEEP_LINK, listener);
     },
   },
 

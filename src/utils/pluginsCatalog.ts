@@ -159,10 +159,10 @@ const BUILTIN_PLUGIN_SPECS: readonly BuiltinPluginSpec[] = [
   {
     slug: 'media-studio',
     name: 'Media Studio',
-    description: 'Generate images, transform visual media assets, and compose video renders.',
+    description: 'Compose and render videos.',
     category: 'Media',
     iconKey: 'media-studio',
-    serverIds: ['builtin-media-ai', 'builtin-remotion'],
+    serverIds: ['builtin-remotion'],
     skillNames: ['media-creation'],
     alwaysInclude: true,
     capabilities: [

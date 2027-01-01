@@ -35,10 +35,6 @@ vi.mock('./simpleSetupDiscovery', async importOriginal => ({
   ...await importOriginal<typeof import('./simpleSetupDiscovery')>(),
   discoverSimpleMcps: mock.discover,
 }));
-vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ user: null, session: null }) }));
-vi.mock('../../hooks/useInterpreterTokenUsage', () => ({
-  useInterpreterTokenUsage: () => ({ totalCredits: null }),
-}));
 vi.mock('./screens/NameScreen', () => ({
   NameScreen: ({ onNext }: { onNext: (name: string) => void }) =>
     <button onClick={() => onNext('Browser user')}>Name screen</button>,

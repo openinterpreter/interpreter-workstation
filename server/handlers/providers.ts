@@ -2472,7 +2472,7 @@ export async function getCodexStatus(): Promise<CodexStatus> {
  * Get setup statuses for all profiles in a single round-trip.
  * Runs all detection in parallel for speed.
  */
-export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<Record<string, ProfileSetupStatus>> {
+export async function getAllProfileStatuses(): Promise<Record<string, ProfileSetupStatus>> {
   const config = await configStore.loadConfigWithModelState();
   let profiles = config.profiles ?? [];
   const localConfigs = Array.from(
@@ -2615,16 +2615,7 @@ export async function getAllProfileStatuses(isAuthenticated?: boolean): Promise<
       }
 
       case 'hosted':
-        if (isAuthenticated) {
-          ready = true;
-          detail = 'Interpreter-managed model, signed in';
-          badge = 'Ready';
-        } else {
-          ready = false;
-          detail = 'Interpreter-managed model, sign in required';
-          badge = 'Available';
-        }
-        break;
+        continue;
 
       case 'openai-oauth':
         if (oauthResult.isConnected) {

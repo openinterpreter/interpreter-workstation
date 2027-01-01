@@ -15,11 +15,8 @@ import { Check, ChevronDown, ChevronUp, Key, Loader2, Plus } from 'lucide-react'
 import {
   buildOpenAIOAuthOnboardingPack,
   chooseOpenAIModelRoles,
-  getHostedOnboardingFastProfileId,
-  getOnboardingModelPack,
   type OnboardingModelPack,
 } from '../../../../shared/types/modelDefaults';
-import { hasHostedApi } from '../../../../shared/productConfig';
 import type { WireApi } from '../../../../shared/types/model';
 import type { Profile } from '../../../../shared/types/profile';
 import {
@@ -40,7 +37,6 @@ import {
   setFastProfile,
   updateProfile,
 } from '../../../api';
-import { useAuth } from '../../../contexts/AuthContext';
 import { useInterpreterProviders } from '../../../hooks/use-interpreter-models';
 import {
   getBrowserProjectModelDownload,
@@ -56,7 +52,6 @@ import {
   trackOAuthSignInFailed,
   trackOAuthSignInStarted,
 } from '../../../utils/telemetry';
-import { AuthSignIn } from '../../auth/AuthSignIn';
 import { AnthropicIcon, DeepSeekIcon, GoogleIcon, GroqIcon, OpenAIIcon, OpenRouterIcon } from '../../icons/BrandIcons';
 import { InterpreterLogoMark } from '../../InterpreterLogoMark';
 import { NativeSelect } from '../../ui/NativeSelect';
@@ -76,7 +71,6 @@ export { buildLmStudioPack, buildOllamaPack } from './localRuntimeOnboarding';
 export type OnboardingApiProviderId = 'openai' | 'anthropic' | 'google' | 'openrouter' | 'groq' | 'deepseek';
 export type UnifiedProviderId =
   | 'chatgpt'
-  | 'hosted'
   | `api:${OnboardingApiProviderId}`
   | 'local:ollama'
   | 'local:lmstudio';
@@ -174,7 +168,6 @@ const API_PROVIDER_METAS: readonly ApiProviderMeta[] = [
   },
 ];
 
-const hostedDistributionEnabled = hasHostedApi();
 
 function toSlug(value: string): string {
   return value
@@ -220,8 +213,6 @@ function renderProviderIcon(id: UnifiedProviderId): ReactNode {
     case 'chatgpt':
     case 'api:openai':
       return <OpenAIIcon className="h-5 w-5 text-foreground" />;
-    case 'hosted':
-      return <InterpreterLogoMark className="h-5 w-5 text-foreground" />;
     case 'api:anthropic':
       return <AnthropicIcon className="h-5 w-5 text-foreground" />;
     case 'api:google':
@@ -363,7 +354,6 @@ interface ModelSetupScreenProps {
 
 export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   const { t } = useTranslation();
-  const { user } = useAuth();
   const capabilities = getHostCapabilities().modelSetup;
 
   const [loadingInitial, setLoadingInitial] = useState(true);
@@ -388,7 +378,6 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   const [expandedApiProvider, setExpandedApiProvider] = useState<OnboardingApiProviderId | null>(null);
   const [draftApiKey, setDraftApiKey] = useState('');
 
-  const [showHostedAuth, setShowHostedAuth] = useState(false);
 
   const [customExpanded, setCustomExpanded] = useState(false);
   const [customAddedProfiles, setCustomAddedProfiles] = useState<Profile[]>([]);
@@ -497,13 +486,6 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         if (isOAuth || currentProfiles.some((p) => !p.isBuiltin && p.provider === 'openai-oauth')) {
           autoAdded.add('chatgpt');
         }
-        if (
-          hostedDistributionEnabled &&
-          capabilities.hostedAccount &&
-          (user || currentProfiles.some((p) => !p.isBuiltin && (p.id === 'interpreter-smart' || p.id.startsWith('onboarding:hosted-'))))
-        ) {
-          autoAdded.add('hosted');
-        }
         for (const meta of API_PROVIDER_METAS) {
           const envEntry = envResp?.[meta.envResultKey];
           const hasSavedProfile = currentProfiles.some((p) => matchExistingProfileForMeta(p, meta));
@@ -545,12 +527,10 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   }, [
     capabilities.apiKeyProviders,
     capabilities.chatgptSignIn,
-    capabilities.hostedAccount,
     capabilities.localRuntimeProbes,
     capabilities.runtimeLocalModels,
     fetchProviderModels,
     runtimeProviders,
-    user,
   ]);
 
   const toggleProvider = useCallback((id: UnifiedProviderId, nextState?: boolean) => {
@@ -772,13 +752,6 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
         }
       }
 
-      if (enabledProviders.has('hosted') && hostedDistributionEnabled && capabilities.hostedAccount) {
-        const pack = getOnboardingModelPack('hosted');
-        desiredProfiles.push(...toOnboardingProfiles(pack));
-        preferredDefaultId ||= pack.defaultProfileId;
-        preferredFastId ||= getHostedOnboardingFastProfileId(pack);
-      }
-
       for (const meta of API_PROVIDER_METAS) {
         if (!enabledProviders.has(meta.packId)) continue;
         const manualKey = inlineApiKeys[meta.id]?.trim();
@@ -847,10 +820,6 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
           await deleteProfile(profile.id).catch(() => {});
           continue;
         }
-        if (profile.id.startsWith('onboarding:hosted-') && !enabledProviders.has('hosted')) {
-          await deleteProfile(profile.id).catch(() => {});
-          continue;
-        }
         const matchedMeta = profile.provider === 'api'
           ? API_PROVIDER_METAS.find(
               (meta) => profile.id.startsWith(`onboarding:api-${meta.id}-`) || profile.id.startsWith(`onboarding:${meta.id}-`),
@@ -903,7 +872,6 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
   }, [
     browserModels,
     browserSelectedModelId,
-    capabilities.hostedAccount,
     capabilities.runtimeLocalModels,
     customAddedProfiles,
     enabledProviders,
@@ -999,36 +967,6 @@ export function ModelSetupScreen({ onComplete }: ModelSetupScreenProps) {
                   : t('onboarding.modelSetup.signInWithChatGPT', 'Sign in with ChatGPT')
               }
               onToggleOrAction={() => void handleStartChatGptOAuth()}
-            />
-          ) : null}
-
-          {hostedDistributionEnabled && capabilities.hostedAccount ? (
-            <UnifiedProviderCard
-              testId="provider-card-hosted"
-              icon={renderProviderIcon('hosted')}
-              title={t('onboarding.modelSetup.interpreterTitle', 'Interpreter')}
-              subtitle={
-                user?.email
-                  ? t('onboarding.modelSetup.signedInAs', { email: user.email })
-                  : t('onboarding.modelSetup.interpreterDescription', 'Use multiple hosted models with zero API keys.')
-              }
-              added={enabledProviders.has('hosted')}
-              actionButtonLabel={user ? 'Add' : 'Sign in'}
-              onToggleOrAction={() => {
-                if (user) {
-                  toggleProvider('hosted');
-                } else {
-                  setShowHostedAuth((prev) => !prev);
-                }
-              }}
-              expandedContent={
-                showHostedAuth && !user ? (
-                  <AuthSignIn onAuthSuccess={() => {
-                    setShowHostedAuth(false);
-                    toggleProvider('hosted', true);
-                  }} />
-                ) : undefined
-              }
             />
           ) : null}
 

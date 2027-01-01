@@ -3,7 +3,7 @@
  *
  * Full-screen overlay at z-50 that orchestrates onboarding.
  * Renders streamlined setup steps: Name, Privacy, Overlay, Chrome Extension,
- * Plugins, Models, Credits (conditional), Stay Connected, and Feedback.
+ * Plugins, Models, Stay Connected, and Feedback.
  */
 
 import { useState, useEffect, useCallback, useMemo, useRef, type MouseEvent } from 'react';
@@ -33,17 +33,13 @@ import { OverlayPermissionsScreen } from './screens/OverlayPermissionsScreen';
 import { ChromeExtensionScreen } from './screens/ChromeExtensionScreen';
 import { PluginsOnboardingScreen } from './screens/PluginsOnboardingScreen';
 import { ModelSetupScreen } from './screens/ModelSetupScreen';
-import { InterpreterCreditsLoadedScreen } from './screens/InterpreterCreditsLoadedScreen';
 import { StayConnectedScreen } from './screens/StayConnectedScreen';
 import { FeedbackScreen } from './screens/FeedbackScreen';
 import { SimpleBrowserSetupScreen } from './screens/SimpleBrowserSetupScreen';
 import { SimpleWhatsAppSetupScreen } from './screens/SimpleWhatsAppSetupScreen';
 import { SimpleMcpSetupScreen } from './screens/SimpleMcpSetupScreen';
 import { discoverSimpleMcps, shouldShowSimpleMcpStep, type SimpleMcpSummary } from './simpleSetupDiscovery';
-import { useInterpreterTokenUsage } from '../../hooks/useInterpreterTokenUsage';
 import type { ProfilesResponse } from '../../api';
-import type { UsageBreakdownSummaryResponse } from '../../../shared/types/usageBreakdown';
-import { INTERPRETER_STARTER_CREDITS } from '../../../shared/constants/interpreter-plans';
 import { buildOnboardingImportedToolSummary } from '../../../shared/types/onboardingState';
 
 // API / IPC
@@ -58,8 +54,7 @@ import {
   getHostCapabilities,
   type ContextMenuItem,
 } from '../../ipc';
-import { useAuth } from '../../contexts/AuthContext';
-import { distributionProductConfig, hasNewsletter } from '../../../shared/productConfig';
+import { hasNewsletter } from '../../../shared/productConfig';
 
 const TOTAL_STEPS = TOTAL_ONBOARDING_STEPS;
 
@@ -71,7 +66,6 @@ const STEP_BROWSER_EXTENSION = ONBOARDING_STEP_INDEX['browser-extension'];
 const STEP_PLUGINS = ONBOARDING_STEP_INDEX.plugins;
 const STEP_SIMPLE_MCP = ONBOARDING_STEP_INDEX['simple-mcp'];
 const STEP_MODEL_SETUP = ONBOARDING_STEP_INDEX['model-setup'];
-const STEP_MODEL_CREDITS = ONBOARDING_STEP_INDEX['model-credits'];
 const STEP_STAY_CONNECTED = ONBOARDING_STEP_INDEX['stay-connected'];
 const STEP_FEEDBACK = ONBOARDING_STEP_INDEX.feedback;
 const STEP_SIMPLE_WHATSAPP = ONBOARDING_STEP_INDEX['simple-whatsapp'];
@@ -84,22 +78,10 @@ const SIMPLE_ENABLED_STEPS = [
   STEP_OVERLAY_PERMISSIONS,
   STEP_BROWSER_EXTENSION,
   STEP_MODEL_SETUP,
-  STEP_MODEL_CREDITS,
   STEP_SIMPLE_WHATSAPP,
 ];
 const ONBOARDING_PROFILE_LOAD_TIMEOUT_MS = 1500;
 const ONBOARDING_PROFILE_LOAD_MAX_ATTEMPTS = 3;
-
-function hasNoChargedTokens(payload: UsageBreakdownSummaryResponse | null): boolean {
-  return payload?.data?.totalChargedTokens === 0;
-}
-
-function withInterpreterCreditsStep(steps: number[], includeCreditsStep: boolean): number[] {
-  if (includeCreditsStep) {
-    return steps;
-  }
-  return steps.filter((step) => step !== STEP_MODEL_CREDITS);
-}
 
 function stepIdsForIndices(stepIndices: number[]): string[] {
   const stepIds: string[] = [];
@@ -209,9 +191,6 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     setActiveSteps,
     userChoices,
   } = useOnboarding();
-  const { user, session } = useAuth();
-  const { totalCredits } = useInterpreterTokenUsage();
-  const [showInterpreterCreditsStep, setShowInterpreterCreditsStep] = useState(false);
   const [simpleMcpSummary, setSimpleMcpSummary] = useState<SimpleMcpSummary | null>(null);
   const [simpleDiscoveryReady, setSimpleDiscoveryReady] = useState(
     !simpleMode || !hostCapabilities.onboardingSteps.mcpDiscovery,
@@ -242,9 +221,9 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
         : SIMPLE_ENABLED_STEPS
       : ENABLED_STEPS;
     const local = !isRemoteWorkstationHost() && !isWorkstationReadOnly();
-    return hostOnboardingStepIndices(withInterpreterCreditsStep(steps, showInterpreterCreditsStep), hostCapabilities)
+    return hostOnboardingStepIndices(steps, hostCapabilities)
       .filter(index => local || index !== STEP_ORGANIZATION);
-  }, [hostCapabilities, showInterpreterCreditsStep, simpleMode, simpleMcpSummary]);
+  }, [hostCapabilities, simpleMode, simpleMcpSummary]);
 
   useEffect(() => {
     setActiveSteps(activeStepIndices);
@@ -452,56 +431,13 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
     return true;
   }, [activeStepIndices, completeOnboarding, goToStep, hostCapabilities.workspace, onComplete, simpleMode]);
 
-  const resolveInterpreterCreditsIntroEligibility = useCallback(async (): Promise<boolean> => {
-    const billingApiBaseUrl = distributionProductConfig.billingApiBaseUrl.trim().replace(/\/+$/, '');
-    if (!billingApiBaseUrl || !user?.id || !session?.access_token) {
-      return false;
-    }
-    if (typeof totalCredits !== 'number' || !Number.isFinite(totalCredits)) {
-      return false;
-    }
-    if (Math.round(totalCredits) !== INTERPRETER_STARTER_CREDITS) {
-      return false;
-    }
-
-    try {
-      const response = await fetch(`${billingApiBaseUrl}/v0/stripe/usage_breakdown_summary`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': session.access_token,
-        },
-        body: JSON.stringify({ userId: user.id }),
-      });
-
-      const payload = await response.json().catch(() => null) as UsageBreakdownSummaryResponse | null;
-      if (!response.ok) return false;
-      return hasNoChargedTokens(payload);
-    } catch {
-      return false;
-    }
-  }, [session, totalCredits, user]);
-
-  const handleModelSetupComplete = useCallback(async (selectedPackIds: string[]) => {
-    if (selectedPackIds.includes('hosted')) {
-      const canShowInterpreterCreditsIntro = await resolveInterpreterCreditsIntroEligibility();
-      if (canShowInterpreterCreditsIntro) {
-        setShowInterpreterCreditsStep(true);
-        goToStep(STEP_MODEL_CREDITS);
-        return;
-      }
-    }
-    setShowInterpreterCreditsStep(false);
+  const handleModelSetupComplete = useCallback(async () => {
     if (activeStepIndices[activeStepIndices.length - 1] === STEP_MODEL_SETUP) {
       await handleOnboardingComplete();
       return;
     }
     goForward();
-  }, [activeStepIndices, goForward, goToStep, handleOnboardingComplete, resolveInterpreterCreditsIntroEligibility]);
-
-  const handleInterpreterCreditsContinue = useCallback(() => {
-    goForward();
-  }, [goForward]);
+  }, [activeStepIndices, goForward, handleOnboardingComplete]);
 
   const handleGlobalEnterAdvance = useCallback(() => {
     switch (currentStep) {
@@ -550,12 +486,9 @@ function OnboardingOverlayContent({ onComplete, simpleMode }: OnboardingOverlayC
           : null;
       case STEP_MODEL_SETUP:
         return <ModelSetupScreen onComplete={handleModelSetupComplete} />;
-      case STEP_MODEL_CREDITS:
-        return <InterpreterCreditsLoadedScreen onNext={handleInterpreterCreditsContinue} />;
       case STEP_STAY_CONNECTED:
         return (
           <StayConnectedScreen
-            authenticatedEmail={user?.email ?? undefined}
             onEmailSubmit={handleEmailSubmit}
             onNewsletterSubscribe={hasNewsletter() ? handleNewsletterSubscribe : undefined}
             onNext={goForward}

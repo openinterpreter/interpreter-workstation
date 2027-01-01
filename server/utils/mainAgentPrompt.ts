@@ -1,12 +1,10 @@
 import { isBrowserControlSkillEnabled } from './bundledSkillAvailability';
 import { INTERPRETER_CLI_COMMAND } from './interpreterCliRuntime';
-import { hasHostedApi } from '../../shared/productConfig';
 
 const DEFAULT_PROMPT_BUNDLED_SKILL_NAMES = [
   'doc',
   'spreadsheets',
   'slides',
-  ...(hasHostedApi() ? ['media-creation'] : []),
   'pdf',
   'transcribe',
   'playwright',
@@ -23,7 +21,6 @@ const PROMPT_BUNDLED_SKILL_GUIDANCE: Partial<Record<string, string>> = {
   doc: '`doc` for Word/`.docx`; use OIX code execution with `python-docx` and focused OOXML edits, then reopen and visually verify the saved document',
   spreadsheets: '`spreadsheets` for `.xlsx`/`.xlsm`/`.csv`/`.tsv`; use OIX code execution with `openpyxl` for workbook authoring and `pandas` only for analysis, then reopen and visually verify the saved workbook',
   slides: '`slides` for presentations/`.pptx`; use OIX code execution with `python-pptx`, keep content editable, then reopen and visually verify every slide',
-  'media-creation': '`media-creation` for image, video, audio, and 3D generation or editing via `interpreter-app tools builtin-media-ai ...`; search models first, estimate cost before running, tell the user the expected cost in Interpreter balance terms before spending it, and use `interpreter-app tools builtin-interpreter interpreter_usage_get ...` when remaining balance matters',
   pdf: '`pdf` for PDFs; use OIX code execution with permissive Python libraries such as `pypdf`, `pdfplumber`, and `reportlab`, then render and visually verify the saved PDF',
   transcribe: '`transcribe` for local audio transcription through `interpreter-app tools builtin-transcribe ...`; list models first, ask before downloading a model, then use `download_model` and `transcribe_audio`',
   playwright: '`playwright` for Playwright browser workflows',
@@ -425,9 +422,6 @@ export function getMainAgentDeveloperPrompt(
 - Windows administrator rights are separate from Interpreter sandbox access. Full Access does not grant elevation. If a Windows command explicitly reports access denied or elevation required while inspecting system diagnostics such as Event Logs, drivers, minidumps, services, or protected folders, tell the user to reopen Interpreter as Administrator and continue with non-elevated checks when useful. Do not claim Sandbox Mode can bypass Windows administrator requirements.` : ''}`;
   const localRuntimeBootstrapSection = getLocalRuntimeBootstrapSection(platform);
 
-  const mediaAiGuidance = hasHostedApi() ? `
-- For Media AI work, use \`search_media_models\` to pick the endpoint, \`estimate_media_cost\` before \`run_media_model\`, and tell the user the expected cost clearly before spending it. For video, 3D, multi-output, or budget-sensitive work, compare the estimate against \`${INTERPRETER_CLI_COMMAND} tools builtin-interpreter interpreter_usage_get ...\`.` : '';
-
   return `${modelContext.trim() ? `${modelContext.trim()}\n\n` : ''}${interpreterCliContext.trim() ? `${interpreterCliContext.trim()}\n\n` : ''}## Capability questions
 
 If the user asks exactly "What can I use you for?" or "What can you do?"
@@ -446,5 +440,5 @@ ${visibleSkillsSection ? `\n${visibleSkillsSection}\n` : ''}
 - This app ships bundled global Interpreter skills installed in the runtime: ${bundledSkillGuidanceText}. For matching work, follow the corresponding bundled workflow through the runtime.
 - Use bundled skills through the runtime skill system, not by heuristically attaching a guessed subset to the request.
 - Bundled skill names are not callable tools. Never emit a tool call named after a skill; use the native capability or \`${INTERPRETER_CLI_COMMAND}\` command named by the skill.
-- For document files, the bundled skill is the canonical workflow. Use its OIX code-execution path rather than looking for a proprietary document tool server.${mediaAiGuidance}`;
+- For document files, the bundled skill is the canonical workflow. Use its OIX code-execution path rather than looking for a proprietary document tool server.`;
 }

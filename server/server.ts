@@ -77,7 +77,6 @@ import { startOutcomeReturns } from './utils/outcomeReturnsRuntime';
 import { startGoalAutoResume } from './utils/goalAutoResumeRuntime';
 import { startUsageLimitResume } from './utils/usageLimitResumeRuntime';
 import { startGoalNotices } from './utils/goalNoticesRuntime';
-import authRouter from "./routes/auth";
 import { ENTERPRISE_READINESS } from './enterprise/controlPlane';
 import workspaceRouter from "./routes/workspace";
 import activityRouter from "./routes/activity";
@@ -327,7 +326,6 @@ app.get("/api/events", (req, res) => {
 export const broadcastSSE = broadcast;
 
 // Mount route modules
-app.use('/api/auth', authRouter);
 // Only the truthful readiness endpoint is mounted. Do not mount a directory
 // until a verified IdP and server-owned tenant directory are configured.
 app.get('/api/enterprise/readiness', (_req, res) => {

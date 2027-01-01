@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { verifyAccountFreeProduct } from './ci/account-free-product.mjs';
 import { createRequire } from 'node:module';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -25,12 +26,7 @@ const product = JSON.parse(extractFile(appAsar, 'product.json').toString('utf8')
 if (product.distribution?.id !== 'official') {
   throw new Error(`Expected official distribution, got ${product.distribution?.id ?? 'missing'}`);
 }
-if (product.distribution?.auth?.provider !== 'supabase') {
-  throw new Error('Internal release is missing the official hosted authentication provider');
-}
-if (!product.distribution?.hostedApiBaseUrl) {
-  throw new Error('Internal release is missing the official hosted API endpoint');
-}
+verifyAccountFreeProduct(product);
 
 for (const relativePath of [
   'licenses/NOTICE',

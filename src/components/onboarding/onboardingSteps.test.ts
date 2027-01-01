@@ -26,7 +26,8 @@ describe('onboarding step registry', () => {
       'simple-whatsapp',
     ].map((id) => ONBOARDING_STEP_INDEX[id as keyof typeof ONBOARDING_STEP_INDEX]);
 
-    expect(hostOnboardingStepIndices(ordinary, DESKTOP_HOST_CAPABILITIES)).toEqual(ordinary);
+    expect(hostOnboardingStepIndices(ordinary, DESKTOP_HOST_CAPABILITIES)).toEqual(ordinary.filter(i => i !== ONBOARDING_STEP_INDEX['model-credits']));
+    expect(DESKTOP_HOST_CAPABILITIES.modelSetup.hostedAccount).toBe(false);
     expect(
       hostOnboardingStepIndices(ordinary, BROWSER_PROJECT_CAPABILITIES).map(getOnboardingStepId),
     ).toEqual(['name', 'organization', 'privacy', 'model-setup']);
@@ -56,7 +57,6 @@ describe('onboarding step registry', () => {
       'browser-extension',
       'plugins',
       'model-setup',
-      'model-credits',
       'stay-connected',
       'feedback',
     ]);

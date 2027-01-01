@@ -599,9 +599,9 @@ const handlers: Record<string, Record<string, HandlerFn>> = {
       const { rescanBinaryPaths } = await import('../handlers/providers');
       return rescanBinaryPaths();
     },
-    getAllProfileStatuses: async ([isAuthenticated]: [boolean?]) => {
+    getAllProfileStatuses: async () => {
       const { getAllProfileStatuses } = await import('../handlers/providers');
-      return getAllProfileStatuses(isAuthenticated);
+      return getAllProfileStatuses();
     },
   },
 

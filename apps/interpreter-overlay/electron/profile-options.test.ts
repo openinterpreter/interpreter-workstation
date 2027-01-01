@@ -34,15 +34,16 @@ describe('buildOverlayProfileOptions', () => {
 
   test('uses the first agent profile as the default when no app default profile is available', () => {
     const result = buildOverlayProfileOptions(
-      [profile('hosted-profile', 'hosted')],
+      [profile('hosted-profile', 'hosted'), profile('local', 'local')],
       'missing-profile',
       null,
     );
 
-    expect(result.defaultProfileId).toBe('hosted-profile');
+    expect(result.defaultProfileId).toBe('local');
+    expect(result.profileOptions).toHaveLength(1);
     expect(result.profileOptions[0]).toEqual(
       expect.objectContaining({
-        id: 'hosted-profile',
+        id: 'local',
         isDefault: true,
         kind: 'agent',
       }),

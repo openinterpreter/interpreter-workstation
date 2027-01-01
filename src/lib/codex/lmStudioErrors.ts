@@ -32,7 +32,7 @@ export function formatLmStudioPromptTemplateFailure(
     : normalizedDetails;
   const guidance = [
     "The selected model from LM Studio doesn't support Interpreter tools.",
-    "Choose a tool-capable model in LM Studio, or switch to an Interpreter hosted model, then retry.",
+    "Choose a tool-capable model in LM Studio, then retry.",
   ].join("\n");
 
   return rawErrorSection ? `${rawErrorSection}\n\n${guidance}` : guidance;

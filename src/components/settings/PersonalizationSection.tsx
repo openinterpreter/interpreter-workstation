@@ -1,8 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAuth } from '../../contexts/AuthContext';
-import { AuthSignIn } from '../auth/AuthSignIn';
-import { AccountInfo } from '../auth/AccountInfo';
 import { getUserName, setUserName } from '../../api';
 import { Check, PencilLine, X } from 'lucide-react';
 import { Button } from '../ui/button';
@@ -111,9 +108,8 @@ function DisplayNameControl() {
   );
 }
 
-export function AccountSectionContent() {
+export function PersonalizationSectionContent() {
   const { t } = useTranslation();
-  const { user, isAuthenticated, loading: authLoading, signOut } = useAuth();
 
   return (
     <>
@@ -121,15 +117,6 @@ export function AccountSectionContent() {
         <DisplayNameControl />
       </SettingsRow>
 
-      <div className="py-[18px]">
-        {authLoading ? (
-          <div className="text-ui-sm text-muted-foreground">{t('common.loading')}</div>
-        ) : isAuthenticated && user ? (
-          <AccountInfo user={user} onSignOut={signOut} />
-        ) : (
-          <AuthSignIn />
-        )}
-      </div>
       {!isRemoteWorkstationHost() && !isWorkstationReadOnly() && <EnterpriseReadiness />}
     </>
   );

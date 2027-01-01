@@ -21,7 +21,7 @@ export interface HostCapabilities {
 export const DESKTOP_HOST_CAPABILITIES: HostCapabilities = {
   onboardingSteps: { browserExtension: true, mcpDiscovery: true, whatsapp: true,
     environmentDetection: true },
-  modelSetup: { hostedAccount: true, chatgptSignIn: 'redirect', apiKeyProviders: true,
+  modelSetup: { hostedAccount: false, chatgptSignIn: 'redirect', apiKeyProviders: true,
     customEndpoint: true, localRuntimeProbes: true, runtimeLocalModels: false },
   workspace: 'filesystem',
   nativeContextMenu: true,

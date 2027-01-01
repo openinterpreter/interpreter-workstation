@@ -350,9 +350,9 @@ function demoPath(relativePath: string): string {
 const marketingDemoProfiles: Profile[] = [
   {
     id: 'demo-smart',
-    name: 'Interpreter Smart',
-    modelId: 'interpreter-smart',
-    provider: 'hosted',
+    name: 'Local model',
+    modelId: 'demo-model',
+    provider: 'local',
     isBuiltin: false,
     useResponsesApi: true,
     helpDescription: 'Default profile for this workspace.',

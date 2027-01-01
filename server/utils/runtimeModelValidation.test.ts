@@ -5,20 +5,11 @@ import { OPENROUTER_MODEL_OPTIONS } from '../../shared/generated/modelCatalog';
 import { validateRuntimeModelId } from './runtimeModelValidation';
 
 describe('validateRuntimeModelId', () => {
-  test('accepts interpreter aliases for interpreter provider', () => {
-    assert.equal(validateRuntimeModelId('interpreter', 'interpreter-smart'), null);
-    assert.equal(validateRuntimeModelId('interpreter', 'interpreter-fast'), null);
-  });
-
-  test('accepts provider/model format for interpreter provider', () => {
-    assert.equal(validateRuntimeModelId('interpreter', 'anthropic/claude-sonnet-4.6'), null);
-  });
-
-  test('rejects local-style model IDs for interpreter provider', () => {
-    const error = validateRuntimeModelId('interpreter', 'qwen3.5:9b');
-    assert.ok(error);
-    assert.match(error!, /Invalid hosted model ID 'qwen3.5:9b'/);
-    assert.match(error!, /switch to a Local profile/i);
+  test('rejects retired aliases and provider routes with actionable guidance', () => {
+    for (const model of ['interpreter-smart', 'interpreter-fast', 'vendor/model', 'qwen3.5:9b']) {
+      assert.match(validateRuntimeModelId('interpreter', model)!, /Settings > Models/);
+    }
+    assert.match(validateRuntimeModelId('openrouter', 'interpreter-fast')!, /Settings > Models/);
   });
 
   test('accepts provider/model format for openrouter provider', () => {
@@ -31,7 +22,7 @@ describe('validateRuntimeModelId', () => {
 
   test('accepts current OpenRouter GPT-5.5 models', () => {
     assert.equal(validateRuntimeModelId('openrouter', 'openai/gpt-5.5'), null);
-    assert.equal(validateRuntimeModelId('interpreter', 'openai/gpt-5.5'), null);
+    assert.equal(validateRuntimeModelId('interpreter', 'openai/gpt-5.5')?.includes('unavailable'), true);
   });
 
   test('accepts GPT-6 and unknown future provider model IDs', () => {
@@ -41,7 +32,7 @@ describe('validateRuntimeModelId', () => {
       'openai/gpt-6-luna',
       'openai/gpt-7-future',
     ] as const) {
-      assert.equal(validateRuntimeModelId('interpreter', modelId), null);
+      assert.match(validateRuntimeModelId('interpreter', modelId)!, /unavailable/);
       assert.equal(validateRuntimeModelId('openrouter', modelId), null);
     }
   });
@@ -78,7 +69,7 @@ describe('validateRuntimeModelId', () => {
   });
 
   test('rejects malformed hosted model IDs', () => {
-    assert.match(validateRuntimeModelId('interpreter', 'not a model')!, /Invalid hosted model ID/);
+    assert.match(validateRuntimeModelId('interpreter', 'not a model')!, /unavailable/);
     assert.match(validateRuntimeModelId('openrouter', 'openai//gpt-6-astra')!, /Invalid OpenRouter model ID/);
   });
 });

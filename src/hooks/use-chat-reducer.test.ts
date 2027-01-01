@@ -19,7 +19,7 @@ const EXPECTED_LMSTUDIO_TOOL_SUPPORT_GUIDANCE = [
   LMSTUDIO_SINGLE_TOOL_CALL_TEMPLATE_ERROR,
   "",
   "The selected model from LM Studio doesn't support Interpreter tools.",
-  "Choose a tool-capable model in LM Studio, or switch to an Interpreter hosted model, then retry.",
+  "Choose a tool-capable model in LM Studio, then retry.",
 ].join("\n");
 
 // ---------------------------------------------------------------------------
@@ -1002,7 +1002,7 @@ describe("applyChatEvent", () => {
       );
       assert.equal(
         state.error,
-        "You've hit your ChatGPT usage limit. Try again at: Mar 28th, 2026 1:52 PM. This limit is set by your ChatGPT account and is separate from Interpreter plan usage shown in Settings.",
+        "You've hit your ChatGPT usage limit. Try again at: Mar 28th, 2026 1:52 PM. This limit is set by your ChatGPT account.",
       );
     });
 
@@ -1072,7 +1072,7 @@ describe("applyChatEvent", () => {
 
         assert.equal(
           state.retrying,
-          "Недостаточно токенов Interpreter. Добавьте токены в настройках биллинга.",
+          "Облачные модели Interpreter недоступны. Выберите провайдера в разделе «Настройки» > «Модели».",
         );
       } finally {
         await i18n.changeLanguage("en");
@@ -1090,7 +1090,7 @@ describe("applyChatEvent", () => {
 
         assert.equal(
           state.error,
-          "Insufficient interpreter tokens. Add tokens in billing settings.",
+          "Interpreter hosted models are unavailable. Choose a provider in Settings > Models.",
         );
       } finally {
         await i18n.changeLanguage("en");

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { verifyAccountFreeProduct } from './ci/account-free-product.mjs';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -34,15 +35,7 @@ if (product.nameLong !== 'Interpreter' || product.darwinBundleIdentifier !== 'in
 if (product.distribution?.id !== 'official') {
   throw new Error(`Expected official distribution, got ${product.distribution?.id ?? 'missing'}`);
 }
-if (product.distribution?.auth?.provider !== 'supabase') {
-  throw new Error('Release candidate is missing the official hosted authentication provider');
-}
-if (!product.distribution?.auth?.anonKey?.startsWith('sb_publishable_')) {
-  throw new Error('Release candidate is missing a current Supabase publishable key');
-}
-if (product.distribution?.hostedApiBaseUrl !== 'https://oi-new-api.fly.dev') {
-  throw new Error(`Unexpected hosted API endpoint: ${product.distribution?.hostedApiBaseUrl ?? 'missing'}`);
-}
+verifyAccountFreeProduct(product);
 
 for (const relativePath of [
   'licenses/NOTICE',
@@ -91,14 +84,6 @@ if (packagedIdentity.shortVersion !== publicVersion || packagedIdentity.buildVer
   throw new Error(
     `Packaged version ${packagedIdentity.shortVersion} (${packagedIdentity.buildVersion}) does not match ${publicVersion}`,
   );
-}
-
-const authSettingsUrl = new URL('/auth/v1/settings', product.distribution.auth.url);
-const authSettingsResponse = await fetch(authSettingsUrl, {
-  headers: { apikey: product.distribution.auth.anonKey },
-});
-if (!authSettingsResponse.ok) {
-  throw new Error(`Official hosted authentication profile is not accepted (${authSettingsResponse.status})`);
 }
 
 const distributables = ['.dmg', '.zip'].map((extension) => {

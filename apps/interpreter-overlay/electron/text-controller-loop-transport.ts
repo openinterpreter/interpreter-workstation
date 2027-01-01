@@ -1,11 +1,9 @@
-import { getServerJWT } from '../../../server/lib/jwtStore';
 import { resolveCodexProfileFromModelConfig } from '../../../server/utils/codexRuntime';
 import {
   buildGroqProxyBaseUrl,
   routeGroqProfileThroughProxy,
 } from '../../../server/utils/groqResponsesProxy';
 import { getServerPort } from '../../../server/utils/serverPort';
-import { withAuthToken } from '../../../src/lib/codex/profiles';
 import { profileToModelConfig, type Profile } from '../../../shared/types/profile';
 import type { OverlayTextControllerLoopTransport } from './text-controller-loop.js';
 
@@ -20,12 +18,6 @@ export function createOverlayTextControllerLoopChatTransport(
 ): OverlayTextControllerLoopTransport {
   const modelConfig = profileToModelConfig(profile);
   let codexProfile = resolveCodexProfileFromModelConfig(modelConfig);
-  if (codexProfile.modelProvider === 'interpreter') {
-    const jwt = getServerJWT();
-    if (jwt) {
-      codexProfile = withAuthToken(codexProfile, jwt);
-    }
-  }
   codexProfile = routeGroqProfileThroughProxy(
     codexProfile,
     buildGroqProxyBaseUrl(getServerPort()),

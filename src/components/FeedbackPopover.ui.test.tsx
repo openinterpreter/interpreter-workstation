@@ -38,16 +38,6 @@ vi.mock('@/ipc', () => ({
   isBrowserDevMode: ipcMocks.isBrowserDevMode,
 }));
 
-vi.mock('../contexts/AuthContext', () => ({
-  useAuth: () => ({
-    session: {
-      user: {
-        email: 'tester@example.com',
-      },
-    },
-  }),
-}));
-
 vi.mock('../utils/telemetry', () => telemetryMocks);
 
 vi.mock('../utils/userVisibleErrorLog', () => ({
@@ -153,6 +143,7 @@ describe('FeedbackPopover', () => {
     renderFeedbackPopover();
 
     await user.click(screen.getByRole('button', { name: 'Feedback' }));
+    await user.type(await screen.findByLabelText('Email'), 'tester@example.test');
     await user.type(await screen.findByLabelText('Message'), 'abcd');
     await user.click(screen.getByRole('button', { name: 'Send Feedback' }));
 
@@ -221,6 +212,7 @@ describe('FeedbackPopover', () => {
     (window as any).electron.feedback.submit.mockResolvedValue({ success: true, id: 'a'.repeat(32) });
     renderFeedbackPopover();
     await user.click(screen.getByRole('button', { name: 'Feedback' }));
+    await user.type(await screen.findByLabelText('Email'), 'tester@example.test');
     await user.type(await screen.findByLabelText('Message'), 'A complete report for support to inspect.');
     const field = screen.getByLabelText('Report passcode');
     expect(field).toHaveAttribute('type', 'password');
@@ -245,6 +237,7 @@ describe('FeedbackPopover', () => {
       const user = userEvent.setup();
       renderFeedbackPopover();
       await user.click(screen.getByRole('button', { name: 'Feedback' }));
+      await user.type(await screen.findByLabelText('Email'), 'tester@example.test');
       await user.type(await screen.findByLabelText('Message'), 'A complete report for support to inspect.');
       await user.type(screen.getByLabelText('Report passcode'), 'operator-report-passcode');
       await user.click(screen.getByRole('button', { name: 'Send Feedback' }));

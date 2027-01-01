@@ -1,3 +1,4 @@
+import { isRetiredModel } from '../../../shared/retiredModels';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown } from 'lucide-react';
@@ -15,11 +16,8 @@ import { Tooltip, TooltipTrigger, TooltipContent } from '../../../src/components
 import { Popover, PopoverTrigger, PopoverContent } from '../../../src/components/ui/popover';
 import { ModelSelectorPopoverPanel } from '../../../src/components/ModelSelectorPopoverPanel';
 import { ReasoningEffortControl } from '../../../src/components/ReasoningEffortControl';
-import { UsageRemainingBadge } from '../../../src/components/ModelSignalBadges';
 import { AGENT_SETTINGS_BUTTON_ID, SETTINGS_POPOVER_CLOSE_BUTTON_ID, SETTINGS_POPOVER_ID } from '../../../shared/element-ids';
 import { useLayout } from '../../../src/hooks/useLayout';
-import { useInterpreterTokenUsage } from '../../../src/hooks/useInterpreterTokenUsage';
-import { LOW_USAGE_PERCENT_THRESHOLD, formatRemainingPercentLabel } from '../../../src/utils/modelCostSignals';
 import { COMPOSER_PROFILE_SHORTCUT_EVENT, type ComposerProfileShortcutDetail } from './BaseTiptapComposer';
 import { useCommandOverlay } from '../../../src/contexts/CommandOverlayContext';
 import { ProfileShortcutWheel } from '../../../src/components/ProfileShortcutWheel';
@@ -103,10 +101,6 @@ function resolveRuntimeModelProviderFromModelConfig(
     });
   }
 
-  if (modelConfig.provider === 'hosted') {
-    return getRuntimeProfile('interpreter').modelProvider;
-  }
-
   if (modelConfig.provider === 'openai-oauth') {
     return getRuntimeProfile('default').modelProvider;
   }
@@ -137,10 +131,6 @@ function resolveRuntimeModelProviderFromProfile(profile: Profile): string | null
     });
   }
 
-  if (profile.provider === 'hosted') {
-    return getRuntimeProfile('interpreter').modelProvider;
-  }
-
   if (profile.provider === 'openai-oauth') {
     return getRuntimeProfile('default').modelProvider;
   }
@@ -169,6 +159,9 @@ function shouldOpenNewChatTabForProfileSwitch(params: {
   if (!params.hasConversationToPreserve || isTerminalProfile(params.nextProfile)) {
     return false;
   }
+
+  // Keep the original thread available when replacing a retired profile.
+  if (isRetiredModel(params.currentModelConfig)) return true;
 
   const currentProvider = resolveRuntimeModelProviderFromModelConfig(
     params.currentModelConfig,
@@ -204,7 +197,6 @@ export function SettingsPopover({
   const [openRouterCatalog, setOpenRouterCatalog] = useState<OpenRouterModelCatalogResult | null>(null);
   const [hasLoadedOpenAiOAuthModels, setHasLoadedOpenAiOAuthModels] = useState(false);
   const [hasLoadedOpenRouterCatalog, setHasLoadedOpenRouterCatalog] = useState(false);
-  const { percentRemaining } = useInterpreterTokenUsage();
   const showShortcutPreview = isCommandHeld && !isOpen;
   const newChatActionLabel = 'New Chat';
 
@@ -309,12 +301,6 @@ export function SettingsPopover({
   );
   const selectedProfileId = matchingProfile?.id ?? modelConfig.profileId ?? null;
   const currentProfileLabel = matchingProfile?.name ?? (allProfiles.length > 0 ? 'Custom Agent' : 'Profile');
-  const lowUsageLabel = useMemo(() => {
-    if (percentRemaining === null || percentRemaining >= LOW_USAGE_PERCENT_THRESHOLD) return null;
-    return `${formatRemainingPercentLabel(percentRemaining)} left`;
-  }, [percentRemaining]);
-  const showLowUsagePill = (matchingProfile?.provider === 'hosted' || modelConfig.provider === 'hosted')
-    && !!lowUsageLabel;
   const reasoningCapability = useMemo(
     () => getReasoningCapabilityForModelConfig(modelConfig, {
       openAiOAuthModels,
@@ -329,11 +315,6 @@ export function SettingsPopover({
   const reasoningCapabilityPending = useMemo(() => {
     if (modelConfig.provider === 'openai-oauth') {
       return !hasLoadedOpenAiOAuthModels;
-    }
-    if (modelConfig.provider === 'hosted') {
-      return modelConfig.modelId !== 'interpreter-smart'
-        && modelConfig.modelId !== 'interpreter-fast'
-        && !hasLoadedOpenRouterCatalog;
     }
     if (modelConfig.provider === 'api') {
       return !!modelConfig.baseURL?.includes('openrouter.ai') && !hasLoadedOpenRouterCatalog;
@@ -573,7 +554,6 @@ export function SettingsPopover({
                 transition: 'opacity 280ms cubic-bezier(0.2, 0.72, 0.25, 1)',
               }}
             >
-              {showLowUsagePill ? <UsageRemainingBadge label={lowUsageLabel ?? ''} /> : null}
               <ProfileShortcutWheel
                 profiles={allProfiles}
                 selectedProfileId={selectedProfileId}

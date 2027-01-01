@@ -4,7 +4,7 @@ import type { Profile } from '../shared/types/profile';
 import { API_PROVIDER_MODEL_DEFAULTS } from '../shared/types/modelDefaults';
 import {
   createDefaultModelConfigState,
-  createHostedFallbackModelConfigState,
+  repairModelConfigState,
   recoverLoadedModelConfigState,
 } from './modelConfigTomlStore';
 
@@ -17,15 +17,27 @@ function buildState(profiles: Profile[]) {
 }
 
 describe('modelConfigTomlStore recovery', () => {
-  test('creates hosted fallback model state from the shared onboarding pack defaults', () => {
-    const state = createHostedFallbackModelConfigState();
-
-    expect(state.defaultProfileId).toBe('onboarding:interpreter-smart');
-    expect(state.fastProfileId).toBe('onboarding:interpreter-fast');
-    expect(state.profiles.map((profile) => profile.id)).toEqual([
-      'onboarding:interpreter-smart',
-      'onboarding:interpreter-fast',
-    ]);
+  test('starts empty and retires aliases, provider references and nested overrides on upgrade', () => {
+    const state = createDefaultModelConfigState();
+    expect(state.profiles).toEqual([]);
+    expect(state.providers['builtin:hosted']).toBeUndefined();
+    const legacy = { provider: 'hosted' as const, providerId: 'builtin:hosted', modelId: 'interpreter-smart' };
+    state.profiles.push(
+      { id: 'legacy', name: 'Legacy', isBuiltin: false, ...legacy },
+      { id: 'local', name: 'Local', isBuiltin: false, provider: 'local', modelId: 'my-model',
+        baseURL: 'http://localhost:11434/v1', providerId: 'builtin:hosted', fastModel: legacy, visionModel: legacy },
+      { id: 'external', name: 'External', isBuiltin: false, provider: 'openai-oauth', modelId: 'example' },
+    );
+    state.defaultProfileId = 'external';
+    state.fastProfileId = 'legacy';
+    expect(repairModelConfigState(state)).toBe(true);
+    expect(state.profiles.map(profile => profile.id)).toEqual(['local', 'external']);
+    expect(state.profiles[0]?.providerId).not.toBe("builtin:hosted");
+    expect(state.profiles[0]?.fastModel).toBeUndefined();
+    expect(state.profiles[0]?.visionModel).toBeUndefined();
+    expect(state.defaultProfileId).toBe('external');
+    expect(state.fastProfileId).toBe('external');
+    expect(repairModelConfigState(state)).toBe(false);
   });
 
   test('recovers known API profiles from matching environment keys', () => {
@@ -380,7 +392,7 @@ describe('modelConfigTomlStore recovery', () => {
     }
   });
 
-  test('restores hosted fallback profiles when all saved profiles are invalid hosted entries', () => {
+  test('returns to model selection when all saved profiles are invalid hosted entries', () => {
     const state = buildState([
       {
         id: 'custom:broken-hosted-a',
@@ -402,23 +414,11 @@ describe('modelConfigTomlStore recovery', () => {
     const modified = recoverLoadedModelConfigState(state, issues);
 
     expect(modified).toBe(true);
-    expect(state.profiles).toMatchObject([
-      {
-        id: 'onboarding:interpreter-smart',
-        name: 'Interpreter Smart',
-        provider: 'hosted',
-        modelId: 'interpreter-smart',
-      },
-      {
-        id: 'onboarding:interpreter-fast',
-        name: 'Interpreter Fast',
-        provider: 'hosted',
-        modelId: 'interpreter-fast',
-      },
-    ]);
+    expect(state.profiles).toEqual([]);
+    expect(state.defaultProfileId).toBeNull();
+    expect(state.fastProfileId).toBeNull();
     expect(issues).toContain('Removed profile "Broken Hosted A" because it could not be repaired from the saved configuration.');
     expect(issues).toContain('Removed profile "Broken Hosted B" because it could not be repaired from the saved configuration.');
-    expect(issues).toContain('Restored Interpreter hosted fallback profiles so the app remains usable.');
   });
 
   test('repairs malformed local baseURL values to the default local URL', () => {
@@ -528,22 +528,10 @@ describe('modelConfigTomlStore recovery', () => {
       const modified = recoverLoadedModelConfigState(state, issues);
 
       expect(modified).toBe(true);
-      expect(state.profiles).toMatchObject([
-        {
-          id: 'onboarding:interpreter-smart',
-          name: 'Interpreter Smart',
-          provider: 'hosted',
-          modelId: 'interpreter-smart',
-        },
-        {
-          id: 'onboarding:interpreter-fast',
-          name: 'Interpreter Fast',
-          provider: 'hosted',
-          modelId: 'interpreter-fast',
-        },
-      ]);
+      expect(state.profiles).toEqual([]);
+      expect(state.defaultProfileId).toBeNull();
+      expect(state.fastProfileId).toBeNull();
       expect(issues).toContain('Removed profile "Broken API URL" because it could not be repaired from the saved configuration.');
-      expect(issues).toContain('Restored Interpreter hosted fallback profiles so the app remains usable.');
     }
   });
 

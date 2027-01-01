@@ -6,7 +6,6 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Checkbox } from './ui/checkbox';
 import { Label } from './ui/label';
-import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { isBrowserDevMode } from '@/ipc';
 import { FEEDBACK_BUTTON_ID, FEEDBACK_POPOVER_ID } from '../../shared/element-ids';
@@ -34,7 +33,6 @@ interface FeedbackPopoverProps {
 const DEFAULT_INCLUDE_LOGS = true;
 
 export function FeedbackPopover({ className, iconOnly = false, onOpenChange, openRequested = false }: FeedbackPopoverProps) {
-  const { session } = useAuth();
   const { dismissToast, showToast } = useToast();
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
@@ -84,11 +82,6 @@ export function FeedbackPopover({ className, iconOnly = false, onOpenChange, ope
   const [reportPasscode, setReportPasscode] = useState('');
   const requiresReportPasscode = Boolean(distributionProductConfig.feedbackUrl?.trim());
 
-  useEffect(() => {
-    if (!email && session?.user?.email) {
-      setEmail(session.user.email);
-    }
-  }, [session?.user?.email]);
   const [includeLogs, setIncludeLogs] = useState(DEFAULT_INCLUDE_LOGS);
   const [images, setImages] = useState<File[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);

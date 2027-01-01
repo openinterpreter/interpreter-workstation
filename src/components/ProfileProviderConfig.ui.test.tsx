@@ -60,14 +60,6 @@ vi.mock('@/ipc', () => ({
   providers: providersMocks,
 }));
 
-vi.mock('../contexts/AuthContext', () => ({
-  useAuth: () => ({ isAuthenticated: true }),
-}));
-
-vi.mock('./settings/PlanSection', () => ({
-  PlanSectionContent: () => <div>Plan section</div>,
-}));
-
 vi.mock('../api', () => ({
   downloadLmStudioModel: vi.fn(async () => ({ success: true })),
   pullOllamaModel: vi.fn(async () => ({ success: true })),
@@ -525,31 +517,12 @@ describe('ProfileProviderConfig', () => {
     expect(screen.getByText('Turn this on for Chat Completions endpoints. Leave it off for Responses API endpoints.')).toBeVisible();
   });
 
-  test('fetches the runtime OpenRouter catalog for hosted model browsing', async () => {
-    const user = userEvent.setup();
-    providersMocks.listInterpreterModels.mockResolvedValue({
-      models: [{ id: 'anthropic/claude-3.5-haiku', name: 'Claude Haiku 3.5', isDefault: false }],
-    });
-
-    render(
-      <Harness
-        profile={{
-          id: 'hosted-profile',
-          name: 'Hosted Profile',
-          modelId: 'interpreter-smart',
-          isBuiltin: false,
-          provider: 'hosted',
-          providerId: 'builtin:hosted',
-        }}
-        onChangeSpy={vi.fn()}
-      />,
-    );
-
-    await user.click(screen.getByRole('button', { name: /more models/i }));
-    await screen.findByTestId(HOSTED_MODEL_PICKER_POPOVER_ID);
-
-    expect(providersMocks.listInterpreterModels).toHaveBeenCalledWith('openrouter');
-    expect(await screen.findByText('Claude Haiku 3.5')).toBeVisible();
+  test('a stale hosted profile cannot expose account or plan controls', () => {
+    render(<Harness profile={{
+      id: 'legacy', name: 'Legacy', modelId: 'interpreter-smart',
+      provider: 'hosted', providerId: 'builtin:hosted', isBuiltin: false,
+    }} onChangeSpy={vi.fn()} />);
+    expect(screen.queryByText(/Interpreter Models|Upgrade Plan|Sign in to Interpreter|^Hosted$/i)).toBeNull();
   });
 
   test('fetches the runtime OpenRouter catalog for openrouter api model browsing', async () => {
