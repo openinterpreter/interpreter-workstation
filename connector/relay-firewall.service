@@ -1,0 +1,15 @@
+[Unit]
+Description=Limits per address and monthly stop for the connector
+DefaultDependencies=no
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+After=local-fs.target nftables.service
+Conflicts=shutdown.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/relay-firewall load
+ExecReload=/usr/local/sbin/relay-firewall load
+ExecStop=/usr/local/sbin/relay-firewall save
+[Install]
+WantedBy=multi-user.target

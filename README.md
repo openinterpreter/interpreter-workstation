@@ -150,6 +150,11 @@ document engine can be installed and configured independently when those
 capabilities are needed; it is not bundled with the community source. See
 [Document engines](docs/document-engine.md).
 
+## Connect your iPhone
+
+[Run your own connector](connector/README.md) explains how to set up the server.
+The desktop setting for choosing a connector is planned for a future update.
+
 ## Enterprise deployment
 
 The application is designed to be deployable as an organization's primary AI
