@@ -15,21 +15,21 @@ On a partial failure reconcile live state first. A failure creating the GitHub r
 
 ## Activation requirements
 
-Protect workflow changes and the release branch. Limit each environment to the canonical protected main push, trusted workflow and release actor. Only the job for that environment may assume its short-lived identity. Set these **non-secret repository variables** only after provisioning. Leave them unset for review.
+Protect workflow changes and the release branch. Limit each environment to the canonical protected main push, trusted workflow and release actor. Only the job for that environment may assume its short-lived identity. The [workflow](../workflows/desktop-release.yml) pins the public identity identifiers and signer digest. Review changes to those pins in the workflow itself. The only repository variable for this path is `DESKTOP_RELEASE_ENABLED`.
 
-| Environment | Variables | Scope |
-| --- | --- | --- |
-| sign-windows | AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_ENDPOINT, AZURE_CERTIFICATE_PROFILE | Artifact Signing on the one certificate profile |
-| sign-macos | MAC_IDENTITY, MAC_SCRIPT_SHA256 | Only the signing and notarization identity for the pinned signer |
-| files | GCP_WIF_PROVIDER, FILES_IDENTITY | Create versioned release objects only |
-| lists | GCP_WIF_PROVIDER, LISTS_IDENTITY | Get, create and delete only `releases/latest.yml`, `releases/latest-mac.yml`, `releases/latest-linux.yml` and `releases/appimage-linux.yml` |
+| Environment | Scope |
+| --- | --- |
+| sign-windows | Artifact Signing on the one certificate profile. Both signing passes use tenant-level login without a subscription and disable dependency caching. |
+| sign-macos | Only the signing and notarization identity for the pinned signer |
+| files | Create versioned release objects only |
+| lists | Get, create and delete only `releases/latest.yml`, `releases/latest-mac.yml`, `releases/latest-linux.yml` and `releases/appimage-linux.yml` |
 
 Linux DEB clients use `latest-linux.yml` and AppImage clients must select `appimage-linux.yml`. Each list contains one file. Both downloads remain in the verified checksum inventory. Clients that still request the same URL cannot select different lists until their channel configuration changes.
 
 Before activation, extend the lists identity's exact object allowlist to the fourth path. If `releases/appimage-linux.yml` is absent, the release owner must first seed it separately with `ifGenerationMatch=0` and `Cache-Control: no-store`. Use the approved current AppImage release (0.2.287 for the first 0.2.288 update). Verify the public bytes against that release's trusted checksums. Use its version and releaseDate, a single `files` row with the bare AppImage basename as `url`, byte `size`, hex `sha256` and base64 `sha512`, and matching top-level `path` and `sha512`. Verify the public list and its positive storage generation. If it already exists, reconcile it without overwriting it. Missing or unreadable lists stop promotion.
 
-Set `MAC_IDENTITY` to the workload identity provider resource name and `MAC_SCRIPT_SHA256` to the reviewed SHA-256 of [sign-macos.sh](sign-macos.sh) (`d2738adfcaf3475e05309c7eff6605e859c1b7d1fe11d46cabf4da201d8013c5`). Both the initial gate and the isolated Mac job compare the script to this variable. The signer takes the version, input directory and output directory. It returns two ZIPs and two DMGs. Keep signing material out of the repository.
+The Mac signer and both storage jobs use the same workload identity provider with separate job scopes. The initial gate and the isolated Mac job both verify [sign-macos.sh](sign-macos.sh) against the workflow's pinned SHA-256. The signer takes the version, input directory and output directory. It returns two ZIPs and two DMGs. Keep signing material out of the repository.
 
-Keep `DESKTOP_RELEASE_ENABLED` unset until 0.2.287 is public, the release owner approves all inputs and the identities are configured. Only `true` enables this path. A missing signer or identity stops before any artifacts are handed off. The existing manual workflow is unchanged.
+Keep `DESKTOP_RELEASE_ENABLED` unset until 0.2.287 is public, the release owner approves all inputs and the identities are configured. Only `true` enables this path. A missing or changed signer fails the initial check before any artifacts are handed off. The existing manual workflow is unchanged.
 
 Run the offline release tests with `python3 -B -m unittest discover -s .github/desktop-release -p 'test_*.py'`. A change to `release.py` also requires updating its SHA-256 in the workflow.

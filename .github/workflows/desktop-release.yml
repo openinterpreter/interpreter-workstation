@@ -43,15 +43,20 @@ jobs:
       - name: Require deployment configuration before making any handoff
         if: steps.gate.outputs.version != ''
         env:
-          CONFIGURED: >-
-            ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != '' &&
-            vars.AZURE_SIGNING_ACCOUNT != '' && vars.AZURE_CERTIFICATE_PROFILE != '' &&
-            vars.AZURE_SIGNING_ENDPOINT != '' && vars.MAC_IDENTITY != '' &&
-            vars.GCP_WIF_PROVIDER != '' && vars.FILES_IDENTITY != '' && vars.LISTS_IDENTITY != '' &&
-            vars.FILES_IDENTITY != vars.LISTS_IDENTITY }}
-          MAC_PIN: ${{ vars.MAC_SCRIPT_SHA256 }}
+          AZURE_CLIENT_ID: &azure-client 0ee224ad-1900-4086-9bed-325e5b26df90
+          AZURE_TENANT_ID: &azure-tenant 47d51c2f-affe-4d7b-adf2-a3162b3d2d4a
+          AZURE_SIGNING_ENDPOINT: &azure-endpoint https://eus.codesigning.azure.net/
+          AZURE_SIGNING_ACCOUNT: &azure-account openinterpreter-inc
+          AZURE_CERTIFICATE_PROFILE: &azure-profile interpreter-public
+          GCP_WIF_PROVIDER: &provider projects/889137210718/locations/global/workloadIdentityPools/desktop-release/providers/github
+          FILES_IDENTITY: &files-account desktop-release-files@interpreterwork.iam.gserviceaccount.com
+          LISTS_IDENTITY: &lists-account desktop-release-lists@interpreterwork.iam.gserviceaccount.com
+          MAC_PIN: &mac-pin d2738adfcaf3475e05309c7eff6605e859c1b7d1fe11d46cabf4da201d8013c5
         run: |
-          [[ "$CONFIGURED" == true && "$MAC_PIN" =~ ^[0-9a-f]{64}$ ]]
+          [[ -n "$AZURE_CLIENT_ID" && -n "$AZURE_TENANT_ID" && -n "$AZURE_SIGNING_ENDPOINT" ]]
+          [[ -n "$AZURE_SIGNING_ACCOUNT" && -n "$AZURE_CERTIFICATE_PROFILE" && -n "$GCP_WIF_PROVIDER" ]]
+          [[ -n "$FILES_IDENTITY" && -n "$LISTS_IDENTITY" && "$FILES_IDENTITY" != "$LISTS_IDENTITY" ]]
+          [[ "$MAC_PIN" =~ ^[0-9a-f]{64}$ ]]
           echo "$MAC_PIN  .github/desktop-release/sign-macos.sh" | sha256sum --check --status
 
   build:
@@ -176,16 +181,17 @@ jobs:
           if (Compare-Object ($env:EXPECT.Split(',')) $names -CaseSensitive) { throw 'Unexpected signing input' }
       - uses: Azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e
         with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: *azure-client
+          tenant-id: *azure-tenant
+          allow-no-subscriptions: true
       - uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82
         with:
-          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          endpoint: *azure-endpoint
+          signing-account-name: *azure-account
+          certificate-profile-name: *azure-profile
           files-folder: ${{ github.workspace }}\signing
           files-folder-filter: exe
+          cache-dependencies: false
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -263,7 +269,7 @@ jobs:
       - name: Fetch and verify the single signer without checkout
         env:
           GH_TOKEN: ${{ github.token }}
-          PIN: ${{ vars.MAC_SCRIPT_SHA256 }}
+          PIN: *mac-pin
         run: |
           gh api "repos/$GITHUB_REPOSITORY/contents/.github/desktop-release/sign-macos.sh?ref=$GITHUB_SHA" \
             -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/sign-macos.sh"
@@ -271,7 +277,7 @@ jobs:
           echo "$PIN  $RUNNER_TEMP/sign-macos.sh" | shasum -a 256 -c -
       - name: Sign, notarize, staple and verify both architectures
         env:
-          MAC_IDENTITY: ${{ vars.MAC_IDENTITY }}
+          MAC_IDENTITY: *provider
           VERSION: ${{ needs.authorize.outputs.version }}
         run: |
           mkdir signed
@@ -347,7 +353,7 @@ jobs:
       checksums: ${{ steps.publish.outputs.checksums }}
     env:
       VERSION: ${{ needs.authorize.outputs.version }}
-      ACCOUNT: ${{ vars.FILES_IDENTITY }}
+      ACCOUNT: *files-account
     steps:
       - &publisher
         name: Fetch only the pinned release tool at the authorized main tip
@@ -370,7 +376,7 @@ jobs:
         id: cloud
         uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
         with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          workload_identity_provider: *provider
           service_account: ${{ env.ACCOUNT }}
           token_format: access_token
           create_credentials_file: false
@@ -390,7 +396,7 @@ jobs:
     permissions: *oidc
     env:
       VERSION: ${{ needs.authorize.outputs.version }}
-      ACCOUNT: ${{ vars.LISTS_IDENTITY }}
+      ACCOUNT: *lists-account
     steps:
       - *publisher
       - *cloud
