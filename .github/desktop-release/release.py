@@ -22,7 +22,7 @@ def require(condition, message):
 
 
 def packages(v):
-    require(re.fullmatch(r"0\.2\.[1-9][0-9]{0,8}", v) and int(v.split(".")[-1]) > 285,
+    require(re.fullmatch(r"0\.2\.[1-9][0-9]{0,8}", v) and int(v.split(".")[-1]) > 287,
             "Invalid desktop release")
     return {
         "windows-x64": [f"Interpreter-win-x64-{v}.exe"],

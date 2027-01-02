@@ -39,8 +39,8 @@ def authorize(event, previous, current, files, notes, pull, tip):
             and pull["user"]["id"] == pull["merged_by"]["id"] == RELEASER_ID,
             "Require a release PR authored and merged by the release account")
     target = current["publicVersion"]
-    require(version(target) > max(285, version(previous["publicVersion"])),
-            "Expected a new desktop version above 0.2.285")
+    require(version(target) > max(287, version(previous["publicVersion"])),
+            "Expected a new desktop version above 0.2.287")
     require(files == {"package.json", "RELEASE_NOTES.md"}
             and current == {**previous, "publicVersion": target},
             "Release PR may only change publicVersion and release notes")

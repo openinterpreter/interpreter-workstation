@@ -22,13 +22,23 @@ class PushTests(unittest.TestCase):
         self.pull = dict(merged=True, merge_commit_sha=self.sha, head=dict(repo=self.repo),
                          base=dict(ref="main", repo=self.repo), user=dict(id=gate.RELEASER_ID),
                          merged_by=dict(id=gate.RELEASER_ID))
-        self.args = dict(event=self.event, previous=dict(publicVersion="0.2.285"),
-                         current=dict(publicVersion="0.2.286"), files={"package.json", "RELEASE_NOTES.md"},
-                         notes="<!-- release-notes-for: 0.2.286 -->\n\n## What's new\n\n- Change",
+        self.args = dict(event=self.event, previous=dict(publicVersion="0.2.287"),
+                         current=dict(publicVersion="0.2.288"), files={"package.json", "RELEASE_NOTES.md"},
+                         notes="<!-- release-notes-for: 0.2.288 -->\n\n## What's new\n\n- Change",
                          pull=self.pull, tip=self.sha)
 
     def test_trusted_bump(self):
-        self.assertEqual(gate.authorize(**self.args), "0.2.286")
+        self.assertEqual(gate.authorize(**self.args), "0.2.288")
+
+    def test_manual_releases_are_below_the_automation_floor(self):
+        for target in ("0.2.286", "0.2.287"):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(ValueError, "above 0.2.287"):
+                    gate.authorize(**{**self.args, "previous": {"publicVersion": "0.2.285"},
+                                      "current": {"publicVersion": target},
+                                      "notes": self.args["notes"].replace("0.2.288", target)})
+                with self.assertRaisesRegex(ValueError, "Invalid desktop release"):
+                    release.packages(target)
 
     def test_wrong_origin_or_unrelated_changes(self):
         for changes in [
@@ -40,9 +50,9 @@ class PushTests(unittest.TestCase):
             dict(pull={**self.pull, "merged_by": {"id": 1}}),
             dict(pull={**self.pull, "merged": False}),
             dict(tip="b" * 40), dict(notes="old"),
-            dict(previous={"publicVersion": "0.2.286"}),
-            dict(previous={"publicVersion": "0.2.287"}),
-            dict(current={"publicVersion": "0.2.286", "scripts": {}}),
+            dict(previous={"publicVersion": "0.2.288"}),
+            dict(previous={"publicVersion": "0.2.289"}),
+            dict(current={"publicVersion": "0.2.288", "scripts": {}}),
             dict(files=self.args["files"] | {"extra.py"}),
         ]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -65,7 +75,7 @@ def fixture(name):
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
-        self.v = "0.2.286"
+        self.v = "0.2.288"
         self.final = {name: release.inventory(io.BytesIO(fixture(name)))
                       for names in release.objects(self.v).values() for name in names}
 
@@ -122,9 +132,9 @@ class PublicationTests(unittest.TestCase):
                 release.files(self.v, root)
 
     def test_existing_yaml_and_new_json_lists(self):
-        for body in [b"version: 0.2.285\nfiles: []", b'{"version":"0.2.285"}']:
+        for body in [b"version: 0.2.287\nfiles: []", b'{"version":"0.2.287"}']:
             with patch.object(release, "storage", return_value=(body, "123")):
-                self.assertEqual(release.current_list("latest.yml"), ("0.2.285", 123))
+                self.assertEqual(release.current_list("latest.yml"), ("0.2.287", 123))
         with patch.object(release, "storage") as store:
             release.upload("latest.yml", io.BytesIO(b"{}"), 2, 123)
             self.assertIn("ifGenerationMatch=123", store.call_args.args[1])
@@ -152,7 +162,7 @@ class PublicationTests(unittest.TestCase):
     def test_linux_lists_select_one_format_each_and_require_both_generations(self):
         lists = release.checked_lists(self.v, self.final, "2027-01-01T00:00:00Z",
                                       lambda name: Download(fixture(name)))
-        current = {name: ("0.2.285", i) for i, name in enumerate(lists, 1)}
+        current = {name: ("0.2.287", i) for i, name in enumerate(lists, 1)}
         writes = {w["object"]: w for w in release.list_writes(self.v, lists, current)}
         for name, package in [("latest-linux.yml", f"Interpreter-linux-amd64-{self.v}.deb"),
                               ("appimage-linux.yml", f"Interpreter-linux-x86_64-{self.v}.AppImage")]:
@@ -171,10 +181,10 @@ class PublicationTests(unittest.TestCase):
     def test_live_lists_require_forward_version_and_known_generations(self):
         lists = release.checked_lists(self.v, self.final, "2027-01-01T00:00:00Z",
                                       lambda name: Download(fixture(name)))
-        current = {name: ("0.2.285", i) for i, name in enumerate(lists, 1)}
+        current = {name: ("0.2.287", i) for i, name in enumerate(lists, 1)}
         writes = release.list_writes(self.v, lists, current)
         self.assertEqual([w["ifGenerationMatch"] for w in writes], [1, 2, 3, 4])
-        for invalid in [("0.2.285", 0), ("0.2.286", 1), ("0.2.287", 2)]:
+        for invalid in [("0.2.287", 0), ("0.2.288", 1), ("0.2.289", 2)]:
             with self.assertRaises(ValueError):
                 release.list_writes(self.v, lists, {**current, "latest.yml": invalid})
         lists["latest.yml"] = lists["latest.yml"].replace("Interpreter-", release.BASE + "Interpreter-")
