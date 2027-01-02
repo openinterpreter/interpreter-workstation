@@ -20,7 +20,7 @@ import tempfile
 import time
 
 VERSION = "0.2.285"
-RUNTIME = "0.0.74"
+RUNTIME = "0.0.76"
 ENGINE = ("171527522610996f5f0acf12334e185156ca8f44", "edfc268afdd23857cea6dca0bc97dae637b7f811")
 # The oldest macOS that llama.cpp itself is released for.
 ENGINE_MACOS = "13.3"
@@ -301,6 +301,19 @@ write_json(package / "codex-package.json", {
         require(read(package / "bin" / name, "--version") == f"interpreter {RUNTIME}", "CLI version mismatch")
 
 
+def native_settings(folder):
+    """Commit stamp, extra Cargo features and input files from the pinned bundle. None of it is printed."""
+    settings = json.loads((folder / "settings.json").read_text())
+    require(set(settings) == {"commit", "features", "files"}, "Invalid native settings")
+    features, files = settings["features"], settings["files"]
+    require(all(re.fullmatch(r"[a-z0-9-]+/[a-z0-9-]+", name) for name in features)
+            and all(re.fullmatch(r"INTERPRETER_[A-Z_]+_FILE", key) and re.fullmatch(r"[a-z0-9-]+", name)
+                    and (folder / name).is_file() for key, name in files.items()), "Invalid native settings")
+    require(valid(settings["commit"], 40), "Invalid native settings")
+    return features, {"STABLE_GIT_COMMIT": settings["commit"],
+                      **{key: str((folder / name).resolve()) for key, name in files.items()}}
+
+
 def native(oi, work, arch, target):
     import tomllib
     rust = oi / "codex-rs"
@@ -324,6 +337,7 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
     jobs = read("sysctl", "-n", "hw.logicalcpu")
     require(jobs.isdecimal() and int(jobs) > 0, "Invalid CPU count")
     target_dir = work / "target"
+    features, settings = native_settings(work / "source/support/native")
 
     def compile_runtime():
         run("rustup", "toolchain", "install", "1.99.1", "--profile", "minimal", "--target", target)
@@ -337,9 +351,10 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
                     raise
                 time.sleep(30)
         run("cargo", "+1.99.1", "build", "--locked", "--release", "-j", jobs, "--target", target,
-            "--features", "codex-brand/candidate", "--bin", "codex", "--bin", "codex-app-server",
+            "--features", ",".join(["codex-brand/candidate", *features]),
+            "--bin", "codex", "--bin", "codex-app-server",
             "--bin", "codex-code-mode-host", "--bin", "codex-exec-server", cwd=rust,
-            CARGO_TARGET_DIR=str(target_dir), **v8(oi, work, target))
+            CARGO_TARGET_DIR=str(target_dir), **settings, **v8(oi, work, target))
 
     def task(name, fn, *args):
         with stage(work.parent, name):
@@ -352,6 +367,9 @@ validate_source_brand(Path.cwd(), 'brand/brand.toml')
         engine, receipt = metal.result()
         rust_build.result()
 
+    for name in ("codex", "codex-exec-server"):
+        require(settings["STABLE_GIT_COMMIT"].encode() in (target_dir / target / "release" / name).read_bytes(),
+                "Program without its commit")
     package = work / "native/oix"
     package.parent.mkdir()
     with stage(work.parent, "runtime-layout"):
@@ -376,7 +394,7 @@ def native_identity(arch):
     # The sources and the recipe that decide these binaries. A later app part
     # accepts the file only while all of them are still the reviewed ones.
     return {"arch": arch, "runtime": RUNTIME, "engine": list(ENGINE),
-            "trees": {name: mac_source.EXPORT_TREES[name] for name in ("native", "cua")}}
+            "trees": {name: mac_source.EXPORT_TREES[name] for name in ("native", "cua", "support")}}
 
 
 def pack_native(work, output, arch, receipt):
