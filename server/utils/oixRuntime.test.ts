@@ -5,8 +5,10 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -302,6 +304,68 @@ describe("OIX shared runtime resolution", () => {
     });
     expect(lstatSync(paths.currentDir).ino).toBe(currentInode);
     expect(lstatSync(paths.visibleBinary).ino).toBe(visibleInode);
+  });
+
+  test("keeps a bundled relative alias inside the installed package without chmodding its target", async () => {
+    const homeDir = await tempDir("oix-symlink-home-");
+    const bundleDir = await tempDir("oix-symlink-bundle-");
+    writePackage(bundleDir, "0.0.70", "x86_64-unknown-linux-musl");
+    const bundleAlias = path.join(bundleDir, "bin", "i");
+    rmSync(bundleAlias);
+    symlinkSync("interpreter", bundleAlias);
+    const bundleBinary = path.join(bundleDir, "bin", "interpreter");
+    chmodSync(bundleBinary, 0o644);
+
+    const result = await resolveOrInstallOixRuntime({
+      platform: "linux",
+      arch: "x64",
+      env: { HOME: homeDir, PATH: "", SHELL: "/bin/sh" },
+      homeDir,
+      bundledPackageCandidates: [bundleDir],
+      probeBinary: async () => true,
+      configureTerminalPath: true,
+    });
+    const installedAlias = path.join(result.packageDir, "bin", "i");
+    const installedBinary = path.join(result.packageDir, "bin", "interpreter");
+
+    expect(lstatSync(installedAlias).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(installedAlias)).toBe("interpreter");
+    expect(realpathSync(installedAlias)).toBe(realpathSync(installedBinary));
+    expect(statSync(bundleBinary).mode & 0o777).toBe(0o644);
+    expect(statSync(installedBinary).mode & 0o777).toBe(0o755);
+  });
+
+  test("points an installed alias at the copied runtime when it references the bundled app", async () => {
+    const homeDir = await tempDir("oix-repair-home-");
+    const bundleDir = await tempDir("oix-repair-bundle-");
+    writePackage(bundleDir, "0.0.70", "x86_64-unknown-linux-musl");
+    const paths = getOixStandalonePaths("linux", { HOME: homeDir }, homeDir);
+    const releaseDir = path.join(
+      paths.releasesDir,
+      "0.0.70-x86_64-unknown-linux-musl",
+    );
+    writePackage(releaseDir, "0.0.70", "x86_64-unknown-linux-musl");
+    const releaseAlias = path.join(releaseDir, "bin", "i");
+    const releaseBinary = path.join(releaseDir, "bin", "interpreter");
+    const bundleBinary = path.join(bundleDir, "bin", "interpreter");
+    rmSync(releaseAlias);
+    symlinkSync(bundleBinary, releaseAlias);
+    chmodSync(bundleBinary, 0o644);
+
+    const result = await resolveOrInstallOixRuntime({
+      platform: "linux",
+      arch: "x64",
+      env: { HOME: homeDir, PATH: "", SHELL: "/bin/sh" },
+      homeDir,
+      bundledPackageCandidates: [bundleDir],
+      probeBinary: async () => true,
+      configureTerminalPath: true,
+    });
+
+    expect(result.packageDir).toBe(releaseDir);
+    expect(realpathSync(releaseAlias)).toBe(realpathSync(releaseBinary));
+    expect(statSync(bundleBinary).mode & 0o777).toBe(0o644);
+    expect(statSync(releaseBinary).mode & 0o777).toBe(0o755);
   });
 
   test("serializes concurrent installs into the same managed home", async () => {
