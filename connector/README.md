@@ -12,6 +12,8 @@ pass controls use of the relay. Pairing controls access to the computer.
 
 ## Before you start
 
+The iPhone app requires iroh-ffi 2.0.0 or newer.
+
 1. Get a small, dedicated **Debian 13** server with an **x86-64** processor,
    2 GB of memory and SSH access. Forwarding traffic can cost money.
 2. Point a domain you control, such as `relay.example.org`, at the server.
