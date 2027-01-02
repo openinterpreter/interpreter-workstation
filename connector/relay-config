@@ -1,0 +1,24 @@
+#!/bin/bash
+# Only the service needs to read the combined settings.
+set -euo pipefail
+umask 077
+config=/etc/iroh-relay
+passes=$(grep -E '^[0-9a-f]{64}$' "$config/app-pass" | sed 's/.*/"&"/' | paste -sd,)
+[[ -n $passes ]]
+install -d -o irohrelay -g irohrelay -m 700 /var/lib/irohrelay /var/lib/irohrelay/tls
+out=$(mktemp /run/iroh-relay/relay.XXXXXXXX)
+trap 'rm "$out"' EXIT
+{
+    printf 'access.shared_token = [%s]\n' "$passes"
+    python3 - "$config/relay.toml" <<'PY'
+import socket, sys
+def address(number):
+    return socket.inet_ntoa(number.to_bytes(4, "big"))
+with open(sys.argv[1]) as template:
+    print(template.read().replace("@ANY@", address(socket.INADDR_ANY))
+          .replace("@LOOPBACK@", address(socket.INADDR_LOOPBACK)), end="")
+PY
+} > "$out"
+chown irohrelay: "$out"
+mv "$out" /run/iroh-relay/relay.toml
+trap - EXIT

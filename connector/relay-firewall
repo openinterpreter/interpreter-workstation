@@ -1,0 +1,53 @@
+#!/bin/bash
+# Keep the monthly traffic counter across reloads and reboots.
+set -euo pipefail
+rules=/etc/iroh-relay/relay.nft
+state=/var/lib/relay-firewall/used
+mkdir -p "${state%/*}"
+month=$(date +%Y-%m)
+
+used() {
+    nft -j list quota inet relay month | python3 -c '
+import json, sys
+print(next(row["quota"]["used"] for row in json.load(sys.stdin)["nftables"] if "quota" in row))'
+}
+
+save() {
+    count=$(used)
+    printf '%s %s\n' "$count" "$month" > "$state.new"
+    mv "$state.new" "$state"
+}
+
+case "${1:-show}" in
+    load)
+        delete=''
+        if nft list table inet relay >/dev/null 2>&1; then
+            save
+            delete='delete table inet relay'
+        fi
+        count=0
+        if [[ -s $state ]]; then
+            read -r count saved < "$state"
+            [[ $saved == "$month" ]] || count=0
+        fi
+        [[ $count =~ ^[0-9]+$ ]]
+        {
+            echo "$delete"
+            sed -E "s/(quota month \{ over [0-9]+ mbytes)/\1 used $count bytes/" "$rules"
+        } | nft -f -
+        save
+        ;;
+    save) save ;;
+    tick)
+        if [[ -s $state ]]; then
+            read -r _ saved < "$state"
+            [[ $saved == "$month" ]] || nft reset quota inet relay month >/dev/null
+        fi
+        save
+        ;;
+    show)
+        echo "Used this month: $(used) bytes"
+        nft list quota inet relay month | grep over
+        ;;
+    *) echo "Usage: relay-firewall load|save|tick|show" >&2; exit 2 ;;
+esac

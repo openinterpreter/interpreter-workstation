@@ -1,0 +1,19 @@
+http_bind_addr = "@ANY@:80"
+enable_relay = true
+enable_quic_addr_discovery = true
+enable_metrics = true
+metrics_bind_addr = "@LOOPBACK@:9090"
+relay_urls = ["https://@DOMAIN@/"]
+min_protocol_version = "iroh-relay-v3"
+
+[tls]
+https_bind_addr = "@ANY@:443"
+quic_bind_addr = "@ANY@:7842"
+hostname = "@DOMAIN@"
+cert_mode = "LetsEncrypt"
+contact = "@CONTACT@"
+cert_dir = "/var/lib/irohrelay/tls"
+
+[limits.client.rx]
+bytes_per_second = 2097152
+max_burst_bytes = 8388608

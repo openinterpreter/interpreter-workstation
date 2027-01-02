@@ -1,0 +1,37 @@
+#!/bin/bash
+# Install the checked archive and roll back if the local health check fails.
+set -euo pipefail
+V=${1:-}
+S=${2:-}
+[[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $S =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Usage: relay-update VERSION SHA256" >&2; exit 2; }
+D=/opt/iroh-relay
+T=$(mktemp -d)
+trap 'rm -r "${T:?}"' EXIT
+N=iroh-relay-v$V-x86_64-unknown-linux-musl.tar.gz
+curl --proto =https --proto-redir =https -fsSL -m 120 -o "$T/r.tgz" "https://github.com/n0-computer/iroh/releases/download/v$V/$N"
+echo "$S  $T/r.tgz" | sha256sum -c - >/dev/null
+tar -xzf "$T/r.tgz" -C "$T"
+install -d "$D"
+if [[ -x $D/iroh-relay ]]; then
+    cp -p "$D/iroh-relay" "$D/iroh-relay.old"
+fi
+install -m 755 "$T/iroh-relay" "$D/new"
+mv "$D/new" "$D/iroh-relay"
+systemctl is-enabled -q iroh-relay 2>/dev/null || { echo "Installed $V"; exit 0; }
+domain=$(sed -n 's/^hostname = "\(.*\)"$/\1/p' /etc/iroh-relay/relay.toml)
+if systemctl restart iroh-relay; then
+    for _ in $(seq 20); do
+        sleep 1
+        if curl -fsS -m 3 --noproxy '*' --connect-to "$domain:443:localhost:443" "https://$domain/healthz" >/dev/null 2>&1; then
+            echo "Running $V"
+            exit 0
+        fi
+    done
+fi
+echo "The new connector did not answer." >&2
+if [[ -x $D/iroh-relay.old ]]; then
+    mv "$D/iroh-relay.old" "$D/iroh-relay"
+    systemctl restart iroh-relay
+    echo "Restored the previous binary." >&2
+fi
+exit 1

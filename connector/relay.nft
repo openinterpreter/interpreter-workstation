@@ -1,0 +1,27 @@
+# Keep SSH reachable. Restrict its sources at the server provider.
+table inet relay {
+  set now4 { type ipv4_addr; flags dynamic; size 65536; }
+  set now6 { type ipv6_addr; flags dynamic; size 65536; }
+  set new4 { type ipv4_addr; flags dynamic,timeout; timeout 2m; size 65536; }
+  set new6 { type ipv6_addr; flags dynamic,timeout; timeout 2m; size 65536; }
+  set udp4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; size 65536; }
+  set udp6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; size 65536; }
+  quota month { over 1000000 mbytes }
+  chain input { type filter hook input priority 0; policy drop;
+    iifname "lo" accept
+    meta l4proto { icmp, ipv6-icmp } accept
+    ct state new tcp dport 443 add @now4 { ip saddr ct count over 200 } drop
+    ct state new tcp dport 443 add @now6 { ip6 saddr and @PREFIX_MASK@ ct count over 200 } drop
+    ct state new tcp dport { 80, 443 } update @new4 { ip saddr limit rate over 120/minute burst 60 packets } drop
+    ct state new tcp dport { 80, 443 } update @new6 { ip6 saddr and @PREFIX_MASK@ limit rate over 120/minute burst 60 packets } drop
+    udp dport 7842 update @udp4 { ip saddr limit rate over 100/second burst 200 packets } drop
+    udp dport 7842 update @udp6 { ip6 saddr and @PREFIX_MASK@ limit rate over 100/second burst 200 packets } drop
+    ct state established,related accept
+    tcp dport { 80, 443 } accept
+    udp dport 7842 accept
+    tcp dport @SSH_PORT@ accept  # SSH
+  }
+  chain output { type filter hook output priority 0; policy accept;
+    tcp sport 443 quota name "month" drop
+  }
+}

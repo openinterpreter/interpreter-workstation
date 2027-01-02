@@ -17,6 +17,8 @@ usable without a hosted account.
 
 ## Future capabilities
 
+- **iPhone (planned).** In **Settings → Connect iPhone → Use your own connector**,
+  enter the address of [your connector](../connector/README.md) and its app pass.
 - A Settings panel for pairing, listing, and revoking devices, using the
   existing `deviceConnections` bridge methods.
 - Built-in tunnel management, so pairing does not require operator-supplied
