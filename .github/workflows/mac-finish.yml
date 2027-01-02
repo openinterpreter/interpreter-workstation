@@ -26,7 +26,7 @@ on:
       macos:
         description: Version of macOS for Apple silicon. Intel always gets 15.
         type: choice
-        options: ['26', '15']
+        options: ['26', '15', '27']
         default: '26'
 
 permissions:
@@ -41,7 +41,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.event.repository.default_branch == 'main' &&
       github.workflow_sha == github.sha
-    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || inputs.macos == '15' && 'macos-15' || 'macos-26' }}
+    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || inputs.macos == '15' && 'macos-15' || inputs.macos == '27' && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 100
     steps:
       # This step reads the location from the event file and masks it before
