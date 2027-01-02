@@ -1,0 +1,8 @@
+extends: ./electron-builder.yml
+mac:
+  sign: null
+  notarize: false
+publish:
+  - provider: generic
+    url: https://downloads.openinterpreter.com/releases/
+    channel: latest
