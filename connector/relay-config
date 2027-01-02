@@ -5,7 +5,8 @@ umask 077
 config=/etc/iroh-relay
 passes=$(grep -E '^[0-9a-f]{64}$' "$config/app-pass" | sed 's/.*/"&"/' | paste -sd,)
 [[ -n $passes ]]
-out=$(mktemp /run/iroh-relay.XXXXXXXX)
+install -d -o irohrelay -g irohrelay -m 700 /var/lib/irohrelay /var/lib/irohrelay/tls
+out=$(mktemp /run/iroh-relay/relay.XXXXXXXX)
 trap 'rm "$out"' EXIT
 {
     printf 'access.shared_token = [%s]\n' "$passes"
@@ -19,5 +20,5 @@ with open(sys.argv[1]) as template:
 PY
 } > "$out"
 chown irohrelay: "$out"
-mv "$out" /run/iroh-relay.toml
+mv "$out" /run/iroh-relay/relay.toml
 trap - EXIT
